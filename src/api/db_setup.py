@@ -7237,6 +7237,12 @@ from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
 
 register_migration(**_M_ENCRYPT_REPO_SECRETS)
 
+from src.domains.mgmt.migrations.encrypt_plugin_credential_vault import (
+    MIGRATION as _M_ENCRYPT_PLUGIN_VAULT,
+)
+
+register_migration(**_M_ENCRYPT_PLUGIN_VAULT)
+
 from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
     MIGRATION as _M_SCRUB_RETIRED_SECRETS,
 )

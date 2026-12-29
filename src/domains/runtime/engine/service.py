@@ -8622,13 +8622,10 @@ def _has_termination_attribution(task_errors) -> bool:
 def _merge_engine_anomaly_summary(failure_info, task_errors):
     if not isinstance(failure_info, dict):
         return failure_info
-    from src.domains.runtime.agents.executor import ENGINE_ANOMALY_ERROR_CODE
-    records = [e for e in (task_errors or [])
-               if isinstance(e, dict)
-               and str(e.get("error_code") or "") == ENGINE_ANOMALY_ERROR_CODE]
-    if not records:
+    from src.domains.runtime.agents.failure_info import engine_failure_record
+    last = engine_failure_record(task_errors)
+    if not last:
         return failure_info
-    last = records[-1]
     if not failure_info.get("error_code"):
         failure_info["error_code"] = last.get("error_code")
     if failure_info.get("exit_code") is None and last.get("exit_code") is not None:
@@ -9293,7 +9290,8 @@ def _complete_task_post_hooks(state):
                     elif _token:
                         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
                         _post_result_to_issue(_repo, _issue_num, _post_text, _token, _agent_type,
-                                              agent_result=True, task_id=state.task_id,
+                                              repo_key=_repo_key, agent_result=True,
+                                              task_id=state.task_id,
                                               seq=state.task.get("event_seq"))
 
                 except Exception as _pe:
@@ -9301,7 +9299,8 @@ def _complete_task_post_hooks(state):
                     if _token:
                         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
                         _post_result_to_issue(_repo, _issue_num, _post_text, _token, _agent_type,
-                                              agent_result=True, task_id=state.task_id,
+                                              repo_key=_repo_key, agent_result=True,
+                                              task_id=state.task_id,
                                               seq=state.task.get("event_seq"))
 
             if _agent_type == "sre" and _issue_num and _token and not state.asb_reason:
@@ -9312,11 +9311,15 @@ def _complete_task_post_hooks(state):
                         _parent_num = _issue_num_from(_parent)
                         _sub_num = _issue_num
                         if _parent_num and _sub_num and _repo:
-                            _post_subtask_completion_to_parent(_repo, _sub_num, _parent_num, _result_text, _token)
+                            _post_subtask_completion_to_parent(
+                                _repo, _sub_num, _parent_num, _result_text, _token,
+                                repo_key=_repo_key)
                             _subs = get_subtask_issues(_repo_key, _parent)
                             _all_done = all(s.get("stage") == "done" or s.get("issue_id") == _issue_id for s in _subs)
                             if _all_done and len(_subs) > 0:
-                                _post_all_subtasks_done(_repo, _parent_num, _subs, _token)
+                                _post_all_subtasks_done(
+                                    _repo, _parent_num, _subs, _token,
+                                    repo_key=_repo_key)
                 except Exception as _se:
                     log.warning(f"complete_task subtask post failed: {_se}")
             if _issue_num and _result_text:
@@ -10876,7 +10879,8 @@ def _fail_task_backend_session_sandbox_retry(state):
         from src.domains.runtime.engine import backend_failover as _bf
         _fo = _bf.handle_task_failure(
             state.task_id, state.task, state.error, state.exit_code,
-            error_kind=_bf.structured_empty_kind(state.task_errors))
+            error_kind=_bf.structured_empty_kind(state.task_errors),
+            task_errors=state.task_errors)
         if _fo in ("requeued", "already_requeued"):
             log.info(f"Task {state.task_id}: backend unavailable → failover {_fo}, "
                      f"skip fail_task (exit={state.exit_code})")
@@ -11331,6 +11335,17 @@ def _fail_task_errors_and_status_update(state):
         pass
     if isinstance(state.term_rd, dict) and state.term_rd.get("entry"):
         _term_extra.append(state.term_rd["entry"])
+    try:
+        from src.domains.runtime.agents.failure_info import engine_anomaly_task_entry
+        _engine_entry = engine_anomaly_task_entry(state.task_errors)
+        if _engine_entry:
+            _term_extra.append(_engine_entry)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as _eae:
+        log.debug(f"_fail_task_errors_and_status_update: engine anomaly entry skipped: {_eae}")
+    except Exception as _eae:
+        log.warning(
+            f"_fail_task_errors_and_status_update: engine anomaly entry unexpected "
+            f"failure type={_eae.__class__.__name__}: {_eae}")
     _fail_errors = json.dumps((_term_extra + ([_new_err] if _new_err else [])))
     try:
         _prior = _task_errors_json(state.task_id)
@@ -13631,7 +13646,7 @@ def sync_task_session_token(task_id: str, force: bool = False,
             try:
                 if is_mysql:
                     row = c.execute(
-                        "SELECT repo_key, agent_type, user_id, env_extra FROM agent_tasks WHERE id=?",
+                        "SELECT repo_key, agent_type, user_id, env_extra, status FROM agent_tasks WHERE id=?",
                         (task_id,),
                     ).fetchone()
                 else:
@@ -13642,10 +13657,13 @@ def sync_task_session_token(task_id: str, force: bool = False,
                             raise _TaskTokenLockSkipped(str(e))
                         raise
                     row = c.execute(
-                        "SELECT repo_key, agent_type, user_id, env_extra FROM agent_tasks WHERE id=?",
+                        "SELECT repo_key, agent_type, user_id, env_extra, status FROM agent_tasks WHERE id=?",
                         (task_id,),
                     ).fetchone()
                 if not row:
+                    _rt_db.commit()
+                    return ""
+                if str(row[4] or "") in TASK_TERMINAL_STATUSES:
                     _rt_db.commit()
                     return ""
                 repo_key, agent_type = (row[0] or ""), (row[1] or "")

@@ -1849,15 +1849,21 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str,
                         (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
                          _bot_username_final, _final_org, _final_host, _final_secret,
                          *_extra_vals, repo_key))
-                except Exception:
-                    # 列不存在时降级（兼容未迁移的库）——此时 webhook_secret 未写入，
-                    # 审计按「没变」处理，不留下假的「密钥已写」行。
-                    _final_secret = _secret_before
-                    c.execute(
-                        "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
-                        "bot_username=?, org_id=? WHERE repo_key=?",
-                        (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
-                         _bot_username_final, _final_org, repo_key))
+                except Exception as _upe:
+                    log.warning(f"add_managed_repo: UPDATE extra columns failed ({repo_key}): {_upe}")
+                    try:
+                        c.execute(
+                            "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
+                            "bot_username=?, org_id=?, host_user_id=?, webhook_secret=? WHERE repo_key=?",
+                            (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
+                             _bot_username_final, _final_org, _final_host, _final_secret, repo_key))
+                    except Exception:
+                        _final_secret = _secret_before
+                        c.execute(
+                            "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
+                            "bot_username=?, org_id=? WHERE repo_key=?",
+                            (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
+                             _bot_username_final, _final_org, repo_key))
             else:
                 # 无记录——INSERT（S82：凭据列冻结，写 ''，凭据唯一权威=grape_t_repo_credentials）
                 # Issue #7632：INSERT 没有「保留已有值」语义，None 哨兵按默认空值落库。
@@ -1870,12 +1876,17 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str,
                         f"{', ' + ', '.join(_extra.keys()) if _extra else ''}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                         f"{', ' + ', '.join(['?'] * len(_extra)) if _extra else ''})",
                         (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id, host_user_id, _enc_secret_param, *(_extra.values())))
-                except Exception:
-                    # 列不存在时降级——同上，webhook_secret 未写入
-                    _final_secret = _secret_before
-                    c.execute(
-                        "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id))
+                except Exception as _inse:
+                    log.warning(f"add_managed_repo: INSERT extra columns failed ({repo_key}): {_inse}")
+                    try:
+                        c.execute(
+                            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id, host_user_id, webhook_secret) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id, host_user_id, _enc_secret_param))
+                    except Exception:
+                        _final_secret = _secret_before
+                        c.execute(
+                            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id))
             # Issue #4241：记录本次实际注册的 hook 地址（漂移判定基线）。独立
             # UPDATE + 列缺失静默跳过——不改变主写语义，也不影响未迁移库。
             if webhook_url:
@@ -2698,6 +2709,83 @@ def update_managed_repo_metadata(repo_key: str, repo_owner: str,
     return updated
 
 
+def get_path_b_blocked_repos(provider: str = "", *, user_id="", org_id: str = "",
+                             personal_org: bool = False, offset: int = 0,
+                             limit: int = 0) -> list[dict]:
+    """管理面查询：读取 path B 补齐阻断清单（meta 单一真源）。"""
+    import json as _json
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
+    out: list[dict] = []
+    seen: set[str] = set()
+    accessible: set[str] | None = None
+    if str(user_id or "").strip():
+        accessible = set()
+        try:
+            with db_lock:
+                c = _mg_db.cursor()
+                _sql = ("SELECT m.repo_key FROM managed_repos m "
+                        "LEFT JOIN user_repos u ON u.repo_key=m.repo_key AND u.user_id=? "
+                        "WHERE u.repo_key IS NOT NULL")
+                _params: list = [str(user_id)]
+                if org_id and not personal_org:
+                    _sql += " AND m.org_id=?"
+                    _params.append(org_id)
+                for _r in c.execute(_sql, tuple(_params)).fetchall():
+                    _rk = to_repo_key(str(_r[0] or "")) or str(_r[0] or "")
+                    if _rk:
+                        accessible.add(_rk)
+        except Exception as e:
+            log.debug(f"get_path_b_blocked_repos accessible set failed: {e}")
+            accessible = set()
+    providers = [provider] if provider else []
+    if not providers:
+        try:
+            from src.domains.platform.public import known_providers
+            providers = list(known_providers())
+        except Exception as e:
+            log.warning(f"get_path_b_blocked_repos known_providers failed: {e}")
+            providers = []
+    for _p in providers:
+        raw = ""
+        try:
+            raw = get_meta_value(f"path_b_blocked_repos_{_p}") or ""
+        except Exception:
+            raw = ""
+        if not raw:
+            continue
+        try:
+            items = _json.loads(raw)
+        except Exception:
+            items = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            rk = str(item.get("repo_key") or "")
+            if not rk:
+                continue
+            _rk_prov = parse_repo_key(rk)[0] or _p
+            if provider and _rk_prov != provider:
+                continue
+            _rk_norm = to_repo_key(rk) or rk
+            if accessible is not None and _rk_norm not in accessible:
+                continue
+            if _rk_norm in seen:
+                continue
+            seen.add(_rk_norm)
+            out.append({
+                "repo_key": _rk_norm,
+                "provider": _rk_prov,
+                "reason": str(item.get("reason") or ""),
+                "agent_identity": "blocked",
+                "source": "meta",
+            })
+    if offset:
+        out = out[max(0, int(offset or 0)):]
+    if limit:
+        out = out[:max(0, int(limit or 0))]
+    return out
+
+
 def get_managed_repo_bot_username(repo_key: str) -> str:
     """Issue #3427：读托管仓绑定的 bot_username（bind 接口已校验持久化的 rc login）。"""
     try:
@@ -2761,8 +2849,8 @@ def repo_has_bot_credential(repo_key: str) -> bool:
 def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
     """批量判定仓库级 bot 凭据存在性（与 repo_has_bot_credential 同口径，消除逐仓 N+1）。
 
-    口径对齐 `_repo_bot_token_value`：路径 B（host_user_id 非空）直接判无凭据；卡声明列
-    命中即判有；其余（含 managed_repos 无行的 key、卡列去密失败的 key）一律回落 rc 单表。
+    口径对齐 `_repo_bot_token_value`：卡声明列命中即判有；其余（含 managed_repos 无行的 key、
+    卡列去密失败的 key）一律回落 rc 单表。host_user_id 不决定 Agent 凭据身份。
     """
     from src.kernel import ddl_safety as _ddl
     from src.kernel.bulk_read import reader
@@ -2777,15 +2865,12 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
         p = parse_repo_key(k)[0] or "gitcode"
         if p not in providers:
             providers[p] = _safe_token_column(p)
-    non_host = set()
-    host_keys = set()
     with reader("mgmt") as c:
         have = set(_ddl.table_columns(c, "managed_repos") or [])
         col_for = {p: col for p, col in providers.items() if col and col in have}
         cols = sorted(set(col_for.values()))
-        select = ["repo_key", "COALESCE(host_user_id,'')"] + [
-            f"COALESCE({col},'')" for col in cols]
-        col_idx = {col: 2 + i for i, col in enumerate(cols)}
+        select = ["repo_key"] + [f"COALESCE({col},'')" for col in cols]
+        col_idx = {col: 1 + i for i, col in enumerate(cols)}
         provider_col = {p: col_idx[col] for p, col in col_for.items()}
         for start in range(0, len(keys), SQL_IN_TERMS):
             chunk = keys[start:start + SQL_IN_TERMS]
@@ -2798,22 +2883,13 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
                 rk = str(r[0] or "")
                 if not rk:
                     continue
-                if r[1] and str(r[1]) not in ("", "0"):
-                    out[rk] = False
-                    host_keys.add(rk)
-                    continue
                 p = parse_repo_key(rk)[0] or "gitcode"
                 idx = provider_col.get(p)
                 if idx is not None and r[idx]:
                     from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
                     if decrypt_field_or_empty(str(r[idx] or ""), field="bot_token", repo_key=rk):
                         out[rk] = True
-                        continue
-                non_host.add(rk)
-    # 与单条 _repo_bot_token_value 同口径：凡卡列未命中（含 managed_repos 无行的
-    # key，以及卡列去密失败）且非路径 B 的 key，一律回落 rc 查询；路径 B 跳过。
-    rc_keys = sorted(non_host | {
-        k for k in keys if k not in host_keys and not out.get(k)})
+    rc_keys = sorted(k for k in keys if not out.get(k))
     if rc_keys:
         try:
             from src.domains.insight.public import repo_credential_values_map
@@ -2826,24 +2902,13 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
                         continue
                     if decrypt_field_or_empty(str(raw), field="bot_token", repo_key=rk):
                         out[rk] = True
-        except Exception as e:  # noqa: BLE001 - 读失败按无凭据，不阻断列表
+        except Exception as e:
             log.warning(f"repo_has_bot_credential_bulk: rc lookup failed: {e}")
     return out
 
 
-def _repo_bot_token_value(repo_key: str) -> str:
-    """仓库 bot token 读序实现（卡声明列 → rc 单表）。
-
-    repo_has_bot_credential（存在性）与 get_bot_token_by_repo（取值）共用，
-    单一读序单一来源。读不到返回 ''。
-
-    约束：卡声明为空（gitee/gitlab 终态）的平台没有物理列可读，运行侧
-    ``RepoBotToken`` 对它同样返回空——判定与取值必须给出同一答案。存量值以
-    ``grape_t_repo_credentials`` 为唯一事实源（D106 回填负责迁移）。
-    """
-    # R12.12 同口径：路径 B 仓库跳过仓库级 bot token（降级场景脏写入防护）
-    if str(get_host_user_id(repo_key) or "") not in ("", "0"):
-        return ""
+def _read_repo_bot_token(repo_key: str) -> str:
+    """仓库 bot token 读序实现（卡声明列 → rc 单表；不按 host_user_id 跳过）。"""
     from src.kernel.repo_key import parse_repo_key
     provider = parse_repo_key(repo_key or "")[0] or "gitcode"
     # 列的事实源与判定侧同一入口（平台卡 token_storage_field，经 kernel 端口）；
@@ -2880,6 +2945,10 @@ def _repo_bot_token_value(repo_key: str) -> str:
             return ""
         finally:
             c.close()
+
+
+def _repo_bot_token_value(repo_key: str) -> str:
+    return _read_repo_bot_token(repo_key)
 
 
 def get_bot_token_by_repo(repo_owner: str, repo_name: str) -> str:
@@ -2983,6 +3052,11 @@ def _cached_get_meta(key: str, file_fallback_fn=None) -> str:
 def _invalidate_global_bot_cache():
     """清除全局 bot token 缓存（admin 改配置后调用）。"""
     _global_bot_cache.clear()
+    try:
+        from src.kernel.token_resolver import clear_global_bot_config_cache
+        clear_global_bot_config_cache()
+    except Exception as e:
+        log.warning(f"_invalidate_global_bot_cache: clear identity config cache failed: {e}")
 
 def _bot_seed_value(provider: str, kind: str) -> str:
     """种子文件里某平台的值（kind = token | username）。运行期仅在库内无值时用。"""
@@ -3290,10 +3364,44 @@ def get_task_token(task: dict) -> str:
       ④ 原链：github: → get_github_token / 其他 → get_repo_token_with_refresh
 
     """
+    repo_key = task.get("repo_key") or ""
+    _preferred = False
+    _required = False
+    if repo_key:
+        try:
+            from src.kernel.token_resolver import global_bot_identity_required
+            _required = bool(global_bot_identity_required(repo_key))
+        except Exception as e:  # noqa: BLE001
+            _required = True
+            log.warning(f"get_task_token: global bot identity probe failed repo={repo_key}: {e}")
+        # 只要平台配置了全局 bot 或仓库有可用 bot 凭据，先解析 bot，
+        # 不再让 task 行里的历史个人 token 先命中；硬阻断档下拿不到 bot 直接返回空。
+        try:
+            from src.kernel.token_resolver import (
+                global_bot_identity_preferred,
+                resolve_exec_token,
+            )
+            _preferred = global_bot_identity_preferred(repo_key)
+            _res = resolve_exec_token(repo_key)
+            if _res.token and getattr(_res, "agent_identity", "") == "bot":
+                return _res.token
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"get_task_token: bot identity resolve failed repo={repo_key}: {type(e).__name__}: {e}")
+        if _required:
+            return ""
     tok = task.get("repo_gitcode_token") or ""
     if tok:
+        if repo_key and _preferred:
+            try:
+                from src.domains.mgmt.auth.audit import log_audit as _log_audit
+                _log_audit("repo_agent_identity_fallback", detail={
+                    "repo_key": repo_key, "credential_level": "task_row",
+                    "agent_identity": "owner", "reason": "task_row_fallback",
+                    "operation": "get_task_token",
+                })
+            except Exception as e:
+                log.warning(f"get_task_token: owner fallback audit failed repo={repo_key}: {e}")
         return tok
-    repo_key = task.get("repo_key") or ""
     # ① 显式配置的仓库 bot 行优先（D101 后任务行不再存 bot token，
     #    "任务自带的仓库 bot 令牌"的现行形态就是 rc 行）。用链首这一级精确读一次：
     #    可用 → 直接用；不可用 → 记一条 warning 并继续往下（不在这里硬失败，
@@ -4313,12 +4421,30 @@ def get_github_token(repo_key: str = "") -> str:
         if not repo_key:
             return ""
         _prov, owner, _name = parse_repo_key(repo_key)
+        # Issue #8312：硬阻断档下禁止静默回落到仓库 owner 的个人 GitHub identity。
+        try:
+            from src.kernel.token_resolver import global_bot_identity_required
+            if global_bot_identity_required(repo_key):
+                return ""
+        except Exception as e:
+            log.warning(f"get_github_token: global bot identity check failed repo={repo_key}: {e}")
+            return ""
         if owner:
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username, get_user_identities_with_tokens
             acc = get_grape_account_by_username(owner)
             if acc:
                 for i in get_user_identities_with_tokens(acc["id"], strict=True):
                     if i.get("provider") == "github" and i.get("access_token"):
+                        try:
+                            from src.domains.mgmt.auth.audit import log_audit as _log_audit
+                            _log_audit("repo_agent_identity_fallback", detail={
+                                "repo_key": repo_key, "provider": "github",
+                                "credential_level": "user", "agent_identity": "owner",
+                                "reason": "github_owner_identity_fallback",
+                                "operation": "get_github_token",
+                            })
+                        except Exception as e:
+                            log.warning(f"get_github_token: owner fallback audit failed repo={repo_key}: {e}")
                         return i["access_token"]
     except Exception as e:
         log.warning(f"get_github_token: D32-patch fallback failed "
@@ -4356,7 +4482,8 @@ def _query_path_b_repos(provider: str = "gitcode") -> list[dict]:
                 )
                 rows = [r for r in (c.fetchall() or []) if r[0] not in _has_bot]
                 return [
-                    {"repo_key": r[0], "repo_owner": r[1], "repo_name": r[2], "host_user_id": r[3]}
+                    {"repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
+                     "host_user_id": r[3]}
                     for r in (rows or [])
                 ]
             c.execute(
@@ -4366,7 +4493,8 @@ def _query_path_b_repos(provider: str = "gitcode") -> list[dict]:
             )
             rows = c.fetchall()
         return [
-            {"repo_key": r[0], "repo_owner": r[1], "repo_name": r[2], "host_user_id": r[3]}
+            {"repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
+             "host_user_id": r[3]}
             for r in (rows or [])
         ]
     except Exception as e:
@@ -4523,97 +4651,101 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
     except Exception as e:
         log.warning(f"_update_repo_bot_token: update failed: {e}")
 
+def _auto_upgrade_delay_seconds(name: str) -> float:
+    try:
+        return max(0.0, float(str(os.environ.get(name, "") or "0.0").strip()))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _auto_upgrade_block_delay() -> float:
+    return _auto_upgrade_delay_seconds("GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS")
+
+
+def _auto_upgrade_success_delay() -> float:
+    return _auto_upgrade_delay_seconds("GRAPE_AUTO_UPGRADE_SUCCESS_DELAY_SECONDS")
+
+
 def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
-    """Issue #372 §13.2: 异步升级路径 B 仓库——邀 bot + 写 bot_gitcode_token。
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    import time as _time
+    _start = _time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.auto_upgrade",
+                          {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "auto_upgrade",
+                                 "provider": provider}):
+            result = _auto_upgrade_path_b_repos_impl(provider, bot_token, bot_username)
+            _outcome = "blocked" if result.get("blocked") else (
+                "upgraded" if result.get("upgraded") else "ok")
+            return result
+    finally:
+        observe("auto_upgrade", outcome=_outcome, provider=provider,
+                elapsed=_time.monotonic() - _start)
 
-    best-effort：失败的仓库跳过（兼容修复 §13.1 保证仍走用户 token 正常工作）。
-    此函数应在后台线程中调用，不阻塞 save_config 响应。
 
-    provider: "gitcode" 或 "github"
-    bot_token: 全局 bot token（刚配置的）
-    bot_username: 全局 bot 用户名
-    """
+def _auto_upgrade_path_b_repos_impl(provider: str, bot_token: str, bot_username: str):
+    """存量 path B 仓库补齐 bot 身份；补不齐的进入阻断清单并写审计。"""
     import time
+    from src.domains.mgmt.user.repo_manager import (
+        persist_path_b_blocked_reports, repair_path_b_repo_identity)
     log.info(f"auto_upgrade_path_b_repos: starting for provider={provider}, repos to check")
     repos = _query_path_b_repos(provider)
     if not repos:
         log.info(f"auto_upgrade_path_b_repos: no path B repos to upgrade for {provider}")
-        return
+        persist_path_b_blocked_reports(provider, [], audit_reason="auto_upgrade")
+        return {"upgraded": [], "blocked": []}
     log.info(f"auto_upgrade_path_b_repos: {len(repos)} path B repos to upgrade for {provider}")
     upgraded = 0
-    skipped = 0
+    blocked: list[dict] = []
+
+    def _block(_repo_key: str, _reason: str) -> None:
+        blocked.append({"repo_key": _repo_key, "reason": _reason})
+        _blk_delay = _auto_upgrade_block_delay()
+        if _blk_delay > 0:
+            time.sleep(_blk_delay)
+
     for repo in repos:
+        _rk = repo.get("repo_key") or ""
         try:
-            # 获取 host 用户的 token（用于邀请 bot 为协作者）
-            # D39/S57：host token 统一入口——provider 由本函数参数携带
-            # （gitee 不折叠 gitcode；github/gitcode 与 D37 等价锁覆盖）
-            host_user_id = repo["host_user_id"]
-            host_token = ""
-            from src.api.deps import get_user_token_for
-            from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
-            acc = get_grape_account_by_id(host_user_id)
-            if acc and acc.get("username"):
-                host_token = get_user_token_for(acc["username"], host_user_id, provider=provider) or ""
-            if not host_token:
-                skipped += 1
-                continue  # host user token 过期，跳过
+            def _persist(_provider, _row, _host_token, _rk=_rk):
+                _new_hook_id = _rebuild_webhook_with_bot_token(_rk, bot_token, provider)
+                if not _new_hook_id:
+                    return "webhook_rebuild_failed"
+                _update_repo_bot_token(
+                    _rk, bot_token, provider,
+                    webhook_token=bot_token, webhook_id=_new_hook_id,
+                    preserve_webhook_secret=True,
+                    webhook_url=_webhook_url_for_provider(get_webhook_url(), provider))
+                return True
 
-            # 邀请 bot 为协作者（D39/S59：走适配器端口，权限默认值/
-            # 邀请-接受形态由各 provider 内聚——Gitee 系 maintainer 邀请制、
-            # GitHub push 邀请制、generic 直加平台无确认步骤；调用方零平台分支）
-            owner = repo["repo_owner"]
-            repo_name = repo["repo_name"]
-            from src.domains.mgmt.vcs import create_provider
-            _prov = create_provider(provider)
-            if not _prov.add_collaborator(host_token, owner, repo_name, bot_username):
-                skipped += 1
-                log.warning(f"auto_upgrade: add_collaborator failed for {repo['repo_key']} (provider={provider}), skipping")
+            out = repair_path_b_repo_identity(
+                provider, repo, bot_token, bot_username, persist_cb=_persist)
+            if not out.get("ok"):
+                _block(_rk, str(out.get("reason") or "bot_permission_required"))
                 continue
-            # R12.2/R12.8: 邀请制平台需显式 accept，失败则 skip 不写 token
-            if not _prov.accept_collaborator_invite(bot_token, owner, repo_name):
-                skipped += 1
-                log.warning(f"auto_upgrade: accept_collaborator_invite failed for {repo['repo_key']} (provider={provider}), skipping")
-                continue
-
-            # R14.16: 统一走 _rebuild_webhook_with_bot_token（与手动设置入口共用）
-            # 部分失败处理：删旧失败 → 不建新（返回空），旧 webhook 保留；
-            # 建新失败 → 返回空，DB 写空 webhook_id，用户可 repair_host
-            _rk = repo["repo_key"]
-            _new_hook_id = _rebuild_webhook_with_bot_token(_rk, bot_token, provider)
-            if not _new_hook_id:
-                log.warning(f"auto_upgrade: webhook rebuild failed for {_rk}, "
-                            f"DB token written but webhook may need manual repair")
-                # webhook 重建失败：token 写入但 webhook 可能不工作
-                # 仍计为 upgraded（bot 协作者已邀请成功），但标记 webhook 重建失败
-                _update_repo_bot_token(_rk, bot_token, provider,
-                                       webhook_token=bot_token, webhook_id="",
-                                       preserve_webhook_secret=True)
-                upgraded += 1
-                _webhook_rebuild_failed = getattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', 0) + 1
-                setattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', _webhook_rebuild_failed)
-            else:
-                _update_repo_bot_token(_rk, bot_token, provider,
-                                       webhook_token=bot_token, webhook_id=_new_hook_id,
-                                       preserve_webhook_secret=True,
-                                       # Issue #4241：同步记录实际注册地址
-                                       webhook_url=_webhook_url_for_provider(get_webhook_url(), provider))
-                upgraded += 1
-            # 限流保护：每次邀请间隔 1 秒
-            time.sleep(1)
+            upgraded += 1
+            try:
+                update_managed_repo_bot_username(_rk, bot_username)
+            except Exception as e:
+                log.warning(f"auto_upgrade_path_b_repos: update bot username failed repo={_rk}: {e}")
+            _ok_delay = _auto_upgrade_success_delay()
+            if _ok_delay > 0:
+                time.sleep(_ok_delay)
         except Exception as e:
-            skipped += 1
-            log.warning(f"auto_upgrade_path_b_repos: upgrade failed for {repo.get('repo_key')}: {e}")
+            _block(_rk, f"upgrade_failed:{type(e).__name__}")
+            log.warning(f"auto_upgrade_path_b_repos: upgrade failed for {_rk}: {type(e).__name__}")
             continue
-    _wbf = getattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', 0)
-    if _wbf:
-        log.info(f"auto_upgrade_path_b_repos: done for {provider}: upgraded={upgraded}, skipped={skipped}, webhook_rebuild_failed={_wbf}")
-        setattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', 0)  # reset for next call
-    else:
-        log.info(f"auto_upgrade_path_b_repos: done for {provider}: upgraded={upgraded}, skipped={skipped}")
-    # FR-10.2: 升级完成通知——记审计日志，受影响仓库 host 可通过日志感知语义变更
+    log.info(f"auto_upgrade_path_b_repos: done for {provider}: upgraded={upgraded}, "
+             f"blocked={len(blocked)}")
     if upgraded > 0:
-        log.info(f"auto_upgrade_path_b_repos: {upgraded} repos upgraded from path B to path A for {provider}. "
-                 f"Host comments will no longer be self-loop filtered. Webhook rebuilt with bot token.")
+        log.info(f"auto_upgrade_path_b_repos: {upgraded} repos upgraded to bot identity for {provider}.")
+    persist_path_b_blocked_reports(provider, blocked, audit_reason="auto_upgrade")
+    return {"upgraded": upgraded, "blocked": blocked}
 
 def get_agent_bot_token(repo_key: str) -> str:
     """获取 Agent 执行的 GitCode Bot Token（兼容包装，统一走 get_gitcode_token）"""
@@ -4916,6 +5048,10 @@ def _server_base_url_configured_value() -> str:
     except Exception:
         return ""
 
+
+def get_configured_server_base_url() -> str:
+    return _server_base_url_configured_value()
+
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1")
 
 def is_server_base_url_configured() -> bool:
@@ -5161,54 +5297,122 @@ def webhook_state(repo_key: str) -> str:
                                  provider=webhook_authority_provider(repo_key))
 
 
-def detect_webhook_from_host(host: str, forwarded_host: str = "", forwarded_proto: str = "") -> str:
-    """Issue #372 §14.2.2: 从入站请求头推导 webhook_url。
+_TRUSTED_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
-    支持nginx 代理场景：
-    - 优先用 forwarded_host（X-Forwarded-Host，nginx 配 $http_host 时含端口）
-    - fallback 到 host（Host 头，直连场景含端口）
-    - forwarded_proto（X-Forwarded-Proto）判断 https
 
-    安全约束：
-    - 排除 localhost / 127.0.0.1 / 0.0.0.0（本地开发不自动发现）
-    - 只在调用方确认请求已认证后才调用此函数
-    - Issue #372 §32: TRUSTED_HOSTS 白名单校验（如果配置了），防止伪造 Host 头
+def _parse_host_port(raw: str) -> tuple[str, str] | None:
+    import ipaddress
 
-    返回推导的 webhook_url（含 /webhook/gitcode 后缀），无效 host 返回空串。
-    """
-    # R11.1: 未设 TRUSTED_HOSTS 时不读 X-Forwarded-Host（防伪造）
-    _trusted = os.environ.get("TRUSTED_HOSTS", "").strip()
-    if _trusted:
-        # 已设白名单 → 可以信任 X-Forwarded-Host（经 nginx 设置）
-        raw = (forwarded_host or host or "").strip()
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    raw = raw.strip().lower()
+    if not raw or len(raw) > 300:
+        return None
+    if any(ch in raw for ch in ("@", "/", "\\", "?", "#", ",")):
+        return None
+    if any(ch.isspace() for ch in raw):
+        return None
+    host = ""
+    port = ""
+    if raw.startswith("["):
+        _m = re.fullmatch(r"\[([0-9a-f:.]+)\](?::(\d{1,5}))?", raw)
+        if not _m:
+            return None
+        try:
+            _ip = ipaddress.ip_address(_m.group(1))
+        except ValueError:
+            return None
+        if _ip.version != 6:
+            return None
+        host = f"[{_m.group(1)}]"
+        port = _m.group(2) or ""
     else:
-        # 未设白名单 → 仅读 Host header（不读 X-Forwarded-Host，防伪造）
-        raw = (host or "").strip()
-    if not raw:
+        if raw.count(":") > 1:
+            return None
+        if ":" in raw:
+            host, port = raw.split(":", 1)
+            if not port:
+                return None
+        else:
+            host = raw
+        if not host or len(host) > 253:
+            return None
+        for _label in host.split("."):
+            if not _TRUSTED_HOST_LABEL_RE.fullmatch(_label):
+                return None
+    if port:
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            return None
+        port = str(int(port))
+    return host, port
+
+
+def _is_loopback_host(host: str) -> bool:
+    import ipaddress
+
+    _h = (host or "").strip("[]").lower()
+    if _h == "localhost":
+        return True
+    try:
+        _ip = ipaddress.ip_address(_h)
+    except ValueError:
+        return False
+    return _ip.is_loopback or _ip.is_unspecified
+
+
+def _trusted_host_entries() -> list[tuple[str, str]]:
+    _trusted = os.environ.get("TRUSTED_HOSTS", "").strip()
+    if not _trusted:
+        return []
+    _entries = []
+    for _item in _trusted.split(","):
+        _parsed = _parse_host_port(_item)
+        if _parsed:
+            _entries.append(_parsed)
+    return _entries
+
+
+def resolve_trusted_base_url(host: str, forwarded_host: str = "",
+                             forwarded_proto: str = "") -> str:
+    _entries = _trusted_host_entries()
+    if not _entries:
         return ""
-    raw = raw.lower()
-    # 排除本地开发地址
-    _local = ("localhost", "127.0.0.1", "0.0.0.0", "::1")
-    for _lh in _local:
-        if raw == _lh or raw.startswith(_lh + ":"):
-            return ""
-    # Issue #372 §32: TRUSTED_HOSTS 白名单校验
-    # _trusted 已在上方读取（R11.1）
-    if _trusted:
-        _trusted_list = [h.strip().lower() for h in _trusted.split(",") if h.strip()]
-        _host_no_port = raw.split(":")[0]
-        _host_with_port = raw
-        _matched = any(_host_no_port == t or _host_with_port == t or
-                       _host_no_port.endswith("." + t) for t in _trusted_list)
-        if not _matched:
-            log.warning(f"detect_webhook_from_host: host '{raw}' not in TRUSTED_HOSTS, rejected")
-            return ""
-    # 协议：X-Forwarded-Proto 优先，无则默认 http
-    proto = (forwarded_proto or "").strip().lower()
+    raw = (forwarded_host or host or "")
+    _parsed = _parse_host_port(raw)
+    if not _parsed:
+        log.warning(f"resolve_trusted_base_url: invalid host header, rejected")
+        return ""
+    _host, _port = _parsed
+    if _is_loopback_host(_host):
+        return ""
+    _matched = False
+    for _t_host, _t_port in _entries:
+        if _host != _t_host:
+            continue
+        if _t_port and _t_port != _port:
+            continue
+        _matched = True
+        break
+    if not _matched:
+        log.warning(f"resolve_trusted_base_url: host '{_host}' not in TRUSTED_HOSTS, rejected")
+        return ""
+    proto = (forwarded_proto or "").split(",")[0].strip().lower()
     if proto not in ("http", "https"):
+        if proto:
+            log.warning(f"resolve_trusted_base_url: invalid proto '{proto}', rejected")
+            return ""
         proto = "http"
-    # host 可能含端口（如 1.2.3.4:3000），保留端口
-    return f"{proto}://{raw}/webhook/gitcode"
+    _authority = f"{_host}:{_port}" if _port else _host
+    return f"{proto}://{_authority}"
+
+
+def detect_webhook_from_host(host: str, forwarded_host: str = "", forwarded_proto: str = "") -> str:
+    _base = resolve_trusted_base_url(host, forwarded_host, forwarded_proto)
+    if not _base:
+        return ""
+    return f"{_base}/webhook/gitcode"
 
 def migrate_oauth_providers():
     """从配置文件同步 OAuth 配置到 meta 表——统一入口。
@@ -8210,7 +8414,7 @@ def get_global_bot_token_for(provider: str) -> str:
 #: `platform_row_undecryptable` 专指「平台行**有密文却解不开**」——与 `none`（三处皆空）
 #: 必须分开：前者是配置错/密钥轮换，后者是根本没配，运维处置完全不同。
 GLOBAL_BOT_TOKEN_SOURCES = ("platform_row", "meta", "file",
-                            "platform_row_undecryptable", "none")
+                            "platform_row_undecryptable", "source_unreadable", "none")
 
 
 def global_bot_token_source(provider: str) -> str:
@@ -8244,8 +8448,8 @@ def global_bot_token_source(provider: str) -> str:
         if global_bot_token_decrypt_failed(provider):
             return "platform_row_undecryptable"
     except Exception as e:
-        log.debug(f"global_bot_token_source({provider}) failed: {e}")
-        return "none"
+        log.debug(f"global_bot_token_source({provider}) failed: {type(e).__name__}")
+        return "source_unreadable"
     return "none"
 
 def get_global_gitee_bot_username() -> str:

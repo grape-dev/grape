@@ -80,6 +80,25 @@ _INLINE_SECRET_RE = re.compile(
     r"([\"']?\s*[=:]\s*)([^\s,;\"'}]+)")
 _BEARER_RE = re.compile(r"(?i)\b(bearer|token)\s+([A-Za-z0-9._\-]{6,})")
 
+ENGINE_ANOMALY_ERROR_CODE = "ENGINE_EXECUTION_ANOMALY"
+ENGINE_FAILURE_CATEGORY_ENGINE_CRASH = "engine_crash"
+ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY = "model_stream_anomaly"
+ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR = "prompt_param_error"
+ENGINE_FAILURE_ACTION_REDISPATCH = "redispatch_other_runtime"
+ENGINE_FAILURE_ACTION_RETRY_ONCE = "retry_once"
+ENGINE_FAILURE_ACTION_FAIL_FAST = "fail_fast"
+
+_ENGINE_FAILURE_CATEGORIES = frozenset({
+    ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+    ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+    ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+})
+_ENGINE_FAILURE_ACTIONS = frozenset({
+    ENGINE_FAILURE_ACTION_REDISPATCH,
+    ENGINE_FAILURE_ACTION_RETRY_ONCE,
+    ENGINE_FAILURE_ACTION_FAIL_FAST,
+})
+
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
 
 _ROOT_CAUSE_SETTLE_CODES = frozenset({
@@ -562,6 +581,178 @@ def _sanitize_engines(items) -> list:
         if rec:
             out.append(rec)
     return out
+
+
+def _sanitize_state_db_probe(value) -> dict:
+    if not isinstance(value, dict) or not value:
+        return {}
+    out = {}
+    for key in ("db_exists", "backup_exists"):
+        if key in value:
+            v = _coerce_bool(value.get(key))
+            if v is not None:
+                out[key] = v
+    for key in ("db_bytes", "wal_bytes", "backup_count"):
+        v = value.get(key)
+        if v is None:
+            continue
+        try:
+            out[key] = int(v)
+        except (TypeError, ValueError):
+            import logging
+            logging.getLogger("devops-bot").warning(
+                "failure_info: invalid state_db_probe %s %r, skipping", key, v)
+    for key in ("integrity", "error", "probe_error"):
+        v = _clip(value.get(key), MAX_FIRST_FRAME)
+        if v:
+            out[key] = v
+    return out
+
+
+def _sanitize_recent_tool_call(value) -> dict:
+    if isinstance(value, dict):
+        out = {}
+        tool = _clip(value.get("tool"), MAX_ACTOR)
+        if tool:
+            out["tool"] = tool
+        inp = _clip(value.get("input"), MAX_FIRST_FRAME)
+        if inp:
+            out["input"] = inp
+        return out
+    text = _clip(value, MAX_MESSAGE)
+    return {"summary": text} if text else {}
+
+
+def _sanitize_engine_secondary_diag(value) -> dict:
+    if not isinstance(value, dict) or not value:
+        return {}
+    out = {}
+    for key in ("engine", "retry_outcome"):
+        v = _clip(value.get(key), MAX_ACTOR)
+        if v:
+            out[key] = v
+    if "signal" in value:
+        out["signal"] = _clip(value.get("signal"), MAX_ACTOR)
+    cat = str(value.get("engine_failure_category") or "").strip().lower()
+    if cat in _ENGINE_FAILURE_CATEGORIES:
+        out["engine_failure_category"] = cat
+    act = str(value.get("engine_failure_action") or "").strip().lower()
+    if act in _ENGINE_FAILURE_ACTIONS:
+        out["engine_failure_action"] = act
+    for key in ("stderr_tail", "stdout_tail"):
+        if key in value:
+            out[key] = _clip(value.get(key), MAX_MESSAGE)
+    for key in ("exit_code", "parsed_count", "text_count", "tool_count", "retry_attempt"):
+        v = value.get(key)
+        if v is None:
+            continue
+        try:
+            out[key] = int(v)
+        except (TypeError, ValueError):
+            import logging
+            logging.getLogger("devops-bot").warning(
+                "failure_info: invalid secondary %s %r, skipping", key, v)
+    probe = _sanitize_state_db_probe(value.get("state_db_probe"))
+    if probe:
+        out["state_db_probe"] = probe
+    tool = _sanitize_recent_tool_call(value.get("recent_tool_call"))
+    if tool:
+        out["recent_tool_call"] = tool
+    return out
+
+
+def _sanitize_engine_secondary(value) -> dict:
+    out = _sanitize_engine_secondary_diag(value)
+    if not out:
+        return {}
+    if isinstance(value, dict):
+        first = _sanitize_engine_secondary_diag(value.get("first_attempt"))
+        if first:
+            out["first_attempt"] = first
+    return out
+
+
+def engine_failure_records(entries=None, *, error_frames=None, errors=None) -> list:
+    seen = set()
+    records = []
+    sources = []
+    if entries is not None:
+        sources.append(entries)
+    if error_frames is not None:
+        sources.append(error_frames)
+    if errors is not None:
+        sources.append(errors)
+    for source in sources:
+        for entry in (source or []):
+            if not isinstance(entry, dict):
+                continue
+            if id(entry) in seen:
+                continue
+            seen.add(id(entry))
+            if str(entry.get("error_code") or "") != ENGINE_ANOMALY_ERROR_CODE:
+                continue
+            records.append(entry)
+    return records
+
+
+def engine_failure_record(entries=None, *, error_frames=None, errors=None):
+    records = engine_failure_records(entries, error_frames=error_frames, errors=errors)
+    return records[-1] if records else None
+
+
+def engine_failure_category(entries=None, *, error_frames=None, errors=None) -> str:
+    last = engine_failure_record(entries, error_frames=error_frames, errors=errors)
+    if not last:
+        return ""
+    cat = str(last.get("engine_failure_category") or "").strip().lower()
+    return cat if cat in _ENGINE_FAILURE_CATEGORIES else ""
+
+
+def engine_failure_secondary(*, error_frames=None, errors=None) -> dict:
+    records = engine_failure_records(error_frames=error_frames, errors=errors)
+    if not records:
+        return {}
+    last = records[-1]
+    raw = {
+        "engine": last.get("engine") or last.get("backend_name") or "",
+        "engine_failure_category": engine_failure_category(
+            error_frames=error_frames, errors=errors),
+        "engine_failure_action": last.get("engine_failure_action") or "",
+        "exit_code": last.get("exit_code"),
+        "signal": (last.get("signal") or last.get("termination_signal") or ""),
+        "state_db_probe": last.get("state_db_probe"),
+        "recent_tool_call": last.get("recent_tool_call"),
+        "parsed_count": last.get("parsed_count"),
+        "text_count": last.get("text_count"),
+        "tool_count": last.get("tool_count"),
+        "retry_outcome": last.get("retry_outcome") or "",
+        "retry_attempt": last.get("retry_attempt"),
+    }
+    for key in ("stderr_tail", "stdout_tail"):
+        if key in last:
+            raw[key] = last.get(key)
+    first_raw = last.get("first_attempt")
+    if not isinstance(first_raw, dict) and last.get("retry_attempt") is not None:
+        first_raw = dict(records[0])
+    if isinstance(first_raw, dict) and first_raw:
+        raw["first_attempt"] = first_raw
+    return _sanitize_engine_secondary(raw)
+
+
+def engine_anomaly_task_entry(entries=None, *, error_frames=None, errors=None) -> dict:
+    records = engine_failure_records(entries, error_frames=error_frames, errors=errors)
+    if not records:
+        return {}
+    last = records[-1]
+    diag = _sanitize_engine_secondary(last)
+    if not diag:
+        return {}
+    entry = {"error_code": ENGINE_ANOMALY_ERROR_CODE}
+    msg = _clip(last.get("message"), MAX_MESSAGE)
+    if msg:
+        entry["message"] = msg
+    entry.update(diag)
+    return entry
 
 
 def looks_like_failure_reason(text) -> bool:
@@ -1066,7 +1257,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        ledger_vcs_mismatch=None, repo_key: str = "",
                        patch_delivery=None,
                        evidence=None, runtime_health: str = "",
-                       attempt=None) -> dict:
+                       attempt=None, secondary=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1242,6 +1433,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
             info["attempt"] = int(attempt)
         except (TypeError, ValueError):
             pass
+    _secondary = _sanitize_engine_secondary(secondary)
+    if _secondary:
+        info["secondary"] = _secondary
     return info
 
 
@@ -1321,6 +1515,9 @@ def parse_failure_info(raw) -> dict:
         out["patch_delivery"] = data.get("patch_delivery")
     if isinstance(data.get("diagnostic"), dict) and data.get("diagnostic"):
         out["diagnostic"] = data.get("diagnostic")
+    _secondary = _sanitize_engine_secondary(data.get("secondary"))
+    if _secondary:
+        out["secondary"] = _secondary
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
                   "first_frame": MAX_FIRST_FRAME}
     for key in _ATTRIBUTION_KEYS:
@@ -1557,6 +1754,8 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         evidence=info.get("evidence"),
         runtime_health=info.get("runtime_health", ""),
         attempt=info.get("attempt"),
+        secondary=(info.get("secondary")
+                   or engine_failure_secondary(error_frames=error_frames, errors=errors)),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
@@ -1844,7 +2043,8 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             message=(str(result or "").strip() or "引擎正常退出但无可信产出，判定为未完成"),
             exit_code=exit_code, error_class=_ec, root_cause=_root_cause,
             error_code=error_code, evidence=evidence,
-            runtime_health=runtime_health, attempt=attempt)
+            runtime_health=runtime_health, attempt=attempt,
+            secondary=engine_failure_secondary(error_frames=error_frames, errors=errors))
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _stage_evidence(errors, result)
     # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
@@ -1932,7 +2132,8 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         ledger_vcs_mismatch=_structured.get("ledger_vcs_mismatch"),
         repo_key=str(_structured.get("repo_key") or ""),
         patch_delivery=_structured.get("patch_delivery"),
-        evidence=evidence, runtime_health=runtime_health, attempt=attempt)
+        evidence=evidence, runtime_health=runtime_health, attempt=attempt,
+        secondary=engine_failure_secondary(error_frames=error_frames, errors=errors))
     _wb_attr = _work_branch_attribution(errors, error_frames)
     if _wb_attr:
         _info.update(_wb_attr)

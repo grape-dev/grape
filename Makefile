@@ -20,7 +20,7 @@ TEST_PYTHON ?= $(PYTHON)
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 GATE_ARGS ?=
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline test-incremental install-worker
+.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline test-incremental install-worker agent-identity-inventory agent-identity-repair agent-identity-blocked
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -117,12 +117,19 @@ lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + du
 		tests/mgmt/test_webhook_single_source.py \
 		tests/mgmt/test_vcs_capabilities_probe.py \
 		tests/mgmt/test_issue6776_skill_overview_regeneration.py \
+		tests/api/test_issue_8216_skills_detail_name_repo_scope.py \
 		tests/scripts/test_check_change_size.py \
 		tests/scripts/test_check_read_path_lock.py \
 		tests/scripts/test_check_metric_collectable.py \
 		tests/scripts/test_check_secrets_sql_literals.py \
 		tests/scripts/test_check_import_boundaries.py \
-		tests/scripts/test_check_comment_hygiene.py
+		tests/scripts/test_check_comment_hygiene.py \
+		tests/runtime/test_issue_8289_browser_cache_fallback.py \
+		tests/runtime/test_issue_7358_native_arch_preflight.py \
+		tests/runtime/test_issue_5176_workspace_cache.py \
+		tests/runtime/test_issue_8280_branch_guard_pr_query_resilience.py \
+		tests/runtime/test_issue_8330_engine_crash_diagnostics.py \
+		tests/runtime/test_issue_5206_guard_rollup_r1_fixes.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info
@@ -131,3 +138,12 @@ clean: ## Remove build artifacts and caches
 
 docker: ## Build and run via docker-compose (from deploy/)
 	docker compose -f deploy/docker-compose.yml up --build
+
+agent-identity-inventory: ## Inventory path B repos needing bot identity (PROVIDER=gitcode)
+	$(PYTHON) scripts/agent_identity_repair.py inventory --provider $(or $(PROVIDER),gitcode)
+
+agent-identity-repair: ## Repair path B repo bot identity; dry-run by default (EXECUTE=1 ACTOR=<user_id>)
+	$(PYTHON) scripts/agent_identity_repair.py repair --provider $(or $(PROVIDER),gitcode) $(if $(filter 1,$(EXECUTE)),--execute --actor-user-id $(ACTOR))
+
+agent-identity-blocked: ## List blocked path B repos (PROVIDER=gitcode)
+	$(PYTHON) scripts/agent_identity_repair.py blocked --provider $(or $(PROVIDER),gitcode)

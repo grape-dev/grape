@@ -3144,7 +3144,8 @@ def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
 
 _PLATFORM_CARD_COLUMNS = (
     "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
-    "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
+    "event_header", "webhook_verify", "webhook_dialect",
+    "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
     "pr_comment_endpoint", "pr_labels_via_issues", "workflows_write", "legacy_token_symbol",
@@ -5701,11 +5702,11 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
     with _any_cursor() as c:
         if kind:
             c.execute(
-                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at "
+                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at, revoked_at "
                 "FROM session_api_tokens WHERE token_sha256=? AND kind=?", (token_sha256, kind))
         else:
             c.execute(
-                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at "
+                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at, revoked_at "
                 "FROM session_api_tokens WHERE token_sha256=?", (token_sha256,))
         return c.fetchone()
 
@@ -7075,6 +7076,19 @@ get_skill_path = skill_path
 get_server_base_url = server_base_url
 
 
+def get_configured_server_base_url() -> str:
+    from src.domains.mgmt.user.db import get_configured_server_base_url as _impl
+
+    return _impl()
+
+
+def resolve_trusted_base_url(host: str, forwarded_host: str = "",
+                             forwarded_proto: str = "") -> str:
+    from src.domains.mgmt.user.db import resolve_trusted_base_url as _impl
+
+    return _impl(host, forwarded_host, forwarded_proto)
+
+
 
 
 
@@ -7662,6 +7676,12 @@ def resolve_user_id_by_platform_login(provider: str, platform_login: str) -> Any
     return _impl(provider, platform_login)
 
 
+def resolve_user_id_by_pat_login(provider: str, platform_login: str) -> Any:
+    from src.domains.mgmt.auth.grape_account_db import resolve_user_id_by_pat_login as _impl
+
+    return _impl(provider, platform_login)
+
+
 def has_refresh_token(user_id: 'str | int', provider: str) -> bool:
     from src.domains.mgmt.auth.grape_account_db import _has_refresh_token as _impl
 
@@ -7679,6 +7699,13 @@ def log_audit(event_type: str, user_id: 'str | int' = 0, operator_id: 'str | int
     from src.domains.mgmt.auth.audit import log_audit as _impl
 
     return _impl(event_type, user_id=user_id, operator_id=operator_id, ip=ip, detail=detail)
+
+
+def count_recent_events(event_type: str, since_seconds: 'float | None' = None,
+                        repo_key: str = "") -> int:
+    from src.domains.mgmt.auth.audit import count_recent_events as _impl
+
+    return _impl(event_type, since_seconds=since_seconds, repo_key=repo_key)
 
 
 def encrypt(plaintext: str) -> str:
@@ -9549,3 +9576,4 @@ def repo_dev_scene(repo_key: str) -> str:
 
 
 
+__all__ += ["prepare_grape_accounts_mirror_rows", "read_grape_accounts_mirror_source"]

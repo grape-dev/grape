@@ -51,6 +51,7 @@ _ISSUE_ROW_WRITE_RE = re.compile(
 _ISSUE_UPDATE_RE = re.compile(
     r"^UPDATE\s+" + _WRITE_TARGET_RE, re.IGNORECASE)
 _ISSUE_STATUS_SET_RE = re.compile(r"\bstatus\s*=", re.IGNORECASE)
+_ISSUE_STAGE_SET_RE = re.compile(r"\bstage\s*=", re.IGNORECASE)
 _SCHEMA_TABLE_PREFIXES = ("rt_", "mgmt_", "ins_")
 
 
@@ -76,7 +77,7 @@ def _is_issue_status_write(sql: str) -> bool:
         return True
     m = _ISSUE_UPDATE_RE.match(head)
     if m and _logical_table_name(m.group("table")) == "issue":
-        return bool(_ISSUE_STATUS_SET_RE.search(head))
+        return bool(_ISSUE_STATUS_SET_RE.search(head) or _ISSUE_STAGE_SET_RE.search(head))
     return False
 
 

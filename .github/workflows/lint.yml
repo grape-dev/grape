@@ -72,6 +72,23 @@ jobs:
       - name: Worker closing scope free variable regression (issue #8188)
         run: |
           python -m pytest -q tests/runtime/test_worker_closing_scope_freevars.py
+      - name: Worker notification and health paths avoid API server imports
+        run: |
+          python -m pytest -q tests/runtime/test_worker_no_server_import.py
+      - name: Head-ref terminal marker and alignment regression (issue #8232)
+        # PR #4994 QA F3: new/updated head_ref suites were not registered in CI,
+        # so terminal-marker and alignment regressions could silently pass.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8232_head_ref_terminal_marker.py \
+            tests/runtime/test_issue_7475_head_ref_alignment.py
+      - name: Issue-loop rollup regression suites (issues #8216 #8280 #8330)
+        # PR #5206 QA dual-track r4 CS8-02: these four suites were unregistered,
+        # so they never ran in CI.
+        run: |
+          python -m pytest -q tests/api/test_issue_8216_skills_detail_name_repo_scope.py \
+            tests/runtime/test_issue_8280_branch_guard_pr_query_resilience.py \
+            tests/runtime/test_issue_8330_engine_crash_diagnostics.py \
+            tests/runtime/test_issue_5206_guard_rollup_r1_fixes.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -98,6 +115,9 @@ jobs:
           node tests/js/test_issue_8094_role_chain.js
           node tests/js/test_issue_8141_role_views.js
           node tests/js/test_issue8121_scene_naming.js
+          # Event history rows reuse the Loop node display-name resolver
+          # (custom display name → role label) instead of raw agent_type.
+          node tests/js/test_event_history_node_label.js
           # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
           node tests/js/test_issue_6693_event_back_issue_detail.js
           # System trace events (runtime_retry/stalled/blocked) are not execution
@@ -813,6 +833,9 @@ jobs:
         # 变红。缺表时分支守卫 fail-closed 由 tests/runtime/test_issue_7595_*.py 守护。
         run: |
           python -m pytest -q tests/runtime/test_issue_6380_branch_guard_lock_table.py
+      - name: "Branch guard hook log noise regression (issue #8275)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8275_branch_guard_log_noise.py
       - name: "Profile idempotent save / avatar keep regression (issue #4342)"
         # PR #2209 复审 Required：本单 8 例新增回归此前只在本地跑过，未接入任何 CI
         # 白名单——`make lint` 只跑 AST 门禁、不跑用例，于是「同值 UPDATE rowcount==0
@@ -2137,6 +2160,11 @@ jobs:
       - name: "Hermes session task env refresh regression (issue #8048)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8048_hermes_session_task_env_refresh.py
+      - name: "A2A baseline payload restore regression (issue #8345)"
+        # PR #5177 QA CS8-02: new suite must be registered here or CI stays green
+        # if _persist_event_a2a_baseline_payload (or either call site) is dropped again.
+        run: |
+          python -m pytest -q tests/runtime/test_direct_executor_a2a_baseline_payload.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest

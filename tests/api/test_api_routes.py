@@ -87,7 +87,7 @@ def monkeypatch_fn(module, attr, fake):
 
 class TestInfra:
     def test_health(self):
-        r = client.get("/health", headers={"X-Forwarded-For": "127.0.0.1"})
+        r = TestClient(app, client=("127.0.0.1", 50000)).get("/health")
         assert r.status_code == 200
         assert r.json()["status"] == "ok"
 

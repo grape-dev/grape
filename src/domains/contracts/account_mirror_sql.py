@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from src.kernel.account_mirror_fields import MAX_REPORTED_ERRORS
+from src.kernel.bulk_read import SQL_IN_TERMS
 from src.kernel.config import log
 from src.kernel.db_health import is_sqlite_conn
 
@@ -21,6 +22,20 @@ def utc_now() -> str:
 def columns_of(cur, table: str) -> list[str]:
     cur.execute(f"SELECT * FROM {table} LIMIT 1")
     return [str(d[0]) for d in (getattr(cur, "description", None) or [])]
+
+
+def select_by_ids(cur, table: str, columns: str, ids, ph: str) -> list[tuple]:
+    wanted = sorted({str(rid) for rid in (ids or ()) if str(rid)})
+    rows: list[tuple] = []
+    for start in range(0, len(wanted), SQL_IN_TERMS):
+        part = wanted[start:start + SQL_IN_TERMS]
+        marks = ",".join(ph for _ in part)
+        cur.execute(
+            f"SELECT {columns} FROM {table} WHERE id IN ({marks})",
+            tuple(part),
+        )
+        rows.extend(cur.fetchall())
+    return rows
 
 
 def is_missing_table(exc: BaseException) -> bool:

@@ -104,6 +104,7 @@ class TestNativeCacheIdentity:
 
     def test_inject_points_framework_cache_at_arch_dir(self, tmp_path, monkeypatch):
         monkeypatch.setattr(native_arch, "host_arch", lambda: "aarch64")
+        monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
         env = {}
         out = wce.inject_native_cache_env(env, str(tmp_path))
         arch_dir = os.path.join(str(tmp_path), ".native-cache", "aarch64")

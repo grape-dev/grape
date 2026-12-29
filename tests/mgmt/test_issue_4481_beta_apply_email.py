@@ -792,8 +792,8 @@ def test_client_ip_helper_is_shared_by_auth_and_beta_apply(monkeypatch):
         "申请入口不得再保留一份 IP 解析副本")
 
     monkeypatch.setenv("TRUSTED_PROXY_IPS", "203.0.113.1, 203.0.113.2")
-    assert get_client_ip(_StubRequest("203.0.113.1", "1.2.3.4, 5.6.7.8")) == "1.2.3.4", (
-        "可信代理下采信 XFF 首段")
+    assert get_client_ip(_StubRequest("203.0.113.1", "1.2.3.4, 5.6.7.8")) == "5.6.7.8", (
+        "可信代理下从 XFF 右侧剥离，取第一个非可信跳")
     assert get_client_ip(_StubRequest("9.9.9.9", "1.2.3.4")) == "9.9.9.9", (
         "非可信代理伪造 XFF 无效")
     monkeypatch.setenv("TRUSTED_PROXY_IPS", "")
