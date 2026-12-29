@@ -136,6 +136,11 @@ def test_non_prod_no_email_fallback_obeys_policy():
         assert wl.status_code == 403
         assert wl.json()["detail"]["error_code"] == "EMAIL_NOT_ALLOWED"
 
+        wl_match = client.post("/api/auth/register/verify", json={
+            "username": username, "email": "i8358_wl@example.com", "password": "TestPass123!", "code": ""})
+        assert wl_match.status_code == 403
+        assert wl_match.json()["detail"]["error_code"] == "EMAIL_NOT_ALLOWED"
+
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM signup_whitelist WHERE value LIKE 'i8358%'")
@@ -218,6 +223,47 @@ def test_oauth_callback_reports_email_not_allowed_reason(monkeypatch):
         "at", "rt")
     assert "oauth_error=email_not_allowed" in resp.headers.get("location", "")
     assert get_grape_account_by_username(uname) is None
+
+
+def test_oauth_register_no_password_uses_oauth_email_verified(monkeypatch):
+    from src.domains.mgmt.routes import grape_auth as ga
+    from src.domains.mgmt.user import db as user_db
+    from fastapi.responses import JSONResponse
+
+    import time as _t
+    state = "i8358-state-" + uuid.uuid4().hex[:8]
+    user_db.save_oauth_state(state, "gitcode", {
+        "external_id": uuid.uuid4().hex[:10],
+        "external_login": "i8358_login",
+        "email": "i8358_oauth@example.com",
+        "email_verified": False,
+        "expires": _t.time() + 600})
+    monkeypatch.setattr(ga, "_check_whitelist", lambda provider, login: True)
+    seen = {}
+
+    def _oauth_policy(email, verified=False):
+        seen["email"] = email
+        seen["verified"] = verified
+        return {"decision": sp.SIGNUP_DECISION_EMAIL_NOT_ALLOWED,
+                "mode": sp.SIGNUP_MODE_WHITELIST}
+
+    monkeypatch.setattr(sp, "evaluate_signup_policy", lambda email: (_ for _ in ()).throw(
+        AssertionError("no-password oauth register must not use email signup policy")))
+    monkeypatch.setattr(sp, "evaluate_oauth_signup_policy", _oauth_policy)
+    body = ga.OAuthRegisterBody(**{
+        "state": state,
+        "username": "i8358_oauth_" + uuid.uuid4().hex[:6],
+        "email": "i8358_oauth@example.com",
+        "password": "",
+        "lang": "",
+    })
+    with pytest.raises(ga.HTTPException) as ei:
+        ga.oauth_register("gitcode", body, type("R", (), {
+            "headers": {}, "client": type("C", (), {"host": "127.0.0.1"})(),
+            "query_params": {}, "cookies": {}})(), JSONResponse({}))
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "EMAIL_NOT_ALLOWED"
+    assert seen == {"email": "i8358_oauth@example.com", "verified": False}
 
 
 @pytest.mark.parametrize("decision,mode,status,error_code", [

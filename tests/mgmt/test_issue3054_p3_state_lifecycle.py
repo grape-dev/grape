@@ -330,7 +330,7 @@ def test_p3_oauth_register_obeys_signup_policy(monkeypatch):
     import src.domains.mgmt.routes.grape_auth as ga
 
     monkeypatch.setattr(ga, "_check_whitelist", lambda provider, login: True)
-    monkeypatch.setattr(ga.signup_policy, "evaluate_signup_policy", lambda email: {
+    monkeypatch.setattr(ga.signup_policy, "evaluate_oauth_signup_policy", lambda email, verified=False: {
         "decision": "email_not_allowed", "mode": "whitelist"})
 
     state = _save_state("gitcode", {"external_id": _ext(), "external_login": "gc-reg",
@@ -348,7 +348,7 @@ def test_p3_oauth_register_rejects_registered_email(monkeypatch):
     taken = "p3_taken@example.com"
     assert gad.create_grape_account(_uname("p3_taken"), taken, "Str0ng!pass1")
     monkeypatch.setattr(ga, "_check_whitelist", lambda provider, login: True)
-    monkeypatch.setattr(ga.signup_policy, "evaluate_signup_policy", lambda email: {
+    monkeypatch.setattr(ga.signup_policy, "evaluate_oauth_signup_policy", lambda email, verified=False: {
         "decision": "allowed", "mode": "open"})
 
     state = _save_state("gitcode", {"external_id": _ext(), "external_login": "gc-reg2",

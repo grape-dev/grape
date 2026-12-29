@@ -119,6 +119,13 @@ def _raise_signup_decision(decision: str) -> None:
         raise _signup_policy_error(decision)
 
 
+def _enforce_signup_mode(policy_result: dict) -> None:
+    if policy_result["mode"] == signup_policy.SIGNUP_MODE_CLOSED:
+        _raise_signup_decision(signup_policy.SIGNUP_DECISION_SIGNUP_CLOSED)
+    if policy_result["mode"] == signup_policy.SIGNUP_MODE_UNKNOWN:
+        _raise_signup_decision(signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE)
+
+
 def _raise_send_code_failure(verdict: dict, scene: str) -> None:
     """Issue #6292：发码失败按原因分流（限流 429 / 服务端故障 503）+ 结构化日志。
 
@@ -354,10 +361,7 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
         raise _email_not_configured("register")
 
     policy_result = signup_policy.evaluate_signup_policy(email)
-    if policy_result["mode"] == signup_policy.SIGNUP_MODE_CLOSED:
-        _raise_signup_decision(signup_policy.SIGNUP_DECISION_SIGNUP_CLOSED)
-    if policy_result["mode"] == signup_policy.SIGNUP_MODE_UNKNOWN:
-        _raise_signup_decision(signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE)
+    _enforce_signup_mode(policy_result)
 
     from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
     if not ProviderEmailPolicy.is_valid(email):
@@ -409,13 +413,10 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
 
     policy_result = (
         signup_policy.evaluate_signup_policy(email)
-        if email
-        else signup_policy.evaluate_oauth_signup_policy("", False)
+        if email_configured and email
+        else signup_policy.evaluate_no_email_signup_policy()
     )
-    if policy_result["mode"] == signup_policy.SIGNUP_MODE_CLOSED:
-        _raise_signup_decision(signup_policy.SIGNUP_DECISION_SIGNUP_CLOSED)
-    if policy_result["mode"] == signup_policy.SIGNUP_MODE_UNKNOWN:
-        _raise_signup_decision(signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE)
+    _enforce_signup_mode(policy_result)
 
     if email:
         from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
@@ -1579,7 +1580,8 @@ def _oauth_login_redirect(request: Request, access_token: str, first_login: bool
 def _oauth_associate_redirect(request: Request, provider: str, external_id: str,
                                external_login: str, external_name: str,
                                external_avatar: str, oauth_token: str,
-                               email: str = "", popup: bool = False):
+                               email: str = "", email_verified: bool = False,
+                               popup: bool = False):
     """OAuth 未绑定 → 重定向到前端关联页面。
 
     supp-1: 删除 associate_token（user_id=0 JWT）——关联 API 认 state+密码，不需要 JWT。
@@ -1600,6 +1602,7 @@ def _oauth_associate_redirect(request: Request, provider: str, external_id: str,
         "external_avatar": external_avatar,
         "oauth_access_token_enc": _encrypt(oauth_token) if oauth_token else "",
         "email": email,
+        "email_verified": bool(email_verified),
         "expires": _t.time() + 600,  
     })
 
@@ -2230,6 +2233,7 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                 external_login, user_info.get("external_name", ""),
                 user_info.get("external_avatar", ""), access_token,
                 email=oauth_email,
+                email_verified=bool(user_info.get("email_verified")),
                 popup=popup,
             )
         log.warning(
@@ -2748,17 +2752,17 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
         raise HTTPException(status_code=409, detail={"code": 409, "error_code": "OAUTH_ALREADY_BOUND", "message": "该平台账号已绑定其他账号"})
 
     oauth_email = body.email or state_data.get("email", "")
+    oauth_email_verified = bool(state_data.get("email_verified", False))
     has_pwd = bool(body.password)
 
     policy_result = (
         signup_policy.evaluate_signup_policy(oauth_email)
-        if has_pwd or oauth_email
-        else signup_policy.evaluate_oauth_signup_policy("", False)
+        if has_pwd
+        else signup_policy.evaluate_oauth_signup_policy(
+            oauth_email, oauth_email_verified
+        )
     )
-    if policy_result["mode"] == signup_policy.SIGNUP_MODE_CLOSED:
-        _raise_signup_decision(signup_policy.SIGNUP_DECISION_SIGNUP_CLOSED)
-    if policy_result["mode"] == signup_policy.SIGNUP_MODE_UNKNOWN:
-        _raise_signup_decision(signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE)
+    _enforce_signup_mode(policy_result)
 
     if has_pwd:
         if not oauth_email or "@" not in oauth_email:

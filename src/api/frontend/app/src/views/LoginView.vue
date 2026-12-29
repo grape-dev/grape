@@ -124,6 +124,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { useSignupMode } from '../composables/useSignupMode.js'
 
 const G = window
 // 静态图走服务端路径（不绑定构建期资源解析：绝对 /static 路径在 vite 里会被当 import 处理）
@@ -138,12 +139,7 @@ const providers = ref(
     : []
 )
 const emailConfigured = !!G.__EMAIL_CONFIGURED__
-function normalizeSignupMode(v) {
-  if (v === 'open' || v === 'whitelist' || v === 'closed' || v === 'unknown') return v
-  return 'open'
-}
-const signupMode = ref(normalizeSignupMode(G.__SIGNUP_MODE__))
-const signupClosed = computed(() => signupMode.value === 'closed' || signupMode.value === 'unknown')
+const { signupMode, signupClosed, reconcileSignupMode } = useSignupMode()
 const signupNoticeTitleKey = computed(() =>
   signupClosed.value ? 'app.login.signup_closed_title' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_title' : ''
 )
@@ -219,31 +215,16 @@ function applyProviders(list) {
   if (!Array.isArray(list) || !list.length) return
   providers.value = list.map((p) => ({ ...p }))
 }
-function applySignupMode(mode) {
-  if (mode === 'open' || mode === 'whitelist' || mode === 'closed' || mode === 'unknown') {
-    signupMode.value = mode
-  }
-}
 function onProvidersEvent(ev) {
   applyProviders(ev && ev.detail && ev.detail.providers)
 }
 function refreshProviders() {
-  try {
-    const api = G.API
-    if (api && api.get) {
-      api.get('/auth/providers').then((d) => {
-        applyProviders(d && d.providers)
-        applySignupMode(d && d.signup_mode)
-      }).catch(() => {})
-    }
-  } catch (e) {
-  }
+  reconcileSignupMode(G.API, applyProviders)
 }
 
 onMounted(() => {
   window.addEventListener('grape:oauth-providers', onProvidersEvent)
-  if (!providers.value.length) refreshProviders()
-  else refreshProviders()
+  refreshProviders()
   // 语言包晚到 / 已就绪两种场景都刷一次 data-i18n 兜底（Vue 自身文案已渲染）
   if (G.I18N && G.I18N.applyI18nToDOM) setTimeout(() => G.I18N.applyI18nToDOM(), 0)
   const el = document.getElementById('loginUser')

@@ -243,6 +243,8 @@ class TestRegisterVerifyConflictMapping:
                    return_value=False), \
              patch("src.domains.mgmt.auth.email_service.is_production_env",
                    return_value=False), \
+             patch("src.domains.mgmt.auth.signup_policy.evaluate_no_email_signup_policy",
+                   return_value={"decision": "allowed", "mode": "open"}), \
              patch("src.domains.mgmt.routes.grape_auth.is_username_taken",
                    return_value=False):
             r = self._post(client)
@@ -258,6 +260,8 @@ class TestRegisterVerifyConflictMapping:
                    return_value=False), \
              patch("src.domains.mgmt.auth.email_service.is_production_env",
                    return_value=False), \
+             patch("src.domains.mgmt.auth.signup_policy.evaluate_no_email_signup_policy",
+                   return_value={"decision": "allowed", "mode": "open"}), \
              patch("src.domains.mgmt.routes.grape_auth.is_username_taken",
                    return_value=False):
             r = self._post(client)

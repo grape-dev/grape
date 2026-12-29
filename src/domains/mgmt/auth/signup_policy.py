@@ -75,44 +75,9 @@ def get_signup_mode() -> str:
     return SIGNUP_MODE_OPEN if allow else SIGNUP_MODE_CLOSED
 
 
-def evaluate_signup_policy(email: str) -> dict:
-    email_whitelist = _get_whitelist_emails()
-    domain_whitelist = _get_whitelist_domains()
-    if email_whitelist is None or domain_whitelist is None:
-        return _signup_decision_result(
-            SIGNUP_DECISION_POLICY_UNAVAILABLE, SIGNUP_MODE_UNKNOWN
-        )
-
-    e = (email or "").strip().lower()
-    has_whitelist = bool(email_whitelist or domain_whitelist)
-    if has_whitelist:
-        if _valid_email(e) and (
-            e in email_whitelist or e.split("@", 1)[1] in domain_whitelist
-        ):
-            return _signup_decision_result(
-                SIGNUP_DECISION_ALLOWED, SIGNUP_MODE_WHITELIST
-            )
-        return _signup_decision_result(
-            SIGNUP_DECISION_EMAIL_NOT_ALLOWED, SIGNUP_MODE_WHITELIST
-        )
-
-    allow = _read_allow_signup()
-    if allow is None:
-        return _signup_decision_result(
-            SIGNUP_DECISION_POLICY_UNAVAILABLE, SIGNUP_MODE_UNKNOWN
-        )
-    if not allow:
-        return _signup_decision_result(
-            SIGNUP_DECISION_SIGNUP_CLOSED, SIGNUP_MODE_CLOSED
-        )
-    if not _valid_email(e):
-        return _signup_decision_result(
-            SIGNUP_DECISION_EMAIL_NOT_ALLOWED, SIGNUP_MODE_OPEN
-        )
-    return _signup_decision_result(SIGNUP_DECISION_ALLOWED, SIGNUP_MODE_OPEN)
-
-
-def evaluate_oauth_signup_policy(email: str, email_verified: bool = False) -> dict:
+def _evaluate_signup_policy(
+    email: str, *, oauth_email_verified: "bool | None" = None
+) -> dict:
     email_whitelist = _get_whitelist_emails()
     domain_whitelist = _get_whitelist_domains()
     if email_whitelist is None or domain_whitelist is None:
@@ -122,12 +87,12 @@ def evaluate_oauth_signup_policy(email: str, email_verified: bool = False) -> di
 
     e = (email or "").strip().lower()
     if email_whitelist or domain_whitelist:
-        if (
-            e
-            and email_verified
-            and _valid_email(e)
-            and (e in email_whitelist or e.split("@", 1)[1] in domain_whitelist)
-        ):
+        matched = _valid_email(e) and (
+            e in email_whitelist or e.split("@", 1)[1] in domain_whitelist
+        )
+        if oauth_email_verified is not None:
+            matched = matched and bool(oauth_email_verified)
+        if matched:
             return _signup_decision_result(
                 SIGNUP_DECISION_ALLOWED, SIGNUP_MODE_WHITELIST
             )
@@ -144,7 +109,23 @@ def evaluate_oauth_signup_policy(email: str, email_verified: bool = False) -> di
         return _signup_decision_result(
             SIGNUP_DECISION_SIGNUP_CLOSED, SIGNUP_MODE_CLOSED
         )
+    if oauth_email_verified is None and not _valid_email(e):
+        return _signup_decision_result(
+            SIGNUP_DECISION_EMAIL_NOT_ALLOWED, SIGNUP_MODE_OPEN
+        )
     return _signup_decision_result(SIGNUP_DECISION_ALLOWED, SIGNUP_MODE_OPEN)
+
+
+def evaluate_signup_policy(email: str) -> dict:
+    return _evaluate_signup_policy(email)
+
+
+def evaluate_oauth_signup_policy(email: str, email_verified: bool = False) -> dict:
+    return _evaluate_signup_policy(email, oauth_email_verified=bool(email_verified))
+
+
+def evaluate_no_email_signup_policy() -> dict:
+    return _evaluate_signup_policy("", oauth_email_verified=False)
 
 
 def check_oauth_signup_allowed(email: str, email_verified: bool = False) -> bool:

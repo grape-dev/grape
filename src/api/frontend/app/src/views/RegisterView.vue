@@ -232,7 +232,8 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
+import { useSignupMode } from '../composables/useSignupMode.js'
 
 const G = window
 const Auth = G.Auth
@@ -245,20 +246,12 @@ const oauthState = params.get('state') || ''
 const oauthProvider = params.get('provider') || ''
 const oauthExternalLogin = params.get('external_login') || ''
 const emailConfigured = ref(typeof G.__EMAIL_CONFIGURED__ !== 'undefined' ? !!G.__EMAIL_CONFIGURED__ : false)
-function normalizeSignupMode(v) {
-  if (v === 'open' || v === 'whitelist' || v === 'closed' || v === 'unknown') return v
-  return 'open'
-}
-const signupMode = ref(normalizeSignupMode(G.__SIGNUP_MODE__))
-const signupClosed = computed(() => signupMode.value === 'closed' || signupMode.value === 'unknown')
-function applySignupMode(mode) {
-  if (mode === 'open' || mode === 'whitelist' || mode === 'closed' || mode === 'unknown') {
-    signupMode.value = mode
-    if (signupClosed.value && oauthMode.value) tab.value = 'associate'
-  }
-}
+const { signupMode, signupClosed, applySignupMode, reconcileSignupMode } = useSignupMode()
 
 const tab = ref('register')
+watch(signupClosed, (closed) => {
+  if (closed && oauthMode.value) tab.value = 'associate'
+})
 const codeStep = ref(false)
 const success = ref(false)
 const successTitle = ref('')
@@ -556,11 +549,7 @@ function associateAccount() {
 
 onMounted(() => {
   if (signupClosed.value && oauthMode.value) tab.value = 'associate'
-  try {
-    if (API && API.get) {
-      API.get('/auth/providers').then((d) => applySignupMode(d && d.signup_mode)).catch(() => {})
-    }
-  } catch (e) {}
+  reconcileSignupMode(API)
   // 语言包晚到/已就绪两种场景都刷一次 data-i18n（组件文案已渲染）
   if (G.I18N && G.I18N.applyI18nToDOM) G.I18N.applyI18nToDOM()
   // 语言切换后动态文案（密码强度标签等）需要重算

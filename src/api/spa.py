@@ -253,7 +253,8 @@ document.documentElement.classList.remove('i18n-loading');})();
         try:
             from src.domains.mgmt.auth.signup_policy import get_signup_mode
             signup_mode = get_signup_mode()
-        except Exception:
+        except Exception as e:
+            log.warning(f"signup mode injection failed: {type(e).__name__}: {e}")
             signup_mode = 'unknown'
         signup_mode_json = _json_mod.dumps(signup_mode)
         signup_class = f'signup-mode-{signup_mode}'

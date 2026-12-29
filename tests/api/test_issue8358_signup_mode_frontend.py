@@ -37,11 +37,10 @@ def test_signup_mode_locale_keys_and_split_copy():
             assert "non-empty" in signup_hint.lower() and "no effect" in signup_hint.lower()
 
 
-def test_views_consume_signup_mode_and_map_error_codes():
-    for name in ("LoginView.vue", "RegisterView.vue", "ForgotView.vue"):
+def test_views_use_shared_signup_mode_and_map_error_codes():
+    for name in ("LoginView.vue", "RegisterView.vue"):
         src = (APP / name).read_text(encoding="utf-8")
-        assert "__SIGNUP_MODE__" in src, f"{name} must read __SIGNUP_MODE__"
-        assert "/auth/providers" in src, f"{name} must reconcile via /auth/providers"
+        assert "useSignupMode" in src, f"{name} must consume shared signup mode"
     register = (APP / "RegisterView.vue").read_text(encoding="utf-8")
     assert "SIGNUP_CLOSED" in register
     assert "SIGNUP_POLICY_UNAVAILABLE" in register
@@ -49,6 +48,9 @@ def test_views_consume_signup_mode_and_map_error_codes():
     login = (APP / "LoginView.vue").read_text(encoding="utf-8")
     assert "signupClosed" in login
     assert "signup_whitelist_hint" in login
+    forgot = (APP / "ForgotView.vue").read_text(encoding="utf-8")
+    assert "__SIGNUP_MODE__" not in forgot
+    assert "/auth/providers" not in forgot
 
 
 def test_spa_injects_signup_mode_and_old_shell_split():
@@ -58,6 +60,8 @@ def test_spa_injects_signup_mode_and_old_shell_split():
     for html in ("register.html", "index.html"):
         src = (ROOT / "src/api/frontend/shell" / html).read_text(encoding="utf-8")
         assert "__SIGNUP_MODE__" in src, f"{html} must read first-frame signup mode"
+    register_html = (ROOT / "src/api/frontend/shell/register.html").read_text(encoding="utf-8")
+    assert "#signupModeNotice" not in register_html
     js = SHELL_JS.read_text(encoding="utf-8")
     assert "注册通道关闭，或所用邮箱不在允许注册范围内" not in js
     assert "oauth_error_email_not_allowed" in _load("zh", "app.json")["login"]
