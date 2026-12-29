@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #8312: expose repair batch state and sync dev",
-  "source_commit": "8439af9684"
+  "change_reason": "Issue #8312: align metric label truncation with documented no-truncation default",
+  "source_commit": "4636acb3ae"
 }
