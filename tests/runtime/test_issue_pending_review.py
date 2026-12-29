@@ -169,6 +169,8 @@ class TestPendingReview:
         assert r.status_code == 403
         detail = r.json()["detail"]
         assert detail["error_code"] == "review_owner_mismatch"
+        assert detail["owner"] == "coding"
+        assert detail["suggested_actions"]
         assert detail["next_step"]
         assert detail["expected_agent"] == "coding"
 
@@ -532,6 +534,7 @@ class TestReviewActionContract:
 
 
 class TestReviewPassPersistence:
+    """Issue #7074：processing 态 review-pass 落可回读 pass 记录并在 detail 回读。"""
 
     def test_processing_pass_persists_and_detail_reads_back(self):
         cid = _seed(status="processing", issue_number=81, stage="qa")
@@ -625,6 +628,8 @@ class TestReviewPassPersistence:
         assert detail["review_point"]["round"] == 5
 
     def test_reject_after_pass_record_reads_authoritative_processing_status(self):
+        # review-reject 不清 review_pass_record，快照 status 仍是 pending_review；
+        # 投影必须取权威行 status=processing，不得让快照冒充在位审核点（#4063）。
         cid = _seed(status="pending_review", issue_number=87, stage="sre")
         client.post(f"/api/issues/{cid}/review-pass",
                     headers=_session_headers(agent_type="sre"),

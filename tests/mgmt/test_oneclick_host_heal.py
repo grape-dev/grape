@@ -1,3 +1,4 @@
+import os
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -26,7 +27,7 @@ class TestLocalBaseJudgement:
 
     def test_structure_https_prefixes_in_middleware(self):
         import pathlib
-        main_src = pathlib.Path("src/api/main.py").read_text(encoding="utf-8")
+        main_src = pathlib.Path("src/api/middleware.py").read_text(encoding="utf-8")
         assert '"https://localhost"' in main_src, "复核 #7 修复不得回退：https 本地形态须在白名单"
         assert '"https://127."' in main_src
 
@@ -47,7 +48,7 @@ class TestLocalBaseJudgement:
 
 class TestMiddlewareHealsServerBaseUrl:
 
-    def _run_middleware_logic(self, meta_values: dict):
+    def _run_middleware_logic(self, meta_values: dict, trusted: str = "workspace.example.com"):
         from src.domains.mgmt.user.db import detect_webhook_from_host
         host = "workspace.example.com"
         fwd_host, fwd_proto = "", "https"
@@ -59,20 +60,27 @@ class TestMiddlewareHealsServerBaseUrl:
         def fake_set(key, value):
             writes[key] = value
 
-        if not fake_get("webhook_url"):
-            _candidate = detect_webhook_from_host(host, fwd_host, fwd_proto)
-            if _candidate:
-                fake_set("webhook_url", _candidate)
-        if _is_local_base(fake_get("server_base_url")):
-            _base_candidate = detect_webhook_from_host(host, fwd_host, fwd_proto)
-            if _base_candidate:
-                fake_set("server_base_url", _base_candidate[: -len("/webhook/gitcode")])
+        with patch.dict(os.environ, {"TRUSTED_HOSTS": trusted}, clear=False):
+            if not trusted:
+                os.environ.pop("TRUSTED_HOSTS", None)
+            if not fake_get("webhook_url"):
+                _candidate = detect_webhook_from_host(host, fwd_host, fwd_proto)
+                if _candidate:
+                    fake_set("webhook_url", _candidate)
+            if _is_local_base(fake_get("server_base_url")):
+                _base_candidate = detect_webhook_from_host(host, fwd_host, fwd_proto)
+                if _base_candidate:
+                    fake_set("server_base_url", _base_candidate[: -len("/webhook/gitcode")])
         return writes
 
     def test_heals_when_server_base_url_empty(self):
         writes = self._run_middleware_logic({})
         assert writes["webhook_url"] == "https://workspace.example.com/webhook/gitcode"
         assert writes["server_base_url"] == "https://workspace.example.com"
+
+    def test_no_write_when_trusted_hosts_unset(self):
+        writes = self._run_middleware_logic({}, trusted="")
+        assert writes == {}
 
     def test_heals_when_server_base_url_is_localhost(self):
         writes = self._run_middleware_logic(
@@ -96,20 +104,20 @@ class TestStructureGuards:
 
     def test_s7_structure_server_base_url_heal_present(self):
         import inspect
-        import src.api.main as main_mod
-        src = inspect.getsource(main_mod.request_id_and_log_middleware)
-        assert 'set_meta_value("server_base_url"' in src, "中间件缺少 server_base_url Host 自愈写入"
-        assert 'get_meta_value("server_base_url")' in src, "中间件缺少 server_base_url 读取判定"
+        import src.api.middleware as middleware_mod
+        src = inspect.getsource(middleware_mod.install_request_middleware)
+        assert '_write_meta_sync, "server_base_url"' in src, "中间件缺少 server_base_url Host 自愈写入"
+        assert '"server_base_url"' in src, "中间件缺少 server_base_url 读取判定"
 
     def test_s7_structure_webhook_heal_unchanged(self):
         import inspect
-        import src.api.main as main_mod
-        src = inspect.getsource(main_mod.request_id_and_log_middleware)
-        assert 'set_meta_value("webhook_url"' in src
+        import src.api.middleware as middleware_mod
+        src = inspect.getsource(middleware_mod.install_request_middleware)
+        assert '_write_meta_sync, "webhook_url"' in src
 
     def test_s6_regression_file_exists_and_runs(self):
         import pathlib
-        p = pathlib.Path(__file__).parent / "test_issue_372_webhook_url_detect.py"
+        p = pathlib.Path(__file__).parent.parent / "runtime" / "test_issue_372_webhook_url_detect.py"
         assert p.is_file(), "Issue #372 webhook 回归文件丢失"
         content = p.read_text(encoding="utf-8")
         assert "def test_" in content, "Issue #372 webhook 回归文件无用例"
@@ -126,18 +134,20 @@ _WORKSPACE_HOST = "workspace.example.com"
 def _build_client(meta_values: dict):
     import src.domains.mgmt.user.db as db_mod
     import src.kernel.auth_sdk.jwt_utils as jwt_mod
-    import src.api.main as main_mod
+    import src.api.middleware as middleware_mod
 
     writes = {}
+    middleware_mod._reset_meta_url_cache()
     app = FastAPI()
 
     @app.get("/api/anything")
     def _anything():
         return {"ok": True}
 
-    app.middleware("http")(main_mod.request_id_and_log_middleware)
+    middleware_mod.install_request_middleware(app)
 
-    with patch.object(db_mod, "get_meta_value", side_effect=lambda k, _m=meta_values: _m.get(k, "")), \
+    with patch.dict(os.environ, {"TRUSTED_HOSTS": _WORKSPACE_HOST}, clear=False), \
+         patch.object(db_mod, "get_meta_value", side_effect=lambda k, _m=meta_values: _m.get(k, "")), \
          patch.object(db_mod, "set_meta_value", side_effect=lambda k, v, _w=writes: _w.__setitem__(k, v)), \
          patch.object(jwt_mod, "verify_access_token", return_value={"sub": 1}):
         yield TestClient(app), writes

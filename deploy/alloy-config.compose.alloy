@@ -1,0 +1,58 @@
+// 适用：deploy/docker-compose.yml 起的容器栈（beta 测试栈）。
+
+discovery.docker "grape" {
+  host            = "unix:///var/run/docker.sock"
+  refresh_interval = "30s"
+}
+
+discovery.relabel "grape" {
+  targets = discovery.docker.grape.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/grape-(event|worker|insight)-server"
+    target_label  = "service_name"
+    replacement   = "grape-$1"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/grape-server"
+    target_label  = "service_name"
+    replacement   = "grape-mgmt"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/grape-nginx"
+    target_label  = "service_name"
+    replacement   = "nginx-gateway"
+  }
+
+  rule {
+    target_label = "env"
+    replacement  = coalesce(sys.env("GRAPE_ENV"), "beta")
+  }
+  rule {
+    target_label = "job"
+    replacement  = coalesce(sys.env("GRAPE_JOB"), "grape-beta")
+  }
+
+  rule {
+    source_labels = ["service_name"]
+    regex         = "grape-(mgmt|event|worker|insight)|nginx-gateway"
+    action        = "keep"
+  }
+
+  forward_to = [loki.source.docker.grape.receiver]
+}
+
+loki.source.docker "grape" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.grape.output
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = coalesce(sys.env("GRAPE_LOKI_URL"), "http://127.0.0.1:3100/loki/api/v1/push")
+  }
+}

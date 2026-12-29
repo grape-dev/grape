@@ -36,4 +36,4 @@ async def global_exception_handler(request, exc):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("src.api.run_webhook:app", host="0.0.0.0", port=8080)
+    uvicorn.run("src.api.run_webhook:app", host="0.0.0.0", port=8080, proxy_headers=False)

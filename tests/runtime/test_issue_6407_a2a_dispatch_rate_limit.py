@@ -83,7 +83,7 @@ def _handoff_event(seq):
 
 
 def test_admission_boundary_and_defer(monkeypatch):
-    import src.api.a2a_dispatch_rate_limit as rl
+    import src.domains.runtime.a2a_dispatch_rate_limit as rl
     monkeypatch.setenv("A2A_DISPATCH_MAX_PER_WINDOW", "2")
     monkeypatch.setenv("A2A_DISPATCH_WINDOW_SEC", "60")
     monkeypatch.setenv("A2A_DISPATCH_BATCH_INTERVAL_MS", "500")
@@ -105,7 +105,7 @@ def test_admission_boundary_and_defer(monkeypatch):
 def test_run_dispatch_over_limit_requeues_in_place(monkeypatch):
     _clean()
     import src.domains.runtime.a2a_dispatch as a2ad
-    import src.api.a2a_dispatch_rate_limit as rl
+    import src.domains.runtime.a2a_dispatch_rate_limit as rl
     import src.domains.runtime.pipeline.event_pipeline as ep
     monkeypatch.setattr(ep, "is_plugin_mode", lambda: False)
     monkeypatch.setenv("A2A_DISPATCH_MAX_PER_WINDOW", "1")
@@ -220,7 +220,7 @@ def test_cancelled_status_does_not_write_failed(monkeypatch):
     assert (row["payload"].get("_a2a_dispatch_cancelled") or {}).get("retryable") is True
 
 def test_burst_of_318_is_bounded_by_window(monkeypatch):
-    import src.api.a2a_dispatch_rate_limit as rl
+    import src.domains.runtime.a2a_dispatch_rate_limit as rl
     monkeypatch.setenv("A2A_DISPATCH_MAX_PER_WINDOW", "50")
     monkeypatch.setenv("A2A_DISPATCH_WINDOW_SEC", "60")
     monkeypatch.setenv("A2A_DISPATCH_BATCH_INTERVAL_MS", "500")
@@ -253,7 +253,7 @@ def test_burst_of_318_is_bounded_by_window(monkeypatch):
 def test_burst_of_318_events_end_to_end(monkeypatch):
     _clean()
     import src.domains.runtime.a2a_dispatch as a2ad
-    import src.api.a2a_dispatch_rate_limit as rl
+    import src.domains.runtime.a2a_dispatch_rate_limit as rl
     import src.domains.runtime.pipeline.event_pipeline as ep
     monkeypatch.setenv("A2A_DISPATCH_MAX_PER_WINDOW", "50")
     monkeypatch.setenv("A2A_DISPATCH_WINDOW_SEC", "60")
@@ -318,7 +318,7 @@ def test_reconcile_drains_multiple_due_rows(monkeypatch):
 def test_reconcile_keeps_rejected_rate_limited_queued(monkeypatch):
     _clean()
     import src.domains.runtime.a2a_dispatch as a2ad
-    import src.api.a2a_dispatch_rate_limit as rl
+    import src.domains.runtime.a2a_dispatch_rate_limit as rl
     import src.domains.runtime.pipeline.event_pipeline as ep
     monkeypatch.setenv("A2A_DISPATCH_MAX_PER_WINDOW", "1")
     monkeypatch.setenv("A2A_DISPATCH_WINDOW_SEC", "60")
@@ -387,7 +387,7 @@ def test_terminal_replay_preserves_queued(monkeypatch):
 
 def test_clarify_continuation_preserves_queued(monkeypatch):
     import src.domains.runtime.a2a_dispatch as a2ad
-    import src.api.a2a_dispatch_guard as guard
+    import src.domains.runtime.a2a_dispatch_guard as guard
     import src.domains.runtime.issues_center as ic
     monkeypatch.setattr(ic, "get_issue_lifecycle_status",
                         lambda *a, **k: "awaiting_input")

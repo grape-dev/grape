@@ -126,6 +126,7 @@
               </div>
               <div v-if="repoOf() && viewMode === 'repo_all' && sceneExpanded" class="isk-pop-body isk-pop-scroll">
                 <input
+                  v-if="sceneOptions.length > SCENE_SEARCH_MIN"
                   v-model="sceneQuery"
                   class="isk-scene-search"
                   :placeholder="t('filter_scene_search')"
@@ -1045,6 +1046,7 @@ import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGu
 import { qaVerdict, qaStatusLabel, qaConclusionLabel } from '../lib/qaVerdict.js'
 // Issue #7421：失败/挂起/阻塞回执与详情/列表共用同一展示映射
 import { eventDisplay, receiptOriginSeq } from '../lib/event-receipt-status.js'
+import { ROLES, toRole } from '../lib/roles.js'
 
 const G = globalThis
 
@@ -1117,6 +1119,7 @@ const sceneQuery = ref('')
 const sceneOptions = ref([])
 // Issue #6843：选项多到一屏放不下时用搜索收窄；与后端全量返回配合，不靠分页截断。
 // 搜索框常显（无条数阈值），长列表由 .isk-pop-scroll 的 CSS max-height+滚动兜底。
+const SCENE_SEARCH_MIN = Number(import.meta.env.VITE_SCENE_SEARCH_MIN) || null  // null=始终显示搜索框
 let sceneOptionsRepo = ''
 const loadError = ref('')
 // Issue #3734：会话失效态（横幅 + 停轮询）；连续失败计数与当前轮询节奏
@@ -1535,7 +1538,7 @@ function mapStatusL(tk) {
   if (tk.status === 'completed' || tk.stage === 'done') return 'done'
   if (tk.status === 'pending_review' || tk.stage === 'pending_review') return 'pending_review'
   if (tk.status === 'awaiting_input') return 'awaiting_input'
-  if (['vod', 'issue', 'coding', 'qa', 'sre'].includes(tk.stage)) return 'in_progress'
+  if (ROLES.includes(toRole(tk.stage))) return 'in_progress'
   if (tk.status === 'processing') return 'in_progress'
   return 'pending'
 }
@@ -1577,11 +1580,11 @@ const STATUS_LABELS = computed(() => {
 // 进行中=accent、待输入=橙、待审核/完成=绿、未开始/已取消=次级文本色。
 
 const STAGE_LABELS = computed(() => ({
-  vod: 'VOD',
-  issue: 'ISSUE',
-  coding: 'Coding',
-  qa: 'QA',
-  sre: 'SRE',
+  vod: 'Aligner',
+  issue: 'Planner',
+  coding: 'Generator',
+  qa: 'Validator',
+  sre: 'Releaser',
   pending_review: t('status.tag_pending_review') || '待审核',
   done: t('status.tag_completed') || '已完成',
   created: '—',
@@ -1984,6 +1987,7 @@ function switchViewMode(mode) {
   filterScene.value = ''
   sceneQuery.value = ''
   resetAndLoad()
+  loadTasks()
 }
 
 // ═══════════ 看板 ═══════════
@@ -2389,7 +2393,7 @@ function isRunning(tk) {
   return (
     mapStatusL(tk) === 'in_progress' &&
     tk.is_running &&
-    ['vod', 'issue', 'coding', 'qa', 'sre'].includes(tk.stage || '')
+    ROLES.includes(toRole(tk.stage || ''))
   )
 }
 // created 是待处理占位哨兵，需求尚未进入流水线，卡片不展示 Stage 胶囊。
@@ -2398,6 +2402,18 @@ function hasStage(tk) {
 }
 function stageLabel(tk) {
   const st = tk.stage || ''
+  // 2026-12-28 用户拍板：详情上下文优先显示场景节点的自定义名（display_name），
+  // 无自定义名回落固定角色名（Aligner/...）。仅详情卡（有 scene 上下文）走此分支。
+  const sameTask = pipeline.data && String(pipeline.taskId) === String(tk.id)
+  if (sameTask) {
+    const node = (pipeline.data.nodes || []).find(function (n) {
+      return (n.tag || n.id) === st
+    })
+    if (node) {
+      const dn = typeof node.display_name === 'string' ? node.display_name.trim() : ''
+      if (dn) return dn
+    }
+  }
   return STAGE_LABELS.value[st] || st || '—'
 }
 function stageColor(tk) {
@@ -2693,7 +2709,7 @@ const pipelineCardHtml = computed(() => {
                   : i + 1
         html += `<div class="isk-fnode"${clickAttr} style="cursor:${jumpable ? 'pointer' : 'default'}">`
         html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
-        html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
+        html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc((typeof n.display_name === 'string' && n.display_name.trim()) || (toRole(n.tag || n.id || '').charAt(0).toUpperCase() + toRole(n.tag || n.id || '').slice(1)) || n.name || n.id || '')}`
         if (isPassedFail) {
           html += `<span style="font-size:10px;color:var(--chart-warn);margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
         }
@@ -3005,7 +3021,8 @@ function loadDispatchDetails(tk) {
         encodeURIComponent(String(issueNumber)) +
         '&org_repo_key=' +
         encodeURIComponent(repoKey) +
-        '&limit=20'
+        // 五源注释：1.来源=issue 派发历史拉取条数 2.约束=后端 /dispatches 分页上限 3.影响=关联事件展示数量 4.回退=后端分页可调 5.定案=<undecided: 需确认后端上限>
+        '&limit=' + (Number(import.meta.env.VITE_ISSUE_DISPATCH_HISTORY_LIMIT) || '')  // null=不传limit，后端默认 // <undecided: pending-values>
     )
       .then(function (d) {
         const items = (d && (d.items || d.dispatches)) || []

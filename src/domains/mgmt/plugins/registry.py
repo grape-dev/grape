@@ -4,6 +4,7 @@ import re
 
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
+from src.kernel.ttl_cache import TTLCache, env_ttl_seconds
 from src.kernel.plugin_scope import (INSTALL_SCOPE_BY_MARKET, normalize_scope_owner,
                                      visibility_sql as _visibility_sql)
 
@@ -117,6 +118,18 @@ def parse_plugin_manifest(manifest: dict) -> tuple[dict, list[str]]:
 
 
 def _invalidate_capability_cache() -> None:
+    try:
+        _PLUGIN_SOURCE_CACHE.invalidate()
+    except Exception as exc:
+        log.warning(
+            "plugin_skill_source_cache_invalidate_failed",
+            extra={
+                "event": "plugin_skill_source_cache_invalidate_failed",
+                "cache": _PLUGIN_SOURCE_CACHE.name,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            },
+        )
     try:
         from src.domains.runtime.engine.plugin_state import invalidate_plugin_cache
         invalidate_plugin_cache()
@@ -354,7 +367,17 @@ def _row_to_plugin(row) -> dict:
     }
 
 
+_PLUGIN_SOURCE_CACHE = TTLCache(
+    "plugin-skill-source",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_PLUGIN_SOURCE_CACHE_TTL"),
+)
+
+
 def plugin_skill_source_map() -> dict[str, str]:
+    return _PLUGIN_SOURCE_CACHE.get_or_compute("all", _load_plugin_skill_source_map)
+
+
+def _load_plugin_skill_source_map() -> dict[str, str]:
     with db_lock:
         c = db.cursor()
         rows = c.execute(

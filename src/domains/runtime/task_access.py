@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+import time
+from datetime import datetime, timezone
 from typing import NoReturn
 
 from fastapi import HTTPException
@@ -14,8 +16,13 @@ DENY_REASONS = ("cross_account", "cross_runtime", "task_not_found", "credential_
 DENIED_METRIC = "grape_runtime_task_access_denied_total"
 LEGACY_METRIC = "grape_runtime_task_access_legacy_runtime_total"
 
+DENY_LOG_WINDOW_SEC = 60.0
+DENY_LOG_MAX_KEYS = 1024
+DENY_LOG_FLUSH_COUNT = 1000
+
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
+_DENY_LOG: dict[tuple[str, int, str], dict] = {}
 
 
 def _api_access_deps():
@@ -75,11 +82,68 @@ def _inc_legacy() -> None:
             inst["legacy"].inc()
 
 
+def _mono() -> float:
+    """窗口计时时钟：单调时钟，墙钟跳变（校时/漂移）不会缩短或拉长窗口。"""
+    return time.monotonic()
+
+
+def _deny_log_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _deny_log_summary(key: tuple[str, int, str], ent: dict) -> str:
+    """已收口窗口的聚合行：计数 + 窗口长度 + 首末时间，保留 task/credential/reason 取证。"""
+    return (f"runtime task access denied (aggregated): task={key[0]} "
+            f"credential_id={key[1]} reason={key[2]} count={int(ent['count'])} "
+            f"window={int(DENY_LOG_WINDOW_SEC)}s first={ent['first']} last={ent['last']}")
+
+
+def _log_denied(task_id: str, credential_id: int, reason: str) -> None:
+    """同一 (task_id, credential_id, reason) 在窗口内只落首条原文，其余折叠成计数。
+
+    收尾行只在窗口翻转、计数达 ``DENY_LOG_FLUSH_COUNT``、状态被淘汰三个时点补发；
+    三个时点都要求 ``count > 1``——每窗只被拒一次的稀疏键保持「一次拒绝一行原文」，
+    聚合不给它们翻倍。状态更新在模块既有 ``_LOCK`` 内完成，日志在锁外发出：日志
+    handler 的 I/O 不进拒绝路径的临界区。
+    """
+    key = (str(task_id or ""), int(credential_id or 0), str(reason or ""))
+    now = _mono()
+    iso = _deny_log_iso()
+    lines: list[str] = []
+    with _LOCK:
+        ent = _DENY_LOG.get(key)
+        if ent is not None and (now - float(ent["start"])) >= DENY_LOG_WINDOW_SEC:
+            if int(ent["count"]) > 1:
+                lines.append(_deny_log_summary(key, ent))
+            ent = None
+            _DENY_LOG.pop(key, None)
+        if ent is None:
+            _DENY_LOG[key] = {"start": now, "count": 1, "first": iso, "last": iso,
+                              "touch": now}
+            lines.append(f"runtime task access denied: task={key[0]} "
+                         f"credential_id={key[1]} reason={key[2]}")
+        else:
+            ent["count"] = int(ent["count"]) + 1
+            ent["last"] = iso
+            ent["touch"] = now
+            if int(ent["count"]) >= DENY_LOG_FLUSH_COUNT:
+                lines.append(_deny_log_summary(key, ent))
+                _DENY_LOG.pop(key, None)
+        overflow = len(_DENY_LOG) - DENY_LOG_MAX_KEYS
+        if overflow > 0:
+            _stale = sorted(_DENY_LOG, key=lambda k: float(_DENY_LOG[k]["touch"]))[:overflow]
+            for stale_key in _stale:
+                stale_ent = _DENY_LOG.pop(stale_key)
+                if int(stale_ent["count"]) > 1:
+                    lines.append(_deny_log_summary(stale_key, stale_ent))
+    for line in lines:
+        log.warning(line)
+
+
 def _deny(task_id: str, credential_id: int, reason: str) -> NoReturn:
     _ensure_install()
     _inc_denied(reason)
-    log.warning(f"runtime task access denied: task={task_id} "
-                f"credential_id={credential_id} reason={reason}")
+    _log_denied(task_id, credential_id, reason)
     raise HTTPException(status_code=404, detail="not found")
 
 

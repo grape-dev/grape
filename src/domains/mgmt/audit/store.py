@@ -12,10 +12,16 @@ from src.kernel.audit.config import WRITE_RETRIES
 from src.kernel.audit.mask import mask_detail_payload, subject_ref
 from src.kernel.audit.metrics import inc as _inc, observe as _observe
 from src.kernel.audit.model import AuditEvent
+from src.kernel.ddl_safety import table_columns as _table_columns
 
 TABLE = "audit_logs"
 HASH_VERSION = 2
 log = logging.getLogger("devops-bot")
+
+_LEGACY_COLUMNS = frozenset({
+    "seq", "event_type", "user_id", "operator_id", "ip", "detail",
+    "prev_hash", "curr_hash", "created_at",
+})
 
 _V2_COLUMNS = {
     "ts_utc": "CHAR(24) DEFAULT ''",
@@ -62,6 +68,26 @@ def _columns(conn, dialect: str = "sqlite") -> set[str]:
         return {d[0] for d in (cur.description or [])}
     finally:
         cur.close()
+
+
+def _is_duplicate(exc: Exception) -> bool:
+    code = getattr(exc, "args", (None,))[0]
+    if code in (1050, 1060, 1061):
+        return True
+    text = str(exc).lower()
+    return "duplicate column" in text or "already exists" in text or "duplicate key name" in text
+
+
+def missing_v2_columns(conn, dialect: str = "sqlite") -> list[str]:
+    try:
+        cur = conn.cursor()
+        try:
+            existing = set(_table_columns(cur, TABLE))
+        finally:
+            cur.close()
+    except Exception:
+        existing = set()
+    return [name for name in _V2_COLUMNS if name not in existing]
 
 
 def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
@@ -132,21 +158,20 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
                 if not _is_duplicate(exc):
                     raise
         if dialect == "mysql":
-            cur.execute(f"CREATE OR REPLACE VIEW {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
+            cur.execute("SELECT 1 FROM information_schema.views "
+                        "WHERE table_schema=DATABASE() AND table_name=?", (_ADMIN_VIEW,))
+            if cur.fetchone() is None:
+                try:
+                    cur.execute(f"CREATE VIEW {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
+                except Exception as exc:
+                    if not _is_duplicate(exc):
+                        raise
         else:
             cur.execute(f"CREATE VIEW IF NOT EXISTS {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
         conn.commit()
         return added
     finally:
         cur.close()
-
-
-def _is_duplicate(exc: Exception) -> bool:
-    code = getattr(exc, "args", (None,))[0]
-    if code in (1060, 1061):
-        return True
-    text = str(exc).lower()
-    return "duplicate column" in text or "already exists" in text or "duplicate key name" in text
 
 
 class _BaseStore:
@@ -204,7 +229,38 @@ class AuditStore(_BaseStore):
         self._written = 0
         self._failed = 0
         self._spooled = 0
+        self._table_cols: set[str] | None = None
         self._refresh_head()
+
+    def _available_columns(self) -> set[str]:
+        if self._table_cols is not None:
+            return self._table_cols
+        cols: set[str] = set()
+        failure: Exception | None = None
+        try:
+            cur = self._conn.cursor()
+            try:
+                cur.execute(f"SELECT * FROM {TABLE} LIMIT 1")
+                cols = {d[0] for d in (cur.description or []) if d and d[0]}
+                if not cols:
+                    cols = {c for c in _table_columns(cur, TABLE) if c}
+            finally:
+                cur.close()
+        except Exception as exc:
+            failure = exc
+            cols = set()
+        if cols:
+            self._table_cols = cols
+            return cols
+        err = failure or RuntimeError("audit_logs returned no columns")
+        _inc("errors", {"phase": "audit_columns_probe"})
+        log.warning(f"audit_logs column probe failed, writes fail-closed: {err}")
+        if self._on_error:
+            try:
+                self._on_error("audit_columns_probe_failed", err)
+            except Exception:
+                pass
+        return set()
 
     def _refresh_head(self) -> bool:
         try:
@@ -251,8 +307,9 @@ class AuditStore(_BaseStore):
                     _observe("duration", time.perf_counter() - started, {"phase": "store_write"})
                     return True
                 for attempt in range(WRITE_RETRIES):
-                    row = self._rechain(prepared)
+                    row = prepared
                     try:
+                        row = self._rechain(prepared)
                         self._insert(row)
                         self._written += 1
                         _inc("write", {"result": "ok"})
@@ -351,14 +408,22 @@ class AuditStore(_BaseStore):
 
     def _rechain(self, row: dict[str, Any]) -> dict[str, Any]:
         row = dict(row)
+        available = self._available_columns()
+        if not available:
+            raise RuntimeError("audit_logs columns unavailable")
+        version = HASH_VERSION if set(_V2_COLUMNS).issubset(available) else 1
         row["seq"] = self._seq + 1
-        row["hash_version"] = HASH_VERSION
+        row["hash_version"] = version
         row["prev_hash"] = self._last_hash
-        row["curr_hash"] = compute_hash(HASH_VERSION, row, self._last_hash)
+        row["curr_hash"] = compute_hash(version, row, self._last_hash)
         return row
 
     def _insert(self, row: dict[str, Any], *, commit: bool = True) -> None:
-        cols = [c for c in row]
+        available = self._available_columns()
+        if not available:
+            raise RuntimeError("audit_logs columns unavailable")
+        allowed = available
+        cols = [c for c in row if c in allowed]
         placeholders = ",".join("?" for _ in cols)
         sql = (f"INSERT INTO {TABLE} ({','.join(cols)}) VALUES ({placeholders})")
         with self._lock:
@@ -373,6 +438,7 @@ class AuditStore(_BaseStore):
         self._last_hash = row["curr_hash"]
 
     def _rollback(self) -> None:
+        self._table_cols = None
         try:
             self._conn.rollback()
         except Exception:
@@ -476,6 +542,8 @@ class AuditStore(_BaseStore):
         self._refresh_head()
 
     def _has_event_uid_unlocked(self, event_uid: str) -> bool:
+        if "event_uid" not in self._available_columns():
+            return False
         cur = self._conn.cursor()
         try:
             cur.execute(f"SELECT 1 FROM {TABLE} WHERE event_uid = ? LIMIT 1", (event_uid,))
@@ -484,7 +552,7 @@ class AuditStore(_BaseStore):
             cur.close()
 
     def _existing_event_uids_unlocked(self, uids: set[str]) -> set[str]:
-        if not uids:
+        if not uids or "event_uid" not in self._available_columns():
             return set()
         ordered = sorted(uids)
         placeholders = ",".join("?" for _ in ordered)

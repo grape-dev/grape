@@ -49,6 +49,8 @@ class TestEnginesMetaPageTypeIcon:
         assert by_c["aishell-dsh"]["display"]["icon"] == "/static/img/engines/AIShellDsh.svg"
         assert by_c["hermes"]["display"]["icon"] == "/static/img/engines/Hermes.png"
         assert by_c["opencode"]["display"]["icon"] == "/static/img/engines/opencode.png"
+        assert by_c["atomcode"]["display"]["icon"] == "/static/img/engines/atomcode.png"
+        assert by_c["dsh"]["display"]["icon"] == "/static/img/engines/dsh.svg"
 
 
 class TestFrontendIncludesGuard:

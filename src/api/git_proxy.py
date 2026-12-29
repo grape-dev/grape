@@ -33,6 +33,15 @@ from src.kernel.repo_archive import (
     build_error_payload,
     classify as _archive_reason,
 )
+from src.kernel.upstream_repo import (
+    FAILURE_LAYER_GIT_PROXY as UPSTREAM_FAILURE_LAYER_GIT_PROXY,
+    UPSTREAM_REPO_UNAVAILABLE,
+    build_error_payload as build_upstream_error_payload,
+    classify as _upstream_reason,
+)
+from src.domains.runtime.vcs.upstream_repo_runtime import (
+    observe_upstream_repo_unavailable,
+)
 from src.kernel.repo_key import parse_repo_key, to_repo_key
 from src.kernel.vcs_token_metrics import record_auth_failure_safe as _record_vcs_auth_failure
 from src.kernel.subgroup_routing import add_subgroup_routes
@@ -402,6 +411,27 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
                 _headers["x-request-id"] = str(payload["request_id"])
             return JSONResponse(status_code=resp.status_code, content=payload,
                                 headers=_headers)
+        _up_reason = _upstream_reason(resp.status_code, _err_text)
+        if _up_reason:
+            _up_payload = build_upstream_error_payload(
+                status_code=resp.status_code, text=_err_text, headers=_resp_headers,
+                repo_key=repo_key, repo=f"{_owner}/{_repo}", provider=provider,
+                layer=UPSTREAM_FAILURE_LAYER_GIT_PROXY, reason=_up_reason)
+            try:
+                await asyncio.to_thread(
+                    observe_upstream_repo_unavailable, repo_key,
+                    source="git_proxy", payload=_up_payload,
+                    evidence=f"{request.method} {suffix}")
+            except Exception as e:  # noqa: BLE001 - 观测失败不改变代理错误语义
+                log.warning(f"upstream_repo observe failed source=git_proxy repo={repo_key}: {e}")
+            _up_headers = {"x-grape-error-code": UPSTREAM_REPO_UNAVAILABLE}
+            if _up_payload.get("request_id"):
+                _up_headers["x-request-id"] = str(_up_payload["request_id"])
+            return JSONResponse(status_code=resp.status_code, content=_up_payload,
+                                headers=_up_headers)
+        # 非归档失败：保留上游状态码/响应头，body 已读入内存（错误体量小）。
+        # Issue #6006：401/403 不改 body（git smart-HTTP 客户端依赖上游原文），
+        # 仅追加失败层响应头，让「本会话全端点 403」下一次可直接归因。
         if resp.status_code in (401, 403):
             _resp_headers = dict(_resp_headers)
             _resp_headers["x-grape-failure-layer"] = classify_failure_layer(

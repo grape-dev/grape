@@ -9,6 +9,11 @@ class MgmtService(ABC):
         pass
 
     @abstractmethod
+    def context_ingest_webhook(self, repo_key: str, provider: str, event_header: str,
+                               payload: dict, delivery_id: str = "") -> str:
+        """Record a verified repository webhook delivery for context production."""
+
+    @abstractmethod
     def get_repo_webhook_config(self, repo_key: str) -> dict:
         pass
 
@@ -22,6 +27,35 @@ class MgmtService(ABC):
 
     @abstractmethod
     def get_scene_pool_engine_ids(self, scene_id: str) -> list:
+        pass
+
+    @abstractmethod
+    def resolve_registered_scene_id(self, scene_id: str, repo_key: str = "") -> str:
+        pass
+
+    @abstractmethod
+    def get_repo_scene(self, repo_key: str) -> str:
+        pass
+
+    @abstractmethod
+    def get_default_fallback_scene(self, repo_key: str) -> str:
+        pass
+
+    @abstractmethod
+    def trusted_proxies(self) -> list:
+        pass
+
+    @abstractmethod
+    def resolve_client_ip(self, peer: str, forwarded_for: str = "",
+                          proxy_mark: str = "") -> str:
+        pass
+
+    @abstractmethod
+    def repo_org_id(self, repo_key: str) -> str:
+        pass
+
+    @abstractmethod
+    def is_org_personal(self, org_id: int) -> bool:
         pass
 
     @abstractmethod

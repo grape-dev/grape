@@ -6,10 +6,10 @@
 
 ```
 Issue 创建
-  → VOD Agent 分析需求、判断类型
-    → Issue Agent 细化 Spec、打标签
-      → Coding Agent 编写代码、提交 PR
-        → QA Agent 审查 PR
+  → VOD Agent 收集需求、引导澄清并收敛为清晰目标
+    → Issue Agent 设计实现方案并拆解任务
+      → Coding Agent 编写代码、修改文件、运行构建与测试
+        → QA Agent 审查代码与交付物，核对验收标准
           → 等待维护者合并 PR
             → Issue 关闭（流水线完成）
 ```

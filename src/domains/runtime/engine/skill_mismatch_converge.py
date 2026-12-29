@@ -179,27 +179,32 @@ def _default_post_comment(repo_key: str, issue_number, body: str) -> bool:
 def _default_set_status(repo_key: str, issue_number, target: str,
                         reason: str = "") -> bool:
     from src.kernel.issue_ident import card_ident_number
+    from src.domains.runtime.awaiting_input import AWAITING_INPUT_STATUS
     num = card_ident_number(issue_number)
     if not num:
         return False
-    if target == "awaiting_input":
+    if target == AWAITING_INPUT_STATUS:
         try:
             with db_lock:
                 c = db.cursor()
                 c.execute(
-                    "UPDATE issue SET status='awaiting_input', completed_reason=?, "
+                    "UPDATE issue SET status=?, completed_reason=?, "
                     "completed_at=NULL WHERE repo_key=? AND issue_number=? "
                     "AND status IN ('active','processing','failed')",
-                    (f"skill_mismatch:{reason or 'recoverable'}"[:200], repo_key, num))
+                    (AWAITING_INPUT_STATUS,
+                     f"skill_mismatch:{reason or 'recoverable'}"[:200], repo_key, num))
                 changed = bool(getattr(c, "rowcount", 0) or 0)
                 c.execute("SELECT owner_agent FROM issue WHERE repo_key=? AND issue_number=?",
                           (repo_key, num))
                 _row = c.fetchone()
                 db.commit()
             _owner = (_row[0] or "") if _row else ""
+            if changed:
+                from src.domains.runtime.awaiting_input import record_declaration
+                record_declaration(repo_key, num, reason or "skill_mismatch:recoverable")
             try:
                 from src.api.session_store import set_issue_stage
-                set_issue_stage(repo_key, f"#{num}", "awaiting_input", _owner)
+                set_issue_stage(repo_key, f"#{num}", AWAITING_INPUT_STATUS, _owner)
             except Exception as _se:
                 log.warning(f"skill_mismatch converge: set stage failed "
                             f"{repo_key}/#{num}: {_se}")

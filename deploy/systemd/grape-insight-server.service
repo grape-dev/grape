@@ -11,11 +11,13 @@ User=grape
 WorkingDirectory=/opt/grape
 Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=insight
+Environment=TRUSTED_PROXY_IPS=127.0.0.0/8,::1
+Environment=TRUSTED_PROXY_MARK=
 Environment=GRAPE_PORT=38084
 Environment=OBS_LOG_DB=1
 EnvironmentFile=/etc/grape/grape.env
 ExecStart=/opt/grape/.venv/bin/uvicorn src.api.grape_insight_server:app \
-    --host 0.0.0.0 --port 38084 --workers 1
+    --host 0.0.0.0 --port 38084 --workers 1 --no-proxy-headers
 Restart=always
 RestartSec=5
 # Issue #3847：优雅退出——SIGTERM 先让 uvicorn 排空在途请求，45s 后仍未退出才强杀。

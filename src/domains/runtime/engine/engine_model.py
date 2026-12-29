@@ -355,7 +355,8 @@ def _collect_key_env_names(cfg: dict) -> list[str]:
 
 def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = None) -> dict | None:
     env = dict(os.environ) if env is None else env
-    home = hermes_home or os.path.expanduser(os.environ.get(HERMES_HOME_ENV, "~/.hermes"))
+    from src.kernel.hermes_home import hermes_home as _hermes_home_path
+    home = hermes_home or _hermes_home_path(env)
     config_path = os.path.join(home, "config.yaml")
     if not os.path.isfile(config_path):
         return None
@@ -1037,7 +1038,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     cfg = read_hermes_model_config(hermes_home)
     if cfg is None:
-        home = hermes_home or os.path.expanduser(os.environ.get(HERMES_HOME_ENV, "~/.hermes"))
+        from src.kernel.hermes_home import hermes_home as _hermes_home_path
+        home = hermes_home or _hermes_home_path()
         print("[model-check] No hermes config.yaml at %s -- nothing to validate, skipping." % home)
         return 0
     if not cfg.get("targets"):
@@ -1061,7 +1063,8 @@ def _sanitize(value) -> str:
 
 
 def _hermes_path() -> str:
-    return os.path.join(os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes")), "config.yaml")
+    from src.kernel.hermes_home import hermes_home as _hermes_home_path
+    return os.path.join(_hermes_home_path(), "config.yaml")
 
 
 def _opencode_path() -> str:

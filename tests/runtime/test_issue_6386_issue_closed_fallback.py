@@ -29,7 +29,7 @@ class TestIssue6386ClosedIssueFallback(A2AGuardTestBase):
         _clean_fallback_ledger()
 
     def _patch_closed(self, monkeypatch):
-        import src.api.a2a_dispatch_idempotency as idi
+        import src.domains.runtime.a2a_dispatch_idempotency as idi
         monkeypatch.setattr(idi, "check_issue_closed",
                             lambda rk, n: (True, "closed", "vcs"))
 

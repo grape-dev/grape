@@ -81,13 +81,24 @@ install_worker_watchdog() {
     local expected_port watchdog_port state_dir
     expected_port="$(env_get "$env_file" GRAPE_WORKER_PORT)"
     [ -n "$expected_port" ] || expected_port="$(worker_port_fact_source)"
-    [ -n "$expected_port" ] || expected_port="${PORT[worker]}"
     watchdog_port="$(env_get "$env_file" GRAPE_WATCHDOG_PORT)"
-    [ -n "$watchdog_port" ] || watchdog_port=38083
-    if [ "$watchdog_port" != "$expected_port" ]; then
-        echo "ERROR: GRAPE_WATCHDOG_PORT=$watchdog_port 与 worker 端口事实源 $expected_port 不一致" >&2
-        echo "       修复：在 $env_file 设置 GRAPE_WATCHDOG_PORT=$expected_port（或修正 GRAPE_WORKER_PORT）后重跑；" >&2
-        echo "       否则探活恒失败 → 3 次阈值 → 4 轮熔断 giveup critical（Issue #4438 事故形态）。" >&2
+    if [ -z "$watchdog_port" ]; then
+        if [ -z "$expected_port" ]; then
+            echo "ERROR: 无法确定 worker 端口事实源（GRAPE_WORKER_PORT 与 scripts/grape-systemd-run.sh 均缺失），拒绝安装看门狗：请在 $env_file 显式设置 GRAPE_WATCHDOG_PORT" >&2
+            exit 1
+        fi
+        if [ "$DRY_RUN" = "1" ]; then
+            say "[dry-run] GRAPE_WATCHDOG_PORT 缺失：将按 worker 端口事实源写入 $expected_port → $env_file"
+        else
+            mkdir -p "$ENV_DIR"
+            printf 'GRAPE_WATCHDOG_PORT=%s\n' "$expected_port" >>"$env_file"
+            say "GRAPE_WATCHDOG_PORT 缺失：已按 worker 端口事实源写入 $expected_port → $env_file"
+        fi
+        watchdog_port="$expected_port"
+    fi
+    if [ -z "$expected_port" ] || [ "$watchdog_port" != "$expected_port" ]; then
+        echo "ERROR: GRAPE_WATCHDOG_PORT=$watchdog_port 与 worker 端口事实源 ${expected_port:-缺失} 不一致" >&2
+        echo "       修复：在 $env_file 设置 GRAPE_WATCHDOG_PORT=$expected_port（或修正 GRAPE_WORKER_PORT）后重跑" >&2
         exit 1
     fi
     say "watchdog 端口一致性核对通过：watchdog=$watchdog_port worker=$expected_port"

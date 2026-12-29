@@ -87,23 +87,42 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" -
 > - **分支 C（通过 + 未合并）**：✅ LGTM 但合并失败/未合并 → 不交办 sre（修复合并问题后由 merged 事件再交）
 
 ```bash
-# ⚠️ 防重复（分支 A/B 都要）：先查 pipeline，已含目标 agent（coding:a2a_event / sre:a2a_event status≠failed）则不重复 A2A，只发评论
+# ⚠️ 交办前置守卫（分支 A/B 都要，缺一即不派发）：目标节点在场景中「存在 + resolvable≠false + scope_check.ok≠false」
+#    断言口径：字段显式为 false 即阻断；字段缺失按未声明处理（不算 false）。节点不存在同样阻断。
+# 仅按 pipeline 查重不覆盖节点可用性——场景被改/节点被删/未解析时按 pipeline 交办会静默悬空
+# scenes detail 404 先补 --repo "$REPO_FULL_NAME" 重试一次（跨流水线场景必须带 --repo 定位归属仓库）
+# 显式判 rc/stderr，禁止 2>/dev/null 静默吞错：403=权限范围、404=对象不可见（均 ≠ 场景不存在）→ 标 [degraded:scene-endpoint]，改用 issues pipeline 判可达性；无法判定则不发起 A2A
+TARGET_AGENT="coding"   # 分支 B 改成 sre
+SCENE_OUT="$(grape scenes detail --scene_id "${GRAPE_SCENE_ID:-}" --repo "$REPO_FULL_NAME" --issue_number "$ISSUE_NUMBER" --json-out 2>&1)"; SCENE_RC=$?
+printf '%s\n' "$SCENE_OUT" | TARGET="$TARGET_AGENT" python3 -c '
+import json,os,sys
+a=os.environ["TARGET"]
+d=json.load(sys.stdin)
+hit=[n for n in (d.get("nodes") or [])
+     if ((n.get("tag") or "").lower().startswith(a) or (n.get("skill") or "").lower().startswith(a))
+     and n.get("resolvable") is not False
+     and (n.get("scope_check") or {}).get("ok") is not False]
+sys.exit(0 if hit else 1)' \
+  && echo "OK: 场景含可解析 + scope 校验通过的 $TARGET_AGENT 节点 → 可 A2A" \
+  || { case "$SCENE_OUT" in *403*) echo "[degraded:scene-endpoint] 403=权限范围（≠场景不存在）";; *404*) echo "[degraded:scene-endpoint] 404=对象/端点不可见（≠场景不存在）";; *) echo "BLOCK: 场景无可用 $TARGET_AGENT 节点（resolvable/scope_check 未过或 rc=$SCENE_RC）→ 不发起 A2A";; esac; }
+
+# ⚠️ 防重复（分支 A/B 都要）：再查 pipeline，已含目标 agent（coding:a2a_event / sre:a2a_event status≠failed）则不重复 A2A，只发评论
 grape issues pipeline --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out
 
-# ── 分支 A：交办 coding（有 P0/P1 时；issue_number 必填，pr_number 有则填，严禁混用）──
-grape a2a handoff --json '{"agent":"coding","payload":{"repository":"'"$ACCOUNT/$REPO_NAME"'","account":"'"$ACCOUNT"'","issue_number":'"$ISSUE_NUMBER"',"pr_number":'"$PR_NUMBER"',"context":"PR #'"$PR_NUMBER"' 审查发现 {P0/P1 问题清单}，请修复"}}'
+# ── 分支 A：交办 coding（有 P0/P1 时；issue_number 必填，pr_number 固定 0，PR 编号只写 context，严禁混用；非空 pr_number 实测触发平台 KeyError('payload')）──
+grape a2a handoff --json '{"agent":"coding","payload":{"repository":"'"$ACCOUNT/$REPO_NAME"'","account":"'"$ACCOUNT"'","issue_number":'"$ISSUE_NUMBER"',"pr_number":0,"context":"PR #'"$PR_NUMBER"' 审查发现 {P0/P1 问题清单}，请修复"}}'
 
 # ── 分支 B：先自动合并（幂等——已合并跳过；失败走分支 C）──
 grape git-repo pulls merge --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out 2>&1 | head -30
 # 合并确认（state=merged 后再 A2A sre——防未合并就交办空转）：
 grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out 2>&1 | grep -E '"state"|merged' | head -3
-# ── 分支 B 续：交办 sre（通过 + 已合并；payload 用 @file 避免转义）──
+# ── 分支 B 续：交办 sre（通过 + 已合并；payload 用 @file 避免转义；交办前把上面守卫的 TARGET_AGENT 置为 sre 并重跑一次）──
 cat > "$RUN/a2a-sre-payload.json" << EOF
-{"agent":"sre","payload":{"repository":"$ACCOUNT/$REPO_NAME","account":"$ACCOUNT","issue_number":$ISSUE_NUMBER,"pr_number":$PR_NUMBER,"context":"PR #$PR_NUMBER 已合并，QA 审查通过（含资源规格交叉验证），交办部署验证"}}
+{"agent":"sre","payload":{"repository":"$ACCOUNT/$REPO_NAME","account":"$ACCOUNT","issue_number":$ISSUE_NUMBER,"pr_number":0,"context":"PR #$PR_NUMBER 已合并，QA 审查通过（含资源规格交叉验证），交办部署验证"}}
 EOF
 grape a2a handoff --json @"$RUN/a2a-sre-payload.json" --json-out
 
-# A2A 失败 → 重试 ≤3 次 → 仍失败：最终评论说明 + next_step 人工介入
+# A2A 失败 → 重试 ≤3 次 → 仍失败：最终评论说明 + next_step 填 reply_comment 并标注人工介入
 ```
 
 ## Step 收尾 · 任务完成流程（必做——任何分支都必须执行到最后）
@@ -115,9 +134,11 @@ grape tasks complete --json '{
   "conclusion":   "{LGTM/Request Changes}，{已合并并交办 sre / 已交办 coding / 待决策}",
   "artifacts":    ["PR #'$PR_NUMBER' 审查报告", "A2A handoff（如有）", "plan 摘要（如执行）"],
   "issue_summary":"{审查结论摘要——结论/问题级别/去向 一句话}",
-  "next_step":    "a2a_sre（合并验证通过时）/ a2a_coding（有问题时）/ 等待人工决策"
+  "next_step":    "a2a_sre"
 }'
 ```
+
+> ⚠️ **`next_step` 取单一合法枚举值**：`done` / `reply_comment` / `a2a_{agent}` / `cross_scene_handoff`。分支 B（LGTM + 已合并 + 已交办 sre）填 `a2a_sre`；分支 A 填 `a2a_coding`；分支 C 或需人工决策填 `reply_comment`。禁止条件拼接（如「a2a_sre / a2a_coding / 等待人工决策」）与自由文本。
 
 > ⚠️ **结束信号**：tasks complete 后立即结束任务，不要继续思考或等待输入。结构化字段 must 真实填充——结尾是下一节点的输入。
 
@@ -138,4 +159,5 @@ grape tasks complete --json '{
 | `comments create` 失败（长 body 转义）| 改用 `--json @file` |
 | 401 凭据失效 | 说明「凭据已失效」即可，不换 token |
 | 403 权限不足 | 说明需管理员配置——不绕行 |
+| 派发阶段失败：`failure_info.error_type=DispatchError`、文案含 `prompt 构建异常 'payload'`、`phase=dispatch`（agent 未启动） | **先查 A2A payload `pr_number` 是否非空**：向 `coding`/`qa` 交办 `pr_number` 必须为 `0`（PR 编号只写 `context`），非空实测触发平台 `KeyError('payload')`（#13304）→ 改 `pr_number=0` 后重投；**handoff 回执 `ok` 不足以判定成功**（假成功回执），复核 `grape a2a status --repository "$REPO_FULL_NAME" --issue_number "$ISSUE_NUMBER" --json-out` 取 `events[].seq` 再 `grape events detail --seq {seq} --json-out` 判真实态；平台侧根因修复另轨跟进 |
 | 报「契约过期/命令不识别」| 先 `grape refresh` 再重试 |

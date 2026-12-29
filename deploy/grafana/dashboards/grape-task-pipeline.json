@@ -356,7 +356,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(grape_task_queued{env=~\"$env\"})",
+     "expr": "sum(max by (source)(grape_task_queued{env=~\"$env\"}))",
      "refId": "A",
      "editorMode": "code",
      "range": true
@@ -941,7 +941,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum by (source)(grape_task_queued{env=~\"$env\"})",
+     "expr": "max by (source)(grape_task_queued{env=~\"$env\"})",
      "refId": "A",
      "editorMode": "code",
      "range": true,
@@ -952,7 +952,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum by (source)(grape_task_running{env=~\"$env\"})",
+     "expr": "max by (source)(grape_task_running{env=~\"$env\"})",
      "refId": "B",
      "editorMode": "code",
      "range": true,
@@ -963,7 +963,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum by (source)(grape_task_stuck{env=~\"$env\"})",
+     "expr": "max by (source)(grape_task_stuck{env=~\"$env\"})",
      "refId": "C",
      "editorMode": "code",
      "range": true,

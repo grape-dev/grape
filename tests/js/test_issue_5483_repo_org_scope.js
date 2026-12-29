@@ -110,6 +110,7 @@ function makeApi(opts) {
 function loadApp(dom, storage, api, i18n) {
   global.document = dom;
   global.fmtLocalTime = (v) => (v ? String(v).replace('T', ' ').slice(0, 16) : '-');
+  global.fmtTimestamp8 = (v) => (v ? String(v).replace('T', ' ').slice(0, 16) : '-');
   global.localStorage = storage;
   global.sessionStorage = makeStorage();
   global.API = api;

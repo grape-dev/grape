@@ -18,6 +18,13 @@ from src.api.contract_versioning import CONTRACT_VERSION
 async def lifespan(app: FastAPI):
     from src.kernel.config import log
     from src.kernel.service_lifecycle import emit_exit, mark_service
+
+    try:
+        from src.api.diagnostics import install as _diag_install
+        _diag_install(log)
+    except Exception as _diag_err:
+        log.warning(f"[diag] install failed: {_diag_err}")
+
     mark_service("event")
 
     from src.kernel.db_registry import assert_role_database, warn_domain_table_residency
@@ -52,6 +59,9 @@ app = server_common.build_app(
     version=CONTRACT_VERSION,
     lifespan=lifespan,
 )
+
+from src.api.middleware import install_request_middleware
+install_request_middleware(app)
 
 from src.domains.runtime.routes import webhook, events, issues
 app.include_router(webhook.router)

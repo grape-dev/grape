@@ -51,11 +51,23 @@ def test_branch_tip_resolver_explicit_errors(monkeypatch):
     monkeypatch.setattr(repogit, "_run_git", lambda *a, **k: None)
     assert repogit.resolve_branch_tip_sha(RK, BRANCH)["error"] == "vcs_unreachable"
 
+    def _nonempty_missing_branch(*a, **k):
+        args = a[0] if a else []
+        if "--symref" in args:
+            return _ls_remote_result(f"ref: refs/heads/other\tHEAD\nabc\tHEAD\n")
+        return _ls_remote_result("")
+
+    monkeypatch.setattr(repogit, "_run_git", _nonempty_missing_branch)
+    assert repogit.resolve_branch_tip_sha(
+        RK, BRANCH)["error"] == "target_branch_not_found"
+
     monkeypatch.setattr(
         repogit, "_run_git",
         lambda *a, **k: _ls_remote_result(""))
     assert repogit.resolve_branch_tip_sha(
-        RK, BRANCH)["error"] == "target_branch_not_found"
+        RK, BRANCH)["error"] == "empty_repo"
+    assert repogit.resolve_branch_tip_sha(
+        RK, BRANCH)["empty_repo"] is True
 
 
 
@@ -88,7 +100,8 @@ def test_resolve_priority_pr_then_tip_then_snapshot():
 def test_resolve_failure_returns_explicit_error_never_default_branch():
     from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
 
-    no_branch = resolve_target_base_sha(RK)
+    no_branch = resolve_target_base_sha(
+        RK, empty_repo_probe=lambda repo_key: False)
     assert no_branch["target_base_sha"] == ""
     assert no_branch["target_base_sha_error"] == "target_branch_unresolved"
 
@@ -220,6 +233,41 @@ def test_base_sha_latest_event_matches_pr_sub_scene_pseudo_id(monkeypatch):
     scene_out = webhook._a2a_base_sha_latest_event(RK, "", "257", 0)
     assert scene_out["seq"] == 10
     assert scene_out["payload"]["tag"] == "pr257_scene"
+
+
+def test_base_sha_latest_event_falls_back_to_issue_history(monkeypatch):
+    """Issue #7649：PR 锚点无派发事件时回退同 Issue 历史派发事件。"""
+    import sqlite3
+
+    import src.domains.runtime.routes.webhook as webhook
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE events (seq INTEGER, repo_key TEXT, issue_id TEXT, "
+        "event_type TEXT, payload TEXT)")
+    # 无初始 PR 的编码派发事件挂在 Issue 上（无 #pr_ 锚点）。
+    conn.execute(
+        "INSERT INTO events VALUES (?,?,?,?,?)",
+        (11, RK, "#7649", "a2a_event", '{"tag": "coding_dispatch"}'))
+    # 已建 PR 后另有挂在 #pr_ 锚点上的事件。
+    conn.execute(
+        "INSERT INTO events VALUES (?,?,?,?,?)",
+        (20, RK, "#pr_3894", "a2a_event", '{"tag": "pr_anchor"}'))
+    monkeypatch.setattr(webhook, "_runtime_db", lambda: conn)
+
+    # 同时带 pr_query 与 issue_query 时先查 PR 锚点，命中即用，不落 Issue 历史事件。
+    anchored = webhook._a2a_base_sha_latest_event(RK, "7649", "3894", 0)
+    assert anchored["seq"] == 20
+    assert anchored["payload"]["tag"] == "pr_anchor"
+
+    # PR 锚点无事件 → 回退到同 Issue 历史派发事件。
+    conn.execute("DELETE FROM events WHERE issue_id='#pr_3894'")
+    out = webhook._a2a_base_sha_latest_event(RK, "7649", "3894", 0)
+    assert out["seq"] == 11
+    assert out["payload"]["tag"] == "coding_dispatch"
+
+    # 显式 event_seq 仍以该序号为唯一锚点，不触发回退。
+    assert webhook._a2a_base_sha_latest_event(RK, "7649", "3894", 999) == {}
 
 
 def test_resolve_endpoint_returns_sha_and_backfills(monkeypatch):

@@ -170,6 +170,26 @@ def test_every_proxy_location_resets_connection_header(tpl):
 
 
 @pytest.mark.parametrize("tpl", TEMPLATES)
+def test_every_proxy_location_overrides_forwarded_headers(tpl):
+    conf = _read(tpl)
+    locs = _proxy_locations(conf)
+    assert len(locs) >= 8, f"{tpl}: 反代 location 数量异常（{len(locs)}）"
+    expected = {
+        "X-Forwarded-For": "$remote_addr",
+        "X-Real-IP": "$remote_addr",
+        "X-Forwarded-Proto": "$scheme",
+        "X-Forwarded-Host": "$host",
+    }
+    for header, body in locs:
+        for name, value_expected in expected.items():
+            m = re.search(rf"^\s*proxy_set_header\s+{name}\s+(\S+);", body, re.M)
+            assert m, f"{tpl}: {header} 缺少 {name}（location 覆盖 server 级，缺行即无转发头）"
+            assert m.group(1) == value_expected, (
+                f"{tpl}: {header} 的 {name} 必须为覆盖式 {value_expected}，实际 {m.group(1)}"
+            )
+
+
+@pytest.mark.parametrize("tpl", TEMPLATES)
 def test_upgrade_map_declared_in_http_context(tpl):
     conf = _read(tpl)
     m = re.search(

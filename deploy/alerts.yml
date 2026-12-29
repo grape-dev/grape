@@ -8,15 +8,14 @@
 groups:
   - name: grape-business
     rules:
-      # 任务卡住：running 超 30 分钟
       - alert: GrapeTaskStuck
-        expr: grape_task_stuck > 0
+        expr: max by (source)(grape_task_stuck) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Agent task stuck (>15min running)"
-          description: "{{ $value }} task(s) have been running for over 15 minutes."
+          summary: "Agent task stuck (no progress beyond derived threshold)"
+          description: "{{ $value }} running task(s) exceeded the derived stuck threshold with no recent progress."
 
       # 任务失败率：5 分钟内失败率 > 50%
       - alert: GrapeTaskFailureRateHigh
@@ -29,6 +28,15 @@ groups:
         annotations:
           summary: "Task failure rate > 50%"
           description: "More than half of terminal tasks are failing in the last 5 minutes."
+
+      - alert: GrapeRedispatch409Storm
+        expr: sum by (error_code) (increase(grape_redispatch_409_total[15m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redispatch 409 storm (error_code={{ $labels.error_code }})"
+          description: "{{ $value }} redispatch 409 response(s) with error_code={{ $labels.error_code }} in the last 15 minutes. Correlate with [redispatch] 409-storm warnings (seq-level window 60s, threshold 3). See Issue #7407."
 
       # Issue #6849：CloudWAF 内容拦截（HTTP 418）——此前被上报降级层拆批后静默 dropped，
       # 任务「完成不充分却无人察觉」。计数落在主控落库路径（worker 侧不暴露 /metrics），
@@ -238,13 +246,13 @@ groups:
 
       # 队列积压
       - alert: GrapeTaskQueueBacklog
-        expr: grape_task_queued > 10
+        expr: sum(max by (source)(grape_task_queued)) > 10
         for: 10m
         labels:
           severity: warning
         annotations:
           summary: "Task queue backlog"
-          description: "{{ $value }} tasks queued for more than 10 minutes."
+          description: "{{ $value }} tasks queued in total across all agent types (sources) for more than 10 minutes."
 
       # Issue #4449：云沙箱建箱失败 5 分钟内同 reason+provider ≥2 次（与应用内
       # seed 规则 sandbox_setup_failed 同阈值/同窗口）。容量类失败会被退避重试吸收，
@@ -490,6 +498,28 @@ groups:
         annotations:
           summary: "Runtime tags probe failing repeatedly (host={{ $labels.host }}, reason={{ $labels.reason }})"
           description: "A worker reported >=3 consecutive runtime tags probe failures in 15m (reason={{ $labels.reason }}): id_missing = no valid runtime id (registration reply not backfilled, check GRAPE_RUNTIME_ID), unauthorized = 401 on probe (config/ownership, not credential revocation), not_found = runtime row deleted or in re-derive window, no_tags = registered engine without claimable tags (empty role_tags/scene_tags breaks dispatch), other = non-contract HTTP failure bucketed by the worker (raw reason in worker/server logs). Check worker logs for RUNTIME_ID_MISSING / 'runtime tags probe', ~/.grape/runtime-tags-probe-alerts.jsonl fallback, and console engine tags."
+
+      # Issue #5362: runtime zero-output transient exits reaching the health window threshold.
+      # Each hit inside the 600s window increments grape_runtime_zero_output_degraded_total{runtime}
+      # (including controlled-retry successes - a transient exit is itself an instability signal);
+      # runtime key = engine_host():GRAPE_RUNTIME_ID (stable across container rebuilds, per-runtime).
+      # >=1 count in 15m alerts (for: 5m to debounce).
+      # Triage: worker logs "runtime health degraded: runtime=... zero-output exits=..." and
+      # "zero-output transient ... retrying once"; per-task evidence lives in failure_info.evidence.
+      - alert: GrapeRuntimeZeroOutputDegraded
+        expr: increase(grape_runtime_zero_output_degraded_total[15m]) >= 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime zero-output exits degraded (runtime={{ $labels.runtime }})"
+          description: >-
+            A runtime accumulated >=3 zero-output engine exits (exit!=0, zero JSONL frames,
+            empty stderr, <60s) within 600s and was marked runtime_health=degraded: the engine
+            dies without protocol evidence, so retries alone do not prove the runtime is healthy.
+            Check worker logs for 'runtime health degraded' / 'zero-output transient ... retrying
+            once', inspect the task failure_info.evidence (stderr_tail/jsonl_tail/atomcode_version),
+            and verify the atomcode CLI binary/version on that host. See Issue #5362.
 
       # Issue #3878：被撤权 runtime 凭据连续被拒（服务端 auth 401 按 IP 网段/token hash 桶聚合）。
       # 语义：服务端 `_auth_credential` 拒绝即计数，指标标签是**归一后**的
@@ -812,7 +842,7 @@ groups:
           severity: critical
         annotations:
           summary: "Worker watchdog gave up restarting {{ $labels.unit }} on {{ $labels.instance }}"
-          description: "grape-worker-watchdog exhausted its backoff restart rounds within the last hour and STOPPED INTERVENING for {{ $labels.unit }}. systemd Restart=always may still be relaunching the process, but the watchdog breaker will not issue further restarts until probes recover or an operator acts. Check `journalctl -u grape-worker-watchdog -n 100`, `journalctl -u {{ $labels.unit }}` and `systemctl show {{ $labels.unit }} -p NRestarts`. See Issue #4438."
+          description: "grape-worker-watchdog exhausted its backoff restart rounds within the last hour and STOPPED INTERVENING for {{ $labels.unit }}. systemd Restart=always may still be relaunching the process, but the watchdog breaker will not issue further restarts until probes recover or an operator acts. Check `journalctl -u grape-worker-watchdog -n 100`, `journalctl -u {{ $labels.unit }}` and `systemctl show {{ $labels.unit }} -p NRestarts`. Correlate GrapeWorkerWatchdogRestartUnrecovered (restarts that did not recover) and GrapeWorkerWatchdogRestartRepeated (15m repeated-restart window). See Issue #4438."
 
       # Issue #4438：看门狗重启风暴看护——单机 1 小时总重启增量 > 2 即预警。
       # 总重启 = systemd NRestarts，已含看门狗发起的 restart 与 Restart=always 自愈重启，
@@ -825,7 +855,7 @@ groups:
           severity: warning
         annotations:
           summary: "Worker restart storm on {{ $labels.instance }}"
-          description: "systemd restarted {{ $labels.unit }} more than 2 times in the last hour (NRestarts includes watchdog-issued and Restart=always self-healing restarts) — the worker keeps failing probes/starting after restarts. Correlate with GrapeRuntime502Burst / GrapeRuntime502RateHigh, `journalctl -u grape-worker-watchdog` and `journalctl -u {{ $labels.unit }}`. See Issue #4438."
+          description: "systemd restarted {{ $labels.unit }} more than 2 times in the last hour (NRestarts includes watchdog-issued and Restart=always self-healing restarts) — the worker keeps failing probes/starting after restarts. Correlate with GrapeRuntime502Burst / GrapeRuntime502RateHigh, GrapeWorkerWatchdogRestartUnrecovered (restarts that did not recover) / GrapeWorkerWatchdogRestartRepeated (15m repeated-restart window), `journalctl -u grape-worker-watchdog` and `journalctl -u {{ $labels.unit }}`. See Issue #4438."
 
       # Issue #4438：看门狗存活心跳——hang（非 exit，Restart=on-failure 不会拉起）时
       # 没有任何指标可告，保护静默失效。超过 3 个探活周期未见心跳即预警。
@@ -835,7 +865,34 @@ groups:
           severity: warning
         annotations:
           summary: "Worker watchdog heartbeat stale for {{ $labels.unit }} on {{ $labels.instance }}"
-          description: "grape-worker-watchdog has not written a probe timestamp for more than 60s (3× default 20s interval). The process may be hung without exiting (Restart=on-failure cannot recover it), so worker protection is silently disabled. Check `systemctl status grape-worker-watchdog` and `journalctl -u grape-worker-watchdog`. See Issue #4438."
+          description: "grape-worker-watchdog has not written a probe timestamp for more than 60s (3× default 20s interval). The process may be hung without exiting (Restart=on-failure cannot recover it), so worker protection is silently disabled. Check `systemctl status grape-worker-watchdog` and `journalctl -u grape-worker-watchdog`. Correlate GrapeWorkerWatchdogRestartUnrecovered / GrapeWorkerWatchdogRestartRepeated for recent watchdog-issued restarts before the heartbeat stopped. See Issue #4438."
+
+      - alert: GrapeMdlQueue
+        expr: sum(grape_db_mdl_waiting_sessions) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MySQL metadata-lock queue building on {{ $labels.instance }}"
+          description: "Sessions waiting for table metadata lock for more than 1 minute (grape_db_mdl_waiting_sessions > 0). A DDL (schema migration) or a long-held MDL is blocking new sessions on the hot table — before this escalates to /api/ping timeouts and watchdog restarts, check `journalctl -u grape@* | grep 'skipped: mdl wait timeout'` for migration-side skip traces and the DDL window on the Grape DB-health dashboard (panel IV). See Issue #4501."
+
+      - alert: GrapeWorkerWatchdogRestartUnrecovered
+        expr: sum by (instance, reason) (increase(grape_worker_watchdog_restarts_total{restored="0"}[15m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker watchdog restart did NOT recover on {{ $labels.instance }} (reason={{ $labels.reason }})"
+          description: "grape-worker-watchdog restarted the worker on {{ $labels.instance }} after repeated probe failures (reason={{ $labels.reason }}) and the service did NOT recover within the ready-timeout after the restart (restored=0) — this is a real outage signal, not a self-healing restart. Check `journalctl -u grape-worker-watchdog -n 100`, `journalctl -u grape@worker.service`, and correlate GrapeWorkerWatchdogGiveup (backoff exhausted) / GrapeWorkerWatchdogRestartStorm (1h chronic window) / GrapeWorkerWatchdogRestartRepeated (15m repeated-restart window). See Issue #4503."
+
+      - alert: GrapeWorkerWatchdogRestartRepeated
+        expr: sum by (instance) (increase(grape_worker_watchdog_restarts_total[15m])) >= 2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker watchdog restarted the worker >=2 times in 15m on {{ $labels.instance }}"
+          description: "grape-worker-watchdog issued 2 or more restarts within 15 minutes on {{ $labels.instance }} — even when each restart self-heals, repeated restarts indicate an unstable service (e.g. db lock storms or OOM loops). Correlate GrapeWorkerWatchdogRestartUnrecovered for the per-reason breakdown and GrapeWorkerWatchdogRestartStorm for the 1h window. A single self-healing restart stays Normal by design. See Issue #4503."
 
       # Issue #3750：同仓库 webhook 验签 token 不匹配速率 > 10/min 且持续 5 分钟。
       # 被 403 丢弃的 webhook **不会重放**（Push Hook 丢失 → PR 关联 / push 触发 / 巡检 pipeline
@@ -928,6 +985,24 @@ groups:
           summary: "Background db_lock hold exceeded budget (owner={{ $labels.owner }})"
           description: "A background task has exceeded DB_LOCK_HOLD_MAX_S in the last 10 minutes. The owner label is now bg:<job>#<slot> (Issue #4458); correlate the `db_lock hold max exceeded` / `db_lock watchdog` ERROR logs for owner_kind/holder_stack, and check whether the task should use segmented locking (segmented_hold). See Issue #4458."
 
+      - alert: GrapeDbLockOpsOverviewHoldExceeded
+        expr: sum by (owner) (increase(grape_db_lock_hold_max_exceeded_total{owner="/api/dashboard/ops/overview"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ops/overview db_lock hold exceeded its 3s budget (owner={{ $labels.owner }})"
+          description: "GET /api/dashboard/ops/overview held the global db_lock past its 3s budget in the last 10 minutes. Correlate the `db_lock hold max exceeded` ERROR lines for owner={{ $labels.owner }} and holder_stack; the overview path must only snapshot SQL inside the lock and read health scores in one batch outside it. See Issue #6829."
+
+      - alert: GrapeDbLockHeldOverSLO
+        expr: sum by (owner) (increase(grape_db_lock_watchdog_events_total[10m])) >= 6
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "db_lock held beyond the 5-minute SLO (owner={{ $labels.owner }})"
+          description: "The db_lock watchdog has reported owner={{ $labels.owner }} for roughly 6+ minutes (dedup window 60s per owner). Correlate `db_lock watchdog` ERROR logs — the report carries locks/waiting_on so a holder that is also a waiter means a likely deadlock participant; deadlocks require a controlled process restart (they do not self-heal). See Issue #6711."
+
       # Issue #4458 C 组：/webhook/gitcode 5xx 率（重启窗口 20 次 500 的入口）。
       # 5xx 现在必带 exc_type/repr/request_id/截断堆栈，并写 inbox last_error/attempts。
       - alert: GrapeWebhookGitcode5xx
@@ -997,6 +1072,15 @@ groups:
           summary: "obs_trace_stamp background loop is failing"
           description: "The obs_trace_stamp loop has been incrementing grape_obs_loop_failures_total for 5 minutes; historical tasks are not getting trace ids backfilled. Check /api/admin/obs/loops for loop=obs_trace_stamp."
 
+      - alert: GrapeObsLogPatrolLoopFailing
+        expr: sum(increase(grape_obs_loop_failures_total{loop="obs_log_patrol"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_log_patrol loop is failing"
+          description: "The obs_log_patrol loop has been incrementing grape_obs_loop_failures_total for 5 minutes; log signature snapshots are not being recorded. Check /api/admin/obs/loops for loop=obs_log_patrol and grape_obs_log_signature_patrol_runs_total{result=\"error\"}."
+
       # Issue #4336：rollup 读侧不可用（跨域进程缺 DSN，或 owner 连接失败）。
       # 此时读侧必须显式降级/告警，而不是返回静默空序列。
       - alert: GrapeObsRollupUnavailable
@@ -1048,7 +1132,7 @@ groups:
           severity: warning
         annotations:
           summary: "Task completed without handoff (compensation failed or disabled)"
-          description: "At least one task in the last hour completed without handing off and the automatic compensation did not succeed (result=failed), found no managed identity (no_identity), or was switched off (disabled, meta handoff:auto_compensate=0). Successful compensation/idempotent hits are not counted here; use the in-app completed_no_handoff rule for repo-level attribution. See Issue #5484."
+          description: "Completion-time automatic downstream compensation is NOT implemented on the current mainline (no writer feeds this metric); the actual fallback is a one-shot resume of the original session. Self-healed tasks (HANDOFF_RECOVERED written by complete_task) are excluded from the in-app completed_no_handoff rule, which remains the authoritative repo-level signal for true broken chains (resume skipped/failed or no managed identity). See Issues #5484 and #7026."
 
       # Issue #6742：非幂等写读相位超时 → 写结果不可判定（不是普通读超时）。
       # remote_timeout 只说明没读到响应；本指标说明请求可能已落库，需回读目标表对账。
@@ -1262,40 +1346,6 @@ groups:
           summary: "GSB selftest failing for {{ $labels.service }}"
           description: "The GSB selftest probe for service {{ $labels.service }} keeps failing, so the service bus cannot reach it. Look for `GSB candidates exhausted` / `GSB candidates suppressed` events for service={{ $labels.service }}, check the service registry (grape_t_gsb_service_registry) for live instances, and read the gsb_selftest field of /health on each instance. See Issue #7535."
 
-  - name: grape-context
-    # Thresholds are zero-tolerance (>0) because any scan error or publish failure is
-    # actionable; the 10m evaluation window is a placeholder <undecided: production
-    # error-rate baseline and alert-noise measurement>.
-    rules:
-      - alert: GrapeContextDueScanError
-        expr: increase(grape_context_due_scan_total{result="error"}[10m]) > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "grape-context due scan errors"
-          description: "{{ $value }} grape-context due scan rounds failed in the last 10 minutes. Check mgmt logs for 'grape-context due scan failed' (sanitized error) and queue/DB availability."
-      - alert: GrapeContextPublishFailure
-        expr: sum by (outcome) (increase(grape_context_publish_total{outcome=~"failure|conflict"}[10m])) > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "grape-context publish failure ({{ $labels.outcome }})"
-          description: "{{ $value }} grape-context publish attempts ended with outcome={{ $labels.outcome }} in the last 10 minutes. Check target publish_state/last_error, VCS merge/API availability, and rolling branch lock contention."
-      - alert: GrapeContextScanTimeLimited
-        expr: increase(grape_context_due_scan_total{result="time_limited"}[10m]) > 0
-        labels:
-          severity: info
-        annotations:
-          summary: "grape-context due scan hit its time budget"
-          description: "A due scan stopped claiming new work after scan_time_limit_seconds. Raise the limit or inspect queue backlog and extractor latency."
-      - alert: GrapeContextWebhookPurgeFailed
-        expr: increase(grape_context_webhook_purge_total{result="failed"}[10m]) > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "grape-context webhook inbox purge failed"
-          description: "Consumed webhook inbox rows could not be purged in the last 10 minutes. Check mgmt logs for 'grape-context webhook inbox purge failed' and database delete permissions/locks; failed purges let the dedupe table grow."
-
   - name: grape-authz
     # A13：authz 判定链路可观测告警。阈值均为零容忍/占位，生产基线测量后按实测调整。
     rules:
@@ -1307,3 +1357,94 @@ groups:
         annotations:
           summary: "authz decision log writes failed (result={{ $labels.result }})"
           description: "{{ $value }} authz decision log insert(s) failed in the last 10 minutes. Check grape_t_auth_decision_log table availability and mgmt DB connectivity; failures break the append-only decision audit trail."
+
+  - name: grape-context
+    rules:
+      - alert: GrapeContextDueScanErrors
+        expr: increase(grape_context_due_scan_total{result="error"}[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context scheduler due scans failing"
+          description: "{{ $value }} context due scan round(s) failed in the last 10 minutes. Check mgmt logs for 'context due scan failed' and the t_context_* tables plus mgmt DB connectivity; failed scans stall webhook delivery and issue context production."
+      - alert: GrapeContextPublishFailures
+        expr: sum by (outcome) (increase(grape_context_publish_total{outcome=~"conflict|invalid|denied"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context publish failed (outcome={{ $labels.outcome }})"
+          description: "{{ $value }} context publish attempt(s) ended with outcome={{ $labels.outcome }} in the last 10 minutes. Check t_context_audit for refused/conflicted/invalid entries, approval state on gated operations, and concurrent writers on the same scope."
+      - alert: GrapeContextJobBacklog
+        expr: max by (queue) (grape_context_queue_depth{queue="job"}) > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context job backlog growing (queue={{ $labels.queue }})"
+          description: "{{ $value }} context jobs are waiting in the scheduling queue for 15 minutes or more. Check webhook volume, extractor latency, scheduler loop health, and lease reclaim; inspect t_context_job states and last_error."
+      - alert: GrapeContextDeliveryBacklog
+        expr: max by (queue) (grape_context_queue_depth{queue="delivery"}) > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context webhook delivery backlog growing (queue={{ $labels.queue }})"
+          description: "{{ $value }} context webhook deliveries are waiting in the inbox for 15 minutes or more. Check event-to-mgmt ingress, scheduler deliveries consumption, and t_context_delivery last_error."
+      - alert: GrapeContextPurgeFailures
+        expr: increase(grape_context_purge_total{result="failed"}[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context maintenance purge failed"
+          description: "Context maintenance purge failed in the last hour. Terminal t_context_job/t_context_delivery rows and orphaned content will accumulate; check mgmt logs for purge errors and table locks."
+
+  - name: grape-node-memory
+    rules:
+      - alert: GrapeNodeMemAvailableLow
+        expr: (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node {{ $labels.instance }} MemAvailable below 5%"
+          description: "Available memory on {{ $labels.instance }} stayed below 5% of MemTotal for 10 minutes. Check the worker concurrency (agent_runtimes.max_concurrent vs host MemTotal) and any OOM kills via `dmesg -T | grep -i -E 'oom|killed process'`. See Issue #4515."
+
+      - alert: GrapeNodeExporterScrapeSlow
+        expr: scrape_duration_seconds{job=~".*node.*"} >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node exporter scrape on {{ $labels.instance }} is slow ({{ $value }}s)"
+          description: "node_exporter scrape duration on {{ $labels.instance }} has been at or above 10s for 5 minutes, which usually means the host is thrashing under memory pressure and monitoring is about to lose the node (up=0). Free memory or lower worker concurrency. See Issue #4515."
+  - name: grape-worker-fd
+    rules:
+      - alert: GrapeWorkerFdUsageHigh
+        expr: max by (process) (grape_process_fd_ratio) > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "worker fd usage > 80% (process={{ $labels.process }})"
+          description: "Open descriptors reached 80% of RLIMIT_NOFILE soft limit for 10m. Check `grape_process_fd_open/_soft_limit` and sample fd types on the host with `scripts/diag/fd_snapshot.py --pid <worker-pid> --interval 10 --count 60`; a steady rise points at a descriptor leak, a sawtooth at a connection burst. See Issue #6868."
+
+      - alert: GrapeWorkerFdExhausted
+        expr: max by (process) (grape_process_fd_ratio) >= 0.95
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "worker fd usage >= 95% (process={{ $labels.process }})"
+          description: "Open descriptors are within 5% of the soft limit; the next accept burst fails with EMFILE/ENFILE and heartbeat/claim/complete calls turn 5xx. Check whether the process inode soft limit reached the hard limit (`/proc/<pid>/limits`: soft should equal hard) and drain incoming connections. See Issue #6868."
+
+      - alert: GrapeWorkerAcceptEmfile
+        expr: sum by (process) (increase(grape_accept_emfile_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "worker accept() failed on fd exhaustion (process={{ $labels.process }})"
+          description: "The asyncio accept loop hit EMFILE/ENFILE in the last 5m, so inbound connections were dropped by the worker itself instead of being served. Log lines are throttled to one per window and carry a `suppressed` count; the counter is not throttled. See Issue #6868."

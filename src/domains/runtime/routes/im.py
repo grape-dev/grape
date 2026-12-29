@@ -32,8 +32,8 @@ def _audit_im(user: dict, request: Request | None, action: str, *,
             detail.update({k: v for k, v in extra.items() if v is not None})
         from src.kernel.user_ids import norm_uid
         auth_audit("im_installation_change",
-                             user_id=norm_uid(user.get("id") or 0),
-                             operator_id=norm_uid(user.get("id") or 0),
+                             user_id=str(user.get("id") or ""),
+                             operator_id=str(user.get("id") or ""),
                              ip=ip, detail=detail)
     except Exception as e:
         log.warning(f"IM audit log failed (action={action}): {e}")
@@ -190,11 +190,15 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
     from src.domains.runtime.im.notify import notify_user, stats
     from src.kernel.user_ids import norm_uid
     kind = body.kind if body.kind in ("task", "awaiting", "pending_review", "done", "error") else "task"
+    from src.kernel.user_ids import norm_uid
     res = await notify_user(norm_uid(user.get("id") or 0), kind,
                             (body.text or "这是一条多渠道通知测试。"),
                             repo_key=body.repo_key, issue_number=body.issue_number,
                             dedupe=False)
-    return {"ok": bool(res.get("sent")), **res, "stats": stats()}
+    out = dict(res)
+    out["ok"] = bool(res.get("sent"))
+    out["stats"] = stats()
+    return out
 
 
 @router.put("/installations/{installation_id}")

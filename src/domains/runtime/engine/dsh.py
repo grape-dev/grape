@@ -16,6 +16,10 @@ class DshRuntime(AgentRuntime):
     prompt_via_stdin = True
     scrubs_parent_env = True
     auth_file_channel = True
+    # Issue #7464：dsh 的 bash 工具按 /KEY|PASSWORD|SECRET|TOKEN/i 清洗父 env，命中
+    # 正则的场景自定义变量留在父 env 等于静默丢失。自报任务级 env 文件通道，由
+    # executor 分离敏感键、prepare_env 落 0600 文件并经 GRAPE_TASK_ENV_FILE 下发。
+    task_env_file_channel = True
 
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
         args = ["headless", "--json"]
@@ -130,7 +134,19 @@ class DshRuntime(AgentRuntime):
         env["DEVOPS_SKILLS_DIR"] = SKILLS_DIR
         return env
 
-    def prepare_env(self, env: dict, cwd: str = "") -> "str | None":
+    def prepare_env(self, env: dict, cwd: str = "",
+                    task_env: "dict | None" = None) -> "str | None":
+        # Issue #7464：先接任务级 env 文件通道（命中清洗正则的自定义变量落 0600 文件），
+        # 再处理会话凭据——两者是独立通道，无会话 token 时也必须下发任务变量。
+        if task_env or env.get("TASK_TMPDIR") or env.get("SESSION_DIR"):
+            try:
+                from src.domains.runtime.engine.task_env_file import apply_task_env_channel
+                apply_task_env_channel(env, cwd, task_env or {})
+            except Exception as _texc:  # noqa: BLE001 - 通道失败不阻断任务，但必须留痕
+                log.warning("prepare_env: task env file channel failed for cwd=%s: %s "
+                            "(fallback to env)", cwd, _texc)
+                env.update(task_env or {})
+
         sess_tok = env.get("GRAPE_SESSION_TOKEN", "")
         if not sess_tok:
             return None

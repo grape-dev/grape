@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 523,
-  "min_endpoint_count": 470,
+  "endpoint_count": 560,
+  "min_endpoint_count": 504,
   "groups": [
     "a2a",
     "agents",
@@ -9,6 +9,7 @@
     "authz",
     "categories",
     "chat",
+    "context",
     "dashboard",
     "devbox",
     "devstage",
@@ -21,6 +22,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -28,7 +30,9 @@
     "pipeline",
     "plugin",
     "plugins",
+    "pre",
     "project",
+    "proxy",
     "repos",
     "runs",
     "runtime",
@@ -44,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge origin/dev 4e849fa833 into dev-ch",
-  "source_commit": "bbc6272e6c"
+  "change_reason": "voice feedback (#8142) contract; sync dev (c6f0463524) into dev-ch (docs-only #8334)",
+  "source_commit": "c6f0463524"
 }

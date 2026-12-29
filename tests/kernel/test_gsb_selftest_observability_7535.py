@@ -62,7 +62,7 @@ def test_health_exposes_gsb_selftest(monkeypatch):
 
     app = FastAPI()
     server_common.attach_health(app, service_name="insight-server")
-    body = TestClient(app).get("/health", headers={"x-real-ip": "127.0.0.1"}).json()
+    body = TestClient(app, client=("127.0.0.1", 50000)).get("/health").json()
 
     assert body["status"] == "ok"
     assert body["gsb_selftest"]["insight"]["consecutive_failures"] == 1

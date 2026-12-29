@@ -1,10 +1,28 @@
 #!/usr/bin/env python3
+"""Lint an agent comment before posting: clean for humans, machine block hidden.
+
+Rules:
+  C1  no ``` / ~~~ fences (code blocks, JSON walls, diffs)
+  C2  must contain a hidden block <!-- requirement:v1 | proj-plan | qa-verdict ... -->
+      (unless --allow-missing)
+  C3  visible text (hidden blocks stripped) <= 1200 chars
+  C4  no shell transcript lines ($ , grape , python , python3 , pip , git , node , npx ,
+      diff / +++ / @@ )
+  C5  no inline backticked commands (`python3 -m ...`, `git diff ...`, `grape ...`)
+  C6  no raw JSON pasted as prose (long brace blob containing ":" or "schema")
+  C7  no <pre>/<code>/<script> tags (they survive markdown rendering)
+  C8  every machine block that carries a known marker must hold parsable JSON
+
+Usage: check_comment.py comment.md [--allow-missing]
+Exit 0 = pass, 1 = findings.
+"""
 import json
 import re
 import sys
 
 HIDDEN = re.compile(r"<!--.*?-->", re.S)
 MARKERS = ("proj-plan", "qa-verdict", "rule-pending", "call-feedback:v1")
+# requirement blocks are versioned (v1, v2, ...): match any revision, not just v1
 MARKER_RE = re.compile(r"(requirement:v\d+|" + "|".join(re.escape(m) for m in MARKERS) + ")")
 INLINE_CMD = re.compile(r"`[^`]*\b(python3?\s+-m|py_compile|pytest|git\s+(diff|status|log)|grape\s+[a-z-]+)[^`]*`")
 RAW_JSON = re.compile(r"\{[^{}]{40,4000}\}", re.S)
@@ -19,6 +37,7 @@ def _jsonish(blob):
 
 
 def _machine_block_error(block):
+    """Return an error string when a marked block does not hold parsable JSON."""
     for marker in [MARKER_RE.search(block).group(1)] if MARKER_RE.search(block) else []:
         if marker in block:
             inner = block.split(marker, 1)[1]

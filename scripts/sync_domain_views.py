@@ -43,6 +43,38 @@ def _split_list(raw: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+_PROD_DOMAIN_DB = {"runtime": "grape_runtime_db", "mgmt": "grape_mgmt_db",
+                  "insight": "grape_insight_db"}
+_DEV_DOMAIN_DB = {"runtime": "grape_dev_runtime", "mgmt": "grape_dev_mgmt",
+                  "insight": "grape_dev_insight"}
+
+
+def _domain_db_map(default_owner_db: str) -> dict:
+    """按默认 owner 库名的族（grape_dev_* / grape_*_db）给三域推导库名。"""
+    if default_owner_db.startswith("grape_dev_"):
+        return dict(_DEV_DOMAIN_DB)
+    if default_owner_db in _PROD_DOMAIN_DB.values():
+        return dict(_PROD_DOMAIN_DB)
+    return {}
+
+
+def owner_db_for(table: str, default_owner_db: str) -> str:
+    """表的真实 owner 库名（Issue #6605）：归属唯一权威是 table_ownership.json。
+
+    未登记表 / 归属域库名不可推导 → 返回 ``default_owner_db``（保持旧行为：
+    owner 侧不是基表时 main 循环按 SKIP 处理，不误建）。
+    """
+    try:
+        from src.kernel.table_ownership import owner_map
+
+        owner = owner_map().get(table)
+    except Exception:
+        owner = None
+    if not owner:
+        return default_owner_db
+    return _domain_db_map(default_owner_db).get(owner, default_owner_db)
+
+
 
 def resolve_config(owner=None, target=None, tables=None, env=None):
     env = os.environ if env is None else env
@@ -190,15 +222,18 @@ def main():
     changed = 0
     denied = 0
     for table in sync_tables:
-        base_type = table_type(owner, owner_db, table)
+        table_owner_db = owner_db_for(table, owner_db)
+        if table_owner_db != owner_db:
+            print(f"owner({table}) = {table_owner_db}（table_ownership.json 归属推导）")
+        base_type = table_type(owner, table_owner_db, table)
         if base_type != "BASE TABLE":
             print(f"SKIP {table}: owner 侧不是基表（{base_type}）")
             continue
-        cols = columns(owner, owner_db, table)
+        cols = columns(owner, table_owner_db, table)
         if not cols:
             print(f"SKIP {table}: owner 侧无列信息")
             continue
-        ddl = build_view_ddl(owner_db, table, cols)
+        ddl = build_view_ddl(table_owner_db, table, cols)
         for target in target_dbs:
             if not args.skip_allowlist and table not in allowed_for(allowed, target):
                 print(f"DENY {target}.{table}: 不在视图白名单（只减不增；"

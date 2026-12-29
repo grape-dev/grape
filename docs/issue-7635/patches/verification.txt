@@ -1,0 +1,35 @@
+# Issue #7635 verification (grape-skills working copy, base main 6d89548a)
+
+## sre selftest
+python3 tests/test_handoff_body.py
+SUMMARY 34/34 passed
+
+新增/更新用例（skills/sre/app-release/article-sre/tests/test_handoff_body.py）：
+  PASS  push 失败后回落平台凭据成功
+  PASS  回落重试带 GIT_ASKPASS 子进程 env
+  PASS  凭据临时目录用后即删
+  PASS  归档结果不泄漏 token 值
+  PASS  换券 owner 取自 origin（环境 REPO_OWNER 为错值时仍用 origin）
+  PASS  换券 repo 取自 origin
+  PASS  凭据 username/password 只进 askpass env
+  PASS  换券成功原因不含 token
+  PASS  非对象 JSON 不算凭据（不抛 AttributeError）
+  PASS  非对象 JSON 原因可定位
+  PASS  白名单 token 命中
+  PASS  白名单通道保留既有 GRAPE_GIT_USER
+  PASS  长失败输出保留回落诊断（push_detail 为 cred_note 预留长度）
+
+## patch apply
+git apply --check docs/issue-7635/patches/article-handoff-issue-7635.diff → OK（base main 6d89548a）
+
+## py_compile
+all four git_archive.py copies compiled OK
+sha1(four copies) = c08f13bc40036f35a30dbda3d7ca635cc5bd7040 (identical)
+
+## 复现命令
+  git clone https://gitcode.com/grape-dev/grape-skills.git
+  git -C grape-skills checkout 6d89548a
+  git apply docs/issue-7635/patches/article-handoff-issue-7635.diff
+  python3 skills/sre/app-release/article-sre/tests/test_handoff_body.py
+  python3 skills/vod/feedback-loop/article-vod/scripts/selftest_handoff_body.py
+  python3 -m py_compile skills/*/*/*/grape/scripts/_handoff_kernel/git_archive.py

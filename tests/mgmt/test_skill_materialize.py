@@ -1,5 +1,6 @@
 import os
 import json
+import subprocess
 import shutil
 import stat
 import zipfile
@@ -524,3 +525,45 @@ def test_unparseable_skill_files_degrades_without_raising():
     mat = _FakeMaterializer()
     content, refs = mat._split_skill_files("not-a-json{payload")
     assert content == {} and refs == {}
+
+
+def test_materialize_files_preserves_lf_script_and_runs_bash(skills_root):
+    script = "#!/bin/sh\nprintf 'lf-ok\\n'\n"
+    files = {"SKILL.md": "# plain skill without references\n",
+             "scripts/run.sh": script}
+    ok, reason = sm.materialize_skill_files_atomic(skills_root, "demo-skill", files)
+    assert ok, reason
+    run_sh = os.path.join(skills_root, "demo-skill", "scripts", "run.sh")
+    with open(run_sh, "rb") as f:
+        raw = f.read()
+    assert raw == script.encode("utf-8")
+    assert b"\r" not in raw
+    if shutil.which("bash"):
+        proc = subprocess.run(["bash", run_sh], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout == "lf-ok\n"
+
+
+def test_materialize_files_preserves_crlf_bytes(skills_root):
+    payload = "line-one\r\nline-two\r\n"
+    files = {"SKILL.md": "# plain skill without references\n",
+             "notes.txt": payload}
+    ok, reason = sm.materialize_skill_files_atomic(skills_root, "demo-skill", files)
+    assert ok, reason
+    with open(os.path.join(skills_root, "demo-skill", "notes.txt"), "rb") as f:
+        assert f.read() == payload.encode("utf-8")
+
+
+def test_pack_skill_dir_preserves_line_endings(tmp_path):
+    from src.domains.runtime.engine.service import _pack_skill_dir
+
+    skill_dir = tmp_path / "demo-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_bytes(b"# plain\r\n")
+    (skill_dir / "scripts").mkdir()
+    (skill_dir / "scripts" / "run.sh").write_bytes(b"#!/bin/sh\nprintf 'ok\\n'\n")
+
+    packed = _pack_skill_dir("demo-skill", str(skill_dir / "SKILL.md"))
+
+    assert packed["demo-skill"]["SKILL.md"] == "# plain\r\n"
+    assert packed["demo-skill"]["scripts/run.sh"] == "#!/bin/sh\nprintf 'ok\\n'\n"

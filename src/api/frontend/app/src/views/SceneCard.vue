@@ -20,8 +20,8 @@
                 :x2="seg.x2"
                 :y2="seg.y2"
               >
-                <stop offset="0" :stop-color="seg.on ? 'var(--scope-user-1)' : 'var(--b)'" />
-                <stop offset="1" :stop-color="seg.on ? 'var(--pu)' : 'var(--b-strong)'" />
+                <stop offset="0" :stop-color="seg.on ? 'var(--loop-ring-on-1)' : 'var(--loop-ring-off-1)'" />
+                <stop offset="1" :stop-color="seg.on ? 'var(--loop-ring-on-2)' : 'var(--loop-ring-off-2)'" />
               </linearGradient>
             </defs>
             <path

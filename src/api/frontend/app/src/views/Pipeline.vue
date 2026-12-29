@@ -216,14 +216,17 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+import { toRole } from '../lib/roles.js'
 import {
   STAGE_ORDER,
   TAG_COLORS,
   TAG_CLASSES,
   normalizeStage,
   nodeTag,
+  stageColor,
   stageLabel as sharedStageLabel,
 } from '../lib/stage-meta.js'
+import { toLegacy } from '../lib/roles.js'
 
 const G = globalThis
 
@@ -251,14 +254,7 @@ function t(key, params) {
   return G.I18N.t(key, params)
 }
 function agentLabel(idx) {
-  const keys = [
-    'pipeline.agent_vod',
-    'pipeline.agent_issue',
-    'pipeline.agent_coding',
-    'pipeline.agent_qa',
-    'pipeline.agent_sre',
-  ]
-  return t(keys[idx]) || agentIds[idx]
+  return sharedStageLabel(agentIds[idx], t)
 }
 function stageLabelFn(stage) {
   return sharedStageLabel(stage, t)
@@ -418,8 +414,8 @@ function nodeActor(i) {
   return ev && ev.actor ? '@' + ev.actor : ' '
 }
 function nodeColor(node, i) {
-  const tag = node.tag || node.id
-  return TAG_COLORS[tag] || agentColors[i % agentColors.length]
+  const color = stageColor(nodeTag(node))
+  return color || agentColors[i % agentColors.length]
 }
 // Issue #5415: EventView passes the event's stage so the matching node is
 // highlighted after landing; absent stage keeps the legacy focus(num) behavior.
@@ -436,8 +432,15 @@ function nodeRadarStyle(node, i) {
   return { background: 'conic-gradient(from 0deg, transparent 0deg, ' + c + '22 40deg, transparent 90deg)' }
 }
 function nodeLabel(node) {
-  const tag = node.tag || node.id
-  return (node.id || tag).charAt(0).toUpperCase() + (node.id || tag).slice(1)
+  // 2026-12-28 用户拍板：节点自定义名（display_name）优先，
+  // 无自定义名时显示角色名（Aligner/Planner/...），不再显示 node.id 原值
+  const dn = String((node && node.display_name) || '').trim()
+  if (dn) return dn
+  const tag = node.tag || node.id || ''
+  const label = stageLabelFn(tag)
+  if (label && label !== String(tag).toLowerCase()) return label
+  const role = toRole(tag)
+  return role ? role.charAt(0).toUpperCase() + role.slice(1) : String(node.id || tag)
 }
 function modeIcon(node) {
   return MODE_ICONS[node.mode] || MODE_ICONS.emit
@@ -488,7 +491,7 @@ function nodeClick(node, i) {
   const num = String(displayPipe.value.issue_id || '').replace(/^#/, '')
   const stage = (displayPipe.value.stages || [])[i] || {}
   const seq = stage.latest_event && stage.latest_event.seq
-  G.app.nav(node.tag || node.id, num, seq ? { seq: seq } : undefined)
+  G.app.nav(toLegacy(node.tag || node.id), num, seq ? { seq: seq } : undefined)
 }
 
 function selPipe(idx) {
@@ -658,7 +661,7 @@ function stageName(p) {
 }
 function stageClass(p) {
   if (p.stage === 'done') return 'tgx'
-  return agentIds.includes(p.stage) ? 'ty' : 't3'
+  return normalizeStage(p.stage) ? 'ty' : 't3'
 }
 function sceneLabel(p) {
   const labels = {
