@@ -39,6 +39,12 @@ from ..engine.child_process_ownership import (
     release_popen,
     spawn_popen,
 )
+from ..engine.session_token_env import (
+    AUTH_SHIM_GLOB,
+    audit_credential_file_event,
+    ensure_auth_file_shell_shim,
+    normalize_session_token_env,
+)
 
 _bwrap_fail_notified = False
 _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
@@ -140,7 +146,8 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
 
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
                                task_started_at: "float | None" = None,
-                               task_env_file: "str | None" = None) -> None:
+                               task_env_file: "str | None" = None,
+                               task_id: str = "") -> None:
     for _path in (auth_file, task_env_file):
         if not _path:
             continue
@@ -153,18 +160,62 @@ def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
             pass
         except OSError as _exc:
             log.warning("cleanup: failed to remove task file %s: %s", _path, _exc)
+            audit_credential_file_event("cleanup_remove", source="cleanup",
+                                        task_id=task_id, path=_path,
+                                        result="failed", detail=type(_exc).__name__)
+        else:
+            audit_credential_file_event("cleanup_remove", source="cleanup",
+                                        task_id=task_id, path=_path, result="ok")
+        # Issue #4758：shim 与凭据文件同 stem（<auth>.sh），随本任务文件一并收口。
+        if _path.endswith(".tok"):
+            _shim = _path[:-4] + ".sh"
+            try:
+                os.unlink(_shim)
+            except FileNotFoundError:
+                pass
+            except OSError as _exc:
+                log.warning("cleanup: failed to remove auth shim %s: %s", _shim, _exc)
+                audit_credential_file_event("shim_remove", source="cleanup",
+                                            task_id=task_id, path=_shim,
+                                            result="failed",
+                                            detail=type(_exc).__name__)
+            else:
+                audit_credential_file_event("shim_remove", source="cleanup",
+                                            task_id=task_id, path=_shim,
+                                            result="ok")
     if not cwd or not os.path.isdir(cwd):
         return
     import glob as _glob
     cutoff = (task_started_at if task_started_at is not None else time.time()) \
         - _SESSION_AUTH_FILE_STALE_SECONDS
     for _stale in _glob.glob(os.path.join(cwd, _SESSION_AUTH_FILE_GLOB)) + \
+            _glob.glob(os.path.join(cwd, AUTH_SHIM_GLOB)) + \
             _glob.glob(os.path.join(cwd, ENV_FILE_GLOB)):
         try:
-            if os.path.getmtime(_stale) < cutoff:
-                os.unlink(_stale)
-        except OSError:
+            if os.path.getmtime(_stale) >= cutoff:
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError as _exc:
+            log.warning("cleanup: failed to stat stale candidate %s: %s", _stale, _exc)
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale,
+                                        result="failed",
+                                        detail=type(_exc).__name__)
+            continue
+        try:
+            os.unlink(_stale)
+        except FileNotFoundError:
             pass
+        except OSError as _exc:
+            log.warning("cleanup: failed to remove stale file %s: %s", _stale, _exc)
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale,
+                                        result="failed",
+                                        detail=type(_exc).__name__)
+        else:
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale, result="ok")
 
 
 def _call_prepare_env(prepare_env, env: dict, cwd: str,
@@ -1945,6 +1996,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    normalize_session_token_env(env, source=f"{label}task env", cwd=cwd,
+                                task_id=str(env.get("GRAPE_TASK_ID") or ""))
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
@@ -1992,7 +2046,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                         backend_name=(getattr(backend, "name", "") or ""))
     _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
                              backend_name=(getattr(backend, "name", "") or ""))
-
+    if _auth_file:
+        ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
+                                    task_id=str(env.get("GRAPE_TASK_ID") or ""))
     try:
         from src.kernel.config import replace_skill_dir_placeholders
         prompt = replace_skill_dir_placeholders(prompt)
@@ -2079,7 +2135,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
             else:
                 yield (evt_type, _redact_text(data) if isinstance(data, str) else data)
     finally:
-        _cleanup_session_auth_file(cwd, _auth_file, task_started_at, _task_env_file)
+        _cleanup_session_auth_file(
+            cwd, _auth_file, task_started_at, _task_env_file,
+            task_id=str(env.get("GRAPE_TASK_ID") or ""))
 
 
 def _assemble_env(env: dict, *, kind: str, label: str = "",
@@ -3037,7 +3095,8 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
         if _auth_state.get("prepare_env_attempted") or _auth_state.get("task_env_file"):
             _cleanup_session_auth_file(
                 cwd, _auth_state.get("auth_file"), _auth_state.get("started_at"),
-                _auth_state.get("task_env_file"))
+                _auth_state.get("task_env_file"),
+                task_id=str(_auth_state.get("task_id") or ""))
         _close_exec_scope(prev_scope)
 
 
@@ -3135,6 +3194,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    normalize_session_token_env(env, source=f"{label}task env", cwd=cwd,
+                                task_id=str(env.get("GRAPE_TASK_ID") or ""))
     # Issue #7320：临时目录事件按引擎归属。
     env.setdefault("GRAPE_ENGINE_NAME", getattr(backend, "name", "") or "")
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
@@ -3156,6 +3218,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _prepare_env = getattr(backend, "prepare_env", None)
         if callable(_prepare_env):
             if _auth_state is not None:
+                _auth_state["task_id"] = str(env.get("GRAPE_TASK_ID") or "")
                 _auth_state["prepare_env_attempted"] = True
             _auth_file = _call_prepare_env(_prepare_env, env, cwd, _task_env_items)
             if _auth_state is not None:
@@ -3173,6 +3236,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                                       f"{type(_mtime_err).__name__}: {_mtime_err}")
     except Exception as _pe:
         log.warning(f"{label}prepare_env failed: {_pe}")
+    if _auth_file:
+        ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
+                                    task_id=str(env.get("GRAPE_TASK_ID") or ""))
 
     # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
     # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
