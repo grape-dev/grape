@@ -59,8 +59,8 @@ def test_oauth_first_login_creates_account_without_status_code_attr():
              patch("requests.get", return_value=_UserResp(
                  {"id": gid, "login": uname, "name": "OAuth"})), \
              patch("src.kernel.config.is_user_allowed", return_value=True), \
-             patch("src.domains.mgmt.auth.signup_policy.check_oauth_signup_allowed",
-                   return_value=True):
+             patch("src.domains.mgmt.auth.signup_policy.evaluate_oauth_signup_policy",
+                   return_value={"decision": "allowed", "mode": "open"}):
             resp = TestClient(app).get(
                 "/api/auth/callback/gitcode",
                 params={"state": state, "code": "c"}, follow_redirects=False)

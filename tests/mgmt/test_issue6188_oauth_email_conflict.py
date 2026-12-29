@@ -149,8 +149,8 @@ def _patch_gates(monkeypatch):
 
     monkeypatch.setattr(kc, "_is_login_whitelist_enabled", lambda: True)
     monkeypatch.setattr(kc, "is_user_allowed", lambda provider, login: True)
-    monkeypatch.setattr(signup_policy, "check_oauth_signup_allowed",
-                        lambda email, verified: True)
+    monkeypatch.setattr(signup_policy, "evaluate_oauth_signup_policy",
+                        lambda email, verified=False: {"decision": "allowed", "mode": "open"})
 
 
 def _login(email, verified):

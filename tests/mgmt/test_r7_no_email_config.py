@@ -113,15 +113,16 @@ class TestProvidersWithEmailConfig:
 
 class TestRegisterNoEmailFallback:
 
-    def test_register_send_code_returns_message_when_no_email(self):
+    def test_register_send_code_returns_503_when_no_email(self):
         with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=False):
             username = "test_noe_" + uuid.uuid4().hex[:6]
             r = client.post("/api/auth/register/send-code", json={
                 "username": username, "email": f"{username}@example.com", "password": "TestPass123!"
             })
-            assert r.status_code == 200
-            assert r.json().get("error_code") == "EMAIL_NOT_CONFIGURED"
-            assert "not configured" in r.json()["message"].lower()
+            assert r.status_code == 503
+            data = r.json()["detail"]
+            assert data.get("error_code") == "EMAIL_NOT_CONFIGURED"
+            assert "not configured" in data["message"].lower()
 
     def test_register_verify_skips_code_check_when_no_email(self):
         with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=False):
