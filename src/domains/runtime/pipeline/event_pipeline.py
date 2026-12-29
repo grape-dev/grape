@@ -1,5 +1,5 @@
 """事件处理管道：归一化 → 路由 → 存储 → Agent 执行"""
-import hashlib, json, os, re, time, uuid, threading
+import hashlib, json, os, re, sqlite3, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR, env_int
@@ -2103,6 +2103,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
+        _persist_event_a2a_baseline_payload(_snapshot_env, evt, seq, repo_key)
 # Issue #5999：direct 快照同样带 soul-only 标记（接管/重派按快照恢复 env 时，
         # worker 物化侧据此跳过技能物化与 agent_type 回退）。
         if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
@@ -3828,6 +3829,58 @@ def _mark_scene_recommend_work_branch_env(env: dict, evt, flag: bool = False) ->
         return
     env[WORK_BRANCH_NOT_APPLICABLE_ENV] = WORK_BRANCH_NOT_APPLICABLE_SCENE_RECOMMEND
     env.pop("GRAPE_WORK_BRANCH_MISSING", None)
+
+
+_A2A_BASELINE_EVENT_TYPES = ("a2a_event", "cross_scene_handoff")
+_DB_ERRORS: tuple = (sqlite3.Error,)
+try:
+    from pymysql import err as _pymysql_err
+    _DB_ERRORS = _DB_ERRORS + (_pymysql_err.MySQLError,)
+except Exception:
+    pass
+
+
+def _event_a2a_payload(evt: dict | None) -> dict:
+    if not isinstance(evt, dict):
+        return {}
+    _event_type = str(evt.get("type") or evt.get("event_type") or "").strip().lower()
+    if _event_type not in _A2A_BASELINE_EVENT_TYPES:
+        return {}
+    _payload = evt.get("payload")
+    return _payload if isinstance(_payload, dict) else {}
+
+
+def _persist_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
+                                     seq, repo_key: str = "") -> None:
+    if not seq:
+        return
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
+        return
+    _updates = {}
+    _sid = str(_payload.get("source_scene_id") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_WORK_BRANCH_SOURCE_SCENE_ID") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_SCENE_ID") or "").strip()
+    _wb = str(_payload.get("work_branch") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_WORK_BRANCH") or "").strip()
+    if _sid and not str(_payload.get("source_scene_id") or "").strip():
+        _payload["source_scene_id"] = _sid
+        _updates["source_scene_id"] = _sid
+    if _wb and not str(_payload.get("work_branch") or "").strip():
+        _payload["work_branch"] = _wb
+        _updates["work_branch"] = _wb
+    if _updates:
+        try:
+            from src.domains.runtime.event_store import merge_event_payload
+        except ImportError as _pe:
+            log.warning(f"Pipeline: a2a baseline payload sync skipped seq={seq} "
+                        f"repo={repo_key or '-'} exc={type(_pe).__name__}: {_pe}")
+        else:
+            try:
+                merge_event_payload(int(seq), _updates)
+            except (TypeError, ValueError, KeyError, *_DB_ERRORS) as _pe:
+                log.warning(f"Pipeline: a2a baseline payload sync failed seq={seq} "
+                            f"repo={repo_key or '-'} exc={type(_pe).__name__}: {_pe}")
 
 
 def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
@@ -10333,6 +10386,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                       scene_id_override=_pr_sub_scene_id,
                       target_scene_id=_pr_target_scene_id,
                       target_scene_name=_pr_target_scene_name)
+    _persist_event_a2a_baseline_payload(env_extra, evt, seq, repo_key)
     # Issue #2266：组织聚合复核事件需要 DISPATCH_ID / ORG_ISSUE_NUMBER 供
     # org-aggregate-cli 读取（技能输入契约）；此前技能只能从文本里猜。
     try:
