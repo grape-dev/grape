@@ -16,7 +16,7 @@
 
     <div class="keys-head">
       <div>
-        <h2>API Keys</h2>
+        <h2>{{ t('api_keys_title') }}</h2>
         <p class="keys-sub">{{ summaryText() }}</p>
       </div>
       <div class="key-header-actions">
@@ -37,7 +37,7 @@
       <select id="akStatusFilter" v-model="statusFilter" class="select compact">
         <option value="all">{{ t('ux_filter_all') }}</option>
         <option value="active">{{ t('ux_key_active') }}</option>
-        <option value="expiring">{{ t('ux_key_expiring') }}</option>
+        <option v-if="expiringSoonDays" value="expiring">{{ t('ux_key_expiring') }}</option>
         <option value="expired">{{ t('expired') }}</option>
         <option value="ungranted">{{ t('ux_key_ungranted') }}</option>
       </select>
@@ -255,14 +255,11 @@ import {
   catalogLevelLabel,
   catalogSummaries,
   catalogState,
-  catalogSelectedCount,
-  catalogsForDomain,
 } from './permissions/permissionCatalog.js'
-import { createTranslator } from './permissions/helpers.js'
+import { createTranslator, DAY_MS, apiKeyExpiringSoon, apiKeyExpiringThresholdMs } from './permissions/helpers.js'
 import {
   keyBuilderIssue,
   keyBuilderCanSubmit,
-  buildKeyGrants,
   submitKeyBuilder,
   revokeKeyFlow,
   loadKeyBuilderScopes,
@@ -284,13 +281,13 @@ const loading = ref(true)
 const error = ref('')
 const query = ref('')
 const statusFilter = ref('all')
-const DAY = 86400000
+// <undecided: 需要产品确认临期阈值> — 由 /settings/api-keys 的 expiring_soon_days 下发；缺失时不启用
+const expiringSoonDays = ref(null)
 function keyStatus(key) {
   if (key.status === 'expired') return 'expired'
   if (key.permission_status === 'ungranted') return 'ungranted'
   if (key.status === 'permanent') return 'active'
-  const left = new Date(key.valid_until).getTime() - Date.now()
-  if (Number.isFinite(left) && left > 0 && left <= 7 * DAY) return 'expiring'
+  if (apiKeyExpiringSoon(key.valid_until, Date.now(), expiringSoonDays.value)) return 'expiring'
   return 'active'
 }
 function statusLabel(code) {
@@ -334,7 +331,7 @@ function expiryRelative(key) {
   if (!key.valid_until || key.status === 'permanent' || key.status === 'expired' || key.permission_status === 'ungranted') return ''
   const diff = new Date(key.valid_until).getTime() - Date.now()
   if (!Number.isFinite(diff) || diff <= 0) return ''
-  const days = Math.floor(diff / DAY)
+  const days = Math.floor(diff / DAY_MS)
   if (days >= 1) return t('ux_key_days_left', { n: days })
   return t('ux_key_hours_ago', { n: Math.max(1, Math.floor(diff / 3600000)) })
 }
@@ -342,11 +339,12 @@ function expiryForecast(key) {
   if (!key.valid_until) return ''
   const left = new Date(key.valid_until).getTime() - Date.now()
   if (left <= 0) return 'danger'
-  return left <= 7 * DAY ? 'warn' : ''
+  const threshold = apiKeyExpiringThresholdMs(expiringSoonDays.value)
+  return threshold !== null && left <= threshold ? 'warn' : ''
 }
 
 function summaryText() {
-  const counts = { active: 0, expiring: 0, expired: 0, epxiring: 0, ungranted: 0 }
+  const counts = { active: 0, expiring: 0, expired: 0, ungranted: 0 }
   keys.value.forEach(function (k) { counts[keyStatus(k)] = (counts[keyStatus(k)] || 0) + 1 })
   const parts = [t('ux_key_count', { n: keys.value.length })]
   if (counts.active) parts.push(t('ux_key_count_active', { n: counts.active }))
@@ -383,6 +381,7 @@ const visibleKeys = computed(function () { return keys.value.filter(visibleFilte
 async function load() {
   loading.value = true
   error.value = ''
+  expiringSoonDays.value = null
   try {
     const [kr, br] = await Promise.all([
       G.API.get('/settings/api-keys'),
@@ -391,6 +390,7 @@ async function load() {
     let list = (kr && kr.keys) || kr || []
     if (!Array.isArray(list)) list = []
     keys.value = list
+    expiringSoonDays.value = kr && kr.expiring_soon_days != null ? kr.expiring_soon_days : null
     bindings.value = (br && br.items) || []
   } catch (e) {
     error.value = (e && e.message) || t('load_failed')
@@ -518,11 +518,7 @@ const footerSummary = computed(function () {
   const picked = builder.caps.filter(function (c) { return allowed.includes(c) }).length
   return scopePreview() + ' · ' + active.length + ' ' + t('ux_dirs_unit') + ' / ' + picked + ' ' + t('ux_points_unit')
 })
-const builderExpiresAt = computed(function () { return new Date(Date.now() + Number(builder.validity) * DAY).toISOString() })
-
-function buildGrants() {
-  return buildKeyGrants(builder, applicableCatalogs.value)
-}
+const builderExpiresAt = computed(function () { return new Date(Date.now() + Number(builder.validity) * DAY_MS).toISOString() })
 
 function submitBuilder() {
   return submitKeyBuilder({
@@ -538,11 +534,36 @@ function submitBuilder() {
   })
 }
 
+function fallbackCopy(value) {
+  const doc = (G.window && G.window.document) || G.document
+  if (!doc || !doc.body || typeof doc.createElement !== 'function' || typeof doc.execCommand !== 'function') return false
+  try {
+    const area = doc.createElement('textarea')
+    area.value = value
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    doc.body.appendChild(area)
+    area.select()
+    const ok = doc.execCommand('copy')
+    doc.body.removeChild(area)
+    return !!ok
+  } catch (e) {
+    return false
+  }
+}
 function copySecret() {
   const value = secret.plaintext
-  if (G.window && G.window.navigator && G.window.navigator.clipboard) {
-    G.window.navigator.clipboard.writeText(value).then(function () { G.app.showToast(t('copied')) }).catch(function () { G.app.showToast(t('operation_failed')) })
+  const nav = G.window && G.window.navigator
+  const done = function () { G.app.showToast(t('copied')) }
+  const fail = function () { G.app.showToast(t('common.operation_failed')) }
+  if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+    nav.clipboard.writeText(value).then(done).catch(function () {
+      if (fallbackCopy(value)) done(); else fail()
+    })
+    return
   }
+  if (fallbackCopy(value)) done(); else fail()
 }
 function onKeydown(e) {
   if (e.key === 'Escape') {

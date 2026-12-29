@@ -90,7 +90,7 @@ export function submitKeyBuilder({
     return true
   }).catch(function (e) {
     builder.busy = false
-    builder.error = (e && e.message) || t('operation_failed')
+    builder.error = (e && e.message) || t('common.operation_failed')
     return false
   })
 }
@@ -103,7 +103,7 @@ export function revokeKeyFlow(key, { API, app, t, reload }) {
         app.showToast(t('revoked'))
         if (typeof reload === 'function') return reload()
       }).catch(function (e) {
-        app.showToast((e && e.message) || t('operation_failed'))
+        app.showToast((e && e.message) || t('common.operation_failed'))
       })
     },
     { danger: true }
@@ -144,7 +144,8 @@ export async function loadKeyBuilderScopes({ builder, API, t, reposByOrg, warn }
       builder.error = t('load_failed')
     }
   } catch (e) {
-    builder.error = (e && e.message) || t('operation_failed')
+    builder.partial = true
+    builder.error = (e && e.message) || t('common.operation_failed')
   } finally {
     builder.loading = false
   }

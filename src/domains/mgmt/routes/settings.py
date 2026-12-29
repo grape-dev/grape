@@ -751,6 +751,10 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
     return _resp_body
 
 DEFAULT_API_KEY_TTL_DAYS = 90
+# 临期阈值：<undecided: 需要产品确认临期阈值> — INSUFFICIENT DATA TO VERIFY
+# 1.来源=待产品确认 2.约束=仅用于前端临期提示/筛选，不改变过期失效判定
+# 3.影响=为 None 时前端不展示 expiring 状态/warn 4.回退=None 禁用提示 5.定案=未定
+API_KEY_EXPIRING_SOON_DAYS: int | None = None
 _API_KEY_GRANTS_TOTAL = None
 
 
@@ -877,15 +881,17 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
 
     try:
         from src.kernel.otel import feature_span
+        from src.kernel.profiling import feature_profile
         from src.domains.authz.service import upsert_subject
         with feature_span("settings.api_key.create", {
             "grant_count": len(normalized_grants),
             "grant_scopes": len({g["scope"] for g in normalized_grants}),
-        }):
+        }), feature_profile({"feature": "settings", "operation": "api_key_create"}):
             upsert_subject(f"key:{result['id']}", kind="service",
                            accountable=str(user.get("id") or ""), origin="user")
             if normalized_grants:
-                with feature_span("settings.api_key.apply_grants", {"grant_count": len(normalized_grants)}):
+                with feature_span("settings.api_key.apply_grants", {"grant_count": len(normalized_grants)}), \
+                        feature_profile({"feature": "settings", "operation": "api_key_apply_grants"}):
                     _apply_create_grants(result["id"], str(user.get("id") or ""), normalized_grants)
                 _record_api_key_grants("applied")
             else:
@@ -956,7 +962,7 @@ def list_api_keys(user: dict = Depends(require_no_session_token)):
             "granted_scopes": granted_scopes,
             "permission_status": "granted" if grant_count else "ungranted",
         })
-    return {"keys": items}
+    return {"keys": items, "expiring_soon_days": API_KEY_EXPIRING_SOON_DAYS}
 
 @router.delete("/api-keys/{key_id}", operation_id="settings_key_delete", summary="Revoke API key", description="Revokes an API key (soft delete, revoked=1); takes effect immediately and keeps audit.")
 @audited

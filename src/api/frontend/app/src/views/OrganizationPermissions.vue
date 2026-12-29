@@ -303,7 +303,6 @@ const spacePermissionCrumbs = computed(function () {
     { label: t('title') },
   ]
 })
-const orgDesc = computed(() => (currentOrg.value.name || currentOrg.value.slug || orgId.value) + (isPersonal.value ? t('personal_space_suffix') : ''))
 function orgNameOf(orgId) {
   const org = orgs.value.find((o) => String(o.id) === String(orgId))
   return (org && (org.name || org.slug)) || String(orgId || '')
@@ -324,7 +323,7 @@ const preselectMember = ref('')
 const personalOwner = ref(null)
 const restoringOwner = ref(false)
 const scopeRepo = _scopeRepo
-const { grouped, scopeOf: _fallbackScopeOf, roleName, memberOrgExtras, memberOrgConflicts, memberRepoGrants } =
+const { scopeOf: _fallbackScopeOf, memberRepoGrants } =
   createPermissionHelpers({ t, bindings, orgId, categoryLabel, isPersonal })
 const scopeOf = (kind, repo) => (
   (kind === 'repo' && repo && repoScopeMap.value[repo]) || _fallbackScopeOf(kind, repo)
@@ -359,15 +358,6 @@ function setOrgSub(sub) {
   orgSub.value = sub
   if (tab.value !== 'org') tab.value = 'org'
   _writePermUrl()
-}
-function goBack() {
-  // 与账号页同一返回语义：当前仓库 → 仓库首页；没有当前仓库才回大厅。
-  if (G.app && typeof G.app._accountGoBack === 'function') {
-    G.app._accountGoBack()
-    return
-  }
-  if (G.app && G.app.nav) G.app.nav('repos')
-  else location.href = '/'
 }
 function _apiErrorText(e) {
   const detail = e && e.detail
@@ -413,12 +403,12 @@ async function loadOrg() {
   }
 }
 const {
-  roleCode, roleDomain, picked, roleDetail, grantRoleCode, previewResult, previewRoleResult,
+  roleCode, roleDomain, picked, roleDetail, grantRoleCode,
   grantMember, grantKind, grantRepo, orgVerifyMember, orgVerifyCap, orgVerifyKind,
   orgVerifyRepo, orgVerifyResult,
-  roleCaps, grantRoles, orgVerifyCaps, onGrantKindChange, onOrgVerifyKindChange,
-  selectAllRoleCaps, previewRole, saveRole, removeRole, showRole, editRole,
-  copyRole, previewGrant, grantSelected, changeMemberRole, removeMemberGrants, verifyOrg, revoke,
+  roleCaps, grantRoles, orgVerifyCaps,
+  selectAllRoleCaps, saveRole, removeRole, showRole, editRole,
+  copyRole, grantSelected, changeMemberRole, removeMemberGrants, verifyOrg, revoke, revokeBinding,
 } = useRoleAdmin({
   API, G, orgId, caps, roles, bindings, members, repos, loadOrg, scopeOf, isPersonal,
   memberAdditionalGrants: (m, b) => _memberAdditionalGrants(m, b, isPersonal.value),
@@ -683,10 +673,12 @@ async function removeMemberRepoRole(row) {
 async function clearMemberManualGrants() {
   if (!activeMember.value) return
   const rows = activeMemberRepoRoles.value.filter(function (r) { return r.manual })
-  for (const row of rows) await revoke(activeMember.value.user_id, row.binding.bundle_code, row.binding.scope_ref)
+  for (const row of rows) {
+    await revokeBinding(activeMember.value.user_id, row.binding.bundle_code, row.binding.scope_ref)
+  }
+  if (rows.length) await loadOrg()
   G.app.showToast(t('additional_roles_cleared'))
 }
-function goBackToOrgMembers() { orgSub.value = 'members'; activeMemberId.value = '' }
 
 </script>
 

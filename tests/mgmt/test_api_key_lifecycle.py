@@ -306,8 +306,11 @@ def test_api_key_can_manage_api_keys():
 
     list_resp = client.get("/api/settings/api-keys", headers=api_headers)
     assert list_resp.status_code == 200
-    names = {k["name"] for k in list_resp.json()["keys"]}
+    list_payload = list_resp.json()
+    names = {k["name"] for k in list_payload["keys"]}
     assert {"bootstrap-actor", "created-via-api-key"} <= names
+    assert "expiring_soon_days" in list_payload
+    assert list_payload["expiring_soon_days"] is None
 
     revoke_resp = client.delete(f"/api/settings/api-keys/{created_id}", headers=api_headers)
     assert revoke_resp.status_code == 200

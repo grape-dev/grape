@@ -21,14 +21,13 @@ export function guardedConfirmAction(action, { error, notify, t, fallbackKey }) 
 }
 
 export async function saveRoleFlow({
-  call, notify, t, roleCode, orgId, picked, previewRoleResult, roleCapCodes, loadOrg,
+  call, notify, t, roleCode, orgId, picked, roleCapCodes, loadOrg,
 }) {
   const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
   const capabilities = picked.value.filter((code) => roleCapCodes.has(code))
   await call('PUT', url, { code: roleCode.value, org_id: orgId.value, selector: null, capabilities: capabilities })
   if (typeof notify === 'function') notify(t('role_saved', { code: roleCode.value }))
   picked.value = []
-  previewRoleResult.value = null
   await loadOrg()
 }
 

@@ -16,8 +16,6 @@ export function useRoleAdmin({
   const picked = ref([])
   const roleDetail = ref(null)
   const grantRoleCode = ref('')
-  const previewResult = ref(null)
-  const previewRoleResult = ref(null)
   const grantMember = ref('')
   const grantKind = ref('repo')
   const grantRepo = ref('')
@@ -37,26 +35,11 @@ export function useRoleAdmin({
   // Grants from this page are repository roles only. Organization roles change through
   // the member list (primary role) and ownership transfer; custom roles are repo-domain.
   const grantRoles = computed(() => roles.value.filter((r) => r.role_domain === 'repo'))
-  function onGrantKindChange() {
-    grantKind.value = 'repo'
-    if (!grantRoles.value.some((r) => r.code === grantRoleCode.value)) grantRoleCode.value = ''
-  }
   const orgVerifyCaps = computed(() => caps.value.filter((c) => c.domain === orgVerifyKind.value))
   const keyVerifyCaps = computed(() => caps.value.filter((c) => c.domain === verifyKind.value))
-  function pickCap(list, current) {
-    return list.some((c) => c.code === current) ? current : (list[0] ? list[0].code : '')
-  }
-  function onOrgVerifyKindChange() { orgVerifyCap.value = pickCap(orgVerifyCaps.value, orgVerifyCap.value) }
-  function onVerifyKindChange() { verifyCap.value = pickCap(keyVerifyCaps.value, verifyCap.value) }
 
   function selectAllRoleCaps() {
     picked.value = roleCaps.value.map((c) => c.code)
-  }
-  async function previewRole() {
-    if (!roleCode.value) return
-    previewRoleResult.value = await call('POST', '/authz/simulate-role', {
-      role_code: roleCode.value, org_id: orgId.value, capabilities: picked.value,
-    })
   }
   function notifyRole(message) {
     if (G.app && typeof G.app.showToast === 'function') G.app.showToast(message)
@@ -64,7 +47,7 @@ export function useRoleAdmin({
   async function saveRole() {
     await saveRoleFlow({
       call: call, notify: notifyRole, t: t, roleCode: roleCode, orgId: orgId, picked: picked,
-      previewRoleResult: previewRoleResult, roleCapCodes: roleCapCodes, loadOrg: loadOrg,
+      roleCapCodes: roleCapCodes, loadOrg: loadOrg,
     })
   }
   function removeRole(code) {
@@ -79,7 +62,6 @@ export function useRoleAdmin({
   function editRole(r) {
     roleCode.value = r.code
     roleDomain.value = 'repo'
-    previewRoleResult.value = null
     call('GET', '/authz/roles/' + encodeURIComponent(r.code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
       .then((d) => { picked.value = (d.items || []).map((x) => x.code).filter((code) => roleCapCodes.has(code)) })
   }
@@ -88,16 +70,6 @@ export function useRoleAdmin({
     roleDomain.value = 'repo'
     call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
       .then((d) => { picked.value = (d.items || []).map((x) => x.code).filter((code) => roleCapCodes.has(code)) })
-  }
-  async function previewGrant() {
-    if (!grantMember.value || !grantRoleCode.value) return
-    const scope = scopeOf(grantKind.value, grantRepo.value)
-    if (!scope) return
-    previewResult.value = await call('POST', '/authz/simulate', {
-      subject: `grape:${grantMember.value}`,
-      scope,
-      add_bundles: [grantRoleCode.value],
-    })
   }
   async function grantSelected() {
     if (!grantMember.value || !grantRoleCode.value) return
@@ -130,7 +102,6 @@ export function useRoleAdmin({
         : t('grant_success_scope', { code: grantRoleCode.value, scope: scopes[0] }))
     }
     if (failed.length) G.app.showToast(t('grant_partial', { failed: failed.join(', ') }))
-    previewResult.value = null
     await loadOrg()
   }
   function changeMemberRole(m) {
@@ -145,10 +116,7 @@ export function useRoleAdmin({
     const rows = memberAdditionalGrants(member, bindings.value)
       .filter((b) => b.bundle_code !== 'personal-owner')
     for (const b of rows) {
-      await call('POST', '/authz/bindings', {
-        op: 'revoke', subject: `grape:${uid}`, bundle: b.bundle_code,
-        scope: b.scope_ref || `org:${orgId.value}`, org_id: orgId.value,
-      })
+      await revokeBinding(uid, b.bundle_code, b.scope_ref)
     }
     await loadOrg()
   }
@@ -187,11 +155,14 @@ export function useRoleAdmin({
     orgVerifyResult.value = cap + ': ' + (r.allow ? t('allow') : t('deny')) + ' · ' + reasonText(r)
       + (r.matched ? ' · ' + t('matched', { matched: r.matched }) : '')
   }
-  async function revoke(uid, code, scope) {
+  async function revokeBinding(uid, code, scope) {
     await call('POST', '/authz/bindings', {
       op: 'revoke', subject: `grape:${uid}`, bundle: code,
       scope: scope || `org:${orgId.value}`, org_id: orgId.value,
     })
+  }
+  async function revoke(uid, code, scope) {
+    await revokeBinding(uid, code, scope)
     await loadOrg()
   }
   async function verify() {
@@ -211,13 +182,12 @@ export function useRoleAdmin({
     verifyResult.value = ''
   })
   return {
-    roleCode, roleDomain, picked, roleDetail, grantRoleCode, previewResult, previewRoleResult,
+    roleCode, roleDomain, picked, roleDetail, grantRoleCode,
     grantMember, grantKind, grantRepo, orgVerifyMember, orgVerifyCap, orgVerifyKind,
     orgVerifyRepo, orgVerifyResult, verifyKey, verifyCap, verifyKind, verifyRepo, verifyResult,
     roleCaps, grantRoles, orgVerifyCaps, keyVerifyCaps,
-    onGrantKindChange, pickCap, onOrgVerifyKindChange, onVerifyKindChange,
-    selectAllRoleCaps, previewRole, saveRole, removeRole, showRole, editRole, copyRole,
-    previewGrant, grantSelected, changeMemberRole, removeMemberGrants, effectiveCall,
-    verifyOrg, revoke, verify,
+    selectAllRoleCaps, saveRole, removeRole, showRole, editRole, copyRole,
+    grantSelected, changeMemberRole, removeMemberGrants, effectiveCall,
+    verifyOrg, revoke, revokeBinding, verify,
   }
 }

@@ -208,9 +208,30 @@ const SUPPORTED_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DEL']
 
 function lower(method) { return String(method || '').toLowerCase() }
 
+export const DAY_MS = 86400000
+
+// 临期阈值占位：<undecided: 需要产品确认临期阈值> — INSUFFICIENT DATA TO VERIFY
+// 1.来源=待产品确认 2.约束=仅影响前端临期提示/筛选，不影响过期失效判定
+// 3.影响=阈值缺失时不显示 expiring/warn 4.回退=null 不启用 5.定案=未定
+export function apiKeyExpiringThresholdMs(expiringSoonDays) {
+  const days = Number(expiringSoonDays)
+  return Number.isInteger(days) && days > 0 ? days * DAY_MS : null
+}
+
+export function apiKeyExpiringSoon(validUntil, now, expiringSoonDays) {
+  const threshold = apiKeyExpiringThresholdMs(expiringSoonDays)
+  if (threshold === null || !validUntil) return false
+  const left = new Date(validUntil).getTime() - Number(now || Date.now())
+  return Number.isFinite(left) && left > 0 && left <= threshold
+}
+
 export function createTranslator(G, opts) {
   const prefixes = opts && opts.accountFirst ? ['app.account.', 'permissions.'] : ['permissions.', 'app.account.']
   return function t(key, params) {
+    if (String(key).indexOf('.') >= 0) {
+      const direct = G.I18N.t(key, params)
+      if (direct && direct !== key) return direct
+    }
     for (let i = 0; i < prefixes.length; i += 1) {
       const full = prefixes[i] + key
       const v = G.I18N.t(full, params)
