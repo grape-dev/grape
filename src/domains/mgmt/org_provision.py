@@ -688,12 +688,15 @@ def _ensure_org_scene(org: dict, repo_key: str, *,
         org_id=str(org["id"] or ""),
         work_branch=work_branch,
     )
-    try:
-        from src.domains.mgmt.user.db import set_repo_scene
-
-        set_repo_scene(repo_key, scene_id)
-    except Exception as exc:
-        log.warning(f"org_provision set default scene failed org={org['id']}: {exc}")
+    # 组织仓库默认场景 = 组织场景：保证直接在组织仓库开 Issue 时 issue_opened 按
+    # 组织场景首节点（org_vod / org_intake）启动，而不是回落到普通模板。
+    from src.domains.mgmt.user.db import set_repo_scene_verified
+    _drs = set_repo_scene_verified(repo_key, scene_id)
+    if not _drs.get("ok"):
+        log.warning(f"org_provision set default scene failed org={org['id']}: "
+                    f"{_drs.get('error')}")
+    # 任务可能先于场景创建（_bind_org_repo 早于 _ensure_org_scene）：场景落库后
+    # 再 ensure 一次，让每日分析任务拿到场景上的真实 work_branch。
     try:
         from src.domains.mgmt import org_analysis
 

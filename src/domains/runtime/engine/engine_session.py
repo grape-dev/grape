@@ -19,7 +19,17 @@ from src.kernel.config import log
 from src.kernel.otel import feature_span
 from src.kernel.profiling import feature_profile
 from src.domains.runtime.schema_ddl import _TASK_ENGINE_SESSIONS_DDL as DDL
-from src.domains.insight.observability import ENGINE_SESSION as _METRIC_SESSION
+try:
+    from src.domains.insight.observability import ENGINE_SESSION as _METRIC_SESSION
+except ImportError:
+    class _NoopMetric:
+        def labels(self, *a, **k):
+            return self
+
+        def inc(self, *a, **k):
+            pass
+
+    _METRIC_SESSION = _NoopMetric()
 
 TABLE = "grape_t_task_engine_sessions"
 STATUS_ACTIVE = "active"

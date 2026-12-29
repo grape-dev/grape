@@ -15,7 +15,7 @@ import threading
 
 import time
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from typing import Literal
 
@@ -396,7 +396,7 @@ _REVEAL_MAX_PER_WINDOW = 10
 def _count_reveals_in_window(user_id: str) -> int:
     try:
         from src.kernel.session_manager import db as _sdb, db_lock as _sdl
-        since = (datetime.utcnow() - timedelta(seconds=_REVEAL_WINDOW_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+        since = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=_REVEAL_WINDOW_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
         with _sdl:
             c = _sdb.cursor()
             c.execute(

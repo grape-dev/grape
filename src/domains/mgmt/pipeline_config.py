@@ -306,9 +306,35 @@ def _parse_scene_naming(raw) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _parse_scene_nodes(nodes_json):
+    """解析 nodes_json，返回 ``(nodes, node_count)``；非法/非列表按零节点处理。"""
+    if not nodes_json:
+        return None, 0
+    try:
+        parsed = json.loads(nodes_json)
+    except Exception:
+        return None, 0
+    if not isinstance(parsed, list):
+        return None, 0
+    return parsed, len(parsed)
+
+
 def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0,
                           q: str = "", sort: str = "id", minimal: bool = False,
                           created_by: str = "") -> list[dict]:
+    """Query repo-scoped scenes from DB (scenes only bound to repo_key).
+
+    Official scenes are templates in scene_market, not shown as repo scenes.
+    Issue #501 分页：limit 非 None 时 SQL LIMIT/OFFSET（ORDER BY id 稳定排序，
+    UNIQUE(scene_id, repo_key) 保证无重复行，页边界不漂移）；不带 limit 全量
+    （其余 9 个共享调用点零改动）。LIMIT/OFFSET 为 SQLite/MySQL 通用语法。
+    Issue #501 增量（场景检索）：q 非空时 name/display_name/description 三字段
+    LIKE 过滤（与 _count_scenes_from_db 同一 WHERE 片段，两处必须同步）；
+    sort: id（默认，稳定序）/ latest（created_at DESC, id DESC 兜底并列）。
+    q 与 sort 仅由路由层传入，其余调用点默认值零改动。
+    Issue #501 增量（C 方案）：minimal=True 时 nodes 字段固定返回空列表，
+    nodes_json 仍轻量解析用于计算 node_count（不把节点列表放进响应）。
+    """
     db, lock = _db()
     rows = []
     _has_dn = False
@@ -378,13 +404,9 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
         if scene_id in seen_ids:
             continue
         seen_ids.add(scene_id)
-        if minimal:
-            nodes = []
-        else:
-            try:
-                nodes = json.loads(r[3] or "[]") if r[3] else []
-            except Exception:
-                nodes = []
+        parsed_nodes, node_count = _parse_scene_nodes(r[3])
+        nodes = [] if minimal else (parsed_nodes or [])
+        # Parse advanced_options for work_branch
         work_branch = "main"
         col_offset = 5
         if _has_dn and len(r) > col_offset:
@@ -434,7 +456,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
         result.append({
             "scene_id": scene_id, "name": r[1], "description": r[2],
             "display_name": (r[5] if _has_dn and len(r) > 5 else "") or r[1],
-            "nodes": nodes, "onboarding": r[4] or "repo-onboarding",
+            "nodes": nodes, "node_count": node_count, "onboarding": r[4] or "repo-onboarding",
             "work_branch": work_branch, "created_by": created_by,
             "icon": icon, "scene_type": scene_type,
             "pr_subscription_enabled": pr_subscription_enabled,
@@ -594,6 +616,7 @@ def get_scenes(repo_key: str = "", limit: int = None, offset: int = 0,
              "created_by": s.get("created_by") or "",
              "icon": s.get("icon") or "",
              "nodes": s.get("nodes") or [],
+             "node_count": int(s.get("node_count") if s.get("node_count") is not None else len(s.get("nodes") or [])),
              "onboarding": s.get("onboarding") or "repo-onboarding",
              "scene_type": s.get("scene_type") or "standard",
              "pr_subscription_enabled": s.get("pr_subscription_enabled", 0),
@@ -636,10 +659,8 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
         repo_key = str(data.pop("repo_key") or "")
         if not repo_key:
             continue
-        try:
-            nodes = [] if minimal else (json.loads(data.get("nodes_json") or "[]") or [])
-        except Exception:
-            nodes = []
+        parsed_nodes, node_count = _parse_scene_nodes(data.get("nodes_json"))
+        nodes = [] if minimal else (parsed_nodes or [])
         work_branch = "main"
         try:
             options = json.loads(data.get("advanced_options") or "{}") if "advanced_options" in data else {}
@@ -659,7 +680,7 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
             "work_branch": work_branch or "main",
             "created_by": data.get("created_by") or "",
             "icon": data.get("icon") or "",
-            "nodes": nodes,
+            "nodes": nodes, "node_count": node_count,
             "onboarding": data.get("onboarding") or "repo-onboarding",
             "scene_type": data.get("scene_type") or "standard",
             "pr_subscription_enabled": int(data.get("pr_subscription_enabled") or 0),
@@ -731,10 +752,12 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
                 fallback_source = {"scene_id": "default", "name": file_scene.get("name", "default")}
         if file_scene:
             _name = file_scene.get("name", scene_id)
+            _file_nodes = file_scene.get("nodes", []) or []
             result = {
                 "name": _name,
                 "display_name": _name,
-                "nodes": file_scene.get("nodes", []),
+                "nodes": _file_nodes,
+                "node_count": len(_file_nodes),
                 "onboarding": file_scene.get("onboarding", "repo-onboarding"),
                 "scene_type": file_scene.get("scene_type", "standard"),
                 "advanced_options": file_scene.get("advanced_options") or {},
@@ -751,10 +774,12 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
             return result
         _cache_put(scene_id, repo_key, None)
         return None
+    _scene_nodes = scene.get("nodes") or []
     result = {
         "name": scene.get("name", scene_id) or scene_id,
         "display_name": scene.get("display_name") or scene.get("name", scene_id) or scene_id,
-        "nodes": scene.get("nodes") or [],
+        "nodes": _scene_nodes,
+        "node_count": len(_scene_nodes),
         "onboarding": scene.get("onboarding", "repo-onboarding"),
         "scene_type": scene.get("scene_type", "standard"),
         "advanced_options": scene.get("advanced_options") or {},
@@ -1645,6 +1670,42 @@ def scene_exists_in_repo(scene_id: str, repo_key: str, user_id: int = 0) -> bool
         except Exception as e:
             log.warning(f"scene_exists_in_repo: user scene query failed: {e}")
     return False
+
+
+def resolve_repo_default_scene(repo_key: str) -> dict:
+    """统一仓库默认场景解析：唯一事实源为按 repo_key 落库的启用场景副本。
+
+    返回 ``{"scene_id", "source", "configured", "valid", "error"}``：
+    - 已配置且属本仓启用场景 → source=repo_default；
+    - 未配置 → scene_id=""，source=unset；
+    - 指向失效/非本仓/市场模板旧 id → 确定性回退为空串，source=invalid_default；
+    - 读取或有效性查询异常 → scene_id=""，source=error，error 标明原因（未判定，fail-closed）。
+    写路径失效缓存后再读，保证新建 Issue / dashboard 立即看到新值。
+    """
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(str(repo_key or "").strip())
+    try:
+        from src.domains.mgmt.user.db import get_repo_scene_raw
+        configured = str(get_repo_scene_raw(repo_key) or "").strip()
+    except Exception as e:
+        log.warning(f"resolve_repo_default_scene: raw read failed ({repo_key}): {e}")
+        return {"scene_id": "", "source": "error", "configured": "",
+                "valid": False, "error": "raw_read_failed"}
+    base = {"scene_id": "", "source": "unset", "configured": configured,
+            "valid": False, "error": ""}
+    if not configured:
+        return base
+    try:
+        valid = scene_exists_in_repo(configured, repo_key)
+    except Exception as e:
+        log.warning(f"resolve_repo_default_scene: existence check failed "
+                    f"({repo_key}/{configured}): {e}")
+        return {**base, "source": "error", "error": "existence_check_failed"}
+    if valid:
+        return {**base, "scene_id": configured, "source": "repo_default", "valid": True}
+    log.warning(f"Repo dev_scene dangling: repo={repo_key} scene={configured}"
+                f" -> treated as unset")
+    return {**base, "source": "invalid_default"}
 
 
 def scene_pool_binding_warning(scene_id: str, repo_key: str) -> str:

@@ -305,10 +305,15 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             report["reason"] = "scene_recommend_platform_handoff"
             return report
 
-        from src.kernel.sha_snapshot import SNAPSHOT_FIELD, SNAPSHOT_UNRESOLVED_FIELD
+        # Issue #7290：派发卡片基线不可解析时该事件已被派发闸门阻断，不能按
+        # 「缺交接」追责 agent（同 node_unresolved 的 fail-open 拒绝分支）。
+        from src.kernel.sha_snapshot import (
+            EMPTY_REPO_FIELD, SNAPSHOT_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        )
         _evt_payload = _event_payload(repo_key, seq)
         if (_evt_payload.get(SNAPSHOT_UNRESOLVED_FIELD)
-                and not str(_evt_payload.get(SNAPSHOT_FIELD) or "").strip()):
+                and not str(_evt_payload.get(SNAPSHOT_FIELD) or "").strip()
+                and not bool(_evt_payload.get(EMPTY_REPO_FIELD))):
             report["reason"] = "target_base_sha_unresolved"
             return report
 

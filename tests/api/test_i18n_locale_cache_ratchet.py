@@ -90,10 +90,10 @@ LOCALE_FINGERPRINT = 'f6c4327885a1a350'
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-'index.html': ('305', '53'),
-    'admin.html': ('20261228-7', '20261114-23'),
-    'register.html': ('258', '45'),
-    'forgot.html': ('258', '45'),
+'index.html': ('306', '53'),
+    'admin.html': ('20261228-8', '20261114-23'),
+    'register.html': ('259', '45'),
+    'forgot.html': ('259', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

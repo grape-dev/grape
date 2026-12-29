@@ -49,5 +49,5 @@
     "version"
   ],
   "change_reason": "Add credential repo-options endpoint and bound repo_keys contract for issue 6713",
-  "source_commit": "3be2071e29"
+  "source_commit": "f8d05038e2"
 }

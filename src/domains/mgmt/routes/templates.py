@@ -413,8 +413,13 @@ def _apply_template_scene(repo_key: str, tpl_scene_id: str, user_id: str = "") -
         log.warning(f"template scene override: apply '{tpl_scene_id}' to {repo_key} failed, "
                     f"keep default scene")
         return ""
-    from src.domains.mgmt.user.db import set_repo_scene
-    set_repo_scene(repo_key, real_scene_id)
+    # 写入 managed_repos.dev_scene，供 onboarding 读取并绑定到 Issue
+    from src.domains.mgmt.user.db import set_repo_scene_verified
+    _drs = set_repo_scene_verified(repo_key, real_scene_id)
+    if not _drs.get("ok"):
+        log.warning(f"template scene override: write dev_scene failed "
+                    f"repo={repo_key} scene={real_scene_id} err={_drs.get('error')}")
+        return ""
     log.info(f"template scene override: applied '{tpl_scene_id}' to {repo_key} "
              f"(dev_scene={real_scene_id})")
     return real_scene_id

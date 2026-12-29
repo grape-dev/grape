@@ -2315,9 +2315,7 @@ _ANY_QUERIES: dict[str, str] = {
         "AND (r.issue_num = ? OR r.issue_num = 0) "
         "AND k.repo_key = ? AND k.source = 'agent' "
         "AND k.status = 'accepted' AND k.archived = 0"),
-    
-    "repo_dev_scene": "SELECT dev_scene FROM managed_repos WHERE repo_key=?",
-    
+    # 仓库键存在性（issues_center 的镜像仓查找：单键取回原值 / 多键取交集）
     "repo_key_row": "SELECT repo_key FROM managed_repos WHERE repo_key=? LIMIT 1",
     
     "repo_owner_name": "SELECT repo_owner, repo_name FROM managed_repos WHERE repo_key=?",
@@ -3264,17 +3262,12 @@ def list_agent_knowledge_refs(repo_key: str, agent_type: str = "", issue_num: in
         "knowledge_ref_agent_rows", (scene_id, agent_type, issue_num, repo_key))]
 
 
-def repo_dev_scene(repo_key: str) -> str:
-    row = read_one_any("repo_dev_scene", (repo_key,))
-    return str(row[0] or "") if row else ""
-
-
-
-
-
-
-
-
+# ---------- 渠道安装表的解绑/回显原语（runtime/routes/chat.py；任意拓扑） ----------
+#
+# 原实现在 chat.py 里用 `engine_wiring._connect(default_db_path())` 拿 runtime 库句柄直发
+# 这三条 SQL：单库拓扑能跑，三库拆分后 runtime 库没有 grape_t_channel_installation（视图 0）
+# → 1703 的持有者校验直接 1146（保存 IM 配置 500），另两条被 except 吞成「无引用 / 无安装」
+# （app 释放误清他人映射、前端多渠表单恒「未接入」）。SQL 上移到本域后两条拓扑同源。
 
 def installation_other_refs_any(app_id: str, owner_user_id: str) -> int:
     if not app_id:
@@ -7024,14 +7017,9 @@ def repo_scene(repo_key: str) -> str:
     return _impl(repo_key)
 
 
-def default_fallback_scene(repo_key: str) -> str:
-    from src.domains.mgmt.user.db import get_default_fallback_scene as _impl
-
-    return _impl(repo_key)
-
-
-def scene_recommend_config(repo_key: str) -> dict:
-    from src.domains.mgmt.user.db import get_scene_recommend_config as _impl
+def resolve_repo_default_scene(repo_key: str) -> dict:
+    """统一仓库默认场景解析（复用 pipeline_config 单一 resolver）。"""
+    from src.domains.mgmt.pipeline_config import resolve_repo_default_scene as _impl
 
     return _impl(repo_key)
 
@@ -7066,6 +7054,19 @@ get_meta_value = meta_value
 get_repo_token_with_refresh = repo_token_with_refresh
 get_github_token = github_token
 get_skill_by_id = skill_by_id
+def default_fallback_scene(repo_key: str) -> str:
+    from src.domains.mgmt.user.db import get_default_fallback_scene as _impl
+
+    return _impl(repo_key)
+
+
+def scene_recommend_config(repo_key: str) -> dict:
+    """仓库智能推荐配置（fallback_scene + rules）。"""
+    from src.domains.mgmt.user.db import get_scene_recommend_config as _impl
+
+    return _impl(repo_key)
+
+
 get_repo_scene = repo_scene
 get_default_fallback_scene = default_fallback_scene
 get_scene_recommend_config = scene_recommend_config
@@ -9534,3 +9535,17 @@ def prepare_grape_accounts_mirror_rows(source_columns, source_rows, *,
     return prepare_account_mirror_rows(
         source_columns, source_rows, domain=domain, protect=protect
     )
+
+
+def repo_dev_scene(repo_key: str) -> str:
+    row = read_one_any("repo_dev_scene", (repo_key,))
+    return str(row[0] or "") if row else ""
+
+
+
+
+
+
+
+
+

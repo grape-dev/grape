@@ -24,7 +24,10 @@ def install(registry: Any) -> None:
     global _SELFTEST_FAILURES, _SELFTEST_CONSECUTIVE, _SELFTEST_FAILING
     if _CLIENT_REQUESTS is not None:
         return
-    from prometheus_client import Counter, Gauge, Histogram
+    try:
+        from prometheus_client import Counter, Gauge, Histogram
+    except ImportError:
+        return
 
     try:
         _CLIENT_REQUESTS = Counter(

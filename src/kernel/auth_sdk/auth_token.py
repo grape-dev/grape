@@ -108,6 +108,20 @@ def verify_session_token_for_repo(token: str, repo_key: str) -> dict | None:
     return None
 
 
+def session_token_matches_task(info: dict | None, task_id: str,
+                               repo_key: str, agent_type: str) -> bool:
+    if not info:
+        return False
+    if info.get("session_key") != task_id:
+        return False
+    if not info.get("repo_key") or not repo_key:
+        return False
+    from src.kernel.repo_key import same_repo_key
+    if not same_repo_key(info.get("repo_key"), repo_key):
+        return False
+    return info.get("agent_type") == agent_type
+
+
 SESSION_TOKEN_REVOKE_GRACE = 180
 
 TOKEN_REVOKED_OR_TASK_FINISHED = "TOKEN_REVOKED_OR_TASK_FINISHED"

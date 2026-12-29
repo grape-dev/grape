@@ -45,7 +45,7 @@ class _FolderTrustLock:
         self._fh = None
 
     def __enter__(self):
-        self._fh = open(self._path, "w")
+        self._fh = open(self._path, "w", encoding="utf-8")
         try:
             import fcntl
             fcntl.flock(self._fh, fcntl.LOCK_EX)

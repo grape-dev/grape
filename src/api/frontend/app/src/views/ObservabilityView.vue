@@ -48,7 +48,7 @@
       <!-- ═══ 页内大 Tab（三视图） ═══ -->
       <div class="obv-bigtabs">
         <a
-          v-for="v in ['overview', 'devices', 'inspect', 'plugins', 'mine']"
+          v-for="v in ['overview', 'devices', 'inspect', 'plugins']"
           :key="v"
           :class="{ on: section === v }"
           @click="switchSection(v)"
@@ -3051,6 +3051,25 @@ function ovChartEmpty(name) {
   const v = (ovCharts.value || {})[name]
   return v === null || v === undefined || (Array.isArray(v) && !v.length)
 }
+function obsErrorStatus(e) {
+  const n = Number((e && e.status) || 0)
+  return isFinite(n) ? n : 0
+}
+function obsErrorMessage(e) {
+  const d = e && e.detail
+  if (typeof d === 'string' && d.trim()) return d.trim()
+  if (d && typeof d === 'object' && d.message) return String(d.message).trim()
+  const m = e && e.message
+  return m ? String(m).trim() : ''
+}
+function obsLoadError(e, label) {
+  const msg = obsErrorMessage(e)
+  if (obsErrorStatus(e) === 403) {
+    return msg || tOr('common.permission_denied_title', '权限不足')
+  }
+  const base = t('load_failed', { msg: label || 'overview' })
+  return msg ? base + ': ' + msg : base
+}
 function loadOverview() {
   ovLoading.value = true
   ovError.value = ''
@@ -3059,26 +3078,40 @@ function loadOverview() {
     (full ? 'repo=' + encodeURIComponent(full) + '&' : '') +
     'range=' +
     encodeURIComponent(ovRange.value)
-  Promise.all([
-    API()
-      .get('/obs/overview?' + qs)
-      .catch(() => null),
-    API()
-      .get('/obs/alerts?' + qs)
-      .catch(() => null),
-  ])
+  const ovReq = API()
+    .get('/obs/overview?' + qs)
+    .then(
+      (d) => ({ ok: true, data: d }),
+      (e) => ({ ok: false, error: e })
+    )
+  const alReq = API()
+    .get('/obs/alerts?' + qs)
+    .then(
+      (d) => ({ ok: true, data: d }),
+      (e) => ({ ok: false, error: e })
+    )
+  Promise.all([ovReq, alReq])
     .then(function (results) {
       if (G.window._currentView !== 'observability' || section.value !== 'overview') return
-      const d = results[0]
+      const ovRes = results[0]
+      const alRes = results[1]
       ovLoading.value = false
-      if (!d) {
+      if (!ovRes.ok) {
+        alertsCache = null
         ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
-        if (!ovData.value) ovError.value = t('load_failed', { msg: 'overview' })
+        ovError.value = obsLoadError(ovRes.error, 'overview')
         return
       }
       // 横幅读 `ovData.alerts`：必须把第二份响应（/obs/alerts）接进来，
       // 否则首屏与定时刷新恒走"当前无告警"分支，只有点开面板后才正确（T1）。
-      alertsCache = results[1] || null
+      if (!alRes.ok) {
+        alertsCache = null
+        ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
+        ovError.value = obsLoadError(alRes.error, 'alerts')
+        return
+      }
+      const d = ovRes.data
+      alertsCache = alRes.data || null
       ovStaleAt.value = ''
       ovData.value = Object.assign({}, d, { alerts: alertsCache })
       ovKpis.value = d.kpis || {}
@@ -3094,7 +3127,7 @@ function loadOverview() {
     .catch(function (e) {
       ovLoading.value = false
       ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
-      if (!ovData.value) ovError.value = t('load_failed', { msg: e.message || e })
+      ovError.value = obsLoadError(e, 'overview')
     })
 }
 function renderOverviewCharts() {
@@ -5272,7 +5305,7 @@ onMounted(function () {
   }
   const sec = deepSbx
     ? 'devices'
-    : props.initialSection && ['overview', 'devices', 'inspect', 'plugins', 'mine'].includes(props.initialSection)
+    : props.initialSection && ['overview', 'devices', 'inspect', 'plugins'].includes(props.initialSection)
       ? props.initialSection
       : 'overview'
   section.value = sec

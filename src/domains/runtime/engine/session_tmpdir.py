@@ -66,6 +66,9 @@ FAILURE_SPACE_PREFLIGHT = "space_preflight"
 _SHELL_GUARD_DIR_NAME = ".grape-shell-guard"
 _SHELL_NAMES = ("sh", "dash", "zsh", "ksh")
 _STATE_NAME = ".grape-session-tmpdir-state"
+# Issue #7935 / #7877：shell 守卫事件专用日志 sink。事件不得写入命令 stdout/stderr，
+# 避免被工具输出采集合并后注入命令结果或被编辑文件首行。
+_EVENTS_NAME = ".grape-session-tmpdir-events.jsonl"
 _PROBE_SEEN: dict[str, str] = {}
 _EXPECT_DIRS: dict[str, str] = {}
 _CREATED: dict[str, str] = {}
@@ -115,6 +118,14 @@ def workspace_session_tmpdir(workspace: str, task_id: str) -> str:
 
 def workspace_task_logdir(workspace: str, task_id: str) -> str:
     return os.path.join(workspace_session_tmpdir(workspace, task_id), WORKSPACE_LOG_DIR_NAME)
+
+def session_tmpdir_events_path(env: dict) -> str:
+    env = env if isinstance(env, dict) else {}
+    key = str(env.get(ENV_SESSION_KEY) or "").strip()
+    ws = str(env.get(ENV_WORKSPACE) or "").strip()
+    if not (key and ws):
+        return ""
+    return os.path.join(workspace_session_tmpdir(ws, key), _EVENTS_NAME)
 
 
 def inject_session_tmpdir_env(env: dict, task_id: str, *, root: str | None = None) -> dict:
@@ -896,6 +907,13 @@ def session_tmpdir_fact_items(env: dict) -> dict:
 
 
 def render_session_tmpdir_guard(env: dict) -> str:
+    """Issue #6872 A2/A3/A5：供任务环境文件（BASH_ENV）在**每次** shell 工具调用前复校验。
+
+    执行准备阶段的 verify 只跑一次；跨 bash 块的私有 tmpfs / 每次调用新命名空间要
+    在每个调用进程内部重新识别，才能发现声明目录消失并切到工作区持久目录。这里渲染一段
+    POSIX sh：用持久探针令牌 + `stat -f` 文件系统类型判定（不依赖 GRAPE_AGENT_SANDBOX
+    单一开关），切换时向专用事件 sink 输出结构化告警并回写状态文件；对 agent 透明（仅改环境变量）。
+    """
     env = env if isinstance(env, dict) else {}
     key = str(env.get(ENV_SESSION_KEY) or "").strip()
     ws = str(env.get(ENV_WORKSPACE) or "").strip()
@@ -914,16 +932,39 @@ def render_session_tmpdir_guard(env: dict) -> str:
     q = shlex.quote
     engine = _engine_of(env)
     worker_version = _worker_version()
-    anchor_missing_event = (
-        "        printf '{\"event\":\"session tmpdir anchor missing\",\"class\":\""
-        + FAILURE_FALLBACK_FAILED + "\",\"component\":\"worker\",\"task_id\":\"%s\","
-        "\"task_key\":\"%s\",\"original\":\"%s\",\"new\":\"%s\",\"reason\":\""
-        + _REASON_ANCHOR_PROBE_FAILED + "\",\"scope\":\"declared\",\"fallback\":\"1\","
-        "\"readonly\":true,\"engine\":\"%s\",\"worker_version\":\"%s\","
-        "\"detail\":\"workspace anchor probe write failed\",\"issue\":7492}\\n' "
-        '"$__grape_task_id" "$__grape_task_id" "$__grape_declared" '
-        '"$__grape_fallback" "$__grape_engine" "$__grape_worker_version" >&2'
+    events_file = os.path.join(fallback, _EVENTS_NAME)
+    anchor_missing_fmt = (
+        '{"event":"session tmpdir anchor missing","class":"' + FAILURE_FALLBACK_FAILED
+        + '","component":"worker","task_id":"%s","task_key":"%s","original":"%s",'
+        '"new":"%s","reason":"' + _REASON_ANCHOR_PROBE_FAILED
+        + '","scope":"declared","fallback":"1","readonly":true,"engine":"%s",'
+        '"worker_version":"%s","detail":"workspace anchor probe write failed",'
+        '"issue":7492}\\n'
     )
+    switched_fmt = (
+        '{"event":"session tmpdir switched","class":"%s","component":"worker",'
+        '"task_id":"%s","task_key":"%s","original":"%s","new":"%s","reason":"%s",'
+        '"scope":"workspace","fallback":"1","engine":"%s","worker_version":"%s",'
+        '"issue":7320}\\n'
+    )
+    switch_failed_fmt = (
+        '{"event":"session tmpdir switch failed","class":"%s","component":"worker",'
+        '"task_id":"%s","task_key":"%s","original":"%s","new":"%s","reason":"%s",'
+        '"engine":"%s","worker_version":"%s","detail":"fallback dir not creatable",'
+        '"issue":7320}\\n'
+    )
+
+    def _emit_call(fmt: str, args: str) -> str:
+        return "__grape_emit %s %s" % (q(fmt), args)
+
+    switched_args = ('"$__grape_class" "$__grape_task_id" "$__grape_task_id" '
+                     '"$__grape_declared" "$__grape_fallback" "$__grape_reason" '
+                     '"$__grape_engine" "$__grape_worker_version"')
+    anchor_missing_args = ('"$__grape_task_id" "$__grape_task_id" "$__grape_declared" '
+                           '"$__grape_fallback" "$__grape_engine" "$__grape_worker_version"')
+    switch_failed_args = switched_args
+    # 每一行都以 if/fi 收口（不用 `[ ] && cmd`），避免复校验段在 `set -e` 的 shell 里
+    # 因条件为假返回非零而中断本次工具调用。
     lines = [
         "# Issue #6872 / #7320: re-verify session tmpdir before every shell tool call.",
         "__grape_task_id=%s" % q(key),
@@ -937,6 +978,13 @@ def render_session_tmpdir_guard(env: dict) -> str:
         "__grape_token=%s" % q(token),
         "__grape_engine=%s" % q(engine),
         "__grape_worker_version=%s" % q(worker_version),
+        "__grape_events=%s" % q(events_file),
+        "__grape_state=%s" % q(state_file),
+        "__grape_emit() {",
+        '__grape_fmt="$1"; shift',
+        'if printf "$__grape_fmt" "$@" >> "$__grape_events" 2>/dev/null; then return 0; fi',
+        'printf "$__grape_fmt" "$@" >&2',
+        "}",
         'if [ "$__grape_scope" = "workspace" ]; then',
         '  if [ ! -d "$__grape_fallback" ]; then mkdir -p -m 700 "$__grape_fallback" 2>/dev/null || true; fi',
         "else",
@@ -957,38 +1005,33 @@ def render_session_tmpdir_guard(env: dict) -> str:
         'then __grape_anchor_ok=1; fi',
         '      fi',
         '      if [ "$__grape_anchor_ok" = "1" ]; then',
-        "      printf '{\"event\":\"session tmpdir switched\",\"class\":\"%s\","
-        "\"component\":\"worker\",\"task_id\":\"%s\",\"task_key\":\"%s\","
-        "\"original\":\"%s\",\"new\":\"%s\",\"reason\":\"%s\","
-        "\"scope\":\"workspace\",\"fallback\":\"1\",\"engine\":\"%s\","
-        "\"worker_version\":\"%s\",\"issue\":7320}\\n' "
-        '"$__grape_class" "$__grape_task_id" "$__grape_task_id" "$__grape_declared" '
-        '"$__grape_fallback" "$__grape_reason" "$__grape_engine" "$__grape_worker_version" >&2',
         '      export TASK_TMPDIR="$__grape_fallback" SESSION_DIR="$__grape_fallback" '
         'GRAPE_TASK_TMPDIR_ORIGINAL="$__grape_declared" GRAPE_SESSION_TMPDIR_SCOPE=workspace '
         "GRAPE_SESSION_TMPDIR_FALLBACK=1",
-        "      printf 'TASK_TMPDIR=%s\\nSESSION_DIR=%s\\nGRAPE_SESSION_TMPDIR_SCOPE=workspace\\n"
-        "GRAPE_SESSION_TMPDIR_FALLBACK=1\\nGRAPE_TASK_TMPDIR_ORIGINAL=%s\\n' "
-        '"$__grape_fallback" "$__grape_fallback" "$__grape_declared" '
-        "> " + q(state_file) + " 2>/dev/null || true",
+        "      __grape_new_state=\"$(printf 'TASK_TMPDIR=%s\\nSESSION_DIR=%s\\n"
+        "GRAPE_SESSION_TMPDIR_SCOPE=workspace\\nGRAPE_SESSION_TMPDIR_FALLBACK=1\\n"
+        "GRAPE_TASK_TMPDIR_ORIGINAL=%s' \"$__grape_fallback\" \"$__grape_fallback\" "
+        "\"$__grape_declared\")\"",
+        '      __grape_old_state=""',
+        '      if [ -f "$__grape_state" ]; then __grape_old_state="$(cat "$__grape_state" 2>/dev/null)"; fi',
+        "      printf '%s\\n' \"$__grape_new_state\" > \"$__grape_state\" 2>/dev/null || true",
+        '      if [ "$__grape_new_state" != "$__grape_old_state" ]; then',
+        "        " + _emit_call(switched_fmt, switched_args),
+        "      fi",
         "      else",
-        anchor_missing_event,
+        "        " + _emit_call(anchor_missing_fmt, anchor_missing_args),
         "      fi",
         "    else",
-        "      printf '{\"event\":\"session tmpdir switch failed\",\"class\":\"%s\","
-        "\"component\":\"worker\",\"task_id\":\"%s\",\"task_key\":\"%s\","
-        "\"original\":\"%s\",\"new\":\"%s\",\"reason\":\"%s\","
-        "\"engine\":\"%s\",\"worker_version\":\"%s\","
-        "\"detail\":\"fallback dir not creatable\",\"issue\":7320}\\n' "
-        '"$__grape_class" "$__grape_task_id" "$__grape_task_id" "$__grape_declared" '
-        '"$__grape_fallback" "$__grape_reason" "$__grape_engine" "$__grape_worker_version" >&2',
+        "      " + _emit_call(switch_failed_fmt, switch_failed_args),
         "    fi",
         "  fi",
         "fi",
         "unset __grape_task_id __grape_declared __grape_fallback __grape_expect "
         "__grape_scope __grape_probe __grape_probe_file __grape_fstype __grape_reason "
         "__grape_engine __grape_worker_version __grape_class __grape_fb_probe "
-        "__grape_fb_expect __grape_token __grape_anchor_ok 2>/dev/null || true",
+        "__grape_fb_expect __grape_token __grape_anchor_ok __grape_events __grape_state "
+        "__grape_new_state __grape_old_state __grape_fmt 2>/dev/null || true",
+        "unset -f __grape_emit 2>/dev/null || true",
     ]
     return "\n".join(lines) + "\n"
 

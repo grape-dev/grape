@@ -283,6 +283,8 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         if numbered:
             blocks.append(text_block(f"🔁 重派本阶段：{retry_url}"))
 
+    blocks.append(row_block(Action(id="help", label="❓ 帮助")))
+
     tone = {"awaiting": Tone.WARNING, "pending_review": Tone.WARNING,
             "done": Tone.SUCCESS, "error": Tone.DANGER, "handoff_alert": Tone.DANGER,
             "pipeline_failed": Tone.DANGER, "stalled": Tone.WARNING,

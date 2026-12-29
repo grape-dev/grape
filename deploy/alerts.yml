@@ -499,6 +499,28 @@ groups:
           summary: "Runtime tags probe failing repeatedly (host={{ $labels.host }}, reason={{ $labels.reason }})"
           description: "A worker reported >=3 consecutive runtime tags probe failures in 15m (reason={{ $labels.reason }}): id_missing = no valid runtime id (registration reply not backfilled, check GRAPE_RUNTIME_ID), unauthorized = 401 on probe (config/ownership, not credential revocation), not_found = runtime row deleted or in re-derive window, no_tags = registered engine without claimable tags (empty role_tags/scene_tags breaks dispatch), other = non-contract HTTP failure bucketed by the worker (raw reason in worker/server logs). Check worker logs for RUNTIME_ID_MISSING / 'runtime tags probe', ~/.grape/runtime-tags-probe-alerts.jsonl fallback, and console engine tags."
 
+      # Issue #5362: runtime zero-output transient exits reaching the health window threshold.
+      # Each hit inside the 600s window increments grape_runtime_zero_output_degraded_total{runtime}
+      # (including controlled-retry successes - a transient exit is itself an instability signal);
+      # runtime key = engine_host():GRAPE_RUNTIME_ID (stable across container rebuilds, per-runtime).
+      # >=1 count in 15m alerts (for: 5m to debounce).
+      # Triage: worker logs "runtime health degraded: runtime=... zero-output exits=..." and
+      # "zero-output transient ... retrying once"; per-task evidence lives in failure_info.evidence.
+      - alert: GrapeRuntimeZeroOutputDegraded
+        expr: increase(grape_runtime_zero_output_degraded_total[15m]) >= 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime zero-output exits degraded (runtime={{ $labels.runtime }})"
+          description: >-
+            A runtime accumulated >=3 zero-output engine exits (exit!=0, zero JSONL frames,
+            empty stderr, <60s) within 600s and was marked runtime_health=degraded: the engine
+            dies without protocol evidence, so retries alone do not prove the runtime is healthy.
+            Check worker logs for 'runtime health degraded' / 'zero-output transient ... retrying
+            once', inspect the task failure_info.evidence (stderr_tail/jsonl_tail/atomcode_version),
+            and verify the atomcode CLI binary/version on that host. See Issue #5362.
+
       # Issue #3878：被撤权 runtime 凭据连续被拒（服务端 auth 401 按 IP 网段/token hash 桶聚合）。
       # 语义：服务端 `_auth_credential` 拒绝即计数，指标标签是**归一后**的
       # `{ip_bucket, hash_bucket, diag}`（`runtime.py::_cred_metric_labels`）：

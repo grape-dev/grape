@@ -168,6 +168,46 @@ def test_insert_ignore_dialect_selection(monkeypatch):
     assert "runtime_credential_id" in sql
 
 
+def test_mysql_backend_aligns_legacy_provider_text_collation(monkeypatch):
+    from src.domains.mgmt.migrations import worker_core
+    from src.kernel import mysql_compat
+
+    conn = _make_db([("p-legacy", "cube", "https://cube.example", 101, "2026-12-01 10:00:00")])
+    conn.create_collation("utf8mb4_unicode_ci", lambda a, b: (a > b) - (a < b))
+    seen = []
+    conn.set_trace_callback(seen.append)
+    try:
+        monkeypatch.setattr(mysql_compat, "get_db_backend", lambda: "mysql")
+        worker_core.ensure_worker_core_schema(conn)
+        assert any(f"p.id COLLATE utf8mb4_unicode_ci = w.provider_id" in s for s in seen)
+        assert any(f"w.provider_id = p.id COLLATE utf8mb4_unicode_ci" in s for s in seen)
+        rows = conn.execute(
+            "SELECT provider_id, credential_id, role FROM grape_t_sandbox_provider_workers"
+        ).fetchall()
+        assert rows == [("p-legacy", 101, "primary")]
+    finally:
+        conn.close()
+
+
+def test_mysql_backend_aligns_verify_legacy_provider_collation(monkeypatch):
+    from src.domains.mgmt.migrations import provider_worker_bindings_backfill as pwb
+    from src.domains.mgmt.migrations import worker_core
+    from src.kernel import mysql_compat
+
+    conn = _make_db([("p-legacy", "cube", "https://cube.example", 202, "2026-12-01 10:00:00")])
+    conn.create_collation("utf8mb4_unicode_ci", lambda a, b: (a > b) - (a < b))
+    seen = []
+    conn.set_trace_callback(seen.append)
+    try:
+        worker_core.ensure_worker_core_schema(conn)
+        seen.clear()
+        monkeypatch.setattr(mysql_compat, "get_db_backend", lambda: "mysql")
+        pwb.verify_provider_worker_bindings_backfill(conn)
+        assert any("w.provider_id = p.id COLLATE utf8mb4_unicode_ci" in s for s in seen)
+    finally:
+        conn.close()
+
+
 def test_backfill_migration_failure_is_not_swallowed(monkeypatch):
     from src.domains.mgmt.migrations import worker_core
 
@@ -302,5 +342,74 @@ def test_migration_fails_shared_credential_group_with_no_owned_binding():
             mig.fn(conn)
         with pytest.raises(RuntimeError, match="202612250001 post_check 未收敛：共享凭据组内无任何归属绑定"):
             mig.post_check(conn)
+    finally:
+        conn.close()
+
+
+def test_mysql_backend_aligns_legacy_job_text_collation(monkeypatch):
+    from src.domains.mgmt.migrations.worker_core import converge_worker_core
+    from src.kernel import mysql_compat
+
+    now = "2026-12-23T00:00:00+00:00"
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+CREATE TABLE grape_t_sandbox_scan_jobs (
+    id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, credential_id INTEGER DEFAULT 0,
+    status VARCHAR(16) NOT NULL DEFAULT 'queued', total INTEGER NOT NULL DEFAULT 0,
+    done INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+    added INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0,
+    updated INTEGER NOT NULL DEFAULT 0, error VARCHAR(512) DEFAULT '',
+    created_by VARCHAR(64) DEFAULT '', created_at VARCHAR(64) NOT NULL,
+    updated_at VARCHAR(64) NOT NULL, locked_until VARCHAR(64) DEFAULT ''
+);
+CREATE TABLE grape_t_sandbox_probe_jobs (
+    id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, template_db_id TEXT NOT NULL,
+    template_ref VARCHAR(255) DEFAULT '', status VARCHAR(16) NOT NULL DEFAULT 'queued',
+    result_json TEXT DEFAULT '', error VARCHAR(512) DEFAULT '',
+    created_by VARCHAR(64) DEFAULT '', created_at VARCHAR(64) NOT NULL,
+    updated_at VARCHAR(64) NOT NULL
+);
+CREATE TABLE grape_t_sandbox_probe_job_events (
+    id VARCHAR(64) PRIMARY KEY, job_id VARCHAR(64) NOT NULL,
+    provider_id VARCHAR(191) NOT NULL, action VARCHAR(32) NOT NULL,
+    worker VARCHAR(191) DEFAULT '', detail_json TEXT DEFAULT '',
+    created_at VARCHAR(64) NOT NULL
+);
+CREATE TABLE grape_t_sandbox_probe_claim_rate (
+    credential_id INT PRIMARY KEY, last_claim_at VARCHAR(64) NOT NULL
+);
+""")
+    conn.execute(CONFIG_DDL)
+    conn.execute(
+        "INSERT INTO grape_t_sandbox_provider_config "
+        "(id, platform, endpoint, runtime_credential_id, created_at) VALUES (?,?,?,?,?)",
+        ("p-legacy", "cube", "https://cube.example", 101, "2026-12-01 10:00:00"))
+    conn.execute(
+        "INSERT INTO grape_t_sandbox_scan_jobs "
+        "(id, provider_id, status, total, done, failed, added, disabled, updated, "
+        "error, created_by, created_at, updated_at, locked_until) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("scan-ok", "p-legacy", "succeeded", 7, 5, 0, 2, 1, 4, "", "admin", now, now, ""))
+    conn.execute(
+        "INSERT INTO grape_t_sandbox_probe_jobs "
+        "(id, provider_id, template_db_id, template_ref, status, result_json, error, "
+        "created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("probe-ok", "p-legacy", "tpl-1", "ref-1", "succeeded", "{}", "", "admin", now, now))
+    conn.execute(
+        "INSERT INTO grape_t_sandbox_probe_job_events "
+        "(id, job_id, provider_id, action, worker, detail_json, created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        ("ev-1", "probe-ok", "p-legacy", "claimed", "w1", "{}", now))
+    conn.create_collation("utf8mb4_unicode_ci", lambda a, b: (a > b) - (a < b))
+    seen = []
+    conn.set_trace_callback(seen.append)
+    try:
+        monkeypatch.setattr(mysql_compat, "get_db_backend", lambda: "mysql")
+        report = converge_worker_core(conn)
+        assert report["jobs"][0]["copied"] == 1
+        assert report["jobs"][1]["copied"] == 1
+        assert report["events"]["copied"] == 1
+        assert any("w.legacy_id=l.id COLLATE utf8mb4_unicode_ci" in s for s in seen)
+        assert any("n.id=l.id COLLATE utf8mb4_unicode_ci" in s for s in seen)
     finally:
         conn.close()

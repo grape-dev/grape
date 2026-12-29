@@ -30,7 +30,8 @@ class LLMRequestError(RuntimeError):
 def load_hermes_config() -> dict:
     import yaml
 
-    hermes_home = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
+    from src.kernel.hermes_home import hermes_home as _hermes_home_path
+    hermes_home = _hermes_home_path()
     cfg_path = os.path.join(hermes_home, "config.yaml")
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:

@@ -11142,6 +11142,29 @@ async def create_task_via_issue(body: dict, user: dict | None = None) -> dict:
     return await _impl(TaskCreateBody(**(body or {})), user=user or {})
 
 
+def post_issue_comment_public(repo_key: str, issue_number, body: str) -> bool:
+    """runtime 域写口：以仓库 bot 身份在 Issue 下回帖。"""
+    from src.domains.runtime.issues_center import post_issue_comment_public as _impl
+
+    return bool(_impl(repo_key, issue_number, body))
+
+
+def close_issue_vcs_public(repo_key: str, issue_number) -> bool:
+    """runtime 域写口：在 VCS 侧关闭 Issue。"""
+    from src.domains.runtime.issues_center import close_issue_vcs_public as _impl
+
+    return bool(_impl(repo_key, issue_number))
+
+
+def confirm_process_issue_done_public(repo_key: str, issue_number, reason: str) -> int:
+    """runtime 域写口：过程单随目标 PR 终态收尾。"""
+    from src.domains.runtime.issues_center import (
+        confirm_process_issue_done_public as _impl,
+    )
+
+    return int(_impl(repo_key, issue_number, reason) or 0)
+
+
 def finalize_org_issue_aggregation(dispatch: dict, targets: list[dict],
                                    terminal_status: str, **kwargs) -> dict:
     from src.domains.runtime.issues_center import (

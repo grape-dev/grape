@@ -163,7 +163,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 
-const G = window.G
+const G = globalThis
 function t(key, vars) {
   const v = G.I18N.t('observability.udb.' + key, vars)
   return v && v !== 'observability.udb.' + key ? v : key
