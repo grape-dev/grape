@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '535',
+        'all-views.css': '565',
         'api.js': '47',
         'app.css': '33',
-        'app.js': '407',
+        'app.js': '408',
         'auth.css': '3',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -40,18 +40,18 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'tokens.css': '13',
+        'tokens.css': '14',
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '19',
-        'workbench-views.css': '185',
+        'workbench-views.css': '188',
         'workbench.css': '51',
         'worker-name.js': '2',
     },
     'admin.html': {
-        'admin-view.css': '13',
+        'admin-view.css': '15',
         'ag-ui.css': '1',
         'pwd-blocklist.js': '3',
-        'tokens.css': '13',
+        'tokens.css': '14',
     },
     'register.html': {
         'api.js': '47',
@@ -166,13 +166,8 @@ def test_register_and_forgot_agree():
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
 # 2026-12-28（同步 dev 77d25e0f51 并集）：dev 侧 view 样式改动与 492 档并集，再抬一档 492→493，重算指纹。
 # 2026-12-28（同步 dev 49ac40e637 并集）：dev 侧 TinyPager/分页器共享 CSS 与 PR 侧 ObservabilityView 样式并集，525→526，重算指纹。
-# 2026-12-29（隐藏观测页「我的看板」标签并修 UserDashboards 全局桥）：526→527，重算指纹。
-# 2026-12-29（补回 Loop 卡片 wb-loop-card class）：527→528，重算指纹。
-# 2026-12-29（移除 Loop 卡片重复描述 descrow）：528→529，重算指纹。
-# 2026-12-29（恢复 dev-cdd-protal 的 Loop 紧凑卡片头）：529→530，重算指纹。
-# 2026-12-29（同步 dev 并集）：dev 侧需求按钮 :disabled 与 PR 侧样式改动并集，533→534，重算指纹。
-# 2026-12-29（A 文案优化）：SettingsView.vue 改一键修复提示/错误码映射，视图源指纹变化，534→535。
-ALL_VIEWS = ('535', 'ac8eaaecc338e7f1')
+# 2026-12-29（第 6 轮复审整改）：删除 AccountView/AccountApiKeys 未引用模板与旧个人权限块，源指纹变化，抬一档 563→564，重算指纹。
+ALL_VIEWS = ('565', '1c8fa4a7d8c47227')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -204,7 +199,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('407', '5973c7a1c13d0f8e')
+APP_JS = ('408', '264673c203d048c9')
 
 def _app_js_fingerprint() -> str:
     import hashlib
