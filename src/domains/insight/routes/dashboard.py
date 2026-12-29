@@ -1895,7 +1895,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         import time as _time
         _week_cutoff = _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime(_time.time() - 7 * 86400))
         _ev_key = ("dashboard_metrics", tuple(sorted(_repo_keys)))
-        _ev, _ev_hit = _meta_cache_get(_ev_key, ttl=90.0)
+        _ev, _ev_hit = _meta_cache_get(_ev_key, ttl=_DASHBOARD_METRICS_CACHE_TTL)
         if not _ev_hit:
             _ev = runtime_public.event_dashboard_metrics(_repo_keys, _week_cutoff)
             if _ev:
@@ -2016,6 +2016,7 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
 
 _META_CACHE_LOCK = threading.RLock()
 _META_CACHE_TTL = 45.0
+_DASHBOARD_METRICS_CACHE_TTL = 90.0
 _META_CACHE_MAX = 512
 _META_CACHE: OrderedDict = OrderedDict()
 
