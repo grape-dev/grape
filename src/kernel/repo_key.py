@@ -176,6 +176,13 @@ def same_repo_key(left: str, right: str) -> bool:
     return repo_key_casefold(left) == repo_key_casefold(right)
 
 
+def repo_key_in_managed(repo_key: str, managed_repo_keys: "list[str]") -> bool:
+    if not repo_key or not managed_repo_keys:
+        return False
+    candidates = {repo_key_casefold(c) for c in repo_key_candidates(to_repo_key(repo_key))}
+    return any(repo_key_casefold(k or "") in candidates for k in managed_repo_keys)
+
+
 def repo_key_claim_fold(value: str) -> str:
     return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
                    for ch in str(value or ""))

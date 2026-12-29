@@ -41,21 +41,27 @@ def _find(result):
     raise AssertionError("seeded execution not returned")
 
 
+def _stub_visible_tasks(monkeypatch):
+    monkeypatch.setattr(ap, "_visible_task_ids", lambda user: [TASK_ID], raising=False)
+
+
 def test_executions_degrades_when_agent_task_id_column_missing(monkeypatch):
     _seed()
     try:
         real_cols = ["id", "task_id", "status", "retry_count", "result", "error",
                      "started_at", "completed_at", "created_at", "agent_type", "findings_json"]
         monkeypatch.setattr(ap, "_autopilot_exec_cols", lambda: list(real_cols))
+        _stub_visible_tasks(monkeypatch)
         out = ap.list_executions(user={}, task_id=None, status=None, limit=50, offset=0)
         assert _find(out)["agent_task_id"] == ""
     finally:
         _cleanup()
 
 
-def test_executions_reads_agent_task_id_when_column_present():
+def test_executions_reads_agent_task_id_when_column_present(monkeypatch):
     _seed()
     try:
+        _stub_visible_tasks(monkeypatch)
         out = ap.list_executions(user={}, task_id=None, status=None, limit=50, offset=0)
         assert _find(out)["agent_task_id"] == ATID
     finally:

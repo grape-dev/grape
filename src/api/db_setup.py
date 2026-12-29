@@ -12881,3 +12881,13 @@ register_migration(
     fn=_fn_feedback_voice_columns,
     post_check=_postcheck_feedback_voice_columns,
 )
+from src.domains.mgmt.migrations.autopilot_orphan_task_owner import (
+    run as _fn_autopilot_orphan_task_owner,
+)
+register_migration(
+    version="202612290004",
+    name="issue7130-autopilot-orphan-task-owner-backfill",
+    kind="backfill",
+    domains=("mgmt",),
+    fn=_fn_autopilot_orphan_task_owner,
+)

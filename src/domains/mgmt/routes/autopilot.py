@@ -13,7 +13,7 @@ from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 
 from pydantic import BaseModel, field_validator
 
-from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
+from src.api.deps import check_repo_access, check_repo_write_access, get_current_user, get_current_user_or_api_key, require_no_session_token
 
 from src.kernel.config import log
 
@@ -54,15 +54,11 @@ def _compute_next_run(cron_expr: str) -> str:
     except Exception:
         return ""
 
-def _reject_missing_task_repo_key(user: dict, task_id: int) -> None:
-    log.warning(
-        f"Autopilot: task {task_id} has empty repo_key, access denied "
-        f"user={user.get('username', '')} id={user.get('id', '')}")
-    raise HTTPException(status_code=409, detail={
-        "code": 409,
-        "error_code": "TASK_REPO_KEY_MISSING",
-        "message": "任务缺少仓库归属，禁止操作",
-    })
+def _repo_forbidden() -> HTTPException:
+    return HTTPException(status_code=403,
+                         detail={"code": 403,
+                                 "message": "No permission to access this repository"})
+
 
 def _reject_blank_repo_key() -> None:
     raise HTTPException(status_code=400, detail={
@@ -71,19 +67,84 @@ def _reject_blank_repo_key() -> None:
         "message": "repo_key 不能为空",
     })
 
+
+def _caller_managed_repo_keys(user: dict) -> list[str] | None:
+    if str(user.get("auth_type") or "") != "api_key":
+        return None
+    from src.domains.mgmt.user.db import get_managed_repos
+    return [r.get("repo_key") or "" for r in get_managed_repos(str(user.get("id") or ""))]
+
+
+def _check_repo_access(user: dict, repo_key: str,
+                       managed_repo_keys: list[str] | None = None) -> None:
+    if str(user.get("auth_type") or "") != "api_key":
+        return check_repo_access(user, repo_key)
+    from src.kernel.repo_key import repo_key_in_managed
+    keys = managed_repo_keys if managed_repo_keys is not None else _caller_managed_repo_keys(user)
+    if not repo_key_in_managed(repo_key, keys or []):
+        raise _repo_forbidden()
+
+
+def _task_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
+
+
+def _created_by_caller(user: dict, created_by) -> bool:
+    uid = str(user.get("id") or "")
+    return bool(uid) and str(created_by or "") == uid
+
+
+def _visible_task_ids(user: dict) -> list[int]:
+    from src.kernel.repo_key import from_repo_key, repo_key_candidates
+
+    managed = _caller_managed_repo_keys(user)
+    if managed is None:
+        from src.domains.mgmt.user.db import get_managed_repos
+        managed = [r.get("repo_key") or ""
+                   for r in get_managed_repos(str(user.get("id") or ""))]
+    visible_keys = set()
+    for key in managed:
+        if not key:
+            continue
+        bare = from_repo_key(key)
+        visible_keys.add(key.lower())
+        if not bare:
+            continue
+        visible_keys.add(bare.lower())
+        visible_keys.update(c.lower() for c in repo_key_candidates(bare))
+
+    clauses = []
+    params: list = []
+    uid = str(user.get("id") or "")
+    if uid:
+        clauses.append("(COALESCE(repo_key, '')='' AND created_by=?)")
+        params.append(uid)
+    if visible_keys:
+        clauses.append(f"LOWER(repo_key) IN ({','.join('?' * len(visible_keys))})")
+        params.extend(sorted(visible_keys))
+    if not clauses:
+        return []
+    sql = "SELECT id FROM autopilot_tasks WHERE " + " OR ".join(clauses)
+    with db_lock:
+        c = db.cursor()
+        rows = list(c.execute(sql, params))
+    return [int(r[0]) for r in rows]
+
+
 def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> dict:
     with db_lock:
         c = db.cursor()
         row = c.execute(
-            "SELECT id, repo_key FROM autopilot_tasks WHERE id=?", (task_id,)
+            "SELECT id, repo_key, created_by FROM autopilot_tasks WHERE id=?", (task_id,)
         ).fetchone()
     if not row:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
+        raise _task_not_found()
     task_repo_key = (row[1] or "").strip()
-    if not task_repo_key:
-        _reject_missing_task_repo_key(user, task_id)
-    check_repo_access(user, task_repo_key)
-    if write_capability:
+    if task_repo_key:
+        _check_repo_access(user, task_repo_key)
+    elif not _created_by_caller(user, row[2]):
+        raise _task_not_found()
+    if task_repo_key and write_capability:
         check_repo_write_access(user, task_repo_key, write_capability)
     return {"id": row[0], "repo_key": task_repo_key}
 
@@ -91,20 +152,25 @@ def _check_exec_access(user: dict, exec_id: int, write_capability: str = "") -> 
     _ex = _rt_ap.read_one_any("autopilot_execution_brief", (exec_id,))
     if not _ex:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "execution not found"})
-    with db_lock:
-        c = db.cursor()
-        _t = c.execute("SELECT repo_key FROM autopilot_tasks WHERE id=?",
-                       (int(_ex[1]),)).fetchone()
-    if not _t:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
-    row = (int(_ex[0]), int(_ex[1]), _t[0])
-    repo_key = (row[2] or "").strip()
-    if not repo_key:
-        _reject_missing_task_repo_key(user, row[1])
-    check_repo_access(user, repo_key)
-    if write_capability:
-        check_repo_write_access(user, repo_key, write_capability)
-    return {"id": row[0], "task_id": row[1], "repo_key": repo_key}
+    _task = _check_task_access(user, int(_ex[1]))
+    if write_capability and (_task.get("repo_key") or "").strip():
+        check_repo_write_access(user, _task["repo_key"], write_capability)
+    return {"id": int(_ex[0]), "task_id": int(_ex[1]), "repo_key": _task["repo_key"]}
+
+
+def _audit_write(user: dict, action: str, task_id: int, repo_key: str = "") -> None:
+    from src.domains.mgmt.auth.audit import log_audit
+    uid = str(user.get("id") or 0)
+    detail = {
+        "action": action,
+        "task_id": int(task_id or 0),
+        "repo_key": str(repo_key or ""),
+        "auth_type": str(user.get("auth_type") or ""),
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    if user.get("api_token_id"):
+        detail["api_token_id"] = str(user["api_token_id"])
+    log_audit(f"autopilot_task_{action}", user_id=uid, operator_id=uid, detail=detail)
 
 def _validate_engine_runtime_ids(user: dict, repo_key: str, engine_ids: list) -> None:
     if not engine_ids:
@@ -397,14 +463,16 @@ class UpdateTaskBody(BaseModel):
             raise ValueError(f"无效的 cron 表达式: {v}")
         return v
 
-@router.get("/tasks")
+@router.get("/tasks", operation_id="autopilot_tasks_list",
+            summary="List autopilot tasks",
+            description="Scheduled autopilot tasks, optionally filtered by repo_key (owner/repo or provider:owner/repo) and enabled state (0/1). Only tasks whose repository belongs to the caller are returned.")
 def list_tasks(
-    user: dict = Depends(get_current_user_or_api_key),
-    repo_key: str = Query("", description="按仓库筛选"),
-    enabled: Optional[int] = Query(None, description="按启用状态筛选 (0/1)"),
+    user: dict = Depends(require_no_session_token),
+    repo_key: str = Query("", description="filter by repository (owner/repo or provider:owner/repo)"),
+    enabled: Optional[int] = Query(None, description="filter by enabled state (0/1)"),
 ):
     if repo_key:
-        check_repo_access(user, repo_key)
+        _check_repo_access(user, repo_key)
     sql = ("SELECT id, name, repo_key, agent_type, instruction, skill_name, "
            "cron, max_retry, enabled, last_run_at, next_run_at, created_at, updated_at, created_by, engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids, dispatch_state, dispatch_state_reason, dispatch_state_at "
            "FROM autopilot_tasks")
@@ -431,9 +499,10 @@ def list_tasks(
     for rk in user_repos:
         base = rk.split(":", 1)[1] if ":" in rk else rk
         _repo_base.add(base)
-    tasks = [_row_to_task(r) for r in rows if not r[2] or
-             r[2] in user_repos or
-             (_cross_platform_ok and
+    tasks = [_row_to_task(r) for r in rows
+             if (r[2] in user_repos) or
+             (not r[2] and _created_by_caller(user, r[13] if len(r) > 13 else 0)) or
+             (_cross_platform_ok and bool(r[2]) and
               (r[2].split(":", 1)[1] if ":" in r[2] else r[2]) in _repo_base)]
     try:
         from src.domains.runtime.public import get_detached_engine_hints
@@ -480,17 +549,19 @@ def list_tasks(
             _t["engine_detached_degraded"] = True
     return {"tasks": tasks}
 
-@router.get("/skill-candidates")
+@router.get("/skill-candidates", operation_id="autopilot_skill_candidates_list",
+            summary="List skill candidates for an autopilot task",
+            description="Skill choices for a scheduled task in repo_key: that repository's skills plus official skills and the caller's own user skills. An empty repo_key returns an empty list.")
 def list_skill_candidates(
-    user: dict = Depends(get_current_user_or_api_key),
-    repo_key: str = Query("", description="当前仓库 repo_key（owner/repo 或 provider:owner/repo）"),
-    q: str = Query("", description="搜索词（skill_name/display_name/description）"),
-    scope: str = Query("", description="按作用域过滤：repo / official / user；空 = 不过滤"),
+    user: dict = Depends(require_no_session_token),
+    repo_key: str = Query("", description="repository key (owner/repo or provider:owner/repo)"),
+    q: str = Query("", description="search term (skill_name/display_name/description)"),
+    scope: str = Query("", description="filter by scope: repo / official / user; empty = no filter"),
 ):
     _rk = (repo_key or "").strip()
     if not _rk:
         return {"skills": [], "total": 0}
-    check_repo_access(user, _rk)
+    _check_repo_access(user, _rk)
     from src.kernel.repo_key import to_repo_key
     _rk = to_repo_key(_rk)
     skills = _rt_ap.autopilot_skill_candidates(
@@ -498,8 +569,10 @@ def list_skill_candidates(
     return {"skills": skills, "total": len(skills)}
 
 
-@router.get("/tasks/{task_id}")
-def get_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
+@router.get("/tasks/{task_id}", operation_id="autopilot_task_detail",
+            summary="Get one autopilot task",
+            description="One scheduled task by id, including its engine bindings and detached-engine hints. The caller must own the task's repository.")
+def get_task(task_id: int, user: dict = Depends(require_no_session_token)):
     _check_task_access(user, task_id)
     with db_lock:
         c = db.cursor()
@@ -541,9 +614,11 @@ def get_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
         task["engine_detached_degraded"] = True
     return task
 
-@router.post("/tasks")
+@router.post("/tasks", operation_id="autopilot_task_create",
+             summary="Create an autopilot task",
+             description="Create a scheduled task: name, instruction or skill_name, 5-field cron, max_retry 0-10, optional engine bindings and custom fields. Returns the new task id and its next run time.")
 @audited
-def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
+def create_task(body: CreateTaskBody, user: dict = Depends(require_no_session_token)):
     from src.kernel.repo_key import to_repo_key, from_repo_key
     from src.domains.mgmt.repo_key_resolve import pick_requested_repo_key
     if not body.repo_key.strip():
@@ -559,7 +634,7 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_a
             "candidates": _cands,
         })
     body.repo_key = _rk_fixed
-    check_repo_access(user, body.repo_key)
+    _check_repo_access(user, body.repo_key)
     check_repo_write_access(user, body.repo_key, "repo.autopilot.create")
     _reject_dual_engine_fields(body.engine_runtime_uids or [], body.engine_runtime_ids or [])
     _validate_engine_runtime_ids(user, body.repo_key or "", body.engine_runtime_ids or [])
@@ -591,16 +666,19 @@ def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user_or_a
         db.commit()
         task_id = c.lastrowid
     log.info(f"Autopilot: task created id={task_id} name='{body.name}' by user={user.get('username', '')}")
+    _audit_write(user, "create", task_id, body.repo_key or "")
     return {"id": task_id, "message": "task created", "next_run_at": next_run}
 
-@router.put("/tasks/{task_id}")
+@router.put("/tasks/{task_id}", operation_id="autopilot_task_update",
+            summary="Update an autopilot task",
+            description="Partial update of a scheduled task: only submitted fields change. Saving an empty instruction marks the task not dispatchable until an instruction is filled.")
 @audited
-def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_current_user_or_api_key)):
+def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(require_no_session_token)):
     if body.repo_key is not None and not body.repo_key.strip():
         _reject_blank_repo_key()
     task = _check_task_access(user, task_id, "repo.autopilot.update")
     if body.repo_key:
-        check_repo_access(user, body.repo_key)
+        _check_repo_access(user, body.repo_key)
         check_repo_write_access(user, body.repo_key, "repo.autopilot.update")
     _reject_dual_engine_fields(body.engine_runtime_uids or [], body.engine_runtime_ids or [])
     if body.engine_runtime_ids is not None:
@@ -670,12 +748,15 @@ def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_cur
         c.execute(f"UPDATE autopilot_tasks SET {', '.join(fields)} WHERE id=?", params)
         db.commit()
     log.info(f"Autopilot: task {task_id} updated by user={user.get('username', '')}")
+    _audit_write(user, "update", task_id, body.repo_key or task.get("repo_key") or "")
     return {"message": "task updated"}
 
-@router.delete("/tasks/{task_id}")
+@router.delete("/tasks/{task_id}", operation_id="autopilot_task_delete",
+               summary="Delete an autopilot task",
+               description="Delete a scheduled task together with its execution records.")
 @audited
-def delete_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
-    _check_task_access(user, task_id, "repo.autopilot.delete")
+def delete_task(task_id: int, user: dict = Depends(require_no_session_token)):
+    task = _check_task_access(user, task_id, "repo.autopilot.delete")
     from src.kernel.domain_read import runtime_lib as _rt_lib_dt
     from src.kernel import cross_write as _xw_dt
     _dt_done = False
@@ -693,24 +774,30 @@ def delete_task(task_id: int, user: dict = Depends(get_current_user_or_api_key))
         c.execute("DELETE FROM autopilot_tasks WHERE id=?", (task_id,))
         db.commit()
     log.info(f"Autopilot: task {task_id} deleted by user={user.get('username', '')}")
+    _audit_write(user, "delete", task_id, task.get("repo_key") or "")
     return {"message": "task deleted"}
 
-@router.post("/tasks/{task_id}/trigger")
+@router.post("/tasks/{task_id}/trigger", operation_id="autopilot_task_trigger",
+             summary="Trigger an autopilot task now",
+             description="Run one execution of the task immediately, regardless of its cron schedule. Returns 409 when the scheduler rejects the trigger.")
 @audited
-async def trigger_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
-    _check_task_access(user, task_id, "repo.autopilot.trigger")
+async def trigger_task(task_id: int, user: dict = Depends(require_no_session_token)):
+    task = _check_task_access(user, task_id, "repo.autopilot.trigger")
     from src.domains.runtime.public import trigger_task_now
     result = await trigger_task_now(task_id)
     if not result["ok"]:
         raise HTTPException(status_code=409, detail={"code": 409, "message": result["message"]})
     log.info(f"Autopilot: task {task_id} manually triggered by user={user.get('username', '')}")
+    _audit_write(user, "trigger", task_id, task.get("repo_key") or "")
     return {"message": result["message"]}
 
-@router.get("/executions")
+@router.get("/executions", operation_id="autopilot_executions_list",
+            summary="List autopilot executions",
+            description="Execution log of scheduled tasks, optionally filtered by task_id and status and paged by limit/offset. Each row carries the linked agent task ids.")
 def list_executions(
-    user: dict = Depends(get_current_user_or_api_key),
-    task_id: Optional[int] = Query(None, description="按任务 ID 筛选"),
-    status: Optional[str] = Query(None, description="按状态筛选"),
+    user: dict = Depends(require_no_session_token),
+    task_id: Optional[int] = Query(None, description="filter by task id"),
+    status: Optional[str] = Query(None, description="filter by execution status"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ):
@@ -731,29 +818,11 @@ def list_executions(
                 raise
             log.info(f"Autopilot: executions filter task={task_id} missing row "
                      f"({_te.status_code}), return filtered result")
-    # A9: repo 可见性过滤——未指定 task_id 时，仅返回用户托管仓库下的执行记录，
-    # 防止跨仓越权读取。指定 task_id 时已由 _check_task_access 校验归属。
-    _visible_task_ids: set[int] | None = None
-    if task_id is None:
-        from src.domains.mgmt.user.db import get_managed_repos
-        _user_repos = {r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))}
-        with db_lock:
-            c = db.cursor()
-            if _user_repos:
-                _ph = ",".join("?" * len(_user_repos))
-                _tid_rows = c.execute(
-                    f"SELECT id FROM autopilot_tasks WHERE repo_key IN ({_ph})",
-                    list(_user_repos),
-                ).fetchall()
-                _visible_task_ids = {int(r[0]) for r in _tid_rows}
-            else:
-                _visible_task_ids = set()
-    # v3.0: autopilot_executions 不再有 issue_number 列（旧字段物理保留则兼容读取）
-    # C2 口径：autopilot_executions 归运行域 —— 分页读整段走归属域原语（两条拓扑同一语句），
-    # 连「迁移兼容列探测」也由归属域在本域连接上完成（原实现是在 mgmt 连接上探测运行域表，
-    # 三库拓扑下恒探测为空）。repo_key_map 始终来自本域 autopilot_tasks。
-    _page = _rt_ap.list_autopilot_executions(
-        task_id, status or "", limit, offset, task_ids=_visible_task_ids)
+        _scope = [int(task_id)]
+    else:
+        _scope = _visible_task_ids(user)
+    _page = _rt_ap.list_autopilot_executions(status=status or "", limit=limit, offset=offset,
+                                             task_ids=_scope)
     _cols = ("id", "task_id", "status", "retry_count", "result", "error", "started_at",
              "completed_at", "created_at", "agent_type", "findings_json",
              "issue_number", "agent_task_id")
@@ -812,8 +881,10 @@ def list_executions(
         })
     return {"executions": executions, "total": total, "limit": limit, "offset": offset}
 
-@router.get("/executions/{exec_id}/findings")
-def get_findings(exec_id: int, user: dict = Depends(get_current_user_or_api_key)):
+@router.get("/executions/{exec_id}/findings", operation_id="autopilot_execution_findings",
+            summary="Get the findings of one execution",
+            description="Parsed findings of one execution: result text, summary and the finding list the run produced.")
+def get_findings(exec_id: int, user: dict = Depends(require_no_session_token)):
     _check_exec_access(user, exec_id)
     row = _rt_ap.autopilot_execution_findings_result_any(exec_id)
     if not row:
@@ -979,7 +1050,7 @@ async def _dispatch_finding_core(exec_id: int, finding_id: str,
 
 @router.post("/executions/{exec_id}/dispatch")
 @audited
-async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user_or_api_key)):
+async def dispatch_finding(exec_id: int, body: DispatchBody, user: dict = Depends(get_current_user)):
     exec_info = _check_exec_access(user, exec_id, "repo.issue.create")
     log.info(f"[dispatch-debug] body.scene_id={body.scene_id!r} body.title={body.title!r}")
 
@@ -1000,38 +1071,52 @@ def _check_subscription_table() -> bool:
         log.warning(f"Autopilot subscription table check failed: {e}")
         return False
 
-@router.post("/tasks/{task_id}/subscribe")
+@router.post("/tasks/{task_id}/subscribe", operation_id="autopilot_task_subscribe",
+             summary="Subscribe to task notifications",
+             description="Subscribe the caller to notifications for the task. Idempotent: subscribing twice keeps a single subscription.")
 @audited
-def subscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
+def subscribe_task(task_id: int, user: dict = Depends(require_no_session_token)):
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
-    _check_task_access(user, task_id)
+    _task = _check_task_access(user, task_id)
+    _inserted = False
     try:
         with db_lock:
             c = db.cursor()
             c.execute("INSERT INTO autopilot_subscriptions (task_id, user_id) VALUES (?, ?)",
                       (task_id, user["id"]))
             db.commit()
+            _inserted = True
     except Exception:
         db.rollback()
         log.info(f"Autopilot subscribe: task={task_id} user={user['id']} already subscribed or conflict")
+    if _inserted:
+        _audit_write(user, "subscribe", task_id, _task.get("repo_key") or "")
     return {"ok": True, "subscribed": True}
 
-@router.delete("/tasks/{task_id}/subscribe")
+@router.delete("/tasks/{task_id}/subscribe", operation_id="autopilot_task_unsubscribe",
+               summary="Unsubscribe from task notifications",
+               description="Remove the caller's subscription for the task. Idempotent: unsubscribing without a subscription still succeeds.")
 @audited
-def unsubscribe_task(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
+def unsubscribe_task(task_id: int, user: dict = Depends(require_no_session_token)):
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
-    _check_task_access(user, task_id)
+    _task = _check_task_access(user, task_id)
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM autopilot_subscriptions WHERE task_id=? AND user_id=?",
                   (task_id, user["id"]))
         db.commit()
+        _removed = bool(c.rowcount)
+    if _removed:
+        _audit_write(user, "unsubscribe", task_id, _task.get("repo_key") or "")
     return {"ok": True, "subscribed": False}
 
-@router.get("/tasks/{task_id}/subscription")
-def get_subscription(task_id: int, user: dict = Depends(get_current_user_or_api_key)):
+@router.get("/tasks/{task_id}/subscription", operation_id="autopilot_task_subscription",
+            summary="Get the caller's subscription state",
+            description="Whether the caller is subscribed to notifications for the task.")
+@audited
+def get_subscription(task_id: int, user: dict = Depends(require_no_session_token)):
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
     _check_task_access(user, task_id)
@@ -1047,7 +1132,7 @@ class PolishBody(BaseModel):
 
 @router.post("/polish")
 @audited
-async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_user_or_api_key)):
+async def polish_instruction(body: PolishBody, user: dict = Depends(get_current_user)):
     if not body.instruction or not body.instruction.strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "巡检指令不能为空"})
 

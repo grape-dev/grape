@@ -277,6 +277,12 @@ EVENT_TYPES = frozenset({
     "runtime_credential_force_revoke",  # 强制吊销沙箱凭据（Issue #4453 S-C7/C3：confirm=true 带活跃箱吊销，detail 只含凭据 id 与活跃数）
     "folded_issue_finalize",         # 折叠 Issue 终结留痕（Issue #2075 / 架构闸 C3：承载 PR 合入后终结被折叠 Issue；detail 含 repo_key/issue_number/carrier_pr/source/status，不含凭据）
     "authz_vcs_role_refresh",
+    "autopilot_task_create",
+    "autopilot_task_update",
+    "autopilot_task_delete",
+    "autopilot_task_trigger",
+    "autopilot_task_subscribe",
+    "autopilot_task_unsubscribe",
 
     "sandbox_ledger_purged",
     "engine_health_recalc",

@@ -32846,8 +32846,9 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "List Tasks",
-        "operationId": "list_tasks_api_autopilot_tasks_get",
+        "summary": "List autopilot tasks",
+        "description": "Scheduled autopilot tasks, optionally filtered by repo_key (owner/repo or provider:owner/repo) and enabled state (0/1). Only tasks whose repository belongs to the caller are returned.",
+        "operationId": "autopilot_tasks_list",
         "parameters": [
           {
             "name": "repo_key",
@@ -32855,11 +32856,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "按仓库筛选",
+              "description": "filter by repository (owner/repo or provider:owner/repo)",
               "default": "",
               "title": "Repo Key"
             },
-            "description": "按仓库筛选"
+            "description": "filter by repository (owner/repo or provider:owner/repo)"
           },
           {
             "name": "enabled",
@@ -32874,10 +32875,10 @@
                   "type": "null"
                 }
               ],
-              "description": "按启用状态筛选 (0/1)",
+              "description": "filter by enabled state (0/1)",
               "title": "Enabled"
             },
-            "description": "按启用状态筛选 (0/1)"
+            "description": "filter by enabled state (0/1)"
           }
         ],
         "responses": {
@@ -32911,14 +32912,15 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "post": {
         "tags": [
           "autopilot"
         ],
-        "summary": "Create Task",
-        "operationId": "create_task_api_autopilot_tasks_post",
+        "summary": "Create an autopilot task",
+        "description": "Create a scheduled task: name, instruction or skill_name, 5-field cron, max_retry 0-10, optional engine bindings and custom fields. Returns the new task id and its next run time.",
+        "operationId": "autopilot_task_create",
         "requestBody": {
           "required": true,
           "content": {
@@ -32960,7 +32962,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/skill-candidates": {
@@ -32968,8 +32970,9 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "List Skill Candidates",
-        "operationId": "list_skill_candidates_api_autopilot_skill_candidates_get",
+        "summary": "List skill candidates for an autopilot task",
+        "description": "Skill choices for a scheduled task in repo_key: that repository's skills plus official skills and the caller's own user skills. An empty repo_key returns an empty list.",
+        "operationId": "autopilot_skill_candidates_list",
         "parameters": [
           {
             "name": "repo_key",
@@ -32977,11 +32980,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "当前仓库 repo_key（owner/repo 或 provider:owner/repo）",
+              "description": "repository key (owner/repo or provider:owner/repo)",
               "default": "",
               "title": "Repo Key"
             },
-            "description": "当前仓库 repo_key（owner/repo 或 provider:owner/repo）"
+            "description": "repository key (owner/repo or provider:owner/repo)"
           },
           {
             "name": "q",
@@ -32989,11 +32992,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "搜索词（skill_name/display_name/description）",
+              "description": "search term (skill_name/display_name/description)",
               "default": "",
               "title": "Q"
             },
-            "description": "搜索词（skill_name/display_name/description）"
+            "description": "search term (skill_name/display_name/description)"
           },
           {
             "name": "scope",
@@ -33001,11 +33004,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "按作用域过滤：repo / official / user；空 = 不过滤",
+              "description": "filter by scope: repo / official / user; empty = no filter",
               "default": "",
               "title": "Scope"
             },
-            "description": "按作用域过滤：repo / official / user；空 = 不过滤"
+            "description": "filter by scope: repo / official / user; empty = no filter"
           }
         ],
         "responses": {
@@ -33039,7 +33042,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/tasks/{task_id}": {
@@ -33047,8 +33050,9 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Get Task",
-        "operationId": "get_task_api_autopilot_tasks__task_id__get",
+        "summary": "Get one autopilot task",
+        "description": "One scheduled task by id, including its engine bindings and detached-engine hints. The caller must own the task's repository.",
+        "operationId": "autopilot_task_detail",
         "parameters": [
           {
             "name": "task_id",
@@ -33091,14 +33095,15 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "put": {
         "tags": [
           "autopilot"
         ],
-        "summary": "Update Task",
-        "operationId": "update_task_api_autopilot_tasks__task_id__put",
+        "summary": "Update an autopilot task",
+        "description": "Partial update of a scheduled task: only submitted fields change. Saving an empty instruction marks the task not dispatchable until an instruction is filled.",
+        "operationId": "autopilot_task_update",
         "parameters": [
           {
             "name": "task_id",
@@ -33151,14 +33156,15 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "delete": {
         "tags": [
           "autopilot"
         ],
-        "summary": "Delete Task",
-        "operationId": "delete_task_api_autopilot_tasks__task_id__delete",
+        "summary": "Delete an autopilot task",
+        "description": "Delete a scheduled task together with its execution records.",
+        "operationId": "autopilot_task_delete",
         "parameters": [
           {
             "name": "task_id",
@@ -33201,7 +33207,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/tasks/{task_id}/trigger": {
@@ -33209,8 +33215,9 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Trigger Task",
-        "operationId": "trigger_task_api_autopilot_tasks__task_id__trigger_post",
+        "summary": "Trigger an autopilot task now",
+        "description": "Run one execution of the task immediately, regardless of its cron schedule. Returns 409 when the scheduler rejects the trigger.",
+        "operationId": "autopilot_task_trigger",
         "parameters": [
           {
             "name": "task_id",
@@ -33253,7 +33260,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/executions": {
@@ -33261,9 +33268,9 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "List Executions",
-        "description": "查询执行日志（可按 task_id / status 筛选，分页）。\n\nIssue #258: 响应增加 agent_task_ids 字段（老流水线任务，通过 issue_number + repo_key 关联）。\nIssue #261: 响应增加 agent_task_id 字段（单 agent 定时任务，日志查看入口）。\nIssue #1546: 关联按 agent_task_id 直连优先，历史空值按 event_type + started_at 兜底，\n不再裸用 event_seq 反查。",
-        "operationId": "list_executions_api_autopilot_executions_get",
+        "summary": "List autopilot executions",
+        "description": "Execution log of scheduled tasks, optionally filtered by task_id and status and paged by limit/offset. Each row carries the linked agent task ids.",
+        "operationId": "autopilot_executions_list",
         "parameters": [
           {
             "name": "task_id",
@@ -33278,10 +33285,10 @@
                   "type": "null"
                 }
               ],
-              "description": "按任务 ID 筛选",
+              "description": "filter by task id",
               "title": "Task Id"
             },
-            "description": "按任务 ID 筛选"
+            "description": "filter by task id"
           },
           {
             "name": "status",
@@ -33296,10 +33303,10 @@
                   "type": "null"
                 }
               ],
-              "description": "按状态筛选",
+              "description": "filter by execution status",
               "title": "Status"
             },
-            "description": "按状态筛选"
+            "description": "filter by execution status"
           },
           {
             "name": "limit",
@@ -33356,7 +33363,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/executions/{exec_id}/findings": {
@@ -33364,8 +33371,9 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Get Findings",
-        "operationId": "get_findings_api_autopilot_executions__exec_id__findings_get",
+        "summary": "Get the findings of one execution",
+        "description": "Parsed findings of one execution: result text, summary and the finding list the run produced.",
+        "operationId": "autopilot_execution_findings",
         "parameters": [
           {
             "name": "exec_id",
@@ -33408,69 +33416,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/autopilot/executions/{exec_id}/dispatch": {
-      "post": {
-        "tags": [
-          "autopilot"
-        ],
-        "summary": "Dispatch Finding",
-        "operationId": "dispatch_finding_api_autopilot_executions__exec_id__dispatch_post",
-        "parameters": [
-          {
-            "name": "exec_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Exec Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DispatchBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/tasks/{task_id}/subscribe": {
@@ -33478,8 +33424,9 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Subscribe Task",
-        "operationId": "subscribe_task_api_autopilot_tasks__task_id__subscribe_post",
+        "summary": "Subscribe to task notifications",
+        "description": "Subscribe the caller to notifications for the task. Idempotent: subscribing twice keeps a single subscription.",
+        "operationId": "autopilot_task_subscribe",
         "parameters": [
           {
             "name": "task_id",
@@ -33522,14 +33469,15 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "delete": {
         "tags": [
           "autopilot"
         ],
-        "summary": "Unsubscribe Task",
-        "operationId": "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete",
+        "summary": "Unsubscribe from task notifications",
+        "description": "Remove the caller's subscription for the task. Idempotent: unsubscribing without a subscription still succeeds.",
+        "operationId": "autopilot_task_unsubscribe",
         "parameters": [
           {
             "name": "task_id",
@@ -33572,7 +33520,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/tasks/{task_id}/subscription": {
@@ -33580,8 +33528,9 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Get Subscription",
-        "operationId": "get_subscription_api_autopilot_tasks__task_id__subscription_get",
+        "summary": "Get the caller's subscription state",
+        "description": "Whether the caller is subscribed to notifications for the task.",
+        "operationId": "autopilot_task_subscription",
         "parameters": [
           {
             "name": "task_id",
@@ -33624,58 +33573,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/autopilot/polish": {
-      "post": {
-        "tags": [
-          "autopilot"
-        ],
-        "summary": "Polish Instruction",
-        "operationId": "polish_instruction_api_autopilot_polish_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PolishBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/admin/sandbox/audit/{task_id}": {
@@ -53725,9 +53623,7 @@
       "/api/authz/simulate-role",
       "/api/authz/subjects/upsert",
       "/api/autopilot/executions",
-      "/api/autopilot/executions/{exec_id}/dispatch",
       "/api/autopilot/executions/{exec_id}/findings",
-      "/api/autopilot/polish",
       "/api/autopilot/skill-candidates",
       "/api/autopilot/tasks",
       "/api/autopilot/tasks/{task_id}",
@@ -54069,12 +53965,13 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 560,
+  "x-endpoint-count": 558,
   "x-groups": [
     "a2a",
     "agents",
     "auth",
     "authz",
+    "autopilot",
     "categories",
     "chat",
     "context",
@@ -54116,6 +54013,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "21c7aa7c5c",
-  "x-generated-at": "2026-12-29T03:29:47.107143+00:00"
+  "x-source-commit": "5c36f7fb80",
+  "x-generated-at": "2026-12-29T07:38:29.959599+00:00"
 }
