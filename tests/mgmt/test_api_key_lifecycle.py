@@ -415,8 +415,11 @@ def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
     role_calls = []
     grant_calls = []
 
-    def fake_effective(*, subject, capability, scope):
-        return {"allow": capability == "repo.code.read"}
+    scope_calls = []
+
+    def fake_effective_capabilities(*, subject, scope, credential_kind="jwt", tier="write"):
+        scope_calls.append((subject, scope))
+        return {"repo.code.read"}
 
     def fake_upsert_role(code, org_id, payload):
         role_calls.append((code, org_id, payload["capabilities"]))
@@ -424,7 +427,7 @@ def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
     def fake_grant(**kwargs):
         grant_calls.append(kwargs)
 
-    monkeypatch.setattr(authz_local, "get_effective", fake_effective)
+    monkeypatch.setattr(authz_local, "effective_capabilities", fake_effective_capabilities)
     monkeypatch.setattr(authz_local, "upsert_role", fake_upsert_role)
     monkeypatch.setattr(authz_local, "grant", fake_grant)
     resp = client.post(
@@ -445,6 +448,7 @@ def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
     assert data["permission_status"] == "granted"
     assert data["grant_count"] == 1
     assert data["granted_scopes"] == ["org:org-1/repo:demo"]
+    assert scope_calls == [(f"grape:{user['id']}", "org:org-1/repo:demo")]
     assert len(role_calls) == 1 and role_calls[0][2] == ["repo.code.read"]
     assert len(grant_calls) == 1
     assert grant_calls[0]["scope"] == "org:org-1/repo:demo"

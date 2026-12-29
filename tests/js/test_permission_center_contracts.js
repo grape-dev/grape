@@ -42,6 +42,16 @@ check('创建 Key 的范围加载失败不再静默吞掉', () => {
   assert.ok(/builder\.partial/.test(src));
 });
 
+check('AccountApiKeys 编辑 Key 死流程已移除且等级选项走 CATALOG_LEVELS', () => {
+  const src = read('AccountApiKeys.vue');
+  assert.ok(src.indexOf('useKeyAdmin') < 0);
+  assert.ok(src.indexOf('ensureEditMeta') < 0);
+  assert.ok(src.indexOf('openEditKeyState') < 0);
+  assert.ok(/CATALOG_LEVELS/.test(src));
+  assert.ok(!/"\['rw','ro','none'\]"/.test(src));
+  assert.ok(src.indexOf('catalogLevel ===') < 0);
+});
+
 check('未使用的死视图 PersonalPermissions 已删除', () => {
   assert.ok(!fs.existsSync(path.join(views, 'PersonalPermissions.vue')));
 });

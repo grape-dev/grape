@@ -143,6 +143,12 @@ def set_org_default(org_id: str, mode: str) -> dict:
     return {"ok": True, "org_id": org_id, "mode": mode}
 
 
+def effective_capabilities(*, subject: str, scope: str,
+                           credential_kind: str = "jwt", tier: str = "write") -> set[str]:
+    return service.effective_capabilities(subject, scope,
+                                          credential_kind=credential_kind, tier=tier)
+
+
 def get_effective(*, subject: str, capability: str, scope: str,
                   actor: str = "", credential_kind: str = "jwt", tier: str = "write") -> dict:
     body = service.effective(subject, capability, scope, actor, credential_kind, tier)

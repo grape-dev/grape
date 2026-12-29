@@ -175,14 +175,14 @@
             </div>
             <p class="catalog-hint">{{ t('ux_catalog_hint') }}</p>
             <div class="catalog-list">
-              <div v-for="catalog in applicableCatalogs" :key="catalog.id" class="catalog-row" :class="{ 'is-inactive': catalogLevel === 'none' }">
+              <div v-for="catalog in applicableCatalogs" :key="catalog.id" class="catalog-row" :class="{ 'is-inactive': catalogState(builder.caps, catalog) === 'none' }">
                 <div class="catalog-info">
                   <div class="catalog-name-line"><span class="catalog-name">{{ catalog.label }}</span></div>
                   <div v-if="catalog.desc" class="catalog-desc">{{ catalog.desc }}</div>
                 </div>
                 <div class="catalog-controls">
                   <div class="segmented tiny" role="group">
-                    <button v-for="level in ['rw','ro','none']" :key="level" class="seg-btn"
+                    <button v-for="level in CATALOG_LEVELS" :key="level" class="seg-btn"
                       :class="{ 'is-active': catalogState(builder.caps, catalog) === level }" type="button"
                       :disabled="!levelAllowed(catalog, level)" :aria-pressed="catalogState(builder.caps, catalog) === level"
                       @click="setCatalogLevel(catalog, level)">{{ levelLabel(level) }}</button>
@@ -247,6 +247,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
   PERMISSION_CATALOGS,
+  CATALOG_LEVELS,
   capabilityDomainOf,
   applyCatalogLevel,
   catalogLabel,
@@ -258,8 +259,7 @@ import {
   catalogSelectedCount,
   catalogsForDomain,
 } from './permissions/permissionCatalog.js'
-import { useKeyAdmin } from './permissions/useKeyAdmin.js'
-import { createPermissionLabels, createTranslator, apiCall } from './permissions/helpers.js'
+import { createTranslator } from './permissions/helpers.js'
 
 const G = globalThis
 const t = createTranslator(G, { accountFirst: true })
@@ -278,71 +278,6 @@ const error = ref('')
 const query = ref('')
 const statusFilter = ref('all')
 const DAY = 86400000
-const editOrgs = ref([])
-const editCaps = ref([])
-const editOrgId = ref(String(G.window.localStorage.getItem('current_org_id') || ''))
-function editCall(method, url, body) { return apiCall(G, method, url, body) }
-function editOrgNameOf(id) {
-  const org = editOrgs.value.find(function (o) { return String(o.id) === String(id) })
-  return (org && (org.name || org.slug)) || String(id || '')
-}
-function editScopeLabel(scope) {
-  const value = String(scope || '')
-  if (value.indexOf('/repo:') >= 0) {
-    const left = value.split('/repo:')[0]
-    const repo = value.split('/repo:')[1]
-    const id = left.startsWith('org:') ? left.slice(4) : ''
-    return t('scope_repo_label', { repo: repo, org: editOrgNameOf(id) })
-  }
-  if (value.startsWith('org:')) return t('scope_org_label', { org: editOrgNameOf(value.slice(4)) })
-  if (value === 'platform') return t('scope_platform')
-  return value || t('unknown_scope')
-}
-const {
-  keyId: editKeyId, keyEditorOpen, keyRows, activeKeyRowUid, visibleKeyRows, keyOrgRepos,
-  keyRowLabel, keyCapsFor, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
-  loadKeySelection, editKey: openEditKeyState, isKeyCapDisabled, keyCapHint,
-  changeKeyRowOrg, changeKeyRowKind, changeKeyRowRepo, keyCatalogRows, applyKeyCatalogLevel,
-} = useKeyAdmin({
-  API: G.API, orgId: editOrgId, tokens: keys, caps: editCaps, call: editCall, t: t, G: G,
-  orgNameOf: editOrgNameOf, scopeLabel: editScopeLabel, setTab: function () {},
-})
-const { capName } = createPermissionLabels(en, t)
-const editExpanded = reactive({})
-const editingKey = computed(function () {
-  return keys.value.find(function (k) { return String(k.id) === String(editKeyId.value) }) || null
-})
-function editCatalogCaps(row, catalog) {
-  const codes = new Set(catalog.read.concat(catalog.write))
-  return keyCapsFor(row).filter(function (cap) { return codes.has(cap.code) })
-}
-function toggleEditDetail(row, catalogId) {
-  const k = row.uid + ':' + catalogId
-  editExpanded[k] = !editExpanded[k]
-}
-function resetEditRowCatalog(row) {
-  keyCatalogRows(row).forEach(function (item) {
-    const allowed = item.catalog.read.concat(item.catalog.write).filter(function (code) { return !isKeyCapDisabled(row, code) })
-    row.capabilities = applyCatalogLevel(row.capabilities, item.catalog, item.catalog.defaultLevel || 'none', allowed)
-  })
-}
-async function ensureEditMeta() {
-  if (editCaps.value.length && editOrgs.value.length) return
-  try {
-    const res = await Promise.all([
-      G.API.get('/orgs'),
-      G.API.get('/authz/capabilities'),
-    ])
-    const raw = (res[0] && (res[0].orgs || res[0].items)) || res[0] || []
-    editOrgs.value = Array.isArray(raw) ? raw : []
-    editCaps.value = (res[1] && res[1].items) || []
-    if (!editOrgId.value && editOrgs.value.length) editOrgId.value = String(editOrgs.value[0].id)
-  } catch (e) {
-    if (G.app && typeof G.app.showToast === 'function') G.app.showToast(t('load_failed'))
-    throw e
-  }
-}
-
 function keyStatus(key) {
   if (key.status === 'expired') return 'expired'
   if (key.permission_status === 'ungranted') return 'ungranted'
@@ -457,26 +392,6 @@ async function load() {
   }
 }
 
-async function editKey(key) {
-  if (!key || !key.id) return
-  const metaReady = await ensureEditMeta().then(function () { return true }).catch(function () { return false })
-  if (!metaReady) return
-  originalBodyOverflow = document.body.style.overflow
-  document.body.style.overflow = 'hidden'
-  openEditKeyState(key.id)
-}
-function closeKeyEditor() {
-  keyEditorOpen.value = false
-  document.body.style.overflow = originalBodyOverflow
-}
-async function saveEditRow(row) {
-  await saveKeyRow(row)
-  await load()
-}
-async function removeEditRow(row) {
-  await removeKeyRow(row)
-  await load()
-}
 function revokeKey(key) {
   G.app.showConfirm(
     t('revoke_key_confirm', { name: key.name }),
@@ -705,7 +620,6 @@ function onKeydown(e) {
   if (e.key === 'Escape') {
     if (secret.open) secret.open = false
     else if (builder.open) closeBuilder()
-    else if (keyEditorOpen.value) closeKeyEditor()
   }
   if (builder.open && e.key === 'Enter' && e.target && e.target.id === 'akBuilderName' && canSubmit.value) submitBuilder()
 }
@@ -715,7 +629,7 @@ onMounted(function () {
 })
 onBeforeUnmount(function () {
   document.removeEventListener('keydown', onKeydown)
-  if (builder.open || keyEditorOpen.value) document.body.style.overflow = originalBodyOverflow
+  if (builder.open) document.body.style.overflow = originalBodyOverflow
 })
 </script>
 

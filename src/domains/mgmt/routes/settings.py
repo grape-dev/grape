@@ -786,7 +786,7 @@ def _normalize_create_grants(user: dict, grants: list[CreateApiKeyGrant]) -> lis
     from src.api import authz_local
 
     uid = str(user.get("id") or "")
-    merged: dict[tuple[str, str], list[str]] = {}
+    requested: dict[tuple[str, str], list[str]] = {}
     for grant in grants or []:
         org_id = str(grant.org_id or "").strip()
         scope = str(grant.scope or "").strip()
@@ -795,19 +795,19 @@ def _normalize_create_grants(user: dict, grants: list[CreateApiKeyGrant]) -> lis
                 "code": 400, "error_code": "API_KEY_GRANT_SCOPE_INVALID",
                 "message": "scope 与 org_id 不匹配",
             })
-        key = (org_id, scope)
-        bucket = merged.setdefault(key, [])
+        bucket = requested.setdefault((org_id, scope), [])
         for raw in grant.capabilities or []:
             cap = str(raw or "").strip()
-            if not cap or cap in bucket:
-                continue
-            eff = authz_local.get_effective(subject=f"grape:{uid}", capability=cap, scope=scope)
-            if eff.get("allow"):
+            if cap and cap not in bucket:
                 bucket.append(cap)
-    return [
-        {"org_id": org_id, "scope": scope, "capabilities": caps}
-        for (org_id, scope), caps in merged.items() if caps
-    ]
+    result: list[dict] = []
+    subject = f"grape:{uid}"
+    for (org_id, scope), caps in requested.items():
+        allowed = authz_local.effective_capabilities(subject=subject, scope=scope)
+        permitted = [cap for cap in caps if cap in allowed]
+        if permitted:
+            result.append({"org_id": org_id, "scope": scope, "capabilities": permitted})
+    return result
 
 
 def _apply_create_grants(token_id: str, uid: str, grants: list[dict]) -> None:
@@ -2160,10 +2160,6 @@ def _device_engine_types(d: dict) -> list:
 def get_backend_agents(user: dict = Depends(require_org_member_or_platform_admin)):
     result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", include_archived=0)
     return {"backends": result.get("runtimes", [])}
-
-def user_db_get_backend_agents_alias():
-    from src.domains.mgmt.user import db as user_db
-    return user_db.get_backend_agents()
 
 def _runtime_seed_desired_plugins(rt: dict) -> list[str]:
     from src.domains.mgmt.plugins.resolver import desired_plugins_for_tags
