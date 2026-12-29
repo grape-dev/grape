@@ -40,7 +40,7 @@ def _compute_skill_hash(skill_dir: str, skip_refs=()) -> str:
             try:
                 with open(os.path.join(root, f), "rb") as fp:
                     data = fp.read()
-                data = normalize_skill_text_bytes(data)
+                data = normalize_skill_text_bytes(data, rel)
                 h.update(data)
             except Exception:
                 pass
@@ -108,8 +108,8 @@ def _backfilled_refs(skill_dir: str, repo_root: str, baseline_dir: str = "") -> 
                 canon_bytes = b.read()
             if (is_skill_text_file(ref, local_bytes)
                     and is_skill_text_file(ref, canon_bytes)):
-                local_bytes = normalize_skill_text_bytes(local_bytes)
-                canon_bytes = normalize_skill_text_bytes(canon_bytes)
+                local_bytes = normalize_skill_text_bytes(local_bytes, ref)
+                canon_bytes = normalize_skill_text_bytes(canon_bytes, ref)
             if local_bytes == canon_bytes:
                 out.add(ref)
         except OSError as exc:  # 读失败按“非回填产物”处理，继续比对其它引用

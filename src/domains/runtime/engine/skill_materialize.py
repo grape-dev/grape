@@ -95,9 +95,9 @@ def is_skill_text_file(name: str, data: bytes | None = None) -> bool:
     return True
 
 
-def normalize_skill_text_bytes(raw: bytes) -> bytes:
+def normalize_skill_text_bytes(raw: bytes, name: str = "") -> bytes:
     """Strip repeated UTF-8 BOM prefix from UTF-8 text; leave binary untouched."""
-    if not is_skill_text_file("", raw):
+    if not is_skill_text_file(name, raw):
         return raw
     while raw.startswith(_UTF8_BOM):
         raw = raw[len(_UTF8_BOM):]
@@ -130,7 +130,7 @@ def normalize_skill_dir_text(skill_dir: str) -> int:
             try:
                 with open(path, "rb") as fp:
                     raw = fp.read()
-                data = normalize_skill_text_bytes(raw)
+                data = normalize_skill_text_bytes(raw, name)
                 if data == raw:
                     continue
                 with open(path, "wb") as fp:
