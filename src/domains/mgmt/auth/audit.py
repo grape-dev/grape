@@ -403,18 +403,23 @@ def log_audit(
         log.warning(f"Audit log failed: {e}")
 
 
-def count_recent_events(event_type: str, since_seconds: float = 86400,
+def count_recent_events(event_type: str, since_seconds: float | None = None,
                         repo_key: str = "") -> int:
     try:
         import time
-        cutoff = time.strftime(
-            "%Y-%m-%d %H:%M:%S",
-            time.localtime(time.time() - float(since_seconds or 0)))
         with db_lock:
             c = db.cursor()
-            c.execute(
-                "SELECT detail FROM audit_logs WHERE event_type=? AND created_at>=?",
-                (event_type, cutoff))
+            if since_seconds:
+                cutoff = time.strftime(
+                    "%Y-%m-%d %H:%M:%S",
+                    time.localtime(time.time() - float(since_seconds)))
+                c.execute(
+                    "SELECT detail FROM audit_logs WHERE event_type=? AND created_at>=?",
+                    (event_type, cutoff))
+            else:
+                c.execute(
+                    "SELECT detail FROM audit_logs WHERE event_type=?",
+                    (event_type,))
             rows = c.fetchall()
         total = 0
         for (raw,) in rows:

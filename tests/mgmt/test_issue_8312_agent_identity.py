@@ -599,9 +599,10 @@ def test_agent_identity_management_surfaces_wire_spans_profile_and_metrics(monke
     monkeypatch.setattr(
         profiling, "feature_profile",
         lambda labels=None: profiles.append(labels or {}) or contextlib.nullcontext())
-    monkeypatch.setattr(rm, "inventory_owner_fallback_repos", lambda p: [])
-    monkeypatch.setattr(rm, "repair_owner_fallback_repos",
-                        lambda p, dry_run=True: {"repaired": [], "fallback": []})
+    monkeypatch.setattr(rm, "_inventory_owner_fallback_repos_impl", lambda p: [])
+    monkeypatch.setattr(rm, "_repair_owner_fallback_repos_impl",
+                        lambda p, dry_run=True, host_token_getter=None:
+                        {"repaired": [], "fallback": []})
     monkeypatch.setattr(udb, "get_path_b_blocked_repos", lambda *a, **k: [])
     registry = CollectorRegistry()
     assert aim.install(registry) is True

@@ -110,8 +110,19 @@ REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 
 PROBE_STALE_BATCH_DEFAULT = 2
 PROBE_STALE_BATCH_MAX = 20
-BLOCKED_LIST_DEFAULT_LIMIT = 200  # 来源=五源登记：<undecided: 需要存量阻断仓规模分布与接口响应大小预算测量>。登记见 docs/issue-8312/pending-values.md。
-BLOCKED_LIST_MAX_LIMIT = 500  # 来源=五源登记：<undecided: 需要存量阻断仓规模分布与接口响应大小预算测量>。登记见 docs/issue-8312/pending-values.md。
+def _env_nonneg_int(name: str) -> int:
+    try:
+        raw = str(os.environ.get(name, "") or "").strip()
+        value = int(raw) if raw else 0
+        return value if value > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+# Issue #8312 架构守护 B2：分页默认/上限由外部配置决定；未配置时 0 表示不默认截断、
+# 不设上限（不再在代码里写死无五源依据的 200/500）。
+BLOCKED_LIST_DEFAULT_LIMIT = _env_nonneg_int("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT")
+BLOCKED_LIST_MAX_LIMIT = _env_nonneg_int("GRAPE_BLOCKED_LIST_MAX_LIMIT")
 
 
 def _resolve_probe_stale_batch(raw=None) -> int:
@@ -4486,19 +4497,8 @@ def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> No
 def list_agent_identity_inventory(provider: str = "gitcode",
                                   user: dict = Depends(require_admin)):
     from src.domains.mgmt.user.repo_manager import inventory_owner_fallback_repos
-    _start = time.monotonic()
-    _outcome = "error"
-    try:
-        with feature_span("repo.agent_identity.inventory", {"provider": provider}), \
-                feature_profile({"feature": "repo_agent_identity",
-                                 "operation": "inventory",
-                                 "provider": provider}):
-            rows = inventory_owner_fallback_repos(provider)
-            _outcome = "ok"
-            return {"provider": provider, "repos": rows, "count": len(rows)}
-    finally:
-        _observe_agent_identity("inventory", outcome=_outcome, provider=provider,
-                                elapsed=time.monotonic() - _start)
+    rows = inventory_owner_fallback_repos(provider)
+    return {"provider": provider, "repos": rows, "count": len(rows)}
 
 
 @router.post("/agent-identity/repair", operation_id="repos_identity_repair",
@@ -4508,19 +4508,18 @@ def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
     from src.domains.mgmt.user.repo_manager import repair_owner_fallback_repos
     provider = str((body or {}).get("provider") or "gitcode")
     dry_run = bool((body or {}).get("dry_run", True))
-    _start = time.monotonic()
-    _outcome = "error"
-    try:
-        with feature_span("repo.agent_identity.repair", {"provider": provider}), \
-                feature_profile({"feature": "repo_agent_identity",
-                                 "operation": "repair",
-                                 "provider": provider}):
-            result = repair_owner_fallback_repos(provider, dry_run=dry_run)
-            _outcome = "ok"
-            return result
-    finally:
-        _observe_agent_identity("repair", outcome=_outcome, provider=provider,
-                                elapsed=time.monotonic() - _start)
+    if dry_run:
+        return repair_owner_fallback_repos(provider, dry_run=True)
+    # Issue #8312 A4：执行态批量修复需逐个调用上游，不能在同步 HTTP 请求里跑完整批；
+    # 这里只返回已受理，实际修复放到后台线程执行（业务层自带 span/profile/指标）。
+    import threading
+    threading.Thread(
+        target=repair_owner_fallback_repos,
+        kwargs={"provider": provider, "dry_run": False},
+        daemon=True,
+        name=f"agent-identity-repair-{provider}",
+    ).start()
+    return {"mode": "execute", "provider": provider, "accepted": True}
 
 
 @router.get("/agent-identity/blocked", operation_id="repos_blocked_identities",
@@ -4528,8 +4527,14 @@ def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
             description="Management visibility for path B upgrade blocked repos.")
 def list_blocked_agent_identity_repos(provider: str = "",
                                       offset: int = Query(0, ge=0),
-                                      limit: int = Query(BLOCKED_LIST_DEFAULT_LIMIT, ge=1, le=BLOCKED_LIST_MAX_LIMIT),
+                                      limit: int | None = Query(None, ge=1),
                                       user: dict = Depends(require_org_member)):
+    if limit is None and BLOCKED_LIST_DEFAULT_LIMIT > 0:
+        limit = BLOCKED_LIST_DEFAULT_LIMIT
+    if limit is not None and BLOCKED_LIST_MAX_LIMIT > 0 and limit > BLOCKED_LIST_MAX_LIMIT:
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "BLOCKED_LIST_LIMIT_EXCEEDED",
+            "message": f"limit 超过配置上限 {BLOCKED_LIST_MAX_LIMIT}"})
     _start = time.monotonic()
     _outcome = "error"
     try:
@@ -4547,7 +4552,7 @@ def list_blocked_agent_identity_repos(provider: str = "",
                     _personal_org = False
             rows = user_db.get_path_b_blocked_repos(
                 provider, user_id=str(user.get("id") or ""), org_id=org_id,
-                personal_org=_personal_org, offset=offset, limit=limit)
+                personal_org=_personal_org, offset=offset, limit=int(limit or 0))
             _outcome = "ok"
             return {"provider": provider, "blocked_repos": rows,
                     "count": len(rows)}

@@ -3052,6 +3052,11 @@ def _cached_get_meta(key: str, file_fallback_fn=None) -> str:
 def _invalidate_global_bot_cache():
     """清除全局 bot token 缓存（admin 改配置后调用）。"""
     _global_bot_cache.clear()
+    try:
+        from src.kernel.token_resolver import clear_global_bot_config_cache
+        clear_global_bot_config_cache()
+    except Exception as e:
+        log.warning(f"_invalidate_global_bot_cache: clear identity config cache failed: {e}")
 
 def _bot_seed_value(provider: str, kind: str) -> str:
     """种子文件里某平台的值（kind = token | username）。运行期仅在库内无值时用。"""
@@ -3361,23 +3366,31 @@ def get_task_token(task: dict) -> str:
     """
     repo_key = task.get("repo_key") or ""
     _preferred = False
+    _required = False
     if repo_key:
+        # 硬阻断口径：先独立判定平台是否配置了全局 bot，判定失败按已配置处理（fail-closed），
+        # 不得因 token 解析异常把执行身份退回任务行/个人令牌。
+        try:
+            from src.kernel.token_resolver import global_bot_identity_required
+            _required = bool(global_bot_identity_required(repo_key))
+        except Exception as e:  # noqa: BLE001
+            _required = True
+            log.warning(f"get_task_token: global bot identity probe failed repo={repo_key}: {e}")
         # 只要平台配置了全局 bot 或仓库有可用 bot 凭据，先解析 bot，
         # 不再让 task 行里的历史个人 token 先命中；硬阻断档下拿不到 bot 直接返回空。
         try:
             from src.kernel.token_resolver import (
                 global_bot_identity_preferred,
-                global_bot_identity_required,
                 resolve_exec_token,
             )
             _preferred = global_bot_identity_preferred(repo_key)
             _res = resolve_exec_token(repo_key)
             if _res.token and getattr(_res, "agent_identity", "") == "bot":
                 return _res.token
-            if global_bot_identity_required(repo_key):
-                return ""
-        except Exception as e:  # noqa: BLE001 - 解析异常不拦截旧降级，但硬阻断由下方兜底
+        except Exception as e:  # noqa: BLE001
             log.debug(f"get_task_token: bot identity resolve skipped: {e}")
+        if _required:
+            return ""
     tok = task.get("repo_gitcode_token") or ""
     if tok:
         if repo_key and _preferred:
@@ -4417,6 +4430,7 @@ def get_github_token(repo_key: str = "") -> str:
                 return ""
         except Exception as e:
             log.warning(f"get_github_token: global bot identity check failed repo={repo_key}: {e}")
+            return ""
         if owner:
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username, get_user_identities_with_tokens
             acc = get_grape_account_by_username(owner)
@@ -4639,8 +4653,19 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
     except Exception as e:
         log.warning(f"_update_repo_bot_token: update failed: {e}")
 
-AUTO_UPGRADE_BLOCK_DELAY_SECONDS = 0.5  # 来源=五源登记：<undecided: 需要上游 429 限流阈值与单次权限探测耗时分布测量>。登记见 docs/issue-8312/pending-values.md。
-AUTO_UPGRADE_SUCCESS_DELAY_SECONDS = 1.0  # 来源=五源登记：<undecided: 需要上游 429 限流阈值与单次升级写入耗时分布测量>。登记见 docs/issue-8312/pending-values.md。
+def _auto_upgrade_delay_seconds(name: str) -> float:
+    try:
+        return max(0.0, float(str(os.environ.get(name, "") or "0.0").strip()))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _auto_upgrade_block_delay() -> float:
+    return _auto_upgrade_delay_seconds("GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS")
+
+
+def _auto_upgrade_success_delay() -> float:
+    return _auto_upgrade_delay_seconds("GRAPE_AUTO_UPGRADE_SUCCESS_DELAY_SECONDS")
 
 
 def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
@@ -4682,7 +4707,9 @@ def _auto_upgrade_path_b_repos_impl(provider: str, bot_token: str, bot_username:
 
     def _block(_repo_key: str, _reason: str) -> None:
         blocked.append({"repo_key": _repo_key, "reason": _reason})
-        time.sleep(AUTO_UPGRADE_BLOCK_DELAY_SECONDS)
+        _blk_delay = _auto_upgrade_block_delay()
+        if _blk_delay > 0:
+            time.sleep(_blk_delay)
 
     for repo in repos:
         _rk = repo.get("repo_key") or ""
@@ -4708,7 +4735,9 @@ def _auto_upgrade_path_b_repos_impl(provider: str, bot_token: str, bot_username:
                 update_managed_repo_bot_username(_rk, bot_username)
             except Exception as e:
                 log.warning(f"auto_upgrade_path_b_repos: update bot username failed repo={_rk}: {e}")
-            time.sleep(AUTO_UPGRADE_SUCCESS_DELAY_SECONDS)
+            _ok_delay = _auto_upgrade_success_delay()
+            if _ok_delay > 0:
+                time.sleep(_ok_delay)
         except Exception as e:
             _block(_rk, f"upgrade_failed:{type(e).__name__}")
             log.warning(f"auto_upgrade_path_b_repos: upgrade failed for {_rk}: {type(e).__name__}")

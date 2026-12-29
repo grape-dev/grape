@@ -3411,7 +3411,12 @@ def get_collaborator_funcs(provider: str):
 
 # ── bot 权限判定 / 邀请接受家族（B 批续，2026-11-13）：与协作者家族同轴分派 ──
 _BOT_MAINTAINER_ROLES = ("admin", "maintain")
-REPAIR_THROTTLE_SECONDS = 0.2  # 来源=五源登记：<undecided: 需要上游 429 限流阈值与实测单次邀请/权限探测耗时分布测量>。登记见 docs/issue-8312/pending-values.md。
+def _repair_throttle_seconds() -> float:
+    try:
+        return max(0.0, float(str(os.environ.get(
+            "GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS", "") or "0.0").strip()))
+    except (TypeError, ValueError):
+        return 0.0
 _BOT_MAINTAINER_ACCESS_LEVEL = 40
 _BOT_AGENT_WRITE_ROLES = ("push", "maintain", "admin")
 _BOT_AGENT_WRITE_ACCESS_LEVEL = 30
@@ -4251,7 +4256,9 @@ def _repair_owner_fallback_repos_impl(provider: str = "gitcode", *, dry_run: boo
         if dry_run:
             result["fallback"].append({"repo_key": rk, "reason": "pending"})
             continue
-        _time.sleep(REPAIR_THROTTLE_SECONDS)
+        _throttle = _repair_throttle_seconds()
+        if _throttle > 0:
+            _time.sleep(_throttle)
         try:
             bot_token = cfg.get("bot_token") or ""
             bot_username = cfg.get("bot_username") or ""

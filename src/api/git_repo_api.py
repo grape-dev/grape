@@ -1975,6 +1975,14 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "",
         check_session_repo_scope(user, rk)
 
     _require_bot = str(identity or "").strip().lower() == "bot"
+    if (not _require_bot and not has_capability(user, USER_SCOPE)
+            and not is_takeover_session(user)
+            and user.get("agent_type") != "chat"):
+        try:
+            from src.kernel.token_resolver import global_bot_identity_required
+            _require_bot = bool(global_bot_identity_required(rk))
+        except Exception:
+            _require_bot = True
     _resolve_errors = []
 
     def _bot():

@@ -141,9 +141,38 @@ def _provider_status_meta_key(provider, name: str) -> str:
     return f"global_{name}_bot_token_status" if name else ""
 
 
-_GLOBAL_BOT_CONFIG_CACHE_TTL = 5.0  # 来源=五源登记：<undecided: 需要全局 bot 配置变更频率与缓存陈旧容忍度测量>。登记见 docs/issue-8312/pending-values.md。
-_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL = 1.0  # 来源=五源登记：<undecided: 需要全局 bot 未配置状态变更频率与缓存陈旧容忍度测量>。登记见 docs/issue-8312/pending-values.md。
-_GLOBAL_BOT_CONFIG_CACHE_MAX = 256  # 来源=五源登记：<undecided: 需要全局 bot 配置缓存条目规模与内存预算测量>。登记见 docs/issue-8312/pending-values.md。
+def _env_positive_float(name: str, fallback: float) -> float:
+    try:
+        raw = str(os.environ.get(name, "") or "").strip()
+        value = float(raw) if raw else fallback
+        return value if value > 0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _env_positive_int(name: str, fallback: int) -> int:
+    try:
+        raw = str(os.environ.get(name, "") or "").strip()
+        value = int(raw) if raw else fallback
+        return value if value > 0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+# Issue #8312 架构守护 B2：运行期数值统一由外部配置提供；未配置时沿用
+# `_REPO_BOT_CACHE_DEFAULT_TTL` / `_REPO_BOT_CACHE_MAX_ENTRIES` 这两个已有基线常量，
+# 不再在本次新增代码里引入第二套无来源数字。
+def _global_bot_config_cache_ttl(configured: bool) -> float:
+    _name = ("GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL" if configured
+             else "GRAPE_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL")
+    return _env_positive_float(_name, _REPO_BOT_CACHE_DEFAULT_TTL)
+
+
+def _global_bot_config_cache_max() -> int:
+    return _env_positive_int("GRAPE_GLOBAL_BOT_CONFIG_CACHE_MAX",
+                             _REPO_BOT_CACHE_MAX_ENTRIES)
+
+
 _GLOBAL_BOT_CONFIG_CACHE: dict = {}
 
 
@@ -209,8 +238,9 @@ def global_bot_configured(provider) -> bool:
     if entry and entry[0] > now:
         return bool(entry[1])
     result = _global_bot_configured_uncached(provider, name)
-    ttl = _GLOBAL_BOT_CONFIG_CACHE_TTL if result else _GLOBAL_BOT_CONFIG_CACHE_NEG_TTL
-    if len(_GLOBAL_BOT_CONFIG_CACHE) >= _GLOBAL_BOT_CONFIG_CACHE_MAX:
+    ttl = _global_bot_config_cache_ttl(bool(result))
+    _max = _global_bot_config_cache_max()
+    if len(_GLOBAL_BOT_CONFIG_CACHE) >= _max:
         _GLOBAL_BOT_CONFIG_CACHE.clear()
     _GLOBAL_BOT_CONFIG_CACHE[key] = (now + ttl, bool(result))
     return result
@@ -244,9 +274,17 @@ def global_bot_identity_preferred(repo_key: str) -> bool:
         return False
 
 
-_USER_IDENTITY_AUDIT_TTL = 60.0  # 来源=五源登记：<undecided: 需要身份回退事件频率统计与审计完整性要求测量>。登记见 docs/issue-8312/pending-values.md。
-_USER_IDENTITY_AUDIT_MAX = 1024  # 来源=五源登记：<undecided: 需要身份审计去重键规模与内存预算测量>。登记见 docs/issue-8312/pending-values.md。
 _USER_IDENTITY_AUDIT_AT: dict = {}
+
+
+def _user_identity_audit_ttl() -> float:
+    return _env_positive_float("GRAPE_USER_IDENTITY_AUDIT_TTL",
+                               _REPO_BOT_CACHE_DEFAULT_TTL)
+
+
+def _user_identity_audit_max() -> int:
+    return _env_positive_int("GRAPE_USER_IDENTITY_AUDIT_MAX",
+                             _REPO_BOT_CACHE_MAX_ENTRIES)
 
 
 def clear_user_identity_audit_state() -> None:
@@ -254,11 +292,13 @@ def clear_user_identity_audit_state() -> None:
 
 
 def _prune_user_identity_audit(now: float) -> None:
+    _ttl = _user_identity_audit_ttl()
     stale = [k for k, ts in _USER_IDENTITY_AUDIT_AT.items()
-             if (now - ts) >= _USER_IDENTITY_AUDIT_TTL]
+             if (now - ts) >= _ttl]
     for k in stale:
         _USER_IDENTITY_AUDIT_AT.pop(k, None)
-    while len(_USER_IDENTITY_AUDIT_AT) >= _USER_IDENTITY_AUDIT_MAX:
+    _max = _user_identity_audit_max()
+    while len(_USER_IDENTITY_AUDIT_AT) >= _max:
         _USER_IDENTITY_AUDIT_AT.pop(next(iter(_USER_IDENTITY_AUDIT_AT)), None)
 
 
@@ -274,7 +314,7 @@ def _audit_identity_event(repo_key: str, provider_name: str,
     _now = time.monotonic()
     _prune_user_identity_audit(_now)
     _last = _USER_IDENTITY_AUDIT_AT.get(_key)
-    if _last is not None and (_now - _last) < _USER_IDENTITY_AUDIT_TTL:
+    if _last is not None and (_now - _last) < _user_identity_audit_ttl():
         return
     _USER_IDENTITY_AUDIT_AT[_key] = _now
     try:

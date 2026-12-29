@@ -12432,8 +12432,15 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
 
 def _global_bot_identity_required(repo_key: str) -> bool:
     try:
-        from src.kernel.token_resolver import global_bot_identity_required
-        return bool(global_bot_identity_required(repo_key))
+        _raw = str(repo_key or "").strip()
+        _providers = ("gitcode", "github", "gitee", "gitlab")
+        if any(_raw.startswith(p + ":") for p in _providers):
+            from src.kernel.token_resolver import global_bot_identity_required
+            return bool(global_bot_identity_required(_raw))
+        # 裸仓库名（无 provider 前缀）无法判断平台；任一平台配置了全局 bot 即按
+        # 硬阻断处理，避免默认按 gitcode 误判后回落 caller/owner token。
+        from src.kernel.token_resolver import global_bot_configured
+        return any(global_bot_configured(p) for p in _providers)
     except Exception:
         return True
 
@@ -12444,17 +12451,33 @@ COMMENT_AUDIT_LOOKBACK_SECONDS = 86400  # 来源=业务口径：同仓 24 小时
 def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
                                   reason: str = "bot_identity_missing") -> None:
     _lookback = 0
+    _author_equals = False
     if reason == "owner_allowed":
+        _issue_author = ""
+        _comment_author = ""
         try:
-            from src.domains.mgmt.public import count_recent_events
-            _lookback = count_recent_events(
-                "repo_comment_owner_fallback", since_seconds=COMMENT_AUDIT_LOOKBACK_SECONDS, repo_key=repo_key)
-        except Exception:
-            _lookback = 0
-        log.warning(
-            f"comment author equals issue author under owner identity "
-            f"repo={repo_key} number={ident} agent={agent_type or '-'} "
-            f"lookback_24h={_lookback}")
+            _issue_author = str(_get_issue_creator(repo_key, str(ident)) or "").strip()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"comment identity audit: issue author lookup failed repo={repo_key}: {e}")
+        try:
+            from src.domains.mgmt.public import get_host_vcs_username
+            _comment_author = str(get_host_vcs_username(repo_key) or "").strip()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"comment identity audit: host author lookup failed repo={repo_key}: {e}")
+        _author_equals = bool(_issue_author and _comment_author
+                              and _issue_author.casefold() == _comment_author.casefold())
+        if _author_equals:
+            try:
+                from src.domains.mgmt.public import count_recent_events
+                _lookback = count_recent_events(
+                    "repo_comment_owner_fallback",
+                    since_seconds=COMMENT_AUDIT_LOOKBACK_SECONDS, repo_key=repo_key)
+            except Exception:
+                _lookback = 0
+            log.warning(
+                f"comment author equals issue author under owner identity "
+                f"repo={repo_key} number={ident} agent={agent_type or '-'} "
+                f"lookback_24h={_lookback}")
     try:
         from src.domains.mgmt.public import log_audit
         log_audit("repo_comment_owner_fallback", detail={
@@ -12462,7 +12485,7 @@ def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
             "agent_type": agent_type or "", "reason": reason,
             "credential_level": "user" if reason == "owner_allowed" else "",
             "agent_identity": "owner" if reason == "owner_allowed" else "blocked",
-            "author_equals_issue_author": reason == "owner_allowed",
+            "author_equals_issue_author": _author_equals,
             "lookback_24h": _lookback})
     except Exception as e:
         log.warning(f"comment identity audit failed repo={repo_key}: {e}")
