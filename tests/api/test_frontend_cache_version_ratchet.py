@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '559',
+        'all-views.css': '560',
         'api.js': '47',
         'app.css': '33',
-        'app.js': '407',
+        'app.js': '408',
         'auth.css': '3',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -43,7 +43,7 @@ FROZEN = {
         'tokens.css': '13',
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '19',
-        'workbench-views.css': '187',
+        'workbench-views.css': '188',
         'workbench.css': '51',
         'worker-name.js': '2',
     },
@@ -166,7 +166,7 @@ def test_register_and_forgot_agree():
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
 # 2026-12-28（同步 dev 77d25e0f51 并集）：dev 侧 view 样式改动与 492 档并集，再抬一档 492→493，重算指纹。
 # 2026-12-28（同步 dev 49ac40e637 并集）：dev 侧 TinyPager/分页器共享 CSS 与 PR 侧 ObservabilityView 样式并集，525→526，重算指纹。
-ALL_VIEWS = ('559', 'd3d22cf5773a736d')
+ALL_VIEWS = ('560', '6fd0d4648ad38531')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -198,7 +198,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('407', '5973c7a1c13d0f8e')
+APP_JS = ('408', '264673c203d048c9')
 
 def _app_js_fingerprint() -> str:
     import hashlib
