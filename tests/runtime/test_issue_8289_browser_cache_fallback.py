@@ -82,13 +82,47 @@ class TestNativeCacheFallback:
         home = tmp_path / "home"
         local = home / ".cache" / "ms-playwright"
         _local_cache(home, "ms-playwright")
-        env = {"HOME": str(home)}
+        env = {"HOME": str(home), wce.ENV_NATIVE_CACHE_ALLOW_LOCAL: "1"}
 
         out = wce.inject_native_cache_env(env, str(work))
 
         assert env[wce.ENV_PLAYWRIGHT_BROWSERS_PATH] == str(local)
         assert out["playwright"] == str(local)
         assert out["sources"]["playwright"] == "local"
+        assert out["sources"]["host"]
+
+    def test_does_not_inject_foreign_local_cache_by_default(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(native_arch, "host_arch", lambda: "aarch64")
+        work = tmp_path / "ws"
+        work.mkdir()
+        home = tmp_path / "home"
+        _local_cache(home, "ms-playwright")
+        env = {"HOME": str(home)}
+        default_playwright = os.path.join(str(work), ".native-cache", "aarch64", "playwright")
+
+        out = wce.inject_native_cache_env(env, str(work))
+
+        assert env[wce.ENV_PLAYWRIGHT_BROWSERS_PATH] == default_playwright
+        assert out["sources"]["playwright"] == "default"
+        assert out["playwright"] == default_playwright
+        assert out["sources"]["host"]
+
+    def test_resolve_allows_local_only_with_explicit_opt_in(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(native_arch, "host_arch", lambda: "aarch64")
+        work = tmp_path / "ws"
+        work.mkdir()
+        home = tmp_path / "home"
+        local = home / ".cache" / "ms-playwright"
+        _local_cache(home, "ms-playwright")
+
+        off = wce.resolve_native_framework_dir(
+            {"HOME": str(home)}, "playwright", workdir=str(work), host="aarch64")
+        on = wce.resolve_native_framework_dir(
+            {"HOME": str(home)}, "playwright", workdir=str(work), host="aarch64",
+            allow_local=True)
+
+        assert off == ("", "default")
+        assert on == (str(local), "local")
 
     def test_preserves_existing_valid_env_var(self, tmp_path, monkeypatch):
         monkeypatch.setattr(native_arch, "host_arch", lambda: "aarch64")
@@ -113,7 +147,7 @@ class TestNativeCacheFallback:
         home = tmp_path / "home"
         local = home / ".cache" / "ms-playwright"
         _local_cache(home, "ms-playwright")
-        env = {"HOME": str(home),
+        env = {"HOME": str(home), wce.ENV_NATIVE_CACHE_ALLOW_LOCAL: "1",
                wce.ENV_PLAYWRIGHT_BROWSERS_PATH: str(tmp_path / "missing")}
 
         out = wce.inject_native_cache_env(env, str(work))
@@ -150,6 +184,7 @@ class TestNativeCacheFallback:
         assert out["sources"]["playwright"] == "default"
         assert env[wce.ENV_PLAYWRIGHT_BROWSERS_PATH] == \
             os.path.join(str(work), ".native-cache", "aarch64", "playwright")
+        assert out["playwright"] == env[wce.ENV_PLAYWRIGHT_BROWSERS_PATH]
 
 
 class TestUsableBrowserBinary:
@@ -298,7 +333,7 @@ class TestBrowserDependencyProbe:
         home = tmp_path / "home"
         local = home / ".cache" / "ms-playwright"
         _local_cache(home, "ms-playwright")
-        env = {"HOME": str(home)}
+        env = {"HOME": str(home), wce.ENV_NATIVE_CACHE_ALLOW_LOCAL: "1"}
 
         wce.inject_native_cache_env(env, str(work))
         out = probe_browser_dependencies(str(work), env, host="aarch64")

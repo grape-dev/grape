@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 
 from src.domains.runtime.engine import native_arch
 from src.kernel.config import log
@@ -619,16 +620,32 @@ def native_cache_dir(workdir: str, arch: str | None = None) -> str:
 
 
 ENV_HOME = "HOME"
+ENV_NATIVE_CACHE_ALLOW_LOCAL = "GRAPE_NATIVE_CACHE_ALLOW_LOCAL"
 _NATIVE_FRAMEWORK_ENV_VARS = {
     "puppeteer": ENV_PUPPETEER_CACHE_DIR,
     "playwright": ENV_PLAYWRIGHT_BROWSERS_PATH,
 }
+_LOCAL_CACHE_TRUTHY = ("1", "true", "yes", "on", "y")
+
+
+def native_cache_host_id() -> str:
+    """Identify the host whose HOME-local browser cache would be injected."""
+    return (str(os.environ.get("GRAPE_HOSTNAME") or "").strip()
+            or (socket.gethostname() or "").strip() or "unknown")
+
+
+def _local_cache_allowed(env: dict, allow_local: bool) -> bool:
+    if allow_local:
+        return True
+    raw = str(env.get(ENV_NATIVE_CACHE_ALLOW_LOCAL) or "").strip().lower()
+    return raw in _LOCAL_CACHE_TRUTHY
 
 
 def resolve_native_framework_dir(env: dict, framework: str, *,
                                  workdir: str = "",
                                  host: str | None = None,
-                                 platform_id: str | None = None) -> tuple[str, str]:
+                                 platform_id: str | None = None,
+                                 allow_local: bool = False) -> tuple[str, str]:
     env_name = _NATIVE_FRAMEWORK_ENV_VARS[framework]
     expected = host or native_arch.host_arch()
     existing = str(env.get(env_name) or "").strip()
@@ -642,11 +659,16 @@ def resolve_native_framework_dir(env: dict, framework: str, *,
         if default_dir and native_arch.usable_browser_binary(
                 default_dir, host=expected, platform_id=platform_id):
             return default_dir, "workspace"
-    home = str(env.get(ENV_HOME) or "").strip() or None
-    local = native_arch.detect_local_browser_cache(
-        framework, home=home, host=expected, platform_id=platform_id)
-    if local:
-        return local, "local"
+    # Issue #8289 / CS5-16: the HOME-local cache path is only visible on the
+    # host that runs this injection process. It must never be injected into a
+    # task env by default (tasks may run on a remote/sandbox worker); callers
+    # opt in explicitly via allow_local or GRAPE_NATIVE_CACHE_ALLOW_LOCAL.
+    if _local_cache_allowed(env, allow_local):
+        home = str(env.get(ENV_HOME) or "").strip() or None
+        local = native_arch.detect_local_browser_cache(
+            framework, home=home, host=expected, platform_id=platform_id)
+        if local:
+            return local, "local"
     return "", "default"
 
 
@@ -671,8 +693,11 @@ def inject_native_cache_env(env: dict, workdir: str) -> dict:
         target = resolved or framework_dirs[framework]
         if target:
             env[env_name] = target
-        out[framework] = resolved
+        # CS2-04: out[framework] mirrors the value actually injected into env
+        # (including the default workspace fallback path).
+        out[framework] = target
         out["sources"][framework] = source
+    out["sources"]["host"] = native_cache_host_id()
     return out
 
 
