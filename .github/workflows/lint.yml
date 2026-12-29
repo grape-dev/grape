@@ -72,6 +72,9 @@ jobs:
       - name: Worker closing scope free variable regression (issue #8188)
         run: |
           python -m pytest -q tests/runtime/test_worker_closing_scope_freevars.py
+      - name: Worker notification and health paths avoid API server imports
+        run: |
+          python -m pytest -q tests/runtime/test_worker_no_server_import.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
