@@ -8431,13 +8431,13 @@ def dashboard_recent_events_any(repo_keys, agent_types, per_type_limit: int = 2,
     lim = max(1, int(per_type_limit))
     ol = max(1, int(overall_limit))
     parts: list[str] = [
-        "SELECT 'all' AS k, * FROM ("
+        f"SELECT 'all' AS k, {sel} FROM ("
         f"SELECT {sel} FROM events WHERE repo_key IN ({ph})"
         f" ORDER BY seq DESC LIMIT {ol}) AS overall_events"]
     args: list[Any] = list(keys)
     for atype in types:
         parts.append(
-            "SELECT 'type' AS k, * FROM ("
+            f"SELECT 'type' AS k, {sel} FROM ("
             f"SELECT {sel} FROM events WHERE repo_key IN ({ph}) AND agent_type=?"
             f" ORDER BY seq DESC LIMIT {lim}) AS type_events")
         args.extend(keys)

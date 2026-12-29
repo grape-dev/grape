@@ -1643,8 +1643,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
 
     agent_sessions = []
     try:
-        agent_sessions = []
-        for r in runtime_public.agent_sessions_with_runtime(_repo_keys):
+        for r in (_sess_rows or []):
             _backend = r[1] or ""
             if _backend and r[5] not in ("", "active"):
                 _backend = ""
@@ -1654,20 +1653,21 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
 
-    agent_recent_events = {}
-    try:
-        for atype in ["vod", "issue", "coding", "qa", "sre"]:
-            _rows_C = runtime_public.query_events_any(
-                "seq, event_type, agent_type, title, summary, status, created_at",
-                f"repo_key IN ({_rk_placeholders}) AND agent_type=?",
-                tuple(_repo_keys) + (atype,), "seq DESC", 2)
-            agent_recent_events[atype] = [
-                {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
-                 "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6])}
-                for r in _rows_C
-            ]
-    except Exception:
-        pass
+    if not _ev_batch:
+        agent_recent_events = {}
+        try:
+            for atype in ["vod", "issue", "coding", "qa", "sre"]:
+                _rows_C = runtime_public.query_events_any(
+                    "seq, event_type, agent_type, title, summary, status, created_at",
+                    f"repo_key IN ({_rk_placeholders}) AND agent_type=?",
+                    tuple(_repo_keys) + (atype,), "seq DESC", 2)
+                agent_recent_events[atype] = [
+                    {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
+                     "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6])}
+                    for r in _rows_C
+                ]
+        except Exception:
+            pass
 
     agent_types_present = {a["agent_type"] for a in agent_sessions}
     for atype in all_types:
@@ -1894,14 +1894,20 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     try:
         import time as _time
         _week_cutoff = _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime(_time.time() - 7 * 86400))
-        _ev = runtime_public.event_dashboard_metrics(_repo_keys, _week_cutoff)
-        metrics["total_issues"] = _ev["total_issues"]
-        completed = _ev["completed"]
-        failed = _ev["failed"]
+        _ev_key = ("dashboard_metrics", tuple(sorted(_repo_keys)))
+        _ev, _ev_hit = _meta_cache_get(_ev_key, ttl=_DASHBOARD_METRICS_CACHE_TTL)
+        if not _ev_hit:
+            _ev = runtime_public.event_dashboard_metrics(_repo_keys, _week_cutoff)
+            if _ev:
+                _meta_cache_put(_ev_key, _ev)
+        _ev = _ev or {}
+        metrics["total_issues"] = _ev.get("total_issues", 0)
+        completed = _ev.get("completed", 0)
+        failed = _ev.get("failed", 0)
         total_done = completed + failed
         metrics["auto_resolution"] = round(completed / total_done * 100, 1) if total_done > 0 else 0.0
-        metrics["events_week"] = _ev["events_week"]
-        avg_dur = _ev["avg_duration"]
+        metrics["events_week"] = _ev.get("events_week", 0)
+        avg_dur = _ev.get("avg_duration")
         metrics["avg_response"] = round(avg_dur, 1) if avg_dur else 0
     except Exception:
         pass
@@ -2010,18 +2016,20 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
 
 _META_CACHE_LOCK = threading.RLock()
 _META_CACHE_TTL = 45.0
+_DASHBOARD_METRICS_CACHE_TTL = 90.0
 _META_CACHE_MAX = 512
 _META_CACHE: OrderedDict = OrderedDict()
 
 
-def _meta_cache_get(key):
+def _meta_cache_get(key, ttl: float = None):
     import time as _t
+    _ttl = _META_CACHE_TTL if ttl is None else ttl
     with _META_CACHE_LOCK:
         hit = _META_CACHE.get(key)
         if hit is None:
             return None, False
         ts, val = hit
-        if (_t.monotonic() - ts) > _META_CACHE_TTL:
+        if (_t.monotonic() - ts) > _ttl:
             _META_CACHE.pop(key, None)
             return None, False
         _META_CACHE.move_to_end(key)
@@ -2034,9 +2042,6 @@ def _meta_cache_put(key, val):
     with _META_CACHE_LOCK:
         _META_CACHE[key] = (now, val)
         _META_CACHE.move_to_end(key)
-        stale = [k for k, (ts, _) in list(_META_CACHE.items()) if (now - ts) > _META_CACHE_TTL]
-        for k in stale:
-            _META_CACHE.pop(k, None)
         while len(_META_CACHE) > _META_CACHE_MAX:
             _META_CACHE.popitem(last=False)
     return val
