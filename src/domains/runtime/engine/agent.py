@@ -625,7 +625,8 @@ def _probe_session_fingerprint(cli_path: str) -> str:
     import re as _re
     h = _hashlib.sha256()
     h.update((cli_path or "").encode("utf-8", errors="replace"))
-    hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    from src.kernel.hermes_home import hermes_home as _hermes_home_path
+    hermes_home = _hermes_home_path()
     h.update(hermes_home.encode("utf-8", errors="replace"))
     names = {
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
