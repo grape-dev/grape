@@ -6161,7 +6161,7 @@
           "git-repo"
         ],
         "summary": "Create issue",
-        "description": "Creates an issue (title/body/assignee/priority/issue_type). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported where the provider declares a native mapping (GitCode enterprise spaces, forwarded as `issue_severity`/`issue_type`) and are rejected with 422 on other providers instead of silently keeping the default. After creation the issue is read back: a requested field that did not persist returns 422 with the created issue number (read-back unavailable only logs a warning).",
+        "description": "Creates an issue (title/body/assignee/priority/issue_type). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported where the provider declares a native mapping (GitCode enterprise spaces, forwarded as `issue_severity`/`issue_type`) and are rejected with 422 on other providers instead of silently keeping the default. After creation the issue is read back: a requested field that did not persist returns 422 with the created issue number (read-back unavailable only logs a warning). Idempotent merge: when an incoming ticket matches an existing open issue, the existing Issue object is returned (201) with extra fields `created=false`, `merged=true`, `merged_into`, `matched_by`, `merge_note_posted`.",
         "operationId": "gitrepo_issues_create",
         "parameters": [
           {
@@ -6204,7 +6204,7 @@
           }
         },
         "responses": {
-          "200": {
+          "201": {
             "description": "Successful Response",
             "content": {
               "application/json": {
@@ -8046,7 +8046,7 @@
           "git-repo"
         ],
         "summary": "Create PR comment",
-        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) can fall back to the PR's linked Issue comments channel. Issue #7056 A14: that fallback is on by default (backward compatible); pass allow_merged_fallback=false to fail closed with 422 + error_code=pr_comment_channel_closed (explicit 'PR comment NOT written', plus the linked Issue number when resolvable). With the default (true) the response carries degraded=true / degraded_reason=pr_merged_405 and comment_target.used=true. Issue #6615: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present) and the issue-N source branch, plus title #N minus the PR's own number, and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before Issue #7497: the response `id` retains its original (hex string) form for backward compatibility; the numeric id is in `note_id` (use it for update/delete); `id_hex` (plus legacy `node_id`/`hex_id`) is an alias for the hex id. The PR number must be a positive integer (non-positive returns 400 before any upstream call).",
+        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) can fall back to the PR's linked Issue comments channel. Issue #7056 A14: that fallback is on by default (backward compatible); pass allow_merged_fallback=false to fail closed with 422 + error_code=pr_comment_channel_closed (explicit 'PR comment NOT written', plus the linked Issue number when resolvable). With the default (true) the response carries degraded=true / degraded_reason=pr_merged_405 and comment_target.used=true. Issue #6615/#7726: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present), the issue-N source branch, declarative/URL links in title, body and PR comments (same-number explicit links kept), bare #N in body and PR comments ignored as background references, and a bare #N in the title kept unless equal to the PR's own number; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before Issue #7497: the response `id` retains its original (hex string) form for backward compatibility; the numeric id is in `note_id` (use it for update/delete); `id_hex` (plus legacy `node_id`/`hex_id`) is an alias for the hex id. The PR number must be a positive integer (non-positive returns 400 before any upstream call).",
         "operationId": "gitrepo_pulls_comments_create",
         "parameters": [
           {
@@ -38620,15 +38620,6 @@
               "default": "24h",
               "title": "Range"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -38746,15 +38737,6 @@
                 }
               ],
               "title": "Limit"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -39346,15 +39328,6 @@
               "default": 0,
               "title": "Offset"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -39399,33 +39372,12 @@
         "summary": "Log sources available in the caller's scope",
         "description": "Distinct log sources (master / worker names) present in the caller's visible scope.",
         "operationId": "obs_logs_sources",
-        "parameters": [
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
               }
             }
           }
@@ -39470,15 +39422,6 @@
               "type": "boolean",
               "default": true,
               "title": "With Steps"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -39541,15 +39484,6 @@
             "schema": {
               "type": "string",
               "title": "Issue Id"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -39677,15 +39611,6 @@
               "type": "string",
               "default": "",
               "title": "Repo"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -39937,15 +39862,6 @@
               "default": "",
               "title": "Before"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -40020,15 +39936,6 @@
               "default": 0,
               "title": "Promotion Age Hours"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -40093,15 +40000,6 @@
               "default": "",
               "title": "Issue"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -40155,15 +40053,6 @@
               "type": "integer",
               "default": 20,
               "title": "Limit"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -40249,15 +40138,6 @@
               "default": "minute",
               "title": "Resolution"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -40311,15 +40191,6 @@
               "type": "string",
               "default": "",
               "title": "Repo"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -40384,15 +40255,6 @@
               "default": "",
               "title": "Repo"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -40455,15 +40317,6 @@
               "type": "string",
               "default": "",
               "title": "Repo"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -40548,15 +40401,6 @@
               "default": "",
               "title": "Run Kind"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -40629,15 +40473,6 @@
               "default": "",
               "title": "Repo"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -40700,15 +40535,6 @@
               "type": "string",
               "default": "",
               "title": "Repo"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -40793,15 +40619,6 @@
               "type": "integer",
               "default": 24,
               "title": "Buckets"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -40989,15 +40806,6 @@
               "default": 0,
               "title": "Offset"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -41062,15 +40870,6 @@
               "default": "",
               "title": "Repo"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -41134,15 +40933,6 @@
               "default": "",
               "title": "Repo"
             }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -41205,15 +40995,6 @@
               "type": "string",
               "default": "",
               "title": "Repo"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "title": "Authorization"
             }
           }
         ],
@@ -48985,6 +48766,15 @@
               }
             ],
             "title": "Test Evidence"
+          },
+          "allow_base_override": {
+            "type": "boolean",
+            "title": "Allow base override",
+            "description": "Explicit release override for worker sessions: allows a PR whose base differs from the task scene work_branch (e.g. release PR targeting main).",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -53888,83 +53678,6 @@
         },
         "type": "object",
         "title": "DevBoxRevalidateBody"
-      },
-      "FeedbackBody": {
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "feedback_type": {
-            "type": "string",
-            "title": "Feedback Type",
-            "default": "create_issue"
-          },
-          "comment": {
-            "type": "string",
-            "title": "Comment",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "title": "FeedbackBody"
-      },
-      "ConfigBody": {
-        "properties": {
-          "sandbox_mode": {
-            "type": "string",
-            "title": "Sandbox Mode",
-            "default": "required"
-          },
-          "degrade_policy": {
-            "type": "string",
-            "title": "Degrade Policy",
-            "default": "compatible"
-          }
-        },
-        "type": "object",
-        "title": "ConfigBody"
-      },
-      "WhitelistBody": {
-        "properties": {
-          "backend_name": {
-            "type": "string",
-            "title": "Backend Name"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
-          "method": {
-            "type": "string",
-            "title": "Method"
-          },
-          "path_prefix": {
-            "type": "string",
-            "title": "Path Prefix",
-            "default": "*"
-          },
-          "scheme": {
-            "type": "string",
-            "title": "Scheme",
-            "default": "https"
-          },
-          "port": {
-            "type": "integer",
-            "title": "Port",
-            "default": 443
-          }
-        },
-        "type": "object",
-        "required": [
-          "backend_name",
-          "domain",
-          "method"
-        ],
-        "title": "WhitelistBody"
       }
     },
     "securitySchemes": {
@@ -54403,8 +54116,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "e49f17401baae5010820b2ffdf5b5169b662be36",
-  "x-generated-at": "2026-12-28T12:19:18.484915+00:00",
-  "tags": [],
-  "x-contract-complete": true
+  "x-source-commit": "6101fbae95",
+  "x-generated-at": "2026-12-29T01:17:15.629904+00:00"
 }
