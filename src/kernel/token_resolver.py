@@ -478,8 +478,8 @@ class ExplicitRepoBotToken(TokenStrategy):
                       credential_kind="repo_credentials",
                       executor_context="token_resolve",
                       operation="repo_bot_hit", repo_key=repo_key)
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"ExplicitRepoBotToken: audit hit failed repo={repo_key}: {e}")
 
     def expired(self, repo_key: str) -> bool:
         return self._is_expired(repo_key)

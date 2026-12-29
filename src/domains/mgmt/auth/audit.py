@@ -426,7 +426,8 @@ def count_recent_events(event_type: str, since_seconds: float = 86400,
                 continue
             total += 1
         return total
-    except Exception:
+    except Exception as e:
+        log.warning(f"count_recent_events failed: {e}")
         return 0
 
 

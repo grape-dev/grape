@@ -3891,8 +3891,9 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
             _prov_obj = create_provider(prov)
             _bot_col = _prov_obj.token_storage_field() or ""
             _wh_col = _prov_obj.webhook_token_field() or ""
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"invalidate_repo_bot_credentials: resolve provider fields failed "
+                        f"repo={rk} prov={prov}: {e}")
         _sets = ["bot_token_status=''"]
         if _bot_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _bot_col):
             _sets.append(f"{_bot_col}=''")
@@ -3910,8 +3911,8 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
     except Exception as e:  
         try:
             _db.rollback()
-        except Exception:
-            pass
+        except Exception as rb_e:
+            log.warning(f"invalidate_repo_bot_credentials: rollback failed repo={rk}: {rb_e}")
         log.warning(f"invalidate_repo_bot_credentials: clear legacy columns failed "
                     f"repo={rk}: {e}")
 
