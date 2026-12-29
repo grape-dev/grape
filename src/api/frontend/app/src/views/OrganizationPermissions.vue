@@ -240,31 +240,26 @@
 
 
 <script setup>
-import { ref, reactive, computed, onMounted, watch, nextTick } from 'vue'
-import { PERMISSION_CATALOGS, capabilityDomainOf, catalogDesc, catalogLabel, catalogState, catalogSelectedCount, catalogLevelAllowed, catalogLevelLabel, catalogsForDomain, applyCatalogLevel } from './permissions/permissionCatalog.js'
+import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { PERMISSION_CATALOGS, CATALOG_LEVELS, capabilityDomainOf, catalogLabel, catalogDesc, catalogState, catalogSelectedCount, catalogLevelAllowed, catalogLevelLabel, catalogsForDomain, applyCatalogLevel } from './permissions/permissionCatalog.js'
 import {
   createPermissionLabels,
   scopeRepo as _scopeRepo,
   memberAdditionalGrants as _memberAdditionalGrants,
   createPermissionHelpers,
   useAccessGate,
+  createTranslator,
+  langIsEn,
+  apiCall,
 } from './permissions/helpers.js'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
-import { useKeyAdmin } from './permissions/useKeyAdmin.js'
 import { useRoleAdmin } from './permissions/useRoleAdmin.js'
 
 const props = defineProps({ initialTab: { type: String, default: 'org' } })
 const G = globalThis
 const API = G.API
-function t(key, params) {
-  const full = 'permissions.' + key
-  const v = G.I18N.t(full, params)
-  if (v && v !== full) return v
-  const accountKey = 'app.account.' + key
-  const a = G.I18N.t(accountKey, params)
-  return a && a !== accountKey ? a : key
-}
-function isEn() { return G.I18N.getLang && G.I18N.getLang() === 'en' }
+const t = createTranslator(G)
+function isEn() { return langIsEn(G) }
 const { categoryLabel, capName, roleLabel, reasonText, roleDomainLabel } = createPermissionLabels(isEn, t)
 
 const tab = ref(props.initialTab === 'personal' ? 'personal' : 'org')
@@ -285,7 +280,6 @@ const members = ref([])
 const roles = ref([])
 const caps = ref([])
 const bindings = ref([])
-const tokens = ref([])
 const repos = ref([])
 const repoScopeMap = ref({})
 const error = ref('')
@@ -326,7 +320,6 @@ function scopeLabel(scope) {
   if (s === 'platform') return t('scope_platform')
   return s || t('unknown_scope')
 }
-const preselectKey = ref('')
 const preselectMember = ref('')
 const personalOwner = ref(null)
 const restoringOwner = ref(false)
@@ -383,53 +376,21 @@ function _apiErrorText(e) {
   }
   return String((e && (e.error_code || e.message)) || detail || t('request_failed'))
 }
-async function call(method, url, body) {
-  try {
-    if (method === 'GET') return await API.get(url)
-    if (method === 'POST') return await API.post(url, body)
-    if (method === 'PUT') return await API.put(url, body)
-    if (method === 'PATCH') return await API.patch(url, body)
-    if (method === 'DEL') return await API.del(url)
-  } catch (e) {
+function call(method, url, body) {
+  return apiCall(G, method, url, body, function (e) {
     const msg = _apiErrorText(e)
     error.value = msg
     if (G.app && typeof G.app.showToast === 'function') G.app.showToast(msg)
-    throw e
-  }
-}
-async function initPersonalKeys(prefetched) {
-  const [c, tk] = prefetched || await Promise.all([
-    call('GET', '/authz/capabilities'),
-    call('GET', '/authz/api-tokens'),
-  ])
-  caps.value = c.items || []
-  tokens.value = tk.items || []
-  await loadKeyScopes(tokens.value)
-  let pickedKey = ''
-  if (preselectKey.value && tokens.value.some((k) => String(k.id) === String(preselectKey.value))) {
-    pickedKey = String(preselectKey.value)
-    keyId.value = pickedKey
-    setTab('personal')
-  }
-  if (!keyId.value && tokens.value.length) keyId.value = String(tokens.value[0].id)
-  if (!verifyKey.value && tokens.value.length) verifyKey.value = String(tokens.value[0].id)
-  if (!keyVerifyCaps.value.some((x) => x.code === verifyCap.value)) verifyCap.value = keyVerifyCaps.value[0]?.code || ''
-  if (pickedKey && canRead.value) await loadKeySelection()
-  preselectKey.value = ''
-  try {
-    localStorage.removeItem('permission_preselect_key')
-    localStorage.removeItem('permission_preselect_member')
-  } catch (e) { /* ignore */ }
+  })
 }
 async function loadOrg() {
   error.value = ''
   if (!orgId.value) return
   const q = '?org_id=' + encodeURIComponent(orgId.value)
-  const [m, c, rp, tk] = await Promise.all([
+  const [m, c, rp] = await Promise.all([
     call('GET', '/authz/members' + q),
     call('GET', '/authz/capabilities'),
     call('GET', '/authz/repos' + q),
-    call('GET', '/authz/api-tokens'),
   ])
   members.value = m.items || []
   const rpItems = rp.items || []
@@ -439,7 +400,7 @@ async function loadOrg() {
     rpItems.filter((x) => (x.name || x.repo_name) && x.scope)
       .map((x) => [x.name || x.repo_name, x.scope]),
   )
-  await initPersonalKeys([c, tk])
+  caps.value = c.items || []
   if (!orgVerifyCaps.value.some((x) => x.code === orgVerifyCap.value)) orgVerifyCap.value = orgVerifyCaps.value[0]?.code || ''
   if (preselectMember.value && members.value.some((m) => String(m.user_id) === String(preselectMember.value))) {
     grantMember.value = String(preselectMember.value)
@@ -452,45 +413,12 @@ async function loadOrg() {
   }
 }
 const {
-  keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyDetailLoading,
-  keyScopes, keyEditorHighlight, keyEditSeq,
-  fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
-  keyCapsFor, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
-  loadKeySelection, editKey, isKeyCapDisabled, keyCapHint,
-  changeKeyRowOrg, changeKeyRowKind, changeKeyRowRepo,
-} = useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab })
-const keyEditorEl = ref(null)
-const editingKeyName = computed(() => {
-  const k = tokens.value.find((x) => String(x.id) === String(keyId.value))
-  if (k) return k.name || t('unnamed')
-  return keyId.value ? t('unnamed') : ''
-})
-function prefersReducedMotion() {
-  return typeof window !== 'undefined'
-    && typeof window.matchMedia === 'function'
-    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-}
-watch(keyEditSeq, async () => {
-  await nextTick()
-  const el = keyEditorEl.value
-  if (!el) return
-  if (typeof el.scrollIntoView === 'function') {
-    el.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' })
-  }
-  if (typeof el.focus === 'function') el.focus({ preventScroll: true })
-})
-const keyDetailShown = computed(() => {
-  const rows = keyDetail.value || []
-  const scope = keyDetailScope.value
-  return scope ? rows.filter((g) => String(g.scope_ref || '') === scope) : rows
-})
-const {
   roleCode, roleDomain, picked, roleDetail, grantRoleCode, previewResult, previewRoleResult,
   grantMember, grantKind, grantRepo, orgVerifyMember, orgVerifyCap, orgVerifyKind,
-  orgVerifyRepo, orgVerifyResult, verifyKey, verifyCap, verifyKind, verifyRepo, verifyResult,
-  roleCaps, grantRoles, orgVerifyCaps, keyVerifyCaps, onGrantKindChange, onOrgVerifyKindChange,
-  onVerifyKindChange, selectAllRoleCaps, previewRole, saveRole, removeRole, showRole, editRole,
-  copyRole, previewGrant, grantSelected, changeMemberRole, removeMemberGrants, verifyOrg, revoke, verify,
+  orgVerifyRepo, orgVerifyResult,
+  roleCaps, grantRoles, orgVerifyCaps, onGrantKindChange, onOrgVerifyKindChange,
+  selectAllRoleCaps, previewRole, saveRole, removeRole, showRole, editRole,
+  copyRole, previewGrant, grantSelected, changeMemberRole, removeMemberGrants, verifyOrg, revoke,
 } = useRoleAdmin({
   API, G, orgId, caps, roles, bindings, members, repos, loadOrg, scopeOf, isPersonal,
   memberAdditionalGrants: (m, b) => _memberAdditionalGrants(m, b, isPersonal.value),
@@ -532,7 +460,7 @@ const roleDetailRows = computed(function () {
       desc: catalogDesc(catalog, t),
       state: catalogState(codes, catalog),
       selected: catalogSelectedCount(codes, catalog),
-      options: ['rw', 'ro', 'none'].map(function (level) {
+      options: CATALOG_LEVELS.map(function (level) {
         return { level: level, label: catalogLevelLabel(level, t), allowed: catalogLevelAllowed(catalog, level) }
       }),
       caps: items.filter(function (c) { return c && accepted.has(c.code) }),
@@ -586,7 +514,7 @@ const moduleCatalogRows = computed(function () {
       desc: catalogDesc(catalog, t),
       state: catalogState(picked.value, catalog),
       selected: catalogSelectedCount(picked.value, catalog),
-      options: ['rw', 'ro', 'none'].map(function (level) {
+      options: CATALOG_LEVELS.map(function (level) {
         return { level: level, label: catalogLevelLabel(level, t), allowed: catalogLevelAllowed(catalog, level) }
       }),
     }
@@ -635,14 +563,12 @@ async function refreshAccess() {
     members.value = []
     roles.value = []
     bindings.value = []
-    await initPersonalKeys()
     return
   }
   await loadOrg()
 }
 onMounted(async () => {
   try {
-    preselectKey.value = localStorage.getItem('permission_preselect_key') || ''
     preselectMember.value = localStorage.getItem('permission_preselect_member') || ''
     const el = document.getElementById('pageTitle')
     if (el) el.textContent = t('title')
@@ -769,46 +695,46 @@ function goBackToOrgMembers() { orgSub.value = 'members'; activeMemberId.value =
 <style scoped src="./permissions/redesign/v2.css"></style>
 <style scoped>
 .perm-v2 {
-  color: var(--ink); font-family: var(--font); font-size: 14px; line-height: 1.55; width: 100%; max-width: none; margin: 0; padding: 24px 28px 40px; box-sizing: border-box;
+  color: var(--t); font-family: var(--font); font-size: 14px; line-height: 1.55; width: 100%; max-width: none; margin: 0; padding: 24px 28px 40px; box-sizing: border-box;
 }
 .perm-v2.overlay { max-width: none; width: 100%; z-index: 2000; padding: 0; }
 .perm-v2 .members-table tbody tr.member-row { cursor: pointer; }
-.perm-v2 .members-table tbody tr.member-row:hover td { background: var(--bg-soft); }
-.perm-v2 .members-table tbody tr.member-row:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.perm-v2 .members-table tbody tr.member-row:hover td { background: var(--hover-row); }
+.perm-v2 .members-table tbody tr.member-row:focus-visible { outline: 2px solid var(--a); outline-offset: -2px; }
 .perm-v2 .detail-hero .member-avatar { width: 44px; height: 44px; font-size: 14px; flex: none; }
 .perm-v2 .detail-hero .detail-name { margin: 0; font-size: 17px; font-weight: 650; line-height: 1.3; }
-.perm-v2 .detail-hero .detail-sub { color: var(--ink3); font-size: 12px; margin-top: 2px; }
+.perm-v2 .detail-hero .detail-sub { color: var(--t3); font-size: 12px; margin-top: 2px; }
 .perm-v2 .detail-status { margin-left: auto; }
 .perm-v2 .add-role-toggle { margin-top: 10px; height: 30px; padding: 0 11px; font-size: 12px; }
 .perm-v2 .add-role-toggle svg { width: 13px; height: 13px; }
-.perm-v2 .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid var(--line2); border-radius: 14px; color: var(--ink3); }
-.perm-v2 .empty-state b { color: var(--ink2); font-weight: 500; font-size: 12px; }
-.perm-v2 .perm-member-box { padding: 0; border: 1px solid var(--line2); border-radius: 14px; background: var(--surf); overflow: hidden; }
-.perm-v2 .card-toolbar { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.perm-v2 .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid var(--b); border-radius: 14px; color: var(--t3); }
+.perm-v2 .empty-state b { color: var(--t2); font-weight: 500; font-size: 12px; }
+.perm-v2 .perm-member-box { padding: 0; border: 1px solid var(--b); border-radius: 14px; background: var(--c); overflow: hidden; }
+.perm-v2 .card-toolbar { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--hairline); }
 .perm-v2 .card-toolbar .search-box { width: 240px; }
 .perm-v2 .member-cell { display: flex; align-items: center; gap: 10px; }
-.perm-v2 .member-cell b { display: block; color: var(--ink); font-weight: 600; }
-.perm-v2 .member-cell span { color: var(--ink3); font-size: 11px; }
+.perm-v2 .member-cell b { display: block; color: var(--t); font-weight: 600; }
+.perm-v2 .member-cell span { color: var(--t3); font-size: 11px; }
 .perm-v2 .role-detail-drawer .seg-btn { cursor: default; }
 .perm-v2 .role-detail-drawer .seg-btn.is-static-disabled { opacity: .42; }
-.perm-v2 .role-detail-drawer .catalog-detail.role-detail-caps { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); flex-basis: 100%; }
-.perm-v2 .role-detail-drawer .role-detail-cap { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink2); font-size: 11px; line-height: 1.6; }
-.perm-v2 .role-detail-drawer .role-detail-cap code { color: var(--ink3); font-family: var(--mono); font-size: 10.5px; }
+.perm-v2 .role-detail-drawer .catalog-detail.role-detail-caps { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hairline); flex-basis: 100%; }
+.perm-v2 .role-detail-drawer .role-detail-cap { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid var(--hairline); border-radius: 999px; color: var(--t2); font-size: 11px; line-height: 1.6; }
+.perm-v2 .role-detail-drawer .role-detail-cap code { color: var(--t3); font-family: var(--mono); font-size: 10.5px; }
 .perm-v2 .role-list-head { align-items: center; justify-content: space-between; }
 .perm-v2 .drawer .field { margin-bottom: 12px; }
 .perm-v2 .drawer .field .input, .perm-v2 .drawer .field .select { width: 100%; }
 .perm-v2 .drawer .catalog-row { flex-wrap: wrap; }
 .perm-v2 .drawer .cap-option { display: flex; align-items: flex-start; }
 .perm-v2 .drawer .perm-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
-.perm-v2 .member-avatar { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 50%; color: #fff; font-size: 10px; font-weight: 600; }
-.perm-v2 .member-cell .member-avatar { color: #fff; font-size: 10px; }
-.perm-v2 .text-btn { padding: 2px 6px; border-radius: 6px; color: var(--ink2); font-size: 11px; cursor: pointer; }
-.perm-v2 .text-btn:hover { background: var(--bg-soft); color: var(--ink); }
-.perm-v2 .text-btn.danger { color: var(--red-ink); }
-.perm-v2 .table-foot { display: flex; justify-content: space-between; padding: 10px 16px; color: var(--ink3); font-size: 11px; border-top: 1px solid var(--line); }
+.perm-v2 .member-avatar { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 50%; color: var(--on-accent); font-size: 10px; font-weight: 600; }
+.perm-v2 .member-cell .member-avatar { color: var(--on-accent); font-size: 10px; }
+.perm-v2 .text-btn { padding: 2px 6px; border-radius: 6px; color: var(--t2); font-size: 11px; cursor: pointer; }
+.perm-v2 .text-btn:hover { background: var(--hover-row); color: var(--t); }
+.perm-v2 .text-btn.danger { color: var(--r); }
+.perm-v2 .table-foot { display: flex; justify-content: space-between; padding: 10px 16px; color: var(--t3); font-size: 11px; border-top: 1px solid var(--hairline); }
 .perm-v2 .perm-member-box .members-table th { text-align: left; }
 .perm-v2 .members-table td:nth-child(4) .row-action { margin-left: -7px; }
-.perm-v2 .member-detail-row td { background: var(--bg-soft); padding: 12px 16px; }
+.perm-v2 .member-detail-row td { background: var(--hover-row); padding: 12px 16px; }
 .perm-v2 .member-detail .key-catalog { margin-top: 8px; }
 .perm-v2 .member-detail .perm-actions { display: flex; gap: 6px; margin-top: 10px; }
 .perm-v2 .org-grant-card { margin-top: 12px; }
@@ -823,9 +749,9 @@ function goBackToOrgMembers() { orgSub.value = 'members'; activeMemberId.value =
 .perm-v2 .key-editor-role .catalog-row { flex-wrap: wrap; }
 .perm-v2 .key-editor-role .cap-option { display: flex; align-items: center; }
 .perm-v2 .empty-state.personal-org-empty { padding: 46px 20px; gap: 8px; text-align: center; border: 0; border-radius: 0; }
-.perm-v2 .personal-org-empty b { color: var(--ink); font-size: 15px; font-weight: 650; }
-.perm-v2 .personal-org-empty > span { max-width: 480px; color: var(--ink2); font-size: 12px; line-height: 1.7; }
-.perm-v2 .perm-restore { display: flex; align-items: center; gap: 10px; margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-soft); }
+.perm-v2 .personal-org-empty b { color: var(--t); font-size: 15px; font-weight: 650; }
+.perm-v2 .personal-org-empty > span { max-width: 480px; color: var(--t2); font-size: 12px; line-height: 1.7; }
+.perm-v2 .perm-restore { display: flex; align-items: center; gap: 10px; margin: 12px 0; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 10px; background: var(--hover-row); }
 .perm-v2 .perm-restore p { margin: 0; font-size: 12px; }
-.perm-v2 .org-v2 .drawer-section-hint { margin: 0 0 8px; color: var(--ink3); font-size: 11.5px; }
+.perm-v2 .org-v2 .drawer-section-hint { margin: 0 0 8px; color: var(--t3); font-size: 11.5px; }
 </style>

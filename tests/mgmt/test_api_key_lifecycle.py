@@ -415,8 +415,11 @@ def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
     role_calls = []
     grant_calls = []
 
-    def fake_effective(*, subject, capability, scope):
-        return {"allow": capability == "repo.code.read"}
+    scope_calls = []
+
+    def fake_effective_capabilities(*, subject, scope, credential_kind="jwt", tier="write"):
+        scope_calls.append((subject, scope))
+        return {"repo.code.read"}
 
     def fake_upsert_role(code, org_id, payload):
         role_calls.append((code, org_id, payload["capabilities"]))
@@ -424,7 +427,7 @@ def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
     def fake_grant(**kwargs):
         grant_calls.append(kwargs)
 
-    monkeypatch.setattr(authz_local, "get_effective", fake_effective)
+    monkeypatch.setattr(authz_local, "effective_capabilities", fake_effective_capabilities)
     monkeypatch.setattr(authz_local, "upsert_role", fake_upsert_role)
     monkeypatch.setattr(authz_local, "grant", fake_grant)
     resp = client.post(
@@ -445,46 +448,43 @@ def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
     assert data["permission_status"] == "granted"
     assert data["grant_count"] == 1
     assert data["granted_scopes"] == ["org:org-1/repo:demo"]
+    assert scope_calls == [(f"grape:{user['id']}", "org:org-1/repo:demo")]
     assert len(role_calls) == 1 and role_calls[0][2] == ["repo.code.read"]
     assert len(grant_calls) == 1
     assert grant_calls[0]["scope"] == "org:org-1/repo:demo"
     assert grant_calls[0]["subject"] == f"key:{data['id']}"
 
 
-def test_create_api_key_grants_validate_against_calling_key_subject(monkeypatch):
-    from src.api import authz_local
-
+def test_api_key_cannot_create_key_with_grants():
     user = _make_user()
-    bootstrap = client.post(
+    bootstrap_resp = client.post(
         "/api/settings/api-keys",
-        json={"name": "bootstrap", "valid_until": _VALID_UNTIL},
+        json={"name": "bootstrap-actor", "valid_until": _VALID_UNTIL},
         headers={"Authorization": f"Bearer {_jwt_token(user)}"},
     )
-    assert bootstrap.status_code == 200
-    key_id = bootstrap.json()["id"]
-    seen = []
-
-    def fake_effective(*, subject, capability, scope):
-        seen.append((subject, capability, scope))
-        return {"allow": False}
-
-    monkeypatch.setattr(authz_local, "get_effective", fake_effective)
+    assert bootstrap_resp.status_code == 200
+    api_headers = {"Authorization": f"Bearer {bootstrap_resp.json()['key']}"}
     resp = client.post(
         "/api/settings/api-keys",
         json={
-            "name": "child",
+            "name": "escalated",
             "valid_until": _VALID_UNTIL,
             "grants": [{
                 "org_id": "org-1",
                 "scope": "org:org-1/repo:demo",
-                "capabilities": ["org.settings.write"],
+                "capabilities": ["repo.code.read"],
             }],
         },
-        headers={"Authorization": f"Bearer {bootstrap.json()['key']}"},
+        headers=api_headers,
     )
-    assert resp.status_code == 200
-    assert resp.json()["grant_count"] == 0
-    assert seen == [(f"key:{key_id}", "org.settings.write", "org:org-1/repo:demo")]
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == "API_KEY_MANAGEMENT_REQUIRES_JWT"
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT COUNT(*) FROM api_tokens WHERE user_id=? AND name='escalated'",
+            (user["id"],),
+        ).fetchone()
+    assert row[0] == 0
 
 
 def test_create_api_key_rejects_grant_scope_outside_org_boundary():

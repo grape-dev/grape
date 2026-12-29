@@ -1,11 +1,10 @@
 import { ref, computed, watch } from 'vue'
 import { PERMISSION_CATALOGS, capabilityDomainOf } from './permissionCatalog.js'
+import { saveRoleFlow, removeRoleFlow, changeMemberRoleFlow } from './roleAdminOps.js'
 
 /** 角色/成员授权与有效判定验证（组织权限页职责拆分）。 */
-function showConfirmAboveOverlay(message, onConfirm) {
-  globalThis.app.showConfirm(message, onConfirm)
-  const overlay = document.getElementById('grapeConfirmOverlay')
-  if (overlay) overlay.style.zIndex = '2200'
+function showConfirmOnTop(message, onConfirm) {
+  globalThis.app.showConfirm(message, onConfirm, { top: true })
 }
 
 export function useRoleAdmin({
@@ -59,25 +58,19 @@ export function useRoleAdmin({
       role_code: roleCode.value, org_id: orgId.value, capabilities: picked.value,
     })
   }
+  function notifyRole(message) {
+    if (G.app && typeof G.app.showToast === 'function') G.app.showToast(message)
+  }
   async function saveRole() {
-    const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
-    const capabilities = picked.value.filter((code) => roleCapCodes.has(code))
-    await call('PUT', url, { code: roleCode.value, org_id: orgId.value, selector: null, capabilities: capabilities })
-    G.app.showToast(t('role_saved', { code: roleCode.value }))
-    picked.value = []
-    previewRoleResult.value = null
-    await loadOrg()
+    await saveRoleFlow({
+      call: call, notify: notifyRole, t: t, roleCode: roleCode, orgId: orgId, picked: picked,
+      previewRoleResult: previewRoleResult, roleCapCodes: roleCapCodes, loadOrg: loadOrg,
+    })
   }
   function removeRole(code) {
-    showConfirmAboveOverlay(t('confirm_delete_role', { code: code }), async function () {
-      let failed = ''
-      try {
-        await call('DEL', '/authz/roles/' + encodeURIComponent(code) + '?org_id=' + encodeURIComponent(orgId.value))
-      } catch (e) {
-        failed = e && (e.error_code || e.message) || t('delete_failed')
-      }
-      await loadOrg()
-      if (failed) error.value = failed
+    removeRoleFlow({
+      code: code, orgId: orgId.value, call: call, loadOrg: loadOrg,
+      error: error, notify: notifyRole, t: t, showConfirm: showConfirmOnTop,
     })
   }
   async function showRole(code) {
@@ -140,13 +133,10 @@ export function useRoleAdmin({
     previewResult.value = null
     await loadOrg()
   }
-  async function changeMemberRole(m) {
-    const next = m.role === 'admin' ? 'member' : 'admin'
-    const label = next === 'admin' ? t('admin_role') : t('member_role')
-    showConfirmAboveOverlay(t('confirm_set_role', { name: m.username || m.user_id, label: label }), async function () {
-      await call('PATCH', '/orgs/' + encodeURIComponent(orgId.value) + '/members/' + encodeURIComponent(m.user_id), { role: next })
-      G.app.showToast(t('role_updated', { label: label }))
-      await loadOrg()
+  function changeMemberRole(m) {
+    changeMemberRoleFlow({
+      member: m, orgId: orgId.value, call: call, loadOrg: loadOrg,
+      error: error, notify: notifyRole, t: t, showConfirm: showConfirmOnTop,
     })
   }
   async function removeMemberGrants(uid) {

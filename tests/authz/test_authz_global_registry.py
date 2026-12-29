@@ -17,20 +17,6 @@ def test_derive_org_route():
     assert derive("/api/orgs/7e92/members/9/roles", "POST") == ("org.member.create", "org")
 
 
-def test_runtime_settings_routes_not_exempt_from_global_pep():
-    from src.api import authz_global
-
-    for path in (
-        "/api/settings/agent-runtimes",
-        "/api/settings/agent-runtimes/rid-1/tags",
-        "/api/settings/runtime-devices",
-        "/api/settings/backend-agents",
-    ):
-        assert authz_global._exempt(path) is False
-    assert authz_global._EXPLICIT_ROUTES[("/api/settings/agent-runtimes/{rid}/tags", "POST")] == \
-        ("self.runtime.write", "self")
-
-
 def test_derive_platform_route():
     assert derive("/api/scenes/9/apply", "POST") == ("repo.scene.apply", "repo")
     assert derive("/health", "GET") is None
@@ -258,3 +244,59 @@ def test_api_key_non_repo_scopes_go_through_pdp_and_strict_write(monkeypatch, ca
         assert strict_w.json()["detail"]["error_code"] == "API_KEY_WRITE_FORBIDDEN"
         strict_r = client.get("/api/orgs/org-1/members")
         assert strict_r.status_code == 200
+
+
+def test_runtime_settings_routes_are_pep_guarded(monkeypatch):
+    from fastapi import APIRouter, FastAPI
+    from fastapi.testclient import TestClient
+    from src.api import authz_global, authz_pep, deps
+
+    router = APIRouter()
+
+    @router.get("/settings/agent-runtimes")
+    def _list_runtimes():
+        return {"ok": True}
+
+    @router.get("/settings/agent-runtimes/{rid}/tags")
+    def _tags(rid: int):
+        return {"ok": True}
+
+    @router.get("/settings/backend-agents")
+    def _backends():
+        return {"ok": True}
+
+    @router.post("/settings/agent-runtimes/refresh")
+    def _refresh():
+        return {"ok": True}
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    monkeypatch.setenv("GRAPE_AUTHZ_GLOBAL", "enforce")
+    user = {"id": "u1", "username": "ci", "auth_type": "api_key", "api_token_id": "k1"}
+    monkeypatch.setattr(deps, "get_current_user_or_api_key_or_admin", lambda request: user)
+    calls = []
+
+    def _check(**kw):
+        calls.append(kw)
+        return {"allow": False, "reason": "NO_GRANT"}
+
+    monkeypatch.setattr(authz_pep, "check", _check)
+    authz_global.install(app)
+    with TestClient(app) as client:
+        for method, path, capability in (
+            ("GET", "/api/settings/agent-runtimes", "self.runtime.read"),
+            ("GET", "/api/settings/agent-runtimes/7/tags", "self.runtime.read"),
+            ("GET", "/api/settings/backend-agents", "self.runtime.read"),
+            ("POST", "/api/settings/agent-runtimes/refresh", "self.runtime.write"),
+        ):
+            r = client.request(method, path)
+            assert r.status_code == 403, (path, r.text)
+            detail = r.json()["detail"]
+            assert detail["capability"] == capability
+            assert detail["scope"] == "self:u1"
+    assert [c["capability"] for c in calls] == [
+        "self.runtime.read",
+        "self.runtime.read",
+        "self.runtime.read",
+        "self.runtime.write",
+    ]

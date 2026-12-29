@@ -5,7 +5,7 @@ export const PERMISSION_CATALOGS = [
     write: ['org.member.create', 'org.member.grant', 'org.member.update', 'org.role.grant'],
   },
   {
-    id: 'orgAdmin', labelKey: 'catalog_org_admin_label', descKey: 'catalog_org_admin_desc', domain: 'org', defaultLevel: 'rw',
+    id: 'orgAdmin', labelKey: 'catalog_orgAdmin_label', descKey: 'catalog_orgAdmin_desc', domain: 'org', defaultLevel: 'rw',
     read: [],
     write: ['org.settings.write', 'org.repo.create', 'org.repo.update'],
   },
@@ -15,14 +15,9 @@ export const PERMISSION_CATALOGS = [
     write: [],
   },
   {
-    id: 'codeReview', labelKey: 'catalog_code_review_label', descKey: 'catalog_code_review_desc', domain: 'repo', defaultLevel: 'rw',
+    id: 'codeReview', labelKey: 'catalog_codeReview_label', descKey: 'catalog_codeReview_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.code.read', 'repo.issue.read', 'repo.pull_request.read', 'repo.comment.read'],
-    write: ['repo.code.push', 'repo.issue.create', 'repo.issue.update', 'repo.issue.close', 'repo.pull_request.create', 'repo.pull_request.update', 'repo.pull_request.merge', 'repo.comment.create', 'repo.comment.update', 'repo.label.write', 'repo.milestone.write'],
-  },
-  {
-    id: 'context', labelKey: 'catalog_context_label', descKey: 'catalog_context_desc', domain: 'repo', defaultLevel: 'rw',
-    read: ['repo.context.read'],
-    write: ['repo.context.write', 'repo.context.review'],
+    write: ['repo.code.push', 'repo.issue.create', 'repo.issue.update', 'repo.issue.close', 'repo.pull_request.create', 'repo.pull_request.update', 'repo.pull_request.merge', 'repo.comment.create', 'repo.comment.update'],
   },
   {
     id: 'automation', labelKey: 'catalog_automation_label', descKey: 'catalog_automation_desc', domain: 'repo', defaultLevel: 'rw',
@@ -30,14 +25,19 @@ export const PERMISSION_CATALOGS = [
     write: ['repo.task.cancel', 'repo.autopilot.create', 'repo.autopilot.update', 'repo.autopilot.trigger', 'repo.autopilot.subscribe'],
   },
   {
-    id: 'repoConfig', labelKey: 'catalog_repo_config_label', descKey: 'catalog_repo_config_desc', domain: 'repo', defaultLevel: 'rw',
+    id: 'repoConfig', labelKey: 'catalog_repoConfig_label', descKey: 'catalog_repoConfig_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.settings.read'],
-    write: ['repo.settings.write'],
+    write: ['repo.settings.write', 'repo.label.write', 'repo.milestone.write'],
   },
   {
-    id: 'knowledgeScene', labelKey: 'catalog_knowledge_scene_label', descKey: 'catalog_knowledge_scene_desc', domain: 'repo', defaultLevel: 'rw',
+    id: 'knowledgeScene', labelKey: 'catalog_knowledgeScene_label', descKey: 'catalog_knowledgeScene_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.knowledge.read', 'repo.scene.read'],
     write: ['repo.knowledge.create', 'repo.knowledge.update', 'repo.scene.create', 'repo.scene.update', 'repo.scene.copy', 'repo.scene.apply'],
+  },
+  {
+    id: 'repoContext', labelKey: 'catalog_repoContext_label', descKey: 'catalog_repoContext_desc', domain: 'repo', defaultLevel: 'rw',
+    read: ['repo.context.read'],
+    write: ['repo.context.write', 'repo.context.review'],
   },
   {
     id: 'danger', labelKey: 'catalog_danger_label', descKey: 'catalog_danger_desc', domain: 'repo', defaultLevel: 'none',
@@ -49,35 +49,21 @@ export const PERMISSION_CATALOGS = [
 export const CATALOG_LEVELS = ['rw', 'ro', 'none']
 export const CATALOG_CUSTOM = 'custom'
 
-function translateOrFallback(key, tOrEnglish) {
-  if (typeof tOrEnglish === 'function') {
-    const value = tOrEnglish(key)
-    return value && value !== key ? value : key
-  }
-  const i18n = globalThis.I18N
-  if (i18n && typeof i18n.t === 'function') {
-    const full = 'permissions.' + key
-    const value = i18n.t(full)
-    if (value && value !== full) return value
-  }
-  return key
-}
-
 export function catalogsForDomain(domain) {
   return PERMISSION_CATALOGS.filter((catalog) => catalog.domain === domain)
 }
 
-export function catalogLabel(catalog, tOrEnglish) {
-  return translateOrFallback(catalog.labelKey, tOrEnglish)
+export function catalogLabel(catalog, t) {
+  return catalog && catalog.labelKey ? t(catalog.labelKey) : ''
 }
 
-export function catalogDesc(catalog, tOrEnglish) {
-  return translateOrFallback(catalog.descKey, tOrEnglish)
+export function catalogDesc(catalog, t) {
+  return catalog && catalog.descKey ? t(catalog.descKey) : ''
 }
 
-export function catalogLevelLabel(level, tOrEnglish) {
-  const mapped = ['rw', 'ro', 'none', 'custom'].includes(level) ? level : 'none'
-  return translateOrFallback('catalog_level_' + mapped, tOrEnglish)
+export function catalogLevelLabel(level, t) {
+  const valid = CATALOG_LEVELS.includes(level) || level === CATALOG_CUSTOM
+  return t('catalog_level_' + (valid ? level : 'none'))
 }
 
 export function catalogState(caps, catalog, allowedCodes) {
@@ -128,11 +114,4 @@ export function catalogSummaries(caps) {
   return PERMISSION_CATALOGS
     .map((catalog) => ({ catalog, state: catalogState(caps, catalog), selected: catalogSelectedCount(caps, catalog) }))
     .filter((item) => item.selected > 0)
-}
-
-export function catalogDefaultCodes(catalogs, level) {
-  return catalogs.flatMap((catalog) => {
-    if (level === 'rw') return [...catalog.read, ...catalog.write]
-    return [...catalog.read]
-  })
 }

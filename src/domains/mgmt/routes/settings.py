@@ -805,7 +805,7 @@ def _normalize_create_grants(user: dict, grants: list[CreateApiKeyGrant]) -> lis
     from src.api.authz_pep_guard import subject_for
 
     subject = subject_for(user)[0]
-    merged: dict[tuple[str, str], list[str]] = {}
+    requested: dict[tuple[str, str], list[str]] = {}
     for grant in grants or []:
         org_id = str(grant.org_id or "").strip()
         scope = str(grant.scope or "").strip()
@@ -820,19 +820,18 @@ def _normalize_create_grants(user: dict, grants: list[CreateApiKeyGrant]) -> lis
                 "code": 400, "error_code": "API_KEY_GRANT_SCOPE_INVALID",
                 "message": "scope 与 org_id 不匹配",
             })
-        key = (org_id, scope)
-        bucket = merged.setdefault(key, [])
+        bucket = requested.setdefault((org_id, scope), [])
         for raw in grant.capabilities or []:
             cap = str(raw or "").strip()
-            if not cap or cap in bucket:
-                continue
-            eff = authz_local.get_effective(subject=subject, capability=cap, scope=scope)
-            if eff.get("allow"):
+            if cap and cap not in bucket:
                 bucket.append(cap)
-    return [
-        {"org_id": org_id, "scope": scope, "capabilities": caps}
-        for (org_id, scope), caps in merged.items() if caps
-    ]
+    result: list[dict] = []
+    for (org_id, scope), caps in requested.items():
+        allowed = authz_local.effective_capabilities(subject=subject, scope=scope)
+        permitted = [cap for cap in caps if cap in allowed]
+        if permitted:
+            result.append({"org_id": org_id, "scope": scope, "capabilities": permitted})
+    return result
 
 
 def _apply_create_grants(token_id: str, uid: str, grants: list[dict]) -> None:
@@ -853,6 +852,11 @@ def _apply_create_grants(token_id: str, uid: str, grants: list[dict]) -> None:
 def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_session_token)):
     from src.kernel.auth_sdk.auth_token import generate_api_token
 
+    if body.grants and str(user.get("auth_type") or "") != "jwt":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "API_KEY_MANAGEMENT_REQUIRES_JWT",
+            "message": "API Key 权限只能由已登录用户本人配置",
+        })
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Key 名称不能为空"})
@@ -2188,13 +2192,9 @@ def _device_engine_types(d: dict) -> list:
     return found
 
 @router.get("/backend-agents", operation_id="settings_backend_agents", summary="List backend agents (legacy alias)", description="Legacy alias for listing agent runtimes.")
-def get_backend_agents(user: dict = Depends(require_no_session_token)):
-    cached = user_db_get_backend_agents_alias()
-    return {"backends": cached}
-
-def user_db_get_backend_agents_alias():
-    from src.domains.mgmt.user import db as user_db
-    return user_db.get_backend_agents()
+def get_backend_agents(user: dict = Depends(require_org_member_or_platform_admin)):
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", include_archived=0)
+    return {"backends": result.get("runtimes", [])}
 
 def _runtime_seed_desired_plugins(rt: dict) -> list[str]:
     from src.domains.mgmt.plugins.resolver import desired_plugins_for_tags
@@ -2227,17 +2227,21 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
     return sorted(out)
 
 
-@router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
-def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
+def _visible_runtime(rid: int, user: dict, repo: str = ""):
     result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
                                 include_archived=1)
-    for rt in result.get("runtimes", []):
-        if rt.get("id") == rid:
-            rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
-            rt["desired_plugins_console"] = _runtime_console_desired_plugins(rt)
-            rt["desired_plugins"] = _runtime_desired_plugins(rt)
-            return rt
-    raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+    return next((rt for rt in result.get("runtimes", []) if rt.get("id") == rid), None)
+
+
+@router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
+def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
+    rt = _visible_runtime(rid, user, repo=repo)
+    if rt is None:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+    rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
+    rt["desired_plugins_console"] = _runtime_console_desired_plugins(rt)
+    rt["desired_plugins"] = _runtime_desired_plugins(rt)
+    return rt
 
 
 _DESIRED_PLUGIN_NAME_RE = re.compile(
@@ -3303,7 +3307,9 @@ def _audit_engine_tag_change(action: str, rid: int, tag: str, user: dict,
 
 
 @router.get("/agent-runtimes/{rid}/tags", operation_id="settings_engine_tags", summary="List engine tags", description="Lists an engine's tags.")
-def get_engine_tags(rid: int, user: dict = Depends(require_no_session_token)):
+def get_engine_tags(rid: int, user: dict = Depends(require_org_member_or_platform_admin)):
+    if _visible_runtime(rid, user) is None:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()

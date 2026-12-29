@@ -377,8 +377,8 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       label: catalogLabel(item.catalog, t),
       state: item.state,
       level: catalogLevelLabel(item.state, t),
-      title: t('catalog_selected_total', {
-        selected: item.selected,
+      title: t('catalog_selected_of_total', {
+        n: item.selected,
         total: item.catalog.read.length + item.catalog.write.length,
       }),
     }))
