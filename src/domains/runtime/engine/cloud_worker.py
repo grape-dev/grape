@@ -145,7 +145,7 @@ def _build_error_frame_result(data) -> dict:
             _upstream_retriable = data["retriable"]
         _upstream_action = str(data.get("suggested_action") or "").strip()
         _upstream_label = str(data.get("action_label") or "").strip()
-        # [PR #2744 复审 Optional-1 脱敏顺序] 必须「先全文打码再取尾部」：先截断后打码时，
+        # [复审 Optional-1 脱敏顺序] 必须「先全文打码再取尾部」：先截断后打码时，
         # 截断点若落在凭据值内部，键名被截掉，而键值规则依赖键名匹配 →
         # 值片段原样外泄（实跑 stderr="token=<18 位值>"+1990×"z" 复现）。
         # 打码后的尾部天然 ≤2000B（占位符不含凭据），长度上限不变。
@@ -167,7 +167,7 @@ def _build_error_frame_result(data) -> dict:
     if _stderr_hint:
         _msg = f"{_msg} | stderr: {_stderr_hint}"
     _code = _normalize_error_code(_error_code)
-    # Issue #7173：引擎给出的错误码/分类是失败归因的一手证据；exit_code=-1 只是
+    # 引擎给出的错误码/分类是失败归因的一手证据；exit_code=-1 只是
     # fail_task 的哨兵，不携带信号证据，收口按帧分类归因而不是按 -1 推断。
     # 只会把帧分类落到可识别的引擎码上，未识别码仍交回退出码与文案推断。
     from src.domains.runtime.engine.result_flags import engine_error_frame_hints
@@ -584,17 +584,32 @@ def _normalize_service_base_env_to_winner(env: dict, winner: str) -> dict:
     return env
 
 
-async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str]":
+async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str, str]":
+    """建箱后出网探针，返回 (可达, 说明, URL, 分类)。
+
+    单次 5xx/429/超时/连接重置是业务 API 抖动，重试退避即可恢复；代理 403/407 是
+    沙箱 egress 策略拒绝，重试无意义，直接判不可达。
+    """
     import re as _re_probe
     base = ((srv_env or {}).get("GRAPE_SERVER_URL") or "").rstrip("/")
     probe_url = base + "/api/health" if base else ""
     run_cmd = getattr(sandbox, "run_command", None)
     if not probe_url or not callable(run_cmd):
-        return False, "sandbox run_command unavailable", probe_url
+        return False, "sandbox run_command unavailable", probe_url, "unavailable"
     try:
         _pt = max(3, int(os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", "60") or 60))
     except Exception:
         _pt = 60
+    try:
+        _attempts = max(1, min(10, int(
+            os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", "3") or 3)))
+    except Exception:  # noqa: BLE001 - 脏值回落默认
+        _attempts = 3
+    try:
+        _backoff_ms = max(0, int(
+            os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", "500") or 500))
+    except Exception:  # noqa: BLE001 - 脏值回落默认
+        _backoff_ms = 500
     import shlex as _shlex_probe
     try:
         _ct = max(1, min(_pt, int(os.environ.get(
@@ -605,9 +620,9 @@ async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str
     _probe_cmd = (
         f"curl -skS --connect-timeout {_ct} -m {_pt} -o /dev/null "
         f"-w 'http_code=%{{http_code}}' {_probe_url_q} 2>&1; echo \" rc=$?\"")
-    try:
-        probe = await asyncio.to_thread(
-            lambda: run_cmd(_probe_cmd, timeout=_pt + 10))
+
+    def _attempt():
+        probe = run_cmd(_probe_cmd, timeout=_pt + 10)
         out = ""
         if hasattr(probe, "wait") and callable(getattr(probe, "wait")):
             _r = probe.wait()
@@ -616,18 +631,52 @@ async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str
             out = str(probe[1] or "")
         else:
             out = str(probe)
+        return out
+
+    _backoff_total = 0
+    _last_error = ""
+    _status_text = "refused/timeout"
+    _last_rc = "?"
+    for _i in range(1, _attempts + 1):
+        _last_error = ""
+        try:
+            out = await asyncio.to_thread(_attempt)
+        except Exception as _pe:  # noqa: BLE001 - 探针自身失败也算不可达
+            out = ""
+            _last_error = str(_pe)
         _text = (out or "").strip()
         m = _re_probe.search(r"http_code=(\d{3})", _text) or _re_probe.search(r"(\d{3})", _text)
-        _rcm = _re_probe.search(r"\brc=(\d+)\b", _text)
+        _rcm = (_re_probe.search(r"\brc=(\d+)\b", _text)
+                or _re_probe.search(r"curl_exit=(\d+)", _text))
         _code = m.group(1) if m else ""
-        _rc = _rcm.group(1) if _rcm else "?"
+        if _rcm:
+            _last_rc = _rcm.group(1)
+        _rc = int(_last_rc) if _last_rc.isdigit() else None
+        _status_text = (f"HTTP {_code}" if _code
+                        else (_last_error or "refused/timeout"))
         if _code.startswith(("2", "3")):
-            return True, f"HTTP {_code}", probe_url
-        _tail = _text[-160:] if _text else ""
-        return False, (f"grape API 不可达: HTTP {_code or 'refused/timeout'} "
-                       f"(curl rc={_rc}) {probe_url} {_tail}").strip(), probe_url
-    except Exception as _pe:
-        return False, str(_pe), probe_url
+            return True, (f"HTTP {_code} (attempts={_i}, "
+                          f"backoff_total_ms={_backoff_total}, "
+                          f"probe_url={probe_url})"), probe_url, "ok"
+        if _code in ("403", "407"):
+            return False, (f"egress 策略拒绝: HTTP {_code} (attempts={_i}, "
+                           f"probe_url={probe_url})"), probe_url, "policy_denied"
+        _retryable = (not _code or _code == "000" or _code.startswith("5")
+                      or _code in ("408", "425", "429")
+                      or _rc not in (0, None))
+        if not _retryable:
+            return False, (f"grape API 不可达: {_status_text} (attempts={_i}, "
+                           f"curl rc={_last_rc}, probe_url={probe_url})"), probe_url, "http_error"
+        if _i >= _attempts:
+            break
+        _wait_ms = _backoff_ms * (2 ** (_i - 1))
+        _backoff_total += _wait_ms
+        if _wait_ms:
+            await asyncio.sleep(_wait_ms / 1000.0)
+    _tail = _text[-160:] if _text else ""
+    return False, (f"grape API 不可达: {_status_text} (attempts={_attempts}, "
+                   f"backoff_total_ms={_backoff_total}, curl rc={_last_rc}) "
+                   f"{probe_url} {_tail}").strip(), probe_url, "transient"
 
 
 PROBE_CACHE_TTL_DEFAULT = 86400
@@ -1343,7 +1392,15 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     from src.kernel.prompt_builder import (
         ensure_task_business_base_env as _ensure_biz_env,
         is_task_business_base_degraded as _is_biz_degraded,
+        recover_degraded_business_base as _recover_biz,
     )
+    if _is_biz_degraded(env) and _effective:
+        _recovered = _recover_biz(env, _effective)
+        if _recovered:
+            await _log("server_url_recovered",
+                       f"degraded business base recovered on worker egress: {_recovered}")
+            log.info(f"{_engine_tag}degraded business base recovered -> {_recovered}")
+    # degraded 时不拿 worker 地址回填，确保执行侧真正 fail-closed。
     _svc_ok, _svc_msg = _ensure_biz_env(env, fallback=_effective, where="cloud_worker")
     if not _svc_ok:
         _code = "SERVER_URL_DEGRADED" if _is_biz_degraded(env) else "SERVER_URL_MISSING"
@@ -1540,13 +1597,18 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                        f"sandbox_id={getattr(_sandbox, 'sandbox_id', '') or ''} candidate={_ci}")
             if not _env_try:
                 break
-            _probe_ok, _probe_msg, _probe_url = await _probe_sandbox_egress(_sandbox, _env_try)
+            _probe_ok, _probe_msg, _probe_url, _probe_kind = await _probe_sandbox_egress(
+                _sandbox, _env_try)
             if _probe_ok:
                 _winner = _cand
                 break
+            # 策略拒绝与重试耗尽的持续不可达都终止沙箱；kind 区分
+            # 「egress 策略问题」与「业务 API 抖动仍未恢复」。
             await _log("egress_blocked",
-                       f"candidate={_ci}:{_cand} probe={_probe_url} detail={_probe_msg[:200]}")
-            log.error(f"{_engine_tag}egress reachability check FAILED (candidate {_ci}): {_probe_msg}")
+                       f"candidate={_ci}:{_cand} probe={_probe_url} "
+                       f"kind={_probe_kind} detail={_probe_msg[:200]}")
+            log.error(f"{_engine_tag}egress reachability check FAILED "
+                      f"(candidate {_ci}, kind={_probe_kind}): {_probe_msg}")
             _egress_sid = getattr(_sandbox, '_sandbox_id', '') or ''
             try:
                 await _aio.to_thread(_sandbox.kill)
@@ -1562,12 +1624,13 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                         state="killed",
                         provider=_ctx.sandbox_provider or "",
                         provider_id=_ctx.provider_id or 0,
-                        error=f"egress_blocked: {_probe_msg}"[:200],
+                        error=f"egress_blocked[{_probe_kind}]: {_probe_msg}"[:200],
                     ))
                 except (Exception, asyncio.CancelledError) as _re:
                     log.warning(f"{_engine_tag}egress_blocked state report failed: {_re}")
             if _ci + 1 >= _try_limit:
-                return {"_error": "egress_blocked", "detail": _probe_msg,
+                return {"_error": "egress_blocked",
+                        "detail": f"{_probe_kind}: {_probe_msg}",
                         "sandbox_id": _egress_sid}
             _sandbox = None
         if _winner:
@@ -2005,6 +2068,11 @@ def merge_skill_materialize_status(result, task):
 
 async def _refresh_templates(client, config, runtime_ids=None):
     from src.domains.runtime.engine.client import CredentialRevokedError as _CRE
+    from src.domains.runtime.engine.agent import (
+        _note_credential_invalid, _note_gateway_403, _reset_gateway_403_retry,
+        _register_http_status, _register_rejection_kind,
+    )
+    _refresh_interval = float(config.get("refresh_base_interval", 60) or 60)
     try:
         templates = await client.get_templates()
         if not templates:
@@ -2026,6 +2094,7 @@ async def _refresh_templates(client, config, runtime_ids=None):
         _sorted_runtimes = sorted(new_runtimes, key=lambda r: r.get("name", ""))
         _new_hash = hashlib.md5(json.dumps(_sorted_runtimes, sort_keys=True).encode()).hexdigest()
         if _new_hash == getattr(_refresh_templates, "_last_hash", ""):
+            _reset_gateway_403_retry(client)
             return {}, set(), getattr(_refresh_templates, "_last_runtimes", []) or []
 
         _old_runtimes = getattr(_refresh_templates, "_last_runtimes", [])
@@ -2048,10 +2117,27 @@ async def _refresh_templates(client, config, runtime_ids=None):
         from src.domains.runtime.engine import os_adapter as _os_adapter
         device = config.get("device_name") or _os_adapter.hostname()
 
+        async def _refresh_register(payload, *, label: str):
+            ids, _ = await client.register(payload, device_name=device,
+                                          cli_version="cloud-worker-1.0", provider="")
+            status, text = _register_http_status(client)
+            kind = _register_rejection_kind(status, text)
+            if kind == "credential_rejected":
+                reason = f"{status} credential rejected ({label})"
+                _note_credential_invalid(client, device, payload, reason=reason)
+                raise _CRE(reason)
+            if kind == "gateway_403":
+                _note_gateway_403(client, now=time.monotonic(),
+                                  reregister_interval=_refresh_interval,
+                                  error_text=text)
+                return None
+            return ids
+
         _new_rid_by_name: dict[str, int] = {}
         if _changed:
-            _ids, _ = await client.register(_changed, device_name=device,
-                                  cli_version="cloud-worker-1.0", provider="")
+            _ids = await _refresh_register(_changed, label="template refresh")
+            if _ids is None:
+                return None, set(), None
             log.info(f"template refresh: {len(_changed)} runtimes updated")
             _added_names = {r["name"] for r in _changed} - (_old_names if not _forced_backfill else set())
             from src.domains.runtime.engine.agent import _register_partial_ids
@@ -2085,12 +2171,13 @@ async def _refresh_templates(client, config, runtime_ids=None):
                                    "installed": False, "cli_path": "",
                                    "provider": "", "runtime_type": "cloud",
                                    "runtime_info": "{}"} for n in _deleted]
-            await client.register(_offline_runtimes, device_name=device,
-                                  cli_version="cloud-worker-1.0", provider="")
+            if await _refresh_register(_offline_runtimes, label="template refresh") is None:
+                return None, set(), None
             log.info(f"template deleted: {len(_deleted)} runtimes set offline: {_deleted}")
 
         _refresh_templates._last_runtimes = new_runtimes
         _refresh_templates._last_hash = _new_hash
+        _reset_gateway_403_retry(client)
         return _new_rid_by_name, _deleted, new_runtimes
     except _CRE:
         raise
@@ -2515,9 +2602,6 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
         _fail_threshold = int(config.get("refresh_fail_threshold", 3))
         _max_interval = config.get("refresh_max_interval", 600)
         while True:
-            _interval = _base_interval if _fail_streak < _fail_threshold else min(
-                _base_interval * (2 ** (_fail_streak - _fail_threshold)), _max_interval)
-            await asyncio.sleep(_interval)
             try:
                 _new_rid_by_name, _deleted, _all_runtimes = await _refresh_templates(client, config, runtime_ids)
                 await _refresh_provider_configs(client)
@@ -2623,6 +2707,12 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
             except Exception as e:
                 _fail_streak += 1
                 log.warning(f"template refresh failed (streak={_fail_streak}): {e}")
+            _interval = _base_interval if _fail_streak < _fail_threshold else min(
+                _base_interval * (2 ** (_fail_streak - _fail_threshold)), _max_interval)
+            _gateway_due = getattr(client, "_credential_gateway_403_next_at", None)
+            if _gateway_due is not None:
+                _interval = max(_interval, float(_gateway_due) - time.monotonic())
+            await asyncio.sleep(_interval)
 
     _installed_live = list(installed or [])
     _orig_installed = installed
@@ -2901,8 +2991,7 @@ def main():
     os.environ.setdefault("RUNTIME_TOKEN", worker_key)
 
     from src.domains.runtime.engine.agent import _startup_credential_guard
-    if _startup_credential_guard(worker_key):
-        raise SystemExit(42)
+    _cloud_credential_marker = _startup_credential_guard(worker_key)
 
     _init_sandbox_components_or_raise()
 
@@ -3086,11 +3175,26 @@ def main():
                  f"{_probe_failed + _deferred} pending (failed/deferred)")
         return out, _probe_failed + _deferred
 
-    from src.domains.runtime.engine.agent import _clear_credential_terminal, _note_credential_invalid
-    from src.domains.runtime.engine.client import CredentialRevokedError, RuntimeClient
+    from src.domains.runtime.engine.agent import (
+        _clear_credential_terminal, _note_credential_invalid,
+        _register_http_status, _register_with_credential_retry,
+        _wait_for_credential_reset,
+    )
+    from src.domains.runtime.engine.client import (
+        CredentialRevokedError, RuntimeClient,
+    )
 
     async def _amain() -> int:
         client = RuntimeClient(config["server_url"], worker_key)
+        if _cloud_credential_marker:
+            try:
+                await _wait_for_credential_reset(client, _cloud_credential_marker)
+            except CredentialRevokedError as _revoked:
+                log.error("credential revoked while waiting for reset: "
+                          f"{_revoked}")
+                _retire_revoked_credential(str(_revoked))
+                return 1
+            _clear_credential_terminal()
         from src.domains.runtime.engine import os_adapter as _os_adapter
         device = config["device_name"] or _os_adapter.hostname()
         _job_registry = _build_worker_job_registry(_WorkerJobHandlers(client, device))
@@ -3114,19 +3218,23 @@ def main():
                      "via the template refresh loop.")
 
         try:
-            ids, probe_url = await client.register(
-                runtimes, device_name=device,
+            ids, probe_url = await _register_with_credential_retry(
+                client, runtimes, device_name=device,
                 cli_version="cloud-worker-1.0",
-                provider="",
-            )
+                reregister_interval=float(config.get("refresh_base_interval", 60) or 60))
         except CredentialRevokedError as _revoked:
-            _note_credential_invalid(client, device, runtimes,
-                                     reason=f"401 on startup register ({_revoked})")
+            _status, _ = _register_http_status(client)
+            _reason = (f"{_status} credential rejected (startup register)"
+                       if _status in (401, 403)
+                       else f"401 on startup register ({_revoked})")
+            _note_credential_invalid(client, device, runtimes, reason=_reason)
             log.error(f"register rejected with a revoked credential: {_revoked}")
             _retire_revoked_credential(str(_revoked))
             return 1
+        _startup_status, _ = _register_http_status(client)
+        _startup_gateway_blocked = (not ids) and _startup_status == 403
         if not ids:
-            if not runtimes:
+            if not runtimes and not _startup_gateway_blocked:
                 log.info("Registered with empty engine list (no engines bound yet)")
                 ids = []
             else:

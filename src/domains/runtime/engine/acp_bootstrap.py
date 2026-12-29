@@ -11,6 +11,8 @@ from src.domains.runtime.engine.child_process_ownership import (
     spawn_popen,
     release_popen,
 )
+from src.kernel.auth_sdk.auth_token import SESSION_TOKEN_PREFIX
+from src.kernel.config import env_int, log
 
 ACP_CHECK_TIMEOUT_DEFAULT = 20
 
@@ -38,6 +40,70 @@ ACP_MODEL_UNREACHABLE = "model_unreachable"
 ACP_NO_SUBCOMMAND = "no_acp_subcommand"
 ACP_DEPS_MISSING = "deps_missing"
 ACP_FAIL = "fail"
+
+SESSION_TOKEN_OK = "ok"
+SESSION_TOKEN_MISSING = "missing"
+SESSION_TOKEN_INVALID = "invalid"
+SESSION_TOKEN_MISSING_ERROR_CODE = "SESSION_TOKEN_MISSING"
+SESSION_TOKEN_INVALID_ERROR_CODE = "SESSION_TOKEN_INVALID"
+
+# Numeric basis: docs/issue-7772/numeric-basis.md and pending-values.md.
+# 1. source: new preflight budget, env-overridable
+# 2. upstream: task token refresh latency and ACP start budget
+# 3. impact: too low fails transient recovery; too high reintroduces blocking
+# 4. fallback: RUNTIME_SESSION_TOKEN_PREFLIGHT_RETRIES /
+#    RUNTIME_SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS
+# 5. validation: pending recovery latency measurement
+SESSION_TOKEN_PREFLIGHT_RETRIES = env_int(
+    "RUNTIME_SESSION_TOKEN_PREFLIGHT_RETRIES", 2, minimum=0, maximum=10,
+    why="ACP session token preflight refresh retries")
+SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS = 0.5
+_raw_backoff = (os.environ.get("RUNTIME_SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS") or "").strip()
+if _raw_backoff:
+    try:
+        _parsed_backoff = float(_raw_backoff)
+    except ValueError:
+        log.warning(f"RUNTIME_SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS 非法值 '{_raw_backoff}'，"
+                    f"回退默认 {SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS}s")
+    else:
+        if _parsed_backoff < 0 or _parsed_backoff > 10:
+            log.warning(f"RUNTIME_SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS 非法值 '{_raw_backoff}'"
+                        f"（超出 0~10 范围），回退默认 {SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS}s")
+        else:
+            SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS = _parsed_backoff
+
+
+def session_token_format_ok(token: str | None) -> bool:
+    return str(token or "").strip().startswith(SESSION_TOKEN_PREFIX)
+
+
+def session_token_preflight_required(env: dict | None, event_seq: int = 0) -> bool:
+    if event_seq:
+        return True
+    return bool(isinstance(env, dict) and str(env.get("GRAPE_TASK_ID") or "").strip())
+
+
+def preflight_acp_session_token(env: dict | None, *, verify=None) -> dict:
+    token = str((env or {}).get("GRAPE_SESSION_TOKEN") or "").strip()
+    if not token:
+        return {"ok": False, "status": SESSION_TOKEN_MISSING,
+                "error_code": SESSION_TOKEN_MISSING_ERROR_CODE,
+                "reason": "GRAPE_SESSION_TOKEN 未注入（空值），已阻止启动 ACP 会话"}
+    if not session_token_format_ok(token):
+        return {"ok": False, "status": SESSION_TOKEN_INVALID,
+                "error_code": SESSION_TOKEN_INVALID_ERROR_CODE,
+                "reason": "GRAPE_SESSION_TOKEN 格式无效，已阻止启动 ACP 会话"}
+    if verify is not None:
+        try:
+            info = verify(token)
+        except Exception as exc:
+            log.warning(f"session token validity check unavailable: {type(exc).__name__}")
+        else:
+            if not info:
+                return {"ok": False, "status": SESSION_TOKEN_INVALID,
+                        "error_code": SESSION_TOKEN_INVALID_ERROR_CODE,
+                        "reason": "GRAPE_SESSION_TOKEN 无效或已过期，已阻止启动 ACP 会话"}
+    return {"ok": True, "status": SESSION_TOKEN_OK, "error_code": "", "reason": ""}
 
 _SPAWN_FAILED_HINTS = ("too many open files", "errno 24", "errno: 24",
                        "cannot allocate memory", "resource temporarily unavailable")

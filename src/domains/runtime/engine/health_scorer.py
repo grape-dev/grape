@@ -49,7 +49,11 @@ from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 
 
 _COUNTED_STATUSES = ("completed", "failed", "cancelled", "timeout_failed")
-_EXCLUDED_FAILURE_CATEGORIES = ("sandbox_resource",)
+from src.domains.runtime.engine.failure_accounting import (
+    PLATFORM_ENVIRONMENT_FAILURE_CATEGORY as _PLATFORM_ENVIRONMENT_FAILURE_CATEGORY,
+    is_platform_environment_failure as _is_platform_environment_failure,
+)
+_EXCLUDED_FAILURE_CATEGORIES = ("sandbox_resource", _PLATFORM_ENVIRONMENT_FAILURE_CATEGORY)
 
 _WINDOW_DAYS = int(os.environ.get("HEALTH_WINDOW_DAYS", "7"))
 _CACHE_TTL = int(os.environ.get("HEALTH_CACHE_TTL", "60"))
@@ -517,6 +521,14 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     last_failure_task_id = ""
     last_self_failure_at = ""
 
+    def _is_excluded(row):
+        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
+            return True
+        if not row.failure_category:
+            return _is_platform_environment_failure(
+                errors=row.errors, result_text=row.result_text)
+        return False
+
     def _is_failed(row):
         if row.status in ("failed", "timeout_failed"):
             return True
@@ -533,7 +545,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     for raw in rows:
         row = _normalize_task_row(raw)
         _rows.append(row)
-        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
+        if _is_excluded(row):
             failed_platform += 1
             if row.completed_at and row.completed_at >= decay:
                 failed_platform_effective += 1
@@ -553,7 +565,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     for idx, row in enumerate(_rows):
         if idx >= 50:
             break
-        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
+        if _is_excluded(row):
             continue
         if _is_failed(row):
             if not last_failure_at and row.completed_at:

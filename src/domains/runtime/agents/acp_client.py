@@ -476,8 +476,9 @@ class _ACPSimpleClient:
                                   "error": {"code": -32000, "message": f"write {path}: {e}"}})
             return
         self._write_response({"jsonrpc": "2.0", "id": req_id,
-                              "result": {"bytesWritten": receipt.bytes_written,
-                                         "change": receipt.change}})
+                              "result": {"_meta": {"grape": {
+                                  "bytesWritten": receipt.bytes_written,
+                                  "change": receipt.change}}}})
 
     def _handle_notification(self, raw: dict):
         method = raw.get("method", "")

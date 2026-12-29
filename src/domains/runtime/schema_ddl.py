@@ -459,6 +459,9 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
     status       TEXT DEFAULT 'active',     -- active / revoked
     last_seen_at TEXT DEFAULT NULL,
     last_ip      TEXT DEFAULT '',           -- 最近注册/心跳来源 IP(展示用,不入唯一键)
+    credential_rejected_at   TEXT DEFAULT '',
+    credential_reject_reason TEXT DEFAULT '',
+    credential_state_reset_at TEXT DEFAULT '',
     created_at   TEXT DEFAULT (datetime('now')),
     UNIQUE (token_hash)
 )

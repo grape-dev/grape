@@ -57,7 +57,8 @@ from src.kernel import db_registry as _dbreg
 
 
 _ENV_VIS_MAX_KEYS = 40
-_ENV_VIS_KEEP_KEYS = ("verdict", "backend", "channel", "channel_ok", "ready", "at", "missing", "extra")
+# 上报里键序不可控：截断前必须先保住判据字段（否则垃圾键会把 verdict 挤出 JSON）
+_ENV_VIS_KEEP_KEYS = ("verdict", "backend", "channel", "channel_ok", "ready", "at", "missing", "extra", "warning")
 _ENV_VIS_MAX_STR = 200
 _ENV_VIS_MAX_LIST_ITEMS = 20
 _ENV_VIS_MAX_ITEM_LEN = 60
@@ -612,6 +613,13 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
         log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
     fields = _credential_reject_fields(request, token, hash8, row, diag_override,
                                        token_hash=token_hash, tombstone=_tombstone)
+    if credential_id:
+        try:
+            from src.domains.runtime.public import record_credential_reject_state
+            record_credential_reject_state(credential_id, reason)
+        except Exception as _se:
+            log.warning(f"credential reject state persist failed: "
+                        f"{type(_se).__name__}: {_se}")
     outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
     if outcome.log_line:
         log.warning(outcome.log_line + fields)
@@ -639,16 +647,16 @@ def _auth_credential(request: Request) -> int:
         except Exception:
             pass
         raise HTTPException(status_code=401,
-                            detail={"code": 401, "message": "invalid runtime credential"})
+                            detail={"code": 401, "error_code": "RUNTIME_CREDENTIAL_INVALID", "message": "invalid runtime credential"})
     if not token.startswith("rta_"):
         _reject_credential(request, ip, token, None, "badprefix", "bad_prefix",
-                           {"code": 401, "message": "invalid runtime credential"})
+                           {"code": 401, "error_code": "RUNTIME_CREDENTIAL_INVALID", "message": "invalid runtime credential"})
     h = hashlib.sha256(token.encode()).hexdigest()
     row = _credential_row_by_hash(h)
     if row and (row[3] or "") == "active":
         return row[0]
     _reject_credential(request, ip, token, row, h[:8], None,
-                       {"code": 401, "message": "runtime credential revoked or not found"},
+                       {"code": 401, "error_code": "RUNTIME_CREDENTIAL_INVALID", "message": "runtime credential revoked or not found"},
                        token_hash=h)
 
 
@@ -673,10 +681,10 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
         except Exception:
             pass
         raise HTTPException(status_code=401,
-                            detail={"code": 401, "message": "invalid runtime credential"})
+                            detail={"code": 401, "error_code": "RUNTIME_CREDENTIAL_INVALID", "message": "invalid runtime credential"})
     if not token.startswith("rta_"):
         _reject_credential(request, ip, token, None, "badprefix", "bad_prefix",
-                           {"code": 401, "message": "invalid runtime credential"})
+                           {"code": 401, "error_code": "RUNTIME_CREDENTIAL_INVALID", "message": "invalid runtime credential"})
     h = hashlib.sha256(token.encode()).hexdigest()
     # runtime_credentials 归运行域：走域感知只读游标（单库/测试回落主库，三库走 runtime 连接）。
     with _dbreg.read_cursor_for("runtime") as c:
@@ -696,7 +704,7 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
     if not row:
         _diag_row = _credential_row_by_hash(h)
         _reject_credential(request, ip, token, _diag_row, h[:8], None,
-                           {"code": 401, "message": "runtime credential revoked or not found"},
+                           {"code": 401, "error_code": "RUNTIME_CREDENTIAL_INVALID", "message": "runtime credential revoked or not found"},
                            token_hash=h)
     _scope = (row[1] or "global").strip().lower()
     if _scope == "user" and row[5]:
@@ -825,13 +833,13 @@ class _HeartbeatBodyBase(BaseModel):
     acp_resume_skipped_total: int = 0
     tmp_janitor_removed_items_total: int | None = None
     tmp_janitor_removed_bytes_total: float | None = None
-    # Issue #7146：会话临时根空间预检累计量（回退/高占用/启动前阻断）。None=本次心跳
-    # 未上报，不覆盖旧值（同 #4445）。
+    # 会话临时根空间预检累计量（回退/高占用/启动前阻断）。None=本次心跳
+    # 未上报，不覆盖旧值。
     session_tmpdir_space_fallback_total: int | None = None
     session_tmpdir_high_usage_total: int | None = None
     session_tmpdir_unavailable_total: int | None = None
-    # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
-    # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
+    # codearts per-task 数据目录残留
+    # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值。
     codearts_tasks_residual_dirs: int | None = None
     codearts_tasks_residual_bytes: float | None = None
     opencode_state_db_bytes: float | None = None
@@ -1189,7 +1197,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                   "WHERE id=? AND status='active'", (credential_id,))
         cred_ident = c.fetchone()
         if not cred_ident:
-            raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
+            raise HTTPException(status_code=401, detail={"code": 401, "error_code": "RUNTIME_CREDENTIAL_INVALID", "message": "runtime credential revoked or not found"})
         from src.domains.runtime.public import ensure_credential_uid as _ensure_cred_uid
         _cred_uid = _ensure_cred_uid(credential_id, c)
         _tracked: dict = {}
@@ -1228,7 +1236,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _dev_to_write = _existing_dev
         else:
             _dev_to_write = _new_dev or _existing_dev
-        c.execute("UPDATE runtime_credentials SET device_name=?, last_seen_at=?, last_ip=? WHERE id=?",
+        c.execute("UPDATE runtime_credentials SET device_name=?, last_seen_at=?, last_ip=?, "
+                  "credential_rejected_at='', credential_reject_reason='' WHERE id=?",
                   (_dev_to_write, _now_iso, client_ip, credential_id))
         c.execute("SELECT scope, owner_name, owner_id, repo_key, org_id FROM runtime_credentials WHERE id=?", (credential_id,))
         cred_row = c.fetchone()
@@ -2053,10 +2062,11 @@ def event_bus_debug(user: dict = Depends(require_platform_admin)):
 @router.get("/admin/machine-health", operation_id="runtime_machine_health", summary="Machine health overview", description="Machine health overview for all engines: {runtime_id, name, health_score, total_tasks, failed_tasks, consecutive_failures, failure_rate, health_abnormal, health_reason, last_failure_at, ...}. Issue #498: health_abnormal/health_reason expose the unified abnormality verdict (heartbeat_lost > consecutive_failures > low_score) with small-sample exemption and failure decay self-heal.")
 def machine_health_overview(user: dict = Depends(require_platform_admin)):
     from src.domains.runtime.engine.health_scorer import get_all_health_scores
-    from src.domains.runtime.engine.instances import runtime_instance_name
+    from src.domains.runtime.engine.instances import runtime_instance_names
     scores = get_all_health_scores()
+    _names = runtime_instance_names([s.get("runtime_id", 0) for s in scores])
     for s in scores:
-        s["engine_name"] = runtime_instance_name(s.get("runtime_id", 0))
+        s["engine_name"] = _names.get(int(s.get("runtime_id", 0) or 0), "")
     _attach_dispatch_block(scores)
     return {"engines": scores}
 
@@ -2181,7 +2191,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
-            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
+            # worker（凭据）维度 active/max 与认领链同尺子暴露。
             "worker_active": _dec.get("worker_active"),
             "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         }
@@ -2671,10 +2681,14 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
         env.update(resolve_task_server_env(_task_runtime_id))
     except Exception as _base_e:
         log.warning(f"runtime_task_env service base resolve failed for task={task_id}: {_base_e}")
-    from src.domains.runtime.engine.service import sync_task_session_token
-    session_token = sync_task_session_token(task_id)
-    if session_token:
-        env["GRAPE_SESSION_TOKEN"] = session_token
+    # 会话 token 与 shell 环境快照同步——valid 时复用快照 token，
+    # 失效/轮换时签发新 token 并回写 agent_tasks.env_extra，随后返回给 worker。
+    # 只同步 GRAPE_SESSION_TOKEN，不覆盖任务快照中的其它显式 env
+    # （如 GRAPE_CLI_MODE），避免超出 Spec 范围改变 CLI 作用域语义。
+    from src.domains.runtime.engine.service import prepare_task_session_token_for_env
+    session_token = prepare_task_session_token_for_env(task_id, env)
+    # 跨场景转交后，任务快照中的 GRAPE_SCENE_ID 可能仍是源场景；
+    # 执行前按 Issue 当前归属场景（issues detail.scene_id 同源）校正，PR 订阅任务保留订阅语义。
     try:
         from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
         reconcile_task_scene_env(task_id, env)
@@ -2700,6 +2714,11 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
                 _ee_env = {}
     except Exception as _ee_err:
         log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+    if _env_extra_included and isinstance(_ee_env, dict):
+        if session_token:
+            _ee_env["GRAPE_SESSION_TOKEN"] = session_token
+        else:
+            _ee_env.pop("GRAPE_SESSION_TOKEN", None)
     # Issue #6913：任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
     # 派发期池为空时 reconcile 无法确定目标，这里按任务的真实 runtime 把节点声明合并进
     # desired_plugins，覆盖默认配置。失败不阻断 env 下发。
@@ -3748,7 +3767,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
     from src.domains.runtime.engine.env_extra_security import redact_env_extra
     _raw_env = task.get("env_extra") or {}
     _env_extra = redact_env_extra(_raw_env)
-    # Issue #6890：派发期声明注入审计（仅变量名/状态，无值）随快照返回，
+    # 派发期声明注入审计（仅变量名/状态，无值）随快照返回，
     # 任务卡片据此展示「缺失变量」，而不是等任务执行途中报错。
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
         parse_dispatch_env_audit,
@@ -4996,12 +5015,14 @@ async def runtime_traces_relay(request: Request,
 def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
     with _domain_cursor("runtime") as c:
         c.execute(
-            "SELECT name, cred_type, platform, credential_uid, last_seen_at FROM runtime_credentials WHERE id=? AND status='active'",
+"SELECT name, cred_type, platform, credential_uid, last_seen_at, "
+            "credential_rejected_at, credential_reject_reason, credential_state_reset_at "
+            "FROM runtime_credentials WHERE id=? AND status='active'",
             (cred.id,))
         row = c.fetchone()
         _cred_max = _credential_max_concurrent(c, cred.id)
     if not row:
-        raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
+        raise HTTPException(status_code=401, detail={"code": 401, "error_code": "RUNTIME_CREDENTIAL_INVALID", "message": "runtime credential revoked or not found"})
     name, cred_type, platform = row[0] or "", (row[1] or "worker").lower(), (row[2] or "").lower()
     _cred_uid = (row[3] if len(row) > 3 else "") or ""
     _last_seen = (row[4] if len(row) > 4 else "") or ""
@@ -5012,6 +5033,9 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
         "platform": platform,
         "scope": cred.scope,
         "credential_uid": _cred_uid,
+        "credential_rejected_at": (row[5] if len(row) > 5 else "") or "",
+        "credential_reject_reason": (row[6] if len(row) > 6 else "") or "",
+        "credential_state_reset_at": (row[7] if len(row) > 7 else "") or "",
         "max_concurrent": _cred_max,
         "last_seen_at": _last_seen,
     }
@@ -7095,7 +7119,7 @@ def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                 f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}
 
-# Issue #6859：逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
+# 逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
 # 并入 runtime.router，使 main/worker 进程与合并契约同时获得该端点，无需各处重复挂载。
 from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes  # noqa: E402
 

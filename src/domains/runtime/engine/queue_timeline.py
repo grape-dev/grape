@@ -1,3 +1,29 @@
+"""Issue #4471：派发 → 认领 → 会话建立 → 任务启动 四时刻时间线（只读派生，无 DDL）。
+
+事故形状（2026-11-26 09:40→10:46Z）：88-sandbox 上 coding 任务 t_7d6938974c7a 创建后
+**排队 65.9 分钟**才启动，期间同一 runtime 空闲 63.1 分钟、后建任务先跑；900s 硬超时与
+600s 无会话超时都没有触发，events.started_at 与 duration 又是两套时钟 —— 排队段在告警、
+事件时长、观测面板三处全部不可见。
+
+本模块只做**读侧派生**（不新增列、不做迁移），把时间线收敛成单一实现，供：
+
+* 观测接口 `GET /api/obs/queue-triage`（runtime.public.queue_triage）；
+* 事件详情 `GET /api/events/detail/{seq}`（queue_timeline 字段）；
+* 超时扫描 `waiting_claim.sweep_waiting_claim_once` 的判定口径。
+
+口径（每一段都标注来源与是否估算，绝不伪造）：
+
+* ``enqueued_at``      = ``agent_tasks.created_at``（历史行缺失时回退 ``events.started_at``，
+  该列在旧实现里就是「派发时刻」）；
+* ``queue_baseline_at`` = ``max(created_at, serial_wait_since)`` —— 与 service 900s 硬窗口
+  的 ``_hard_baseline_epoch`` 同一把尺子（回炉/回收/重派会刷新 serial_wait_since）；
+* ``claimed_at``        = 无专用列 → ``None``（当前 schema 无认领时刻，不伪造）；
+* ``session_created_at`` = 该任务首条 ``task_messages.created_at``（会话建立的可观测近似）；
+* ``task_started_at``   = ``agent_tasks.started_at``；历史行缺失且事件带 duration 时，用
+  ``completed_at - duration`` 回推并置 ``estimated=True``；
+* ``queue_wait_seconds`` = ``(task_started_at or completed_at or now) - queue_baseline_at``；
+* ``exec_seconds``       = ``completed_at - task_started_at``。
+"""
 from __future__ import annotations
 
 import time
@@ -92,21 +118,24 @@ def build_timeline(*, created_at: Any = "", serial_wait_since: Any = "",
             estimated = True
 
     session_epoch = parse_epoch(first_message_at)
+    completed_epoch = parse_epoch(completed_at) or parse_epoch(event_completed_at)
 
     started_epoch = parse_epoch(task_started_at)
     if started_epoch is None:
-        completed_epoch_hint = parse_epoch(event_completed_at) or parse_epoch(completed_at)
+        # 历史回退：completed_at - duration（与 events.duration 同源）
         try:
             _dur = None if duration in (None, "") else float(duration)
         except Exception:
             _dur = None
-        if completed_epoch_hint is not None and _dur is not None and _dur >= 0:
-            started_epoch = max(0.0, completed_epoch_hint - _dur)
+        if completed_epoch is not None and _dur is not None and _dur >= 0:
+            started_epoch = max(0.0, completed_epoch - _dur)
             estimated = True
 
-    completed_epoch = parse_epoch(completed_at) or parse_epoch(event_completed_at)
+    wait_end_epoch = started_epoch
+    if wait_end_epoch is None:
+        wait_end_epoch = completed_epoch if completed_epoch is not None else _now
 
-    queue_wait = _seconds(started_epoch if started_epoch is not None else _now, baseline_epoch)
+    queue_wait = _seconds(wait_end_epoch, baseline_epoch)
     exec_seconds = _seconds(completed_epoch, started_epoch)
     total_seconds = _seconds(completed_epoch if completed_epoch is not None else _now,
                              enqueued_epoch)

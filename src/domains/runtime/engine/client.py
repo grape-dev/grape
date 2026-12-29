@@ -116,6 +116,43 @@ def _revoked_deleted_signal(text: str) -> tuple[bool, int]:
     return False, 0
 
 
+_CREDENTIAL_REJECTION_CODES = frozenset({
+    "RUNTIME_CREDENTIAL_INVALID",
+    "RUNTIME_CREDENTIAL_REVOKED",
+    "CREDENTIAL_REVOKED",
+    "CREDENTIAL_REJECTED",
+    "INVALID_CREDENTIAL",
+})
+
+
+def is_credential_rejection_text(text: str) -> bool:
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    detail = data.get("detail")
+    candidates = []
+    if isinstance(detail, dict):
+        candidates.append(detail)
+    candidates.append(data)
+    for obj in candidates:
+        if not isinstance(obj, dict):
+            continue
+        code_name = str(obj.get("error_code") or obj.get("code_name") or "").strip().upper()
+        if code_name in _CREDENTIAL_REJECTION_CODES:
+            return True
+    return False
+
+
+def credential_rejection_403(text: str) -> bool:
+    return is_credential_rejection_text(text)
+
+
 class ReportBatchError(Exception):
 
     def __init__(self, status: int, text: str = ""):
@@ -262,6 +299,8 @@ class RuntimeClient:
         self._v2_enabled = True
         self.last_register_detail = []
         self.last_register_invalid_ids: list[str] = []
+        self._credential_gateway_403_attempts = 0
+        self._credential_gateway_403_next_at = None
         self._killed_sandbox_ids: set[str] = set()
         self._load_engine_uids()
 

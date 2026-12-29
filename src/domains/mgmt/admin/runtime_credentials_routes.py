@@ -50,6 +50,41 @@ def admin_list_global_credentials(admin: dict = Depends(require_admin)):
     return {"credentials": rows}
 
 
+@router.post("/{credential_ref}/reset-state", operation_id="admin_runtime_credential_reset_state",
+             summary="Reset runtime credential reject state",
+             description="Clears credential_rejected_at / credential_reject_reason for a runtime "
+                         "device credential and records credential_state_reset_at so blocked "
+                         "workers can resume registration. credential_ref accepts either "
+                         "credential_uid or legacy numeric credential id. Does not change "
+                         "credential issuance or revocation semantics.")
+@audited
+def admin_reset_runtime_credential_state(credential_ref: str,
+                                         admin: dict = Depends(require_admin)):
+    from src.domains.runtime.public import (credential_id_by_uid_any,
+                                            reset_credential_reject_state)
+    ref = str(credential_ref or "").strip()
+    cid = int(ref) if ref.isdigit() else credential_id_by_uid_any(ref)
+    if not cid:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "CREDENTIAL_NOT_FOUND",
+            "message": "credential not found"})
+    out = reset_credential_reject_state(int(cid))
+    if out is None:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "CREDENTIAL_NOT_FOUND",
+            "message": "credential not found"})
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("runtime_credential_state_reset",
+                  operator_id=admin.get("id") or 0,
+                  user_id=str(admin.get("id") or ""),
+                  detail={"cred_id": str(out.get("credential_id") or cid),
+                          "credential_state_reset_at": out.get("credential_state_reset_at", "")})
+    except Exception as _ae:
+        log.warning("runtime credential state reset audit failed: %s", _ae)
+    return {**out, "ok": True}
+
+
 @router.post("/global/{cid}/revoke", operation_id="admin_global_credential_revoke",
              summary="Revoke a global-scope runtime credential (admin console only)")
 @audited

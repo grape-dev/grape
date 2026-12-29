@@ -3,6 +3,9 @@
 
 数值来源（Issue #4921 B2 台账）：
 - _SWEEP_BG_INTERVAL 默认 2s：来源=五源登记：<undecided: 缺孤儿 sweep 合并批频率与 /proc 扫描耗时实测>；待决策占位，非最终策略值；env GRAPE_SWEEP_BG_INTERVAL_SEC 可覆盖。
+- _CREDENTIAL_RETRY_SCHEDULE_DEFAULT 退避表 60/300/900/1800s：来源=Issue #8051 需求举例（1/5/15/30 分钟）；env RUNTIME_CREDENTIAL_RETRY_SCHEDULE 可覆盖。
+- _CREDENTIAL_RETRY_MAX_ATTEMPTS_DEFAULT 默认 5：来源=五源登记：<undecided: 缺网关 403 持续时长分布与恢复容忍度业务要求>；待决策占位，非最终策略值；env RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS 可覆盖。
+- _CREDENTIAL_RESET_POLL_DEFAULT 默认 60s：来源=五源登记：<undecided: 缺管理端重置到 worker 恢复的时延容忍度测量/要求>；待决策占位，非最终策略值；env RUNTIME_CREDENTIAL_RESET_POLL_SECONDS 可覆盖。
 """
 
 from src.kernel.user_ids import has_user_id
@@ -36,14 +39,25 @@ _CODEARTS_ALLOW_PERMS = [
     {"permission": "dotfile", "pattern": "*", "action": "ask"},
 ]
 
-from src.kernel.config import log, CHAT_CWD_BASE, log_context
+from src.kernel.config import log, CHAT_CWD_BASE, log_context, env_int
 from src.kernel.security_audit import strip_keyring_local_admin_env
-from src.domains.runtime.engine.client import CredentialRevokedError
+from src.domains.runtime.engine.client import (
+    CredentialRevokedError,
+    is_credential_rejection_text,
+)
 from src.domains.runtime.engine.metrics_collect import (
     _unix_metrics_psutil_fill, _windows_metrics_fallback, disk_capacity_snapshot,
 )
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
-from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
+from src.domains.runtime.engine.acp_bootstrap import (
+    SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS,
+    SESSION_TOKEN_PREFLIGHT_RETRIES,
+    _is_spawn_failure,
+    preflight_acp_session_token,
+    session_token_preflight_required,
+)
+# Issue #6187：探活缺省间隔的唯一来源（worker 周期探测 / server 新鲜窗口 / insight
+# 探活循环共用）——两侧缺省漂移会让「新鲜窗口(2×间隔) 短于间隔」重现 #700 healthy 抖动。
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
 from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
 from src.domains.runtime.engine import obs_counter as _obs_counter_mod
@@ -69,6 +83,153 @@ _credential_revoked = asyncio.Event()
 
 RUNTIME_CREDENTIAL_INVALID = "RUNTIME_CREDENTIAL_INVALID"
 CREDENTIAL_STATE_FILENAME = "worker-credential-state.json"
+CREDENTIAL_STATE_VERSION = 2
+
+_CREDENTIAL_RETRY_SCHEDULE_DEFAULT = (60.0, 300.0, 900.0, 1800.0)
+_CREDENTIAL_RETRY_MAX_ATTEMPTS_DEFAULT = 5
+_CREDENTIAL_RESET_POLL_DEFAULT = 60.0
+
+
+def _credential_retry_limit() -> int:
+    return env_int(
+        "RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS",
+        _CREDENTIAL_RETRY_MAX_ATTEMPTS_DEFAULT,
+        minimum=1, maximum=20,
+        why="worker credential gateway 403 retry attempt cap")
+
+
+def _credential_retry_schedule() -> tuple:
+    raw = (os.environ.get("RUNTIME_CREDENTIAL_RETRY_SCHEDULE") or "").strip()
+    if not raw:
+        return _CREDENTIAL_RETRY_SCHEDULE_DEFAULT
+    vals = []
+    for part in raw.split(","):
+        part = part.strip()
+        try:
+            val = float(part)
+        except (TypeError, ValueError):
+            log.warning(f"RUNTIME_CREDENTIAL_RETRY_SCHEDULE={raw!r} not numeric, "
+                        f"using default {list(_CREDENTIAL_RETRY_SCHEDULE_DEFAULT)}")
+            return _CREDENTIAL_RETRY_SCHEDULE_DEFAULT
+        if val <= 0:
+            log.warning(f"RUNTIME_CREDENTIAL_RETRY_SCHEDULE={raw!r} contains "
+                        f"non-positive value, using default "
+                        f"{list(_CREDENTIAL_RETRY_SCHEDULE_DEFAULT)}")
+            return _CREDENTIAL_RETRY_SCHEDULE_DEFAULT
+        vals.append(val)
+    return tuple(vals) if vals else _CREDENTIAL_RETRY_SCHEDULE_DEFAULT
+
+
+def _credential_retry_delay(attempt: int) -> float:
+    sched = _credential_retry_schedule()
+    idx = min(max(int(attempt), 0), len(sched) - 1)
+    return float(sched[idx])
+
+
+def _credential_reset_poll_interval() -> float:
+    raw = (os.environ.get("RUNTIME_CREDENTIAL_RESET_POLL_SECONDS") or "").strip()
+    if not raw:
+        return _CREDENTIAL_RESET_POLL_DEFAULT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        log.warning(f"RUNTIME_CREDENTIAL_RESET_POLL_SECONDS={raw!r} not numeric, "
+                    f"using default {_CREDENTIAL_RESET_POLL_DEFAULT}s")
+        return _CREDENTIAL_RESET_POLL_DEFAULT
+    if val <= 0:
+        log.warning(f"RUNTIME_CREDENTIAL_RESET_POLL_SECONDS={raw!r} non-positive, "
+                    f"using default {_CREDENTIAL_RESET_POLL_DEFAULT}s")
+        return _CREDENTIAL_RESET_POLL_DEFAULT
+    return val
+
+
+def _credential_state_is_legacy(state: dict) -> bool:
+    try:
+        return int((state or {}).get("state_version") or 1) < CREDENTIAL_STATE_VERSION
+    except (TypeError, ValueError):
+        return True
+
+
+def _parse_credential_time(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1]
+    try:
+        dt = _datetime.datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_datetime.timezone.utc)
+    return dt
+
+
+def _credential_reset_supersedes(whoami: dict) -> bool:
+    reset_at = (whoami or {}).get("credential_state_reset_at")
+    reset_dt = _parse_credential_time(reset_at)
+    if reset_dt is None:
+        return False
+    rejected_at = (whoami or {}).get("credential_rejected_at")
+    rejected_dt = _parse_credential_time(rejected_at)
+    if rejected_dt is None:
+        return True
+    return reset_dt >= rejected_dt
+
+
+def _register_http_status(client) -> tuple[int, str]:
+    err = getattr(client, "last_http_error", None) or {}
+    try:
+        status = int(err.get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    return status, str(err.get("text") or "")
+
+
+def _register_rejection_kind(status: int, text: str) -> str:
+    if status == 401:
+        return "credential_rejected"
+    if status == 403:
+        return ("credential_rejected"
+                if is_credential_rejection_text(text) else "gateway_403")
+    return "ok"
+
+
+def _credential_gateway_retry_pending(client, now: float) -> bool:
+    due = getattr(client, "_credential_gateway_403_next_at", None)
+    if due is None:
+        return False
+    try:
+        return float(now) < float(due)
+    except (TypeError, ValueError):
+        return False
+
+
+def _note_gateway_403(client, *, now: float, reregister_interval: float,
+                      error_text: str = "") -> tuple:
+    attempts = int(getattr(client, "_credential_gateway_403_attempts", 0) or 0) + 1
+    client._credential_gateway_403_attempts = attempts
+    limit = _credential_retry_limit()
+    if attempts <= limit:
+        delay = _credential_retry_delay(attempts - 1)
+        client._credential_gateway_403_next_at = float(now) + delay
+        log.warning(
+            f"register blocked by gateway HTTP 403 (no terminal credential marker; "
+            f"attempt {attempts}/{limit}), retrying in {delay:.0f}s: "
+            f"{str(error_text or '')[:120]}")
+        return attempts, delay
+    delay = float(reregister_interval)
+    client._credential_gateway_403_next_at = float(now) + delay
+    log.warning(
+        f"register blocked by gateway HTTP 403; retry limit {limit} reached, "
+        f"falling back to periodic re-register in {delay:.0f}s: "
+        f"{str(error_text or '')[:120]}")
+    return attempts, delay
+
+
+def _reset_gateway_403_retry(client) -> None:
+    client._credential_gateway_403_attempts = 0
+    client._credential_gateway_403_next_at = None
 
 
 def _own_install_dir() -> str:
@@ -100,9 +261,10 @@ def _note_credential_invalid(client, device_name, installed, *, reason: str) -> 
         return False
     _engines = [str((e or {}).get("name") or "") for e in (installed or [])
                 if (e or {}).get("name")]
-    _now = _datetime.datetime.now(_datetime.timezone.utc).isoformat() + "Z"
+    _now = _datetime.datetime.now(_datetime.timezone.utc).isoformat().replace("+00:00", "Z")
     _state = {"token_hash": _h, "prefix": token[:10], "device_name": device_name or "",
-              "engines": _engines, "reason": reason, "marked_at": _now}
+              "engines": _engines, "reason": reason, "marked_at": _now,
+              "state_version": CREDENTIAL_STATE_VERSION}
     try:
         _path = _credential_state_path()
         _path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,15 +315,45 @@ def _clear_credential_terminal() -> None:
 def _startup_credential_guard(token: str) -> dict | None:
     _st = _credential_terminal_state_for(token)
     if _st:
+        if _credential_state_is_legacy(_st):
+            log.info(
+                f"{RUNTIME_CREDENTIAL_INVALID} legacy startup marker detected "
+                f"(marked_at={_st.get('marked_at')}, reason={_st.get('reason')}); "
+                f"clearing legacy marker and allowing one registration probe")
+            _clear_credential_terminal()
+            return None
         print(f"RUNTIME_TOKEN rejected previously ({_st.get('reason')}, marked at "
-              f"{_st.get('marked_at')}); worker exiting without register. Re-issue "
-              f"the credential and update RUNTIME_TOKEN, or remove "
+              f"{_st.get('marked_at')}); worker waiting for credential state reset. "
+              f"Re-issue the credential and update RUNTIME_TOKEN, or reset the device "
+              f"credential state from the console, or remove "
               f"{_credential_state_path()} to force one retry.", file=sys.stderr)
         log.error(
             f"{RUNTIME_CREDENTIAL_INVALID} startup blocked: token_prefix={token[:10]}... "
             f"was rejected at {_st.get('marked_at')} (reason={_st.get('reason')}); "
             f"no register attempt made")
     return _st
+
+
+async def _wait_for_credential_reset(client, marker: dict, *, sleep=None) -> None:
+    _sleep = asyncio.sleep if sleep is None else sleep
+    interval = _credential_reset_poll_interval()
+    while True:
+        try:
+            info = await client.whoami()
+        except CredentialRevokedError:
+            raise
+        except Exception as _re:
+            log.warning(f"credential state reset check failed: {_re}")
+            info = {}
+        if _credential_reset_supersedes(info or {}):
+            log.info("credential reject state was reset by administrator; "
+                     "clearing local marker and resuming registration")
+            return
+        log.warning(
+            f"{RUNTIME_CREDENTIAL_INVALID} startup still blocked by local marker "
+            f"(marked_at={marker.get('marked_at')}); waiting {interval:.0f}s for "
+            f"administrator credential-state reset")
+        await _sleep(interval)
 
 import collections as _collections
 import time as _time_mod
@@ -347,6 +539,29 @@ def _close_proc_pipes(proc, label: str = "") -> None:
                 pass
     except Exception:
         pass
+
+
+def _cleanup_probe_resources(proc, tmp_dir: str = "") -> None:
+    try:
+        if proc:
+            try:
+                _terminate_proc_tree(proc, grace=5.0)
+            except Exception as _te:
+                log.debug(f"probe proc cleanup failed: {type(_te).__name__}: {_te}")
+            try:
+                _close_proc_pipes(proc)
+            except Exception as _ce:
+                log.debug(f"probe proc pipe cleanup failed: {type(_ce).__name__}: {_ce}")
+            try:
+                _release_popen(proc)
+            except Exception as _re:
+                log.debug(f"probe proc release failed: {type(_re).__name__}: {_re}")
+    finally:
+        if tmp_dir:
+            try:
+                _shutil.rmtree(tmp_dir, ignore_errors=True)
+            except Exception as _ce:
+                log.debug(f"probe temp cwd cleanup skipped: {type(_ce).__name__}: {_ce}")
 
 
 class _ProbeIOTimeout(RuntimeError):
@@ -1047,15 +1262,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         return {"status": "fail", "latency": latency, "error": str(e)[:200],
                 "retryable": False}
     finally:
-        if proc:
-            _terminate_proc_tree(proc, grace=5.0)
-            _close_proc_pipes(proc)
-            _release_popen(proc)
-        if _probe_cwd_is_temp and _probe_cwd:
-            try:
-                _shutil.rmtree(_probe_cwd, ignore_errors=True)
-            except Exception as _ce:
-                log.debug(f"probe temp cwd cleanup skipped: {type(_ce).__name__}: {_ce}")
+        _cleanup_probe_resources(proc, _probe_cwd if _probe_cwd_is_temp else "")
 
 
 
@@ -1070,6 +1277,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
 
     start = _time_mod.time()
     proc = None
+    _probe_cwd = ""
     try:
         proc = _spawn_popen(
             [agent_cmd, "serve", "--acp"],
@@ -1195,10 +1403,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
         latency = round(_time_mod.time() - start, 1)
         return {"status": "fail", "latency": latency, "error": str(e)[:200]}
     finally:
-        if proc:
-            _terminate_proc_tree(proc, grace=5.0)
-            _close_proc_pipes(proc)
-            _release_popen(proc)
+        _cleanup_probe_resources(proc, _probe_cwd)
 
 
 
@@ -1250,6 +1455,12 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
 
         _next_id = [0]
 
+        def _reject_undeclared(raw: dict) -> None:
+            if "method" in raw and "id" in raw:
+                _send({"jsonrpc": "2.0", "id": raw["id"],
+                       "error": {"code": -32601,
+                                 "message": f"method not found: {raw.get('method', '')}"}})
+
         def _rpc(method: str, params: dict | None, timeout: float) -> tuple[dict | None, str | None]:
             _next_id[0] += 1
             rid = _next_id[0]
@@ -1274,6 +1485,9 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
                     raw = _json.loads(item)
                 except _json.JSONDecodeError:
                     continue
+                if "method" in raw:
+                    _reject_undeclared(raw)
+                    continue
                 if raw.get("id") != rid:
                     continue
                 if "error" in raw:
@@ -1285,7 +1499,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
         result, err = _rpc("initialize", {
             "protocolVersion": 1,
             "clientInfo": {"name": "grape-probe", "version": "0.1.0"},
-            "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+            "clientCapabilities": {},
         }, 30)
         if err:
             return {"status": "fail", "latency": round(_time_mod.time() - start, 1),
@@ -1341,6 +1555,9 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
                 raw = _json.loads(item)
             except _json.JSONDecodeError:
                 continue
+            if "method" in raw:
+                _reject_undeclared(raw)
+                continue
             if raw.get("id") == _prompt_id:
                 if "error" in raw:
                     return {"status": "fail", "latency": round(_time_mod.time() - start, 1),
@@ -1367,10 +1584,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
         return {"status": "fail", "latency": round(_time_mod.time() - start, 1),
                 "error": str(e)[:200]}
     finally:
-        if proc is not None:
-            _terminate_proc_tree(proc, grace=5.0)
-            _close_proc_pipes(proc)
-            _release_popen(proc)
+        _cleanup_probe_resources(proc)
 
 
 def _attach_backend_capability(result: dict, engine_name: str) -> dict:
@@ -1739,6 +1953,10 @@ async def _reregister_cycle_impl(client, installed, device_name, *, now, last_re
                      f"({(_fast_iv)}s cadence), re-registering immediately")
     if not (force or _periodic or _install_event):
         return _state
+    if force and _credential_gateway_retry_pending(client, now):
+        _state["ok"] = False
+        _state["gateway_403_backoff_pending"] = True
+        return _state
 
     _state.update({"did": True,
                    "triggered_by": "forced" if force else ("periodic" if _periodic else "install")})
@@ -1761,16 +1979,26 @@ async def _reregister_cycle_impl(client, installed, device_name, *, now, last_re
         _state["ok"] = False
         _err = getattr(client, "last_http_error", None)
         _last_status = 0
+        _last_text = ""
         if _err is not None and _err is not _prev_http_error:
             try:
                 _last_status = int((_err or {}).get("status") or 0)
             except (TypeError, ValueError):
                 _last_status = 0
-        if _last_status in (401, 403):
+            _last_text = str((_err or {}).get("text") or "")
+        _last_kind = _register_rejection_kind(_last_status, _last_text)
+        if _last_kind == "credential_rejected":
             _note_credential_invalid(client, device_name, installed,
                                      reason=f"{_last_status} credential rejected")
             raise CredentialRevokedError(f"register rejected with HTTP {_last_status}")
+        if _last_kind == "gateway_403":
+            _attempts, _delay = _note_gateway_403(
+                client, now=now, reregister_interval=_rr_iv, error_text=_last_text)
+            _state["gateway_403_attempts"] = _attempts
+            _state["gateway_403_backoff"] = _delay
     if _rr is not None:
+        _reset_gateway_403_retry(client)
+        _clear_credential_terminal()
         runtime_ids, engine_by_rid, _installed = _rr
         _state.update({"runtime_ids": runtime_ids, "engine_by_rid": engine_by_rid,
                        "installed": _installed})
@@ -1786,6 +2014,8 @@ async def _reregister_cycle_impl(client, installed, device_name, *, now, last_re
         _state["ok"] = False
     _state["last_reregister"] = now
     _state["last_fast_scan"] = now
+    if _state.get("gateway_403_backoff") is not None:
+        _state["last_reregister"] = now - _rr_iv + float(_state["gateway_403_backoff"])
     if _state.get("partial_invalid_ids"):
         _state["last_reregister"] = now - _rr_iv + min(_rr_iv, _PARTIAL_ID_REREGISTER_BACKOFF)
     from src.kernel.otel import annotate_current_span as _annotate_span
@@ -4595,64 +4825,24 @@ def _backfill_task_event_type(task: dict) -> bool:
     return True
 
 
-def _session_token_verify_state(token: str, task_id: str,
-                                repo_key: str, agent_type: str) -> bool | None:
-    text = str(token or "").strip()
-    if not text:
-        return False
-    if not text.startswith("tk_"):
-        return False
-    from src.kernel.auth_sdk.auth_token import inspect_session_token, session_token_matches_task
-    try:
-        state = inspect_session_token(text)
-    except Exception as exc:
-        log.warning(f"task {task_id}: session token inspection failed: {type(exc).__name__}")
-        return None
-    status = str((state or {}).get("status") or "")
-    if status == "valid":
-        return session_token_matches_task(
-            state.get("info") or {}, task_id, repo_key, agent_type)
-    if status in ("expired", "missing", "not_session_token"):
-        return False
-    log.info(f"task {task_id}: session token verification unavailable "
-             f"(status={status or 'unknown'}); keeping token")
-    return None
-
-
-def _session_token_refresh_attempts() -> int:
-    raw = str(os.environ.get("GRAPE_SESSION_TOKEN_REFRESH_ATTEMPTS", "")).strip()
-    if not raw.isdigit() or int(raw) < 1:
-        return 1
-    return int(raw)
-
-
-def _session_token_refresh_delay_seconds() -> float:
-    raw = str(os.environ.get("GRAPE_SESSION_TOKEN_REFRESH_DELAY_SECONDS", "")).strip()
-    try:
-        value = float(raw) if raw else 0.0
-    except ValueError:
-        return 0.0
-    return value if value > 0 else 0.0
-
-
-async def _refresh_session_token_before_execution(client, tid: str, task: dict, env: dict) -> bool:
-    if not isinstance(env, dict):
-        return True
-    token = str(env.get("GRAPE_SESSION_TOKEN") or "").strip()
-    if not token:
-        return True
-    state = _session_token_verify_state(
-        token, tid, str(task.get("repo_key") or ""), str(task.get("agent_type") or ""))
-    if state is not False:
-        return True
+async def _refresh_session_token_before_execution(client, tid: str, task: dict,
+                                                   env: dict,
+                                                   fresh_env: dict | None = None,
+                                                   fresh_fetch_ok: bool = True) -> dict:
+    if not session_token_preflight_required(env, task.get("event_seq") or 0):
+        return preflight_acp_session_token(env)
     if not (task.get("repo_key") and task.get("agent_type")):
-        log.warning(f"task {tid}: session token refresh skipped; task lacks repo_key or agent_type")
-        return True
-    delay = _session_token_refresh_delay_seconds()
-    attempts = _session_token_refresh_attempts()
-    for attempt in range(attempts):
-        if delay > 0:
-            await asyncio.sleep(delay)
+        return preflight_acp_session_token(env)
+    if fresh_env is not None and fresh_fetch_ok:
+        fresh_token = str(fresh_env.get("GRAPE_SESSION_TOKEN") or "").strip()
+        if not fresh_token:
+            env.pop("GRAPE_SESSION_TOKEN", None)
+    result = preflight_acp_session_token(env)
+    for attempt in range(SESSION_TOKEN_PREFLIGHT_RETRIES):
+        if result.get("ok"):
+            break
+        await asyncio.sleep(SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS)
+        fresh = {}
         try:
             fetch = getattr(client, "get_task_env_with_extra", None)
             if fetch is not None:
@@ -4660,26 +4850,21 @@ async def _refresh_session_token_before_execution(client, tid: str, task: dict, 
             else:
                 fresh = await client.get_task_env(tid)
         except Exception as exc:
-            log.warning(f"task {tid}: session token refresh attempt {attempt + 1} failed: {type(exc).__name__}")
+            log.warning(f"task {tid}: session token refresh attempt {attempt + 1} "
+                        f"failed: {type(exc).__name__}")
             continue
-        new_token = ""
+        token = ""
         if isinstance(fresh, dict):
-            new_token = str(fresh.get("GRAPE_SESSION_TOKEN") or "").strip()
-        if not new_token:
-            continue
-        if _session_token_verify_state(
-                new_token, tid, str(task.get("repo_key") or ""),
-                str(task.get("agent_type") or "")) is False:
-            continue
-        env["GRAPE_SESSION_TOKEN"] = new_token
-        if isinstance(task.get("env_extra"), dict):
-            task["env_extra"]["GRAPE_SESSION_TOKEN"] = new_token
-        log.info(f"task {tid}: session token refreshed before execution")
-        return True
-    env.pop("GRAPE_SESSION_TOKEN", None)
-    env.pop("GRAPE_AUTH_FILE", None)
-    log.warning(f"task {tid}: session token still invalid after refresh attempts; cleared for execution")
-    return False
+            token = str(fresh.get("GRAPE_SESSION_TOKEN") or "").strip()
+        if token:
+            env["GRAPE_SESSION_TOKEN"] = token
+            if isinstance(task.get("env_extra"), dict):
+                task["env_extra"]["GRAPE_SESSION_TOKEN"] = token
+        result = preflight_acp_session_token(env)
+    if not result.get("ok"):
+        log.warning(f"task {tid}: session token preflight still failing after refresh "
+                    f"retries: status={result.get('status')}")
+    return result
 
 
 async def _execute_task_impl(client, task, engine_name: str = ""):
@@ -4773,6 +4958,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
 
     env = {}
     _fresh_env = {}
+    _fresh_fetch_ok = True
     _claim_env_extra_error = str(task.get("env_extra_error") or "")
     _env_snapshot_present = bool(task.get("env_extra")) or bool(_claim_env_extra_error)
     _snapshot_ok = False
@@ -4790,7 +4976,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         if _fresh_env:
             env.update(_fresh_env)
     except Exception:
-        _fresh_env, _env_extra_included, _ee_plain = {}, False, {}
+        _fresh_env, _fresh_fetch_ok, _env_extra_included, _ee_plain = {}, False, False, {}
     from src.domains.runtime.engine.env_extra_security import use_api_env_snapshot
     _api_snap, _use_api_snap = use_api_env_snapshot(_env_extra_included, _ee_plain)
     if _use_api_snap:
@@ -4846,6 +5032,11 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     except Exception as _tk_pf_err:
         log.warning(f"task {tid} session token preflight refresh failed: {_tk_pf_err}")
     try:
+        await _refresh_session_token_before_execution(
+            client, tid, task, env, _fresh_env, _fresh_fetch_ok)
+    except Exception as _tk_pf_err:
+        log.warning(f"task {tid} session token preflight refresh failed: {_tk_pf_err}")
+    try:
         from src.domains.runtime.engine import timeout_policy as _tp
         _policy = _tp.apply_policy_env(env, task=task)
     except Exception as _pe:
@@ -4863,6 +5054,17 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     _old_server_url = task.get("server_url") or ""
     _business_loop = (("127.0.0.1" in (env.get("GRAPE_SERVER_URL") or ""))
                       or ("localhost" in (env.get("GRAPE_SERVER_URL") or "")))
+    from src.kernel.prompt_builder import (
+        is_task_business_base_degraded as _is_biz_degraded,
+        recover_degraded_business_base as _recover_biz,
+    )
+    if _is_biz_degraded(env):
+        try:
+            _recovered = _recover_biz(env, _old_server_url, _rts)
+            if _recovered:
+                log.info(f"task {tid}: degraded business base recovered on worker -> {_recovered}")
+        except Exception as _rbe:
+            log.warning(f"task {tid}: degraded business base recovery skipped: {_rbe}")
     if _is_local_worker or _business_loop or _worker_server_url_reachable(_rts, _old_server_url):
         _local_base = _rts.rstrip("/") if _rts else "http://127.0.0.1:3000"
         if _local_base.startswith("https://"):
@@ -4886,9 +5088,9 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # "already exists"，coding agent 拿不到 git 基线后自行在项目根外建 worktree → 权限卡死。
     # 见 coding-worktree-skill-collision.md §4.1（方案 A）。
     # P2（vcs-env-token-boundary-audit）：不再把 GIT_ASKPASS 注入 agent env——git 操作走 `grape git`。
-    # Issue #2514：基线分叉/不可达 → WorkspaceBaselineError 在此显式阻断（不静默复用错基线），
+    # 基线分叉/不可达 → WorkspaceBaselineError 在此显式阻断（不静默复用错基线），
     # 返回 _error 由 _wrap 上报 failed，任务**不进入** Agent 执行。
-    # Issue #7705：engine 会话启动前登记——同 task 已有活跃会话先收敛，失败则拒绝启动。
+    # engine 会话启动前登记——同 task 已有活跃会话先收敛，失败则拒绝启动。
     _engine_session_id = ""
     if tid:
         try:
@@ -4979,7 +5181,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                                   "env_extra": env},
                 event_seq=task.get("event_seq"),
                 session_id=_engine_session_id)
-            # Issue #3752：建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
+            # 建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
             # .project-info 物化、git 操作与 GRAPE_GIT_DIR 必须同源，否则「工作区建好了、
             # 会话却还在别的目录」会再次复现本单现场。
             if _wt and os.path.abspath(_wt) != os.path.abspath(cwd):
@@ -5175,7 +5377,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             tid, task.get("repo_key", ""), task.get("agent_type", ""), e,
             issue_number=task.get("issue_id") or "")
     skill_dir = _os.path.join(cwd, ".skills")
-    # Issue #7035：工位是 git 工作树且 `.skills` 会被跟踪时改道运行时旁路目录，
+    # 工位是 git 工作树且 `.skills` 会被跟踪时改道运行时旁路目录，
     # 物化不再污染工作区；后续写入、DEVOPS_SKILLS_DIR 与 {{SKILL_DIR}} 同用此值。
     # 裁决含只读 git 子进程，放线程池执行（不在事件循环内同步跑 git）；裁决失败
     # 已在 resolve_skill_dir 内降级为原目标并记 WARNING。
@@ -5309,8 +5511,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             log.error(f"task {tid} {_svc_msg}")
             _res.dispose()
             return {"_error": _svc_msg, "_started": False,
-                    "error_code": (_SRV_DEGRADED if _is_biz_degraded(env)
-                                   else _SRV_MISSING)}
+                    "_error_code": (_SRV_DEGRADED if _is_biz_degraded(env)
+                                    else _SRV_MISSING)}
     except Exception as _sbe:
         log.warning(f"task {tid}: server base env guard skipped: {_sbe}")
     prompt = _materialize_worker_skill(task, env, prompt, skill_dir)
@@ -5652,6 +5854,37 @@ def _register_failed(ids: list[int], installed: list[dict]) -> bool:
     return (not ids) and bool(installed)
 
 
+async def _register_with_credential_retry(client, runtimes, *, device_name: str,
+                                          cli_version: str = "",
+                                          local_skills=None, sleep=None,
+                                          reregister_interval: float | None = None) -> tuple:
+    _sleep = asyncio.sleep if sleep is None else sleep
+    _installed = any(r.get("installed") for r in (runtimes or []))
+    _fallback = (float(reregister_interval)
+                 if reregister_interval is not None else _credential_retry_delay(0))
+    while True:
+        try:
+            ids, probe_url = await client.register(
+                runtimes, device_name=device_name, cli_version=cli_version,
+                local_skills=local_skills)
+        except CredentialRevokedError:
+            raise
+        _status, _text = _register_http_status(client)
+        _kind = _register_rejection_kind(_status, _text)
+        if _kind == "credential_rejected":
+            raise CredentialRevokedError(f"register rejected with HTTP {_status}")
+        if _kind != "gateway_403":
+            if ids or not _installed:
+                _reset_gateway_403_retry(client)
+            return ids, probe_url
+        _attempts, _delay = _note_gateway_403(
+            client, now=time.monotonic(),
+            reregister_interval=_fallback, error_text=_text)
+        if _attempts > _credential_retry_limit():
+            return ids, probe_url
+        await _sleep(_delay)
+
+
 async def _reregister(client, prev_installed, device_name, cli_version: str = "") -> tuple[list[int], dict, list] | None:
     from src.domains.runtime.engine.client import CredentialRevokedError
     await client.reset_session()
@@ -5685,6 +5918,12 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
         _ls = _scan_local_skills()
         _payload = installed if _register_payload is None else _register_payload
         ids, _probe = await client.register(_payload, device_name=device_name, cli_version=cli_version, local_skills=_ls)
+        _status, _text = _register_http_status(client)
+        _kind = _register_rejection_kind(_status, _text)
+        if _kind == "credential_rejected":
+            raise CredentialRevokedError(f"register rejected with HTTP {_status}")
+        if _kind == "gateway_403":
+            return None
         if ids:
             await _recover_orphans(client, ids, phase="reregister")
             engine_by_rid = _engine_by_rid_from_register(client, ids, installed, device_name)
@@ -6432,7 +6671,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 if _stderr_hint and _stderr_hint not in _err_msg:
                                     _err_msg = f"{_err_msg} | stderr: {_stderr_hint}"
                                 await _do_report("failed", _err_msg, -1,
-                                                 error_code=_result.get("_error_code"),
+                                                 error_code=(_result.get("_error_code")
+                                                              or _result.get("error_code")),
                                                  task_errors=_report_error_evidence(_result))
                         elif _result is _TIMED_OUT:
                             _ps_txt = ""
@@ -7244,8 +7484,7 @@ def main():
     )
     _boot_norm_session_token(os.environ)
 
-    if _startup_credential_guard(token):
-        raise SystemExit(42)
+    _credential_block_marker = _startup_credential_guard(token)
 
     try:
         from src.kernel.profiling import configure_from_env as _configure_profile
@@ -7329,6 +7568,15 @@ def main():
     async def _amain():
         nonlocal max_concurrent
         client = RuntimeClient(server, token)
+        if _credential_block_marker:
+            try:
+                await _wait_for_credential_reset(client, _credential_block_marker)
+            except CredentialRevokedError:
+                print("RUNTIME_TOKEN revoked (whoami 401), worker exiting. "
+                      "Reinstall with a new credential to rejoin.", file=sys.stderr)
+                log.error("credential revoked while waiting for reset, exiting (code 42)")
+                raise SystemExit(42)
+            _clear_credential_terminal()
 
         try:
             latest = await client.latest_version()
@@ -7363,12 +7611,21 @@ def main():
         except Exception as _wcr_e:
             log.debug(f"worker concurrency report build skipped: {_wcr_e}")
         try:
-            ids, probe_url = await client.register(installed, device_name=device,
-                                                   cli_version=_read_local_worker_version(),
-                                                   local_skills=_local_skills)
+            ids, probe_url = await _register_with_credential_retry(
+                client, installed, device_name=device,
+                cli_version=_read_local_worker_version(),
+                local_skills=_local_skills)
         except CredentialRevokedError:
+            _startup_err = getattr(client, "last_http_error", None) or {}
+            try:
+                _startup_status = int(_startup_err.get("status") or 0)
+            except (TypeError, ValueError):
+                _startup_status = 0
+            _startup_reason = ("403 credential rejected (startup register)"
+                               if _startup_status == 403
+                               else "401 credential revoked (startup register)")
             _note_credential_invalid(client, device, installed,
-                                     reason="401 credential revoked (startup register)")
+                                     reason=_startup_reason)
             print("RUNTIME_TOKEN rejected (revoked or invalid), worker exiting. "
                   "Reinstall with a new credential to rejoin.", file=sys.stderr)
             log.error("register 401: credential revoked/invalid, exiting (code 42)")

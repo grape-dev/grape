@@ -12748,7 +12748,6 @@ register_migration(
 )
 
 
-
 def _fn_create_obs_dashboard_layouts() -> None:
     with db_lock:
         db.execute(_OBS_DASHBOARD_LAYOUTS_DDL)
@@ -12924,3 +12923,8 @@ from src.domains.runtime.migrations.search_fts_indexes import (  # noqa: E402
     MIGRATION as _M_SEARCH_FTS_INDEXES,
 )
 register_migration(**_M_SEARCH_FTS_INDEXES)
+
+from src.domains.runtime.migrations.credential_reject_state import (
+    MIGRATION as _M_CREDENTIAL_REJECT_STATE,
+)
+register_migration(**_M_CREDENTIAL_REJECT_STATE)
