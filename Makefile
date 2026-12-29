@@ -98,6 +98,7 @@ lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + du
 	"$$LINT_PYTHON" scripts/check_import_boundaries.py; \
 	"$$LINT_PYTHON" scripts/check_undefined_names.py; \
 	"$$LINT_PYTHON" scripts/check_duplicate_defs.py; \
+	"$$LINT_PYTHON" scripts/check_duplicate_dict_keys.py; \
 	"$$LINT_PYTHON" scripts/check_f811.py; \
 	"$$LINT_PYTHON" scripts/check_async_blocking.py; \
 	"$$LINT_PYTHON" scripts/check_db_lock_external_io.py; \

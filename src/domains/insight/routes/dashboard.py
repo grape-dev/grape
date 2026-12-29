@@ -1864,7 +1864,6 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                                                           (e.get("device_name") or "")
                                                           or ((e.get("host_name") or _local_hostname()) if (e.get("credential_id") or 0) == 0 else ""),
                                                           e.get("credential_id", 0)),
-                                     "name": instance_name(e["name"], e.get("device_name", ""), e.get("credential_id", 0)),
                                      "engine_name": to_display(e.get("name", "")),
                                      "worker_name": ((e.get("host_name") or "") if (e.get("credential_id") or 0) == 0
                                                      else _cred_name(e.get("credential_id") or 0)),
