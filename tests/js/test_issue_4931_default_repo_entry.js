@@ -164,6 +164,7 @@ function loadApp(dom, localStorage, opts, sessionStore) {
     API,
     I18N: { t: (k) => k, getLang: () => 'zh' },
     fmtLocalTime: (v) => String(v || ''),
+    fmtTimestamp8: (v) => String(v || ''),
     console: { log() {}, error() {}, warn() {} },
     fetch: () => Promise.resolve({ json: () => Promise.resolve({}) }),
     setTimeout, clearTimeout, setInterval, clearInterval,
@@ -186,6 +187,23 @@ function check(name, fn) {
   fn();
   passed++;
   console.log('  ✓ ' + name);
+}
+
+function fnBody(src, name) {
+  const i = src.indexOf('function ' + name + '(');
+  if (i < 0) throw new Error('未找到 ' + name);
+  let d = 0,
+    started = false;
+  for (let j = i; j < src.length; j++) {
+    if (src[j] === '{') {
+      d++;
+      started = true;
+    } else if (src[j] === '}') {
+      d--;
+      if (started && d === 0) return src.slice(i, j + 1);
+    }
+  }
+  throw new Error(name + ' 括号不闭合');
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -237,8 +255,7 @@ async function main() {
   });
 
   check('ensureCurrentRepo 失败时 console.warn（Standards-2）', function () {
-    const i = APP.indexOf('function ensureCurrentRepo(');
-    const body = APP.slice(i, i + 800);
+    const body = fnBody(APP, 'ensureCurrentRepo');
     assert.ok(/console\.warn\('\[ensureCurrentRepo\]/.test(body), '拉取失败应留下日志线索');
   });
 

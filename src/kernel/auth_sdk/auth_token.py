@@ -386,7 +386,7 @@ def verify_api_token(token: str) -> dict | None:
         if api_key_expired(row[5]):
             return {"error": "API_KEY_EXPIRED"}
         try:
-            _tokens.api_token_touch(row[0], str(_now()))
+            _tokens.api_token_touch(row[0], _utc_iso())
         except Exception:
             pass
         return {"api_token_id": row[0], "user_id": row[1], "name": row[2],

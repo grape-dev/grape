@@ -1,8 +1,15 @@
 
-import gzip, http.client, json, math, random, re, time, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
+import gzip, http.client, json, math, random, re, time, urllib.request, urllib.error, urllib.parse, os, posixpath, shutil, tarfile, tempfile
 
 import requests as _requests
 
+from src.kernel import endpoint_guard
+from src.kernel.archive_limits import (
+    TARBALL_MAX_DOWNLOAD_BYTES,
+    TARBALL_MAX_EXTRACT_BYTES,
+    TARBALL_MAX_MEMBERS,
+    TARBALL_MAX_REDIRECTS,
+)
 from src.kernel.config import log
 
 
@@ -1259,32 +1266,238 @@ def _run_git(args: list[str], cwd: str, timeout: int = 120) -> str:
         raise RuntimeError(f"git {' '.join(args[:2])} 失败: {err}")
     return (p.stdout or "").strip()
 
+_MAX_TARBALL_BYTES = TARBALL_MAX_DOWNLOAD_BYTES
+_MAX_TAR_EXTRACT_BYTES = TARBALL_MAX_EXTRACT_BYTES
+_MAX_TAR_MEMBERS = TARBALL_MAX_MEMBERS
+_MAX_TARBALL_REDIRECTS = TARBALL_MAX_REDIRECTS
+_TARBALL_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+_TARBALL_SENSITIVE_HEADERS = ("private-token", "authorization")
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _url_origin(url: str) -> tuple:
+    parts = urllib.parse.urlsplit(str(url or ""))
+    scheme = (parts.scheme or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return (scheme, (parts.hostname or "").lower(), port)
+
+
+def _tarball_log_target(url: str) -> str:
+    """日志用目标标识：只保留 host/path，不输出 query/fragment 或凭据头。"""
+    parts = urllib.parse.urlsplit(str(url or ""))
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    port_part = f":{port}" if port else ""
+    return f"{host}{port_part}{parts.path or '/'}"
+
+
+def _close_response(resp) -> None:
+    close = getattr(resp, "close", None)
+    if callable(close):
+        close()
+
+
+def _download_tarball(url, tarball_path: str, headers: dict | None) -> None:
+    from src.kernel.otel import external_call_span
+
+    current_url = str(url or "")
+    initial_target = _tarball_log_target(current_url)
+    try:
+        endpoint_guard.validate_endpoint_url(current_url, require_public=True)
+    except Exception as exc:
+        log.warning(
+            f"vcs tarball GET target={initial_target} status=0 redirects=0 "
+            f"elapsed_ms=0 reason=source_blocked error={type(exc).__name__}")
+        raise
+    current_headers = dict(headers or {})
+    origin = _url_origin(current_url)
+    redirects = 0
+    while True:
+        target = _tarball_log_target(current_url)
+        started = time.monotonic()
+        try:
+            with external_call_span(
+                    "vcs", target,
+                    {"vcs.method": "GET", "vcs.path": target,
+                     "vcs.redirects": redirects}) as span:
+                resp = _requests.get(
+                    current_url, headers=current_headers, timeout=60,
+                    stream=True, allow_redirects=False)
+                if span is not None:
+                    try:
+                        span.set_attribute("http.status_code", int(resp.status_code))
+                    except Exception:
+                        pass
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            log.warning(
+                f"vcs tarball GET target={target} status=0 redirects={redirects} "
+                f"elapsed_ms={elapsed_ms} reason=request_error:{type(exc).__name__}")
+            raise
+        status = int(resp.status_code)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if status in _TARBALL_REDIRECT_STATUSES:
+            location = (resp.headers or {}).get("Location")
+            if not location:
+                log.warning(
+                    f"vcs tarball GET target={target} status={status} "
+                    f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                    f"reason=redirect_missing_location")
+                _close_response(resp)
+                raise RuntimeError(
+                    f"tarball 重定向缺少 Location: HTTP {status}")
+            redirects += 1
+            if redirects > _MAX_TARBALL_REDIRECTS:
+                log.warning(
+                    f"vcs tarball GET target={target} status={status} "
+                    f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                    f"reason=redirect_limit")
+                _close_response(resp)
+                raise RuntimeError("tarball 重定向次数超过上限")
+            next_url = urllib.parse.urljoin(current_url, str(location))
+            next_target = _tarball_log_target(next_url)
+            try:
+                endpoint_guard.validate_endpoint_url(next_url)
+                next_parts = urllib.parse.urlsplit(next_url)
+                endpoint_guard.assert_public_host(
+                    next_parts.hostname or "", next_parts.port)
+            except Exception as exc:
+                log.warning(
+                    f"vcs tarball GET target={target} status={status} "
+                    f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                    f"reason=redirect_blocked next_target={next_target} "
+                    f"error={type(exc).__name__}")
+                _close_response(resp)
+                raise
+            next_origin = _url_origin(next_url)
+            cross_host = next_origin != origin
+            if cross_host:
+                current_headers = {
+                    k: v for k, v in current_headers.items()
+                    if str(k).lower() not in _TARBALL_SENSITIVE_HEADERS
+                }
+                origin = next_origin
+            log.info(
+                f"vcs tarball GET target={target} status={status} "
+                f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                f"reason=redirect cross_host={'yes' if cross_host else 'no'} "
+                f"stripped_credentials={'yes' if cross_host else 'no'} "
+                f"next_target={next_target}")
+            _close_response(resp)
+            current_url = next_url
+            continue
+        if status != 200:
+            log.warning(
+                f"vcs tarball GET target={target} status={status} "
+                f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                f"reason=unexpected_status")
+            _close_response(resp)
+            raise RuntimeError(f"tarball 下载失败: HTTP {status}")
+        log.info(
+            f"vcs tarball GET target={target} status={status} "
+            f"redirects={redirects} elapsed_ms={elapsed_ms} reason=ok")
+        total = 0
+        try:
+            with open(tarball_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > _MAX_TARBALL_BYTES:
+                        log.warning(
+                            f"vcs tarball GET target={target} status={status} "
+                            f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                            f"reason=download_limit total={total} "
+                            f"limit={_MAX_TARBALL_BYTES}")
+                        raise RuntimeError(
+                            f"tarball 超过下载大小上限 {_MAX_TARBALL_BYTES} 字节")
+                    f.write(chunk)
+        except Exception as exc:
+            if not isinstance(exc, RuntimeError) or "下载大小上限" not in str(exc):
+                log.warning(
+                    f"vcs tarball GET target={target} status={status} "
+                    f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                    f"reason=download_error:{type(exc).__name__}")
+            try:
+                os.remove(tarball_path)
+            except OSError:
+                pass
+            raise
+        finally:
+            _close_response(resp)
+        return
+
+
+def _tar_entry_name(raw_name: str) -> str | None:
+    if not raw_name or not raw_name.strip() or "\x00" in raw_name:
+        raise RuntimeError("tarball 包含非法条目名")
+    if raw_name.startswith(("/", "\\")) or _DRIVE_PATH_RE.match(raw_name):
+        raise RuntimeError(f"tarball 包含绝对路径条目: {raw_name!r}")
+    if ".." in re.split(r"[/\\]", raw_name):
+        raise RuntimeError(f"tarball 包含路径穿越条目: {raw_name!r}")
+    parts = raw_name.split("/", 1)
+    if len(parts) < 2 or not parts[1]:
+        return None
+    norm = posixpath.normpath(parts[1].replace("\\", "/"))
+    if (norm in ("", ".", "..") or norm.startswith(("../", "/"))
+            or _DRIVE_PATH_RE.match(norm)):
+        raise RuntimeError(f"tarball 包含非法条目路径: {raw_name!r}")
+    return norm
+
+
+def _safe_extract_tarball(tarball_path: str, workdir: str) -> None:
+    root = os.path.realpath(workdir)
+    entries = []
+    total_bytes = 0
+    member_count = 0
+    with tarfile.open(tarball_path, "r:gz") as tar:
+        for m in tar:
+            member_count += 1
+            if member_count > _MAX_TAR_MEMBERS:
+                raise RuntimeError(
+                    f"tarball 条目数超过上限 {_MAX_TAR_MEMBERS}")
+            norm_name = _tar_entry_name(m.name)
+            if not (m.isreg() or m.isdir()):
+                raise RuntimeError(
+                    f"tarball 包含不允许的条目类型: {m.name!r}")
+            if norm_name is None:
+                continue
+            if m.isreg():
+                total_bytes += max(int(m.size or 0), 0)
+                if total_bytes > _MAX_TAR_EXTRACT_BYTES:
+                    raise RuntimeError(
+                        f"tarball 解压总大小超过上限 {_MAX_TAR_EXTRACT_BYTES} 字节")
+            target = os.path.realpath(os.path.join(root, norm_name))
+            if target != root and not target.startswith(root + os.sep):
+                raise RuntimeError(f"tarball 条目逃逸解压目录: {m.name!r}")
+            entries.append((m, norm_name))
+        if member_count == 0:
+            raise RuntimeError("tarball 为空")
+        os.makedirs(workdir, exist_ok=True)
+        for m, name in entries:
+            m.name = name
+            try:
+                tar.extract(m, workdir, filter="data")
+            except TypeError:
+                m.mode = int(m.mode or 0) & 0o777
+                tar.extract(m, workdir)
+
+
 def _download_and_extract_tarball(url, workdir, tmp, headers=None, token=None):
-    import tarfile
+    """下载 tarball 并解压到 workdir，然后 git init（统一用于 GitHub/GitCode）。"""
     if token and not headers:
         headers = {"PRIVATE-TOKEN": token}
-    resp = _requests.get(url, headers=headers or {}, timeout=60, stream=True, allow_redirects=True)
-    if resp.status_code != 200:
-        raise RuntimeError(f"tarball 下载失败: HTTP {resp.status_code}")
     tarball_path = os.path.join(tmp, "source.tar.gz")
-    with open(tarball_path, "wb") as f:
-        for chunk in resp.iter_content(chunk_size=8192):
-            f.write(chunk)
-    os.makedirs(workdir, exist_ok=True)
-    with tarfile.open(tarball_path, "r:gz") as tar:
-        members = tar.getmembers()
-        if not members:
-            raise RuntimeError("tarball 为空")
-        for m in members:
-            
-            parts = m.name.split("/", 1)
-            if len(parts) < 2 or not parts[1]:
-                continue
-            m.name = parts[1]
-            try:
-                tar.extract(m, workdir)
-            except Exception:
-                pass
+    _download_tarball(url, tarball_path, headers)
+    _safe_extract_tarball(tarball_path, workdir)
     _run_git(["init"], workdir)
 
 def _download_gitcode_tarball(source_repo, workdir, tmp, token):

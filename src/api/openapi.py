@@ -683,6 +683,28 @@ def _collapse_token_scopes(ops) -> dict:
     return scopes
 
 
+def _restore_upload_binary_format(node) -> None:
+    """UploadFile 的 OpenAPI schema 在 FastAPI 0.16x 起只输出 contentMediaType，
+    丢掉了旧渲染里同时给出的 `format: binary`；契约基线按 dev 口径保留两者，
+    渲染层统一补回，避免三件套随 fastapi/pydantic 版本漂移（QA CS8-05）。"""
+    if isinstance(node, dict):
+        if (node.get("type") == "string"
+                and node.get("contentMediaType") == "application/octet-stream"
+                and "format" not in node):
+            rebuilt = {}
+            for key, value in node.items():
+                rebuilt[key] = value
+                if key == "type":
+                    rebuilt["format"] = "binary"
+            node.clear()
+            node.update(rebuilt)
+        for value in node.values():
+            _restore_upload_binary_format(value)
+    elif isinstance(node, list):
+        for value in node:
+            _restore_upload_binary_format(value)
+
+
 def custom_openapi(app, check_baseline: bool = True):
     if app.openapi_schema:
         if check_baseline and not getattr(app, "_contract_baseline_ok", False):
@@ -771,6 +793,7 @@ def custom_openapi(app, check_baseline: bool = True):
         schema.setdefault("x-degraded", "deprecation-registry-missing")
         log.warning(
             "openapi deprecation markup degraded (registry missing/unreadable): %s", _de)
+    _restore_upload_binary_format(schema)
     attach_contract_meta(schema)
     if not check_baseline:
         app.openapi_schema = schema

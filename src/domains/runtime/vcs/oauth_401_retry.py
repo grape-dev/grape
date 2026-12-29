@@ -1,19 +1,13 @@
 from __future__ import annotations
 
-import threading
-
 from src.kernel.config import log
+from src.kernel.keyed_lock import KeyedLockRegistry
 
-_refresh_locks: "dict[tuple, threading.Lock]" = {}
-_locks_guard = threading.Lock()
+_refresh_locks = KeyedLockRegistry()
 
 
-def _lock_for(user_id: str, provider: str) -> threading.Lock:
-    key = (user_id, provider)
-    with _locks_guard:
-        if key not in _refresh_locks:
-            _refresh_locks[key] = threading.Lock()
-        return _refresh_locks[key]
+def _lock_for(user_id: str, provider: str):
+    return _refresh_locks.handle((user_id, provider))
 
 
 def is_invalid_grant_error(err_text: str) -> bool:
