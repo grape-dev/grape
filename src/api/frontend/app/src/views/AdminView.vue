@@ -1225,7 +1225,7 @@ const pagerInfo = computed(() => {
 const wl = reactive({ type: 'email', value: '', remark: '' })
 const allowSignup = ref('0')
 const signupWl = ref([])
-const signupEffectiveMode = ref('unknown')
+const signupEffectiveMode = ref(['open', 'whitelist', 'closed', 'unknown'].includes(G.__SIGNUP_MODE__) ? G.__SIGNUP_MODE__ : 'unknown')
 const loginWlEnabled = ref('0')
 const lw = reactive({ provider: '', username: '', remark: '' })
 const loginWl = ref([])

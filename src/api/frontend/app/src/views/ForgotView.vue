@@ -64,7 +64,7 @@
     <!-- Step 2：验证码 + 新密码 -->
     <div id="forgotStep2" class="auth-panel" v-show="emailConfigured && step === 2">
       <p id="forgotCodeSentHint" data-i18n="app.login.forgot_code_sent_hint" style="margin: 0 0 12px; font-size: 12px; color: var(--t2, #6e6e73); line-height: 1.5">
-        {{ t('app.login.forgot_code_sent_hint', '如果该邮箱已注册，验证码已发送；未收到请检查邮箱或确认是否已注册') }}
+        {{ t('app.login.forgot_code_sent_hint') }}
       </p>
       <form @submit.prevent="resetPassword">
         <div class="field-group">
@@ -235,7 +235,7 @@ function sendForgotCode() {
   API.post('/auth/forgot-password/send-code', { email: e })
     .then(() => {
       Auth.setBtnLoading(btn, false)
-      Auth.showToast(t('app.login.forgot_code_sent_hint', '如果该邮箱已注册，验证码已发送；未收到请检查邮箱或确认是否已注册'))
+      Auth.showToast(t('app.login.forgot_code_sent_hint'))
       step.value = 2
       const disp = $('forgotEmailDisplay')
       if (disp) disp.value = e
@@ -253,7 +253,7 @@ function resendForgotCode() {
   const e = ($('forgotEmail') || {}).value.trim()
   API.post('/auth/forgot-password/send-code', { email: e })
     .then(() => {
-      Auth.showToast(t('app.login.forgot_code_sent_hint', '如果该邮箱已注册，验证码已发送；未收到请检查邮箱或确认是否已注册'))
+      Auth.showToast(t('app.login.forgot_code_sent_hint'))
       Auth.startCountdown('forgotResendBtn')
     })
     .catch((err) => Auth.showToast((err && err.message) || t('app.login.toast_send_failed', '发送失败')))

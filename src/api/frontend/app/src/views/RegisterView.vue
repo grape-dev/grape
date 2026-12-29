@@ -275,7 +275,7 @@ const pageSub = computed(() => (signupClosed.value ? '' : oauthMode.value ? t('a
 const oauthInfoHtml = computed(() => {
   if (!oauthMode.value) return ''
   const tpl = signupClosed.value
-    ? t('app.login.oauth_associate_closed_hint', '当前环境已关闭自助注册，请关联已有账号或联系管理员开通')
+    ? t('app.login.oauth_associate_closed_hint')
     : t('app.login.oauth_not_associated', '你正在使用 {name}（{login}）授权，请选择注册新账号或关联已有账号')
   return String(tpl)
     .replace('{name}', '<b>' + Auth.escHtml(externalName) + '</b>')
