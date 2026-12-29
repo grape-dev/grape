@@ -3,7 +3,7 @@
   <h1><a href="https://www.grapedev.cn/" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/grape-wordmark-dark.png"><img src="assets/grape-wordmark-light.png" alt="Grape" height="56"></picture></a></h1>
 
   <p>
-    <strong>AI Native DevOps —— 将任意 Git 项目一键变为 AI 自主驱动的开发工作流</strong>
+    <strong>AI Native DevOps —— 把任意 Git 项目一键变成会自己交付的 AI Loop</strong>
     <br>
     人只管需求与 Review，其余交给 Agent
   </p>
@@ -40,37 +40,40 @@
 
 ## 一、Grape 是什么
 
-Grape 把任意 Git 项目变成一支 AI 自主开发团队：需求、实现、审查、部署由多个 Agent 在同一条链上接力完成，人只写需求和做 Review。
+Grape 把任意 Git 项目变成一支 AI 自主开发团队。工作以 **Loop** 组织：一条 Loop 就是「理解 → 执行 → 验证 → 反馈」的一次完整闭环，由若干可复用的环节组成 —— 可以从 Loop 市场挑现成模板，也可以自己搭。默认 Loop 依次跑五个 Agent：VOD（收集需求）→ Issue（分诊指派）→ Coding（编码提 PR）→ QA（审查与安全扫描）→ SRE（构建部署运维），并在合入闸门前停下等你确认。人写需求、做 Review，其余由 Agent 交付。
 
-**一句话：把你的 Git 项目变成 AI 驱动的自主开发团队。**
+**一句话：把你的 Git 项目变成一组会自己交付的 AI Loop。**
 
 <p align="center">
-  <img src="assets/screenshots/pipeline.png" alt="Grape Pipeline 看板：VOD → Issue → Coding → QA 四段流水线（均已完成），下方为 Issue / PR 任务表，含耗时、Agent、阶段、场景、负责人">
+  <img src="assets/screenshots/loop-list-zh.png" alt="Grape Loop 页：一个项目里有 44 条 Loop，每条由 VOD / Issue / Coding / QA / SRE Agent 组成，上方「探索Loop」横幅通往 Loop 市场">
 </p>
 
-> **三条设计原则**
+> **四条设计原则**
 >
 > - **仓是事实来源** —— 需求、决策、评审证据、交付记录都落在仓上，人员变动也不断档
 > - **AI 是流程参与者** —— Agent 有角色、有上下文、有产物，彼此经 A2A 交接，人在关键节点放行
 > - **经验是资产** —— 每跑一次任务，经验、决策与问答即沉淀，并被后续任务按相关性召回
+> - **Loop 是工作单元** —— 可复用、可版本化、可组合：改的是一段流程，不是整个团队
 
 ## 二、Grape 能做什么
 
 | 能力 | 具体结果 |
 | --- | --- |
-| **五段 Agent 流水线** | VOD 收集声音建单 → Issue 分类指派 → Coding 编码提 PR → QA 审查与安全扫描 → SRE 构建部署运维；Chat Agent 随时问答。事件进来即自动贯穿全流程。 |
-| **一键托管任意 Git 项目** | 选模板或喂现有仓库 → 自动套用「Agent × Skill」场景 → 异步首次引导（分析项目、建体验部署与探索 Issue）→ 此后每个 Issue / PR 自动处理。 |
-| **Skills 技能库** | 15+ 官方技能覆盖全流程（声音收集、Issue 管理、代码实现、PR 审查、构建部署运维、通知、托管引导），支持官方 / 仓库级 / 个人级三态自定义。 |
-| **多租户与可审计** | GitHub / GitCode OAuth 动态建号、登录白名单、凭据按用户隔离；每次 Agent 执行留痕（日志 / 耗时 / 结论），Pipeline 可追踪。 |
-| **引擎可插拔** | opencode / codearts 等多后端切换，按 online-healthy-installed 选型。 |
+| **以 Loop 为工作单元** | 一条 Loop 就是「理解 → 执行 → 验证 → 反馈」的一次闭环：从 Loop 市场挑模板（云原生、IaC、Agent 开发等），或点「新建 Loop」自己搭；每个环节各自绑定 Agent、技能与引擎，一个项目里可以并存几十条 Loop。 |
+| **默认五段 Loop** | 默认 Loop 依次跑 VOD（收集声音、建单）→ Issue（分类指派）→ Coding（编码、提 PR）→ QA（审查、安全扫描）→ SRE（构建、部署、运维），到合入闸门停下等你确认；Chat Agent 随时问答。事件进来，整条 Loop 自动跑完。 |
+| **一键托管任意 Git 项目** | 选模板或喂现有仓库 → 把一条 Loop 套到它上面，各环节绑好 Agent、技能与引擎 → 异步首次引导（分析项目、建体验部署与探索 Issue）→ 此后每个 Issue / PR 都由这条 Loop 自动处理。 |
+| **Skills 技能库** | 仓库内置 6 个技能（VOD / Issue / Coding / QA / SRE + Chat）和 1 个模板；其余由注册表托管，分官方 / 仓库级 / 个人级三态，可按项目挂载。 |
+| **多租户与可审计** | GitHub / GitCode OAuth 动态建号、登录白名单、凭据按用户隔离；每次 Agent 执行留痕（日志 / 耗时 / 结论），在 Loop 内可追踪。 |
+| **引擎可插拔** | opencode / hermes / codearts / codex / dsh / hwcloud 六种后端，按在线、健康、已安装的顺序选型。 |
+| **插件与技能市场** | 技能或插件可直接打包上架，先按引擎兼容性校验（就是上面这六种引擎），再分发到某个仓库或个人。 |
 
 ## 三、解决的问题
 
-传统 DevOps 中，从需求到发布的大量工作依赖人工：Issue 要手动分诊打标签、代码要开发自己写、PR 要人肉 Review、构建部署要手动触发。项目越多，人力成本越高。
+传统 DevOps 里，一条需求从提出到上线，大部分环节仍靠人工：Issue 要手动分诊打标签、代码要开发自己写、PR 要人肉 Review、构建部署要手动触发。项目越多，人力成本越高。
 
-Grape 的目标是将这些环节**全部 AI 化**，让开发者从执行者变为决策者——只需定义方向、Review 结果。
+Grape 的目标是将这些环节**全部 AI 化**，让开发者从执行者变为决策者——只需定义方向、Review 结果。下表每一行都是默认 Loop 的一个环节；自己搭的 Loop 可以换环节、拆环节、减环节。
 
-| 环节 | 传统工作流 | Grape AI Native 工作流 |
+| Loop 环节 | 传统做法 | Loop 内怎么做 |
 |------|-----------|----------------------|
 | Issue 处理 | 人工分诊、标签、指派 | VOD / Issue Agent 自动分类、分派 |
 | 代码实现 | 开发者手动编码 | Coding Agent 自动实现 + 提交 PR |
@@ -79,6 +82,8 @@ Grape 的目标是将这些环节**全部 AI 化**，让开发者从执行者变
 | 需求收集 | 人工汇总反馈 | VOD Agent 收集开发者声音、聚类提炼 |
 
 ## 四、提效实测
+
+以下数字均按默认五段 Loop 统计。
 
 ### 1. 组织效能 —— 单位时间产出提升
 
@@ -98,7 +103,7 @@ Grape 的目标是将这些环节**全部 AI 化**，让开发者从执行者变
 
 ### 3. 效能来源 —— VOD 澄清与 QA 验证
 
-Agent 任务的 59% 集中于流水线两端：VOD 将模糊需求收敛为可执行任务（≤3 轮）后经 A2A 交办；QA 验证通过方可合入 PR（8,386 条测试用例，任务完成率 90.3%）。编码环节仅占 12%，表明瓶颈不在代码生产，而在于两端工作是否交由 Agent 承接。
+Agent 任务的 59% 集中在默认 Loop 的两端：VOD 将模糊需求收敛为可执行任务（≤3 轮）后经 A2A 交办；QA 验证通过方可合入 PR（8,386 条测试用例，任务完成率 90.3%）。编码环节仅占 12%，表明瓶颈不在代码生产，而在于两端工作是否交由 Agent 承接。
 
 <p align="center">
   <img src="assets/metrics/zh/gate.svg" alt="Agent 任务构成：qa 验证 16,545（33%）、vod 需求澄清 13,019（26%）、issue 11,073、coding 编码 6,217（12%）、sre 2,918；VOD 与 QA 合计 59%">
@@ -106,7 +111,7 @@ Agent 任务的 59% 集中于流水线两端：VOD 将模糊需求收敛为可�
 
 ## 五、快速开始
 
-两种装法，任选其一 —— 交给 Agent，还是自己动手。
+两种装法任选其一 —— 交给 Agent，或自己动手；装好后走第三步，套用你的第一条 Loop。
 
 ### ① 让 Agent 装（推荐）
 
@@ -128,7 +133,7 @@ Agent 任务的 59% 集中于流水线两端：VOD 将模糊需求收敛为可�
 
 ### ② 本地启动
 
-准备好 Git、Python ≥ 3.10 和自带 npm 的 Node.js（推荐 22.12 或更高版本，也支持 20.19 至 20.x）。
+准备好 Git、Python ≥ 3.10 和自带 npm 的 Node.js（22.12 及以上，这也是我们测试的版本）。
 
 **首次下载**时，在终端或 Windows PowerShell 中任选一个仓库克隆。已下载源码可直接进入项目根目录。
 
@@ -146,6 +151,8 @@ cd grape
 | Windows PowerShell | `python quickstart.py --foreground` |
 | macOS / Linux | `python3 quickstart.py --foreground` |
 
+装了 Docker 的话改用 `python3 quickstart.py --docker`（仓库自带 compose 文件）；要生产形态再加 `--production`（3000 + 8080）。
+
 首次启动会创建 `.venv`、安装依赖并构建前端。服务就绪后打开 **[http://localhost:3000](http://localhost:3000)**。按 `Ctrl+C` 停止服务。后续启动会复用已有构建，前端源码更新或登录页资源缺失时自动重建。
 
 <details>
@@ -160,6 +167,14 @@ cd grape
 
 首次登录和部署配置见 [人工安装指南](SETUP.HUMAN.zh.md)。上线前请核对[自检清单](docs/0-to-1-checklist.md)。
 
+### ③ 套用第一条 Loop
+
+服务起来后登录，点左侧导航的 **Loop**。
+
+1. 在 **探索Loop**（Loop 市场）里挑一个模板 —— 云原生、IaC、Agent 开发等 —— 或者点 **新建 Loop** 自己搭。
+2. 把这条 Loop 指到一个仓库，逐个确认环节绑定 —— 界面上每个环节都会显示它用哪个 Agent、哪个技能、哪个引擎。
+3. 提一条需求。Loop 会按 VOD → Issue → Coding → QA → SRE 跑完，最后停在合入闸门等你确认。
+
 ### 装完必做两步（自建部署）
 
 | 步骤 | 不做的后果 | 怎么做 |
@@ -168,6 +183,8 @@ cd grape
 | **配置对外可访问基址** | 回退 `localhost:3000`，OAuth 回调无法回访，登录与托管不可用 | `configs/server-config.json` 的 `server_base_url` 与 `webhook_url` 改成对外地址 |
 
 ### 生产部署前的安全配置
+
+仓库只带模板 `configs/security.example.json`，先复制成自己的 `configs/security.json`（该文件被 .gitignore 忽略，需要本地创建）：`cp configs/security.example.json configs/security.json`，再按下面各条填。
 
 生产判据（`configs/security.json` 的 `env=production`、`GRAPE_HOST_ENV=production`，或目标库名/DSN 含 `prod` 段）命中后，上线前还要配好：
 
