@@ -377,11 +377,9 @@ def test_delete_repo_credential_invalidates_resolve_cache(monkeypatch):
     assert calls == [rk]
 
 
-def test_host_failure_probes_cross_platform_when_provider_omitted(monkeypatch):
+def test_host_failure_probes_cross_platform_when_provider_omitted():
     from src.domains.mgmt.routes.repos import get_repo_host_failure
     from src.domains.mgmt.user.db import upsert_host_status
-    import src.api.deps as _api_deps
-    monkeypatch.setattr(_api_deps, "check_repo_access", lambda *a, **k: None)
 
     upsert_host_status("github:i5472/unregistered", "failed", "resolve_token",
                        "TOKEN_MISSING")
@@ -389,3 +387,49 @@ def test_host_failure_probes_cross_platform_when_provider_omitted(monkeypatch):
     assert out["repo_key"] == "github:i5472/unregistered"
     assert out["host_step"] == "resolve_token"
     assert out["host_status"] == "failed"
+
+
+def test_unregistered_repo_host_failure_and_deploy_url_keep_public_payload():
+    from src.domains.mgmt.routes.repos import get_deploy_url, get_repo_host_failure
+    from src.domains.mgmt.user.db import upsert_host_status
+
+    user = {"id": "i5472-user", "username": "i5472_user", "auth_type": "jwt"}
+    rk = "gitcode:i5472/unregistered"
+
+    out = get_repo_host_failure("i5472", "unregistered", provider="gitcode", user=user)
+    assert out == {"repo_key": rk, "registered": False, "host_status": "",
+                   "host_step": "", "host_error": "", "updated_at": ""}
+
+    upsert_host_status(rk, "failed", "resolve_token", "TOKEN_MISSING")
+    out = get_repo_host_failure("i5472", "unregistered", provider="gitcode", user=user)
+    assert out["repo_key"] == rk
+    assert out["registered"] is False
+    assert out["host_status"] == "failed"
+    assert out["host_step"] == "resolve_token"
+    assert out["host_error"] == "TOKEN_MISSING"
+
+    assert get_deploy_url("i5472", "unregistered", user=user) == {"deploy_url": ""}
+
+
+def test_hosted_repo_cross_user_still_forbidden_for_diagnostics():
+    from fastapi import HTTPException
+    from src.domains.mgmt.routes.repos import get_deploy_url, get_repo_host_failure
+    from src.domains.mgmt.user.db import upsert_host_status
+
+    rk = "gitcode:i5472/rc"
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, "
+            "full_name, deploy_url) VALUES (?,?,?,?,?)",
+            (rk, "i5472", "rc", "i5472/rc", "https://example.invalid/deploy"))
+        db.commit()
+    upsert_host_status(rk, "failed", "resolve_token", "TOKEN_MISSING")
+    other = {"id": "i5472-other", "username": "i5472_other", "auth_type": "jwt"}
+
+    with pytest.raises(HTTPException) as exc:
+        get_repo_host_failure("i5472", "rc", provider="gitcode", user=other)
+    assert exc.value.status_code == 403
+    with pytest.raises(HTTPException) as exc:
+        get_deploy_url("i5472", "rc", user=other)
+    assert exc.value.status_code == 403
