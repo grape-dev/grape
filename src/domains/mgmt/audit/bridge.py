@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import Any
 
 from src.kernel.audit import contexts
@@ -202,9 +203,21 @@ def _build_store(*, store: Any | None = None, hmac_secret: bytes | None = None,
     if force_mgmt or _is_mgmt_process(role):
         from src.domains.mgmt.auth import audit as mgmt_audit
 
+        conn: Any = mgmt_audit.db
+        lock: Any = getattr(mgmt_audit, "db_lock", None)
+        if _dialect() == "mysql":
+            try:
+                from src.domains.mgmt.audit.conn import DedicatedAuditConn
+
+                conn = DedicatedAuditConn("mgmt")
+                lock = threading.RLock()
+            except Exception as exc:
+                log.warning(
+                    "audit dedicated connection unavailable, fallback to shared "
+                    f"mgmt db_lock: {type(exc).__name__}: {exc}")
         store = AuditStore(
-            mgmt_audit.db,
-            lock=getattr(mgmt_audit, "db_lock", None),
+            conn,
+            lock=lock,
             dialect=_dialect(),
             hmac_secret=secret,
             spool_dir=spool,
