@@ -271,8 +271,10 @@ def test_incomplete_archive_is_discarded_and_old_snapshots_pruned(tmp_path, monk
     assert len([d for d in parent.iterdir() if d.is_dir()]) == 2
 
 
+# ===================== Issue #7091：归档快照标识与取证 =====================
 
 def test_archive_records_snapshot_id_and_evidence(tmp_path):
+    """重置前归档必须给出可恢复的快照标识，取证按 (repo,issue,agent) 还原出同一位置。"""
     wt = _init_repo(tmp_path / "wt")
     (wt / "notes.txt").write_text("draft\n", encoding="utf-8")
     (wt / "app.py").write_text("print(2)\n", encoding="utf-8")
@@ -304,6 +306,7 @@ def test_archive_records_snapshot_id_and_evidence(tmp_path):
 
 
 def test_deferred_reset_evidence_marks_worktree_preserved(tmp_path):
+    """推迟重置的工位仍保留原树，取证须显式标注 worktree 未被清空。"""
     wt = _init_repo(tmp_path / "wt")
     rec = wg.record_deferred_reset(
         str(wt), "gitcode:issue7091-defer/r", 7091, "coding",
@@ -320,6 +323,7 @@ def test_deferred_reset_evidence_marks_worktree_preserved(tmp_path):
 
 
 def test_evidence_drops_pruned_archive_path(tmp_path):
+    """归档目录被保留策略删除后不得再返回该路径（否则等于虚构可恢复位置）。"""
     wt = _init_repo(tmp_path / "wt")
     (wt / "notes.txt").write_text("draft\n", encoding="utf-8")
     res = wg.archive_worktree_before_reset(
@@ -337,6 +341,7 @@ def test_evidence_drops_pruned_archive_path(tmp_path):
 
 
 def test_deferred_reset_evidence_is_pr_scoped(tmp_path):
+    """推迟记录按 PR 维度隔离：PR 工位取证必须带同一 PR 才能读到自己的推迟事实。"""
     wt = _init_repo(tmp_path / "wt")
     rec = wg.record_deferred_reset(
         str(wt), "gitcode:issue7091-prdefer/r", 7091, "coding",

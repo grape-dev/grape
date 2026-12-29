@@ -365,7 +365,7 @@ def check_generation_quality(skill_dir: str) -> list:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("用法: python3 spec_check.py <skill_dir>")
+        print("用法: python3 spec_check.py {skill_dir}")
         return 2
     skill_dir = sys.argv[1]
     if not os.path.isdir(skill_dir):

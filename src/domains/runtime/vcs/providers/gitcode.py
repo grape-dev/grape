@@ -34,6 +34,8 @@ _UPDATE_STATE = {
 }
 
 def _gc_priority_severity(value, neutral, native, ctx):
+    # 上游创建契约的优先级入参是 `issue_severity`（企业空间配置的 ID 文本），
+    # 回读字段 `priority` 是整数——按 ID 文本转发，写后由调用方回读比对。
     native["issue_severity"] = str(value)
 
 
@@ -66,6 +68,10 @@ _RULES = {
 
 def translate(resource: str, op: str, neutral: dict, ctx: dict) -> dict:
     return base.apply_rules(_RULES.get((resource, op), {}), neutral, ctx)
+
+
+PULL_IDENTITY_DIALECT = "github"
+
 
 def query_state(state: str) -> str:
     return _QUERY_STATE.get(state, state)

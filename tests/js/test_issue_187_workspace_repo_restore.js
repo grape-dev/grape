@@ -38,8 +38,22 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-const LS = APP.indexOf('function loadRepos(');
-const REGION = APP.slice(LS, LS + 6000); // loadRepos 体量 ~1.4k，取 6k 窗口足以覆盖守卫段
+function blockAt(src, start) {
+  let d = 0,
+    started = false;
+  for (let j = start; j < src.length; j++) {
+    if (src[j] === '{') {
+      d++;
+      started = true;
+    } else if (src[j] === '}') {
+      d--;
+      if (started && d === 0) return src.slice(start, j + 1);
+    }
+  }
+  throw new Error('括号不闭合');
+}
+
+const REGION = fnBody(APP, 'renderReposFromData');
 
 check('仅在无选中仓库时才默认首选', function () {
   assert.ok(/if \(!current\) \{/.test(REGION), '应有 !current 守卫');
@@ -47,10 +61,16 @@ check('仅在无选中仓库时才默认首选', function () {
 });
 
 check('有选中仓库不覆写（保持用户选择）', function () {
-  const i = REGION.indexOf('if (!current) {');
-  assert.ok(i > 0, '应有守卫');
-  const guard = REGION.slice(i, i + 420);
-  assert.ok(/_applyDefaultRepo\(_pickDefaultRepo\(managedRepos\)\)/.test(guard), '仅在守卫内用统一排序选择器选中默认仓库');
+  let i = -1,
+    guard = null;
+  while ((i = REGION.indexOf('if (!current) {', i + 1)) >= 0) {
+    const block = blockAt(REGION, i);
+    if (/_applyDefaultRepo\(_pickDefaultRepo\(managedRepos\)\)/.test(block)) {
+      guard = block;
+      break;
+    }
+  }
+  assert.ok(guard, '仅在守卫内用统一排序选择器选中默认仓库');
   const ai = APP.indexOf('function _applyDefaultRepo(');
   assert.ok(ai > 0, '应存在统一的 _applyDefaultRepo');
   assert.ok(/_applyRepoState\(/.test(APP.slice(ai, ai + 600)), '统一实现复用唯一上下文入口 _applyRepoState 写 currentRepo');

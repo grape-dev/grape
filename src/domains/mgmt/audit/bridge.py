@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import Any
 
 from src.kernel.audit import contexts
@@ -15,7 +16,7 @@ from src.kernel.audit.metrics import inc as _inc
 from src.kernel.audit.middleware import AuditMiddleware, build_route_map
 from src.kernel.audit.model import Actor, AuditEvent, Target
 from src.kernel.audit.queue import SpoolAuditStore
-from src.domains.mgmt.audit.store import AuditStore, ensure_schema
+from src.domains.mgmt.audit.store import AuditStore, missing_v2_columns
 
 log = logging.getLogger("devops-bot")
 _STORE: Any | None = None
@@ -202,16 +203,32 @@ def _build_store(*, store: Any | None = None, hmac_secret: bytes | None = None,
     if force_mgmt or _is_mgmt_process(role):
         from src.domains.mgmt.auth import audit as mgmt_audit
 
+        conn: Any = mgmt_audit.db
+        lock: Any = getattr(mgmt_audit, "db_lock", None)
+        if _dialect() == "mysql":
+            try:
+                from src.domains.mgmt.audit.conn import DedicatedAuditConn
+
+                conn = DedicatedAuditConn("mgmt")
+                lock = threading.RLock()
+            except Exception as exc:
+                log.warning(
+                    "audit dedicated connection unavailable, fallback to shared "
+                    f"mgmt db_lock: {type(exc).__name__}: {exc}")
         store = AuditStore(
-            mgmt_audit.db,
-            lock=getattr(mgmt_audit, "db_lock", None),
+            conn,
+            lock=lock,
             dialect=_dialect(),
             hmac_secret=secret,
             spool_dir=spool,
             on_error=_on_audit_error,
         )
         if ensure:
-            ensure_schema(mgmt_audit.db, _dialect())
+            missing = missing_v2_columns(mgmt_audit.db, _dialect())
+            if missing:
+                log.warning(
+                    f"audit_logs v2 columns missing ({len(missing)}): {','.join(missing)}; "
+                    "continuing with legacy audit_logs schema")
             store.refresh()
             store.replay_spool()
         return store

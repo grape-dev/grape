@@ -208,6 +208,24 @@ def collect(
                           ip_hash=_ip_hash(request), pressure=pressure)
 
 
+@router.post("/voice", summary="上报声音正文（已下线，统一走 POST /api/feedback）",
+             operation_id="track_voice",
+             responses={400: {"description": "报文非法"},
+                        403: {"description": "凭证类型不允许"},
+                        410: {"description": "声音接入已下线，请改走 POST /api/feedback"}})
+def voice_submit(
+    request: Request,
+    payload: dict = Body(...),
+    user: dict = Depends(get_current_user_or_api_key),
+):
+    cred = str((user or {}).get("token") or "")
+    if cred.startswith(_TRACKED):
+        return _err(403, "TOKEN_TYPE_NOT_ALLOWED", "会话 token 不能用于埋点上报")
+    return _err(410, "VOICE_INGEST_RETIRED",
+                "声音收集已统一到 POST /api/feedback（不再经 /api/track/voice 写入）",
+                replacement="/api/feedback")
+
+
 @router.post("/device-token", summary="为设备换取上报令牌", operation_id="track_device_token",
              responses={200: {"description": "签发成功"}, 400: {"description": "参数缺失"},
                         403: {"description": "凭证类型不允许"}, 404: {"description": "通道未启用"},

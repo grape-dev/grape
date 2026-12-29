@@ -12,7 +12,7 @@
 ### ① 全新安装（首选）
 
 ```bash
-# `git+<URL>` = pip 的 VCS 直装协议：从 Git 仓库（而非 PyPI）克隆并安装
+# `git+{URL}` = pip 的 VCS 直装协议：从 Git 仓库（而非 PyPI）克隆并安装
 pip install git+https://gitcode.com/grape-dev/grape-cli.git
 grape --version
 ```
@@ -56,6 +56,6 @@ grape refresh                # 契约保鲜（失败重试 ≤2 次后回退内�
 
 - ⚠️ **禁止 `pip3 install grape`**：PyPI 上的 `grape` 是**第三方公有包**，不是本项目的 CLI，装错会误导命令执行。必须用 `pip install git+https://gitcode.com/grape-dev/grape-cli.git`。
 - agent 环境通常已安装并注入环境变量，仅确认 `grape --version` 即可；未装才执行安装。
-- 安装与验证后仍失败（如 Python 版本 < 3.10 无法装依赖）→ 输出「前置检查未通过：<原因>」并结束任务，不无限重试。
+- 安装与验证后仍失败（如 Python 版本 < 3.10 无法装依赖）→ 输出「前置检查未通过：{原因}」并结束任务，不无限重试。
 - 认证不需要配置：`$GRAPE_SESSION_TOKEN` 由服务端注入，`grape` 自动读取（详见 `references/grape-cli-reference.md` §2）。
 - 被测 skill 的目标系统凭据（`{PREFIX}_*`）与 grape 认证无关——按 SKILL 4.3 流程 1 凭据检测从 `.project-info/` 或环境变量读取。

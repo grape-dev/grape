@@ -1,6 +1,9 @@
+import logging
 import re
 
 from src.kernel.agent_roles import ROLES, role_to_legacy
+
+log = logging.getLogger(__name__)
 
 _RESERVED_ENV_NAMES = {
     "PATH", "HOME", "USER", "USERNAME", "SHELL", "LANG", "LANGUAGE",
@@ -39,6 +42,7 @@ FIELD_STATUS_UNKNOWN = "unknown"
 FIELD_STATUS_REASON_AUDIT_UNAVAILABLE = "custom_field_audit_unavailable"
 
 _SECRET_MASK_VALUES = frozenset({"********", "#####"})
+_SECRET_ENC_PREFIX = "enc:"
 
 _UPPER_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
@@ -47,13 +51,20 @@ _BIND_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SCOPE_AGENTS = ("all",) + tuple(role_to_legacy(r) for r in ROLES)
 _SCOPE_SET = set(_SCOPE_AGENTS)
 
+# 声明项类型（Issue #6890）：区分部署业务变量 / 组织上下文 / 模型配置 / 运行期变量。
+# 未显式声明时由变量名前缀推断，存量场景无需改写即可参与派发注入。
 _DECLARATION_KINDS = ("deploy", "org", "model", "runtime")
 
 
 def normalize_declaration(value) -> str:
+    """归一化声明项类型：仅认白名单枚举，其余（含缺省/非法）返回空串。"""
     kind = str(value or "").strip().lower()
     return kind if kind in _DECLARATION_KINDS else ""
 
+# Issue #6146：任务自定义变量显式放行清单（平台注入，值为本次 env_extra 中实际
+# 注入的自定义变量名 JSON 数组）。executor 的 ACP 白名单据此放行 is_secret=true
+# 的自定义字段——自定义字段名不受 GRAPE_/REPO_ 前缀约束，不能靠谓词识别；该清单
+# 由调度/事件注入侧生成，用户 custom_fields 无法写入（GRAPE_ 前缀属保留名）。
 CUSTOM_ENV_ALLOW_KEY = "GRAPE_CUSTOM_ENV_ALLOW"
 
 
@@ -157,6 +168,75 @@ def normalize_custom_field(f: dict) -> dict:
         "description": description, "bind_repo": bind_repo,
         "declaration": declaration,
     }
+
+
+def is_encrypted_secret(value) -> bool:
+    return isinstance(value, str) and value.startswith(_SECRET_ENC_PREFIX)
+
+
+def encrypt_secret_value(value: str) -> str:
+    if not isinstance(value, str) or not value:
+        return value
+    if value in _SECRET_MASK_VALUES or is_encrypted_secret(value):
+        return value
+    from src.kernel import crypto
+    return _SECRET_ENC_PREFIX + crypto.encrypt(value)
+
+
+def decrypt_secret_value(value: str) -> str:
+    if not is_encrypted_secret(value):
+        return value
+    from src.kernel import crypto
+    try:
+        return crypto.decrypt(value[len(_SECRET_ENC_PREFIX):])
+    except Exception as exc:
+        log.warning("scene custom field decrypt failed, returning empty value: %s",
+                    type(exc).__name__)
+        return ""
+
+
+def encrypt_custom_field(field: dict) -> dict:
+    if not isinstance(field, dict):
+        return field
+    name = str(field.get("name") or field.get("key") or "").strip()
+    is_secret = compute_is_secret(name, field.get("is_secret") if "is_secret" in field else None)
+    if not is_secret:
+        return field
+    changed = False
+    item = dict(field)
+    for key in ("value", "default_value"):
+        val = item.get(key, "")
+        if isinstance(val, str) and val and val not in _SECRET_MASK_VALUES:
+            enc = encrypt_secret_value(val)
+            if enc != val:
+                item[key] = enc
+                changed = True
+    return item if changed else field
+
+
+def decrypt_custom_field(field: dict) -> dict:
+    if not isinstance(field, dict):
+        return field
+    name = str(field.get("name") or field.get("key") or "").strip()
+    is_secret = compute_is_secret(name, field.get("is_secret") if "is_secret" in field else None)
+    if not is_secret:
+        return field
+    changed = False
+    item = dict(field)
+    for key in ("value", "default_value"):
+        val = item.get(key, "")
+        if is_encrypted_secret(val):
+            item[key] = decrypt_secret_value(val)
+            changed = True
+    return item if changed else field
+
+
+def encrypt_custom_fields(fields) -> list:
+    return [encrypt_custom_field(f) for f in (fields or [])]
+
+
+def decrypt_custom_fields(fields) -> list:
+    return [decrypt_custom_field(f) for f in (fields or [])]
 
 
 def preserve_custom_field_values(new_fields, old_fields, keep_names=None) -> list:

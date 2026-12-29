@@ -32,5 +32,5 @@ grape git-repo pulls get --owner {owner} --repo {repo} --number {number} --json-
 
 ```bash
 grape git-repo issues update --owner {owner} --repo {repo} --number {n} \
-  --json '{"labels":"bug,triaged"}'
+  --json '{"labels":["bug","triaged"]}'
 ```

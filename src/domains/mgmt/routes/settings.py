@@ -2,6 +2,12 @@ from src.kernel.audit.decorators import audited
 
 import copy
 import json
+import os as _os_module
+
+# 纯 env：未设=None（禁用上限，不限 max_sandboxes）；五源注释：1.来源=沙箱池容量安全帽
+# 2.约束=单 Provider 最大沙箱数 3.影响=Provider 可配 max_sandboxes 上限 4.回退=None 不限制 5.定案=20 为经验值
+_sb_cap_raw = _os_module.environ.get("GRAPE_MAX_SANDBOXES_CAP")
+_MAX_SANDBOXES_CAP = int(_sb_cap_raw) if _sb_cap_raw else None  # None=禁用上限
 
 import re
 
@@ -9,18 +15,19 @@ import threading
 
 import time
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query
+from fastapi import APIRouter, HTTPException, Depends, Header, Request, Response, Query
 
 from pydantic import BaseModel
 
 from src.kernel.host_identity import engine_host
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import (require_no_session_token, require_org_member,
+from src.api.deps import (get_user_or_none, require_admin as _deps_require_admin,
+                          require_no_session_token, require_org_member,
                           require_org_member_or_admin,
                           require_org_member_or_platform_admin,
                           require_settings_runtime_owner_or_admin,
@@ -36,6 +43,24 @@ from src.kernel.time_utils import normalize_event_time
 from src.kernel.repo_key import from_repo_key
 from src.domains.mgmt import provider_credential_ref as _provider_repo
 from src.domains.runtime import public as _rt
+
+from src.domains.mgmt.runtime_dedupe import (
+    archive_policy as _archive_policy,
+    dedupe_runtime_rows as _dedupe_runtime_rows,
+    engine_dedupe_key as _engine_dedupe_key,
+    merge_device_rows as _merge_device_rows,
+    runtime_device_key as _runtime_device_key,
+    runtime_effective_online as _runtime_effective_online,
+    runtime_source_view as _runtime_source_view,
+)
+
+
+def require_admin(
+    request: Request = None,
+    authorization: str = Header(None),
+    _contract_visibility: dict | None = Depends(get_user_or_none),
+) -> dict:
+    return _deps_require_admin(request=request, authorization=authorization)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -75,6 +100,40 @@ def _norm_repo_key_list(raw_items) -> list[str]:
             if key and key not in out:
                 out.append(key)
     return out
+
+
+def _order_repo_keys_by_primary(repo_keys, primary_repo_key: str = "",
+                                old_primary_repo_key: str = "") -> list[str]:
+    """把显式 ``primary_repo_key`` 排到集合首位（主仓语义显式化，Issue #6713）。
+
+    归一优先序：显式值 → 原主仓（仍在集合时保留，不静默换主仓）→ 按 repo_key
+    排序的首个。不依赖输入集合顺序——调用方集合来自多选，顺序无业务含义。
+    """
+    keys = list(repo_keys or [])
+    if not keys:
+        return []
+    from src.kernel.repo_key import bare_matches
+
+    def _match(target: str) -> str:
+        _t = (target or "").strip()
+        if not _t:
+            return ""
+        # 显式值带平台前缀 → 精确命中同平台仓；未命中即返回空（交给原主仓/
+        # 排序兜底），不再退到裸名比较——否则同名仓在另一平台时会挂错主仓。
+        if ":" in _t:
+            for k in keys:
+                if k == _t:
+                    return k
+            return ""
+        for k in keys:
+            if bare_matches(k, from_repo_key(_t)) or from_repo_key(k) == from_repo_key(_t):
+                return k
+        return ""
+
+    _primary = _match(primary_repo_key) or _match(old_primary_repo_key)
+    if not _primary:
+        _primary = sorted(keys, key=lambda k: from_repo_key(k))[0]
+    return [_primary, *[k for k in keys if k != _primary]]
 
 
 def _repo_credential_snapshot(repo_key: str) -> "tuple[str, bool]":
@@ -133,23 +192,67 @@ def _repo_credential_health(repo_key: str, bot_token_status: "str | None" = None
         marked_denied=((_status or "") == "denied"), has_credential=_has)
 
 
+def _resolve_cred_org_id(scope: str, repo_keys, current_org_id="") -> str:
+    """凭据归属组织 resolver：创建 / 切 scope / 改绑定共用，杜绝入口间 org 口径漂移。
+
+    - repo scope：取绑定主仓所属组织（``get_org_id_by_repo_key`` 权威单一来源）；
+      个人空间与未归属仓库同为 ``''`` 哨兵——即使当前视图是个人组织，也以仓库
+      实际归属为准，不再一律写 ``''``。
+    - user/global：保留当前组织语义——个人组织归 ``''``，团队组织直存 org_id。
+
+    该值只作兼容/展示（默认仓所属组织），不参与授权——绑定集合可跨项目/跨组织，
+    授权只看 `_assert_caller_owns_repos` 的可见与托管校验（Spec v3）。
+    """
+    if scope == "repo":
+        _keys = list(repo_keys or ())
+        if not _keys:
+            return ""
+        from src.domains.mgmt.user.org_db import get_org_id_by_repo_key
+        return _org_key(get_org_id_by_repo_key(_keys[0]))
+    _cur = str(current_org_id or "").strip()
+    if not _cur:
+        return ""
+    from src.domains.mgmt.user.org_db import is_org_personal
+    return "" if is_org_personal(_cur) else _cur
+
+
 def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
+    """授权边界：绑定仓库必须都在调用方可见仓库集合内，且已托管（managed_repos）。
+
+    可见集合与「用户能否打开该仓库」同口径：user_repos 有行即可（get_managed_repos
+    的 LEFT JOIN 只要求行存在，is_join 与否不影响侧边栏可见性）；仓库可跨项目/
+    跨组织，校验只看可见与托管（Spec v3：org_id 不是授权来源）。403 只保留
+    「调用方对该仓无权限」与「仓库不在 managed_repos」两条。三入口（创建/切换
+    scope/全量替换）共用本函数；托管判定一次批量查询，不按仓逐个往返。
+    """
     from src.kernel.repo_key import bare_matches
+    from src.domains.mgmt.public import managed_repo_keys_lookup
 
     username = (user.get("username") or "").strip()
     visible_bare: list[str] = []
-    if username:
+    if str(user.get("id") or "").strip():
         try:
             from src.domains.mgmt.user import db as user_db
             visible_bare = [from_repo_key(r["repo_key"]) for r in (user_db.get_user_repos(user["id"]) or [])]
         except Exception as _e_vis:
-            log.warning(f"_assert_caller_owns_repos: resolve visible repos failed user={username}: {_e_vis}")
+            log.warning(f"_assert_caller_owns_repos: resolve visible repos failed user={username or user.get('id')}: {_e_vis}")
             visible_bare = []
-    for rk in repo_keys or ():
+    _keys = list(repo_keys or ())
+    for rk in _keys:
         if not any(bare_matches(rk, vb) for vb in visible_bare):
             raise HTTPException(status_code=403, detail={
                 "code": 403, "message": f"无权绑定仓库: {from_repo_key(rk)}"})
-
+    if not _keys:
+        return
+    _managed = managed_repo_keys_lookup(_keys)
+    if _managed is None:
+        log.warning("_assert_caller_owns_repos: managed repo batch lookup failed; skipping hosted check")
+        return
+    _managed_lower = {str(k or "").strip().lower() for k in _managed}
+    for rk in _keys:
+        if str(rk or "").strip().lower() not in _managed_lower:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": f"仓库不在托管范围: {from_repo_key(rk)}"})
 
 def _get_credential_read(*args, **kwargs):
     fn = user_db.get_credential
@@ -293,7 +396,7 @@ _REVEAL_MAX_PER_WINDOW = 10
 def _count_reveals_in_window(user_id: str) -> int:
     try:
         from src.kernel.session_manager import db as _sdb, db_lock as _sdl
-        since = (datetime.utcnow() - timedelta(seconds=_REVEAL_WINDOW_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+        since = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=_REVEAL_WINDOW_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
         with _sdl:
             c = _sdb.cursor()
             c.execute(
@@ -812,12 +915,17 @@ def list_api_keys(user: dict = Depends(require_no_session_token)):
         active = by_ref.get(f"key:{t['id']}", [])
         grant_count = len(active)
         granted_scopes = sorted({str(b.get("scope_ref") or "") for b in active if b.get("scope_ref")})
+        raw_last_used = t.get("last_used_at")
+        if raw_last_used is not None:
+            raw_last_used_str = str(raw_last_used).strip()
+            if re.fullmatch(r"-?[0-9]+", raw_last_used_str) and int(raw_last_used_str) <= 0:
+                raw_last_used = None
         items.append({
             "id": t["id"],
             "name": t["name"],
             "prefix": API_KEY_PREFIX + "••••",
             "created_at": normalize_event_time(t.get("created_at")),
-            "last_used_at": normalize_event_time(t.get("last_used_at")) if t.get("last_used_at") else None,
+            "last_used_at": normalize_event_time(raw_last_used) if raw_last_used else None,
             "valid_until": normalize_event_time(valid_until) if valid_until else None,
             "status": status,
             "grant_count": grant_count,
@@ -1229,7 +1337,8 @@ RTRange = Literal["", "all", "repo", "user"]
 @router.get("/agent-runtimes", operation_id="settings_agent_runtimes", summary="List agent runtimes", description="Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.")
 def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin), page: int = 1, page_size: int = 0,
                        scope: str = "", repo: str = "", range: RTRange = "",
-                       q: str = "", type: str = "", scene: str = "", tag: str = ""):
+                       q: str = "", type: str = "", scene: str = "", tag: str = "",
+                       include_archived: int = 0):
     from src.domains.mgmt.user import db as user_db
     from src.domains.runtime.public import instance_name
     from src.kernel.session_manager import db, db_lock
@@ -1246,7 +1355,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
 
     uid = str(user.get("id") or "")
     uname = user.get("username") or ""
-    user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else [])}
+    user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else []) if r.get("is_join")}
 
     _tag_perm_org_role: dict = {}
 
@@ -1279,25 +1388,31 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     _filter_org_id = "" if _is_personal_org else _org_id
     _org_self_key = _org_key(_org_id)
     _org_filter_key = _org_key(_filter_org_id)
+
+    def _org_visible(org_id, cscope: str, cowner_name: str) -> bool:
+        """组织隔离判定：引擎列表与吊销墓碑待办共用同一口径。
+
+        非个人组织严格 org 隔离（repo scope 例外，由仓库成员判定收敛）；个人组织下
+        自己名下的 user scope 不受凭据 org 绑定约束，其它个人组织的行仍可见，其它
+        非个人组织的行不可见。
+        """
+        _k = _org_key(org_id)
+        if _filter_org_id:
+            return not _k or _k == _org_filter_key or cscope == "repo"
+        if _is_personal_org and _k and _k != _org_self_key:
+            if cscope == "user" and cowner_name == uname:
+                return True
+            from src.domains.mgmt.user.org_db import is_org_personal as _is_personal
+            return _is_personal(_k)
+        return True
     now = __import__("time").time()
     visible_runtimes = []
+    archived_total = 0
     for rt in cached:
-        rt_org_id = _org_key(rt)
-        if _filter_org_id:
-            if rt_org_id and rt_org_id != _org_filter_key:
-                _cred_early = cred_map.get(rt.get("credential_id") or 0) or {}
-                _own_personal = (_cred_early.get("scope") == "user"
-                                 and (_cred_early.get("owner_name") or "") == uname)
-                if _cred_early.get("scope") != "repo" and not _own_personal:
-                    continue
-        elif _is_personal_org and rt_org_id and rt_org_id != _org_self_key:
-            _cred_early = cred_map.get(rt.get("credential_id") or 0) or {}
-            _own_user_worker = (_cred_early.get("scope") == "user"
-                                and (_cred_early.get("owner_name") or "") == uname)
-            if not _own_user_worker:
-                from src.domains.mgmt.user.org_db import is_org_personal
-                if not is_org_personal(rt_org_id):
-                    continue
+        _cred_early = cred_map.get(rt.get("credential_id") or 0) or {}
+        if not _org_visible(rt.get("org_id"), _cred_early.get("scope") or "",
+                            _cred_early.get("owner_name") or ""):
+            continue
         rt["health"] = _runtime_health(rt, now)
         try:
             rt["broadcast_enabled"] = int(rt.get("broadcast_enabled", 1))
@@ -1321,6 +1436,16 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 continue
         if cred.get("status") == "revoked":
             continue
+        if cid > 0 and (not cred_map.get(cid) or cred.get("status") != "active"):
+            continue
+        if not include_archived and rt.get("detached_from_scenes_at"):
+            archived_total += 1
+            continue
+        rt["credential_name"] = cred.get("name") or ""
+        rt["device_name"] = cred.get("device_name") or (
+            (rt.get("host_name") or "") if cid == 0 else "")
+        if cid == 0 and not rt["credential_name"]:
+            rt["credential_name"] = rt.get("host_name") or ""
         rt["instance_name"] = instance_name(rt["name"], cred["device_name"], cid)
         rt["worker_name"] = cred["name"]
         from src.domains.runtime.public import to_display
@@ -1337,9 +1462,9 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 rt["worker_ip"] = "127.0.0.1"
         else:
             rt["owner"] = cred["owner_name"]
-            rt["scope"] = cred["scope"]
-            rt["repo_key"] = from_repo_key(cred.get("repo_key", ""))
-        rt["is_local"] = (cid == 0)
+            rt["scope"] = cred["scope"]          # 引擎 scope 随 worker（凭据）一致
+            rt["repo_key"] = cred.get("repo_key", "")
+        rt["is_local"] = (cid == 0)          # 本机直连（credential_id=0，恒 direct），前端分组/标签用
         rt["spec"] = cred.get("spec") or ""
         rt["engine_uid_stale_reports"] = _stale_reps_for(cid)
         rt["engine_uid_status"] = ("stale" if any(
@@ -1427,7 +1552,8 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
         _devices_cached = [rt for rt in cached if _org_key(rt) in ("", _org_self_key)
                            or (rt.get("credential_id") and (cred_map.get(rt.get("credential_id")) or {}).get("scope") == "repo")]
     devices = _build_runtime_devices(db, db_lock, _devices_cred_map, _visible_credential,
-                                     valid_users, _devices_cached, now)
+                                     valid_users, _devices_cached, now,
+                                     include_archived=bool(include_archived))
 
     if range:
         visible_runtimes = [rt for rt in visible_runtimes
@@ -1497,11 +1623,30 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                                     or "all" in [str(x).lower() for x in (rt.get("agent_tags") or [])])
                                    for t in _tags)]
 
+    visible_runtimes = _dedupe_runtime_rows(visible_runtimes, now)
     health_stats = _health_stats(visible_runtimes)
 
     for rt in visible_runtimes:
         rt["page_type"] = _engine_type_of(rt)
+    archive_policy = _archive_policy()
     total_runtimes = len(visible_runtimes)
+    needs_reissue: list = []
+    try:
+        from src.domains.insight.public import runtime_credential_reissue_todos as _reissue
+        for _td in _reissue():
+            _td_cid = int(_td.get("credential_id") or 0)
+            _td_scope = str(_td.get("scope") or "")
+            if _td_cid <= 0:
+                continue
+            if not _org_visible(_td.get("org_id"), _td_scope, str(_td.get("owner_name") or "")):
+                continue
+            if not _visible_credential(_td_cid, _td_scope, str(_td.get("owner_name") or ""),
+                                       str(_td.get("owner_id") or ""),
+                                       from_repo_key(str(_td.get("repo_key") or ""))):
+                continue
+            needs_reissue.append(_td)
+    except Exception as _re_e:
+        log.debug(f"agent-runtimes reissue todos skipped: {_re_e}")
     if page_size and page_size > 0:
         _page = max(page, 1)
         _offset = (_page - 1) * page_size
@@ -1511,12 +1656,18 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 "total": total_runtimes, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
-                "facets": facets, "health_stats": health_stats}
+                "facets": facets, "health_stats": health_stats,
+                "dedupe_scope": "display_only", "display_only": True,
+                "archive_policy": archive_policy, "archived_total": archived_total,
+                "needs_reissue": needs_reissue}
     _attach_engine_models(visible_runtimes)
     return {"runtimes": visible_runtimes, "devices": devices, "total": total_runtimes,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
-            "facets": facets, "health_stats": health_stats}
+            "facets": facets, "health_stats": health_stats,
+            "dedupe_scope": "display_only", "display_only": True,
+            "archive_policy": archive_policy, "archived_total": archived_total,
+            "needs_reissue": needs_reissue}
 
 def _engine_type_of(rt: dict) -> str:
     from src.domains.runtime.engine.instances import page_type_of_instance
@@ -1617,6 +1768,8 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
                          "repo_key": crepo_key or "", "org_id": corg_id or "",
                          "spec": cspec or "",
                          "cred_type": ccred_type or "worker", "platform": cplatform or "",
+                         # 远端 runtime 服务未升级时仍是旧列宽：缺列按「不限额」兜底，
+                         # 与存量默认值一致。
                          "max_concurrent": int(r[14] or 0) if len(r) > 14 else 0}
 
     for r in rows:
@@ -1650,14 +1803,15 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
     except Exception as _e_bound:
         log.debug(f"settings: credential_repo_map failed, fallback to primary only: {_e_bound}")
         _bound_map = {}
+    from src.kernel.repo_key import to_repo_key as _to_repo_key
     for _cid_k, _rec in cred_map.items():
-        _keys = list(_bound_map.get(int(_cid_k), []))
+        _keys = [_to_repo_key(str(k or "").strip()) for k in (_bound_map.get(int(_cid_k), []) or []) if str(k or "").strip()]
         if (_rec.get("scope") or "") == "repo":
             for _raw_k in (_rec.get("repo_key"), _rec.get("owner_id")):
-                _k = str(_raw_k or "").strip()
+                _k = _to_repo_key(str(_raw_k or "").strip())
                 if _k and _k not in _keys:
                     _keys.append(_k)
-        _rec["repo_keys"] = _keys
+        _rec["repo_keys"] = [k for i, k in enumerate(_keys) if k and k not in _keys[:i]]
 
     try:
         from src.kernel.bulk_read import reader
@@ -1690,8 +1844,13 @@ def _make_visible_credential_fn(uname: str, user_repos: set, repo_filter: str = 
             _crepo_set = {from_repo_key(k) for k in (crepo_keys or ()) if k}
             if _rk:
                 _crepo_set.add(_rk)
+            # repo_filter 非空（Issue #277 数据隔离）：仅允许当前仓库的设备/引擎。
+            # 先要求调用方属于该仓库——只判断「仓库在绑定集合内」会让非成员凭一个
+            # repo 参数看到绑定到该仓的凭据/引擎（越权，Issue #6713 P0-3）。
             if repo_filter:
-                return repo_filter in _crepo_set
+                if repo_filter not in _crepo_set:
+                    return False
+                return cowner_name == uname or repo_filter in (user_repos or set())
             if cowner_name == uname:
                 return True
             return bool(_crepo_set & set(user_repos or ()))
@@ -1712,7 +1871,8 @@ def _rt_in_range(scope: str, owner: str, is_local: bool, rt_range: str, uname: s
     return True
 
 def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_users: set,
-                           local_runtimes: list, now: float) -> list:
+                           local_runtimes: list, now: float,
+                           include_archived: bool = False) -> list:
     from src.domains.runtime.public import derive_runtime_health
     from src.domains.runtime.public import instance_name
     import json as _json
@@ -1741,18 +1901,28 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         runtimes = [
             {"id": x[0], "name": _td2(x[1]), "version": x[2], "healthy": bool(x[3]),
              "installed": bool(x[4]),
+             "status": x[5] or "offline",
+             "last_seen_at": x[6] or "",
              "instance_name": instance_name(x[1], cred.get("device_name", ""), cid),
              "health": derive_runtime_health(x[5], x[6], now),
              "local_skills": _json.loads(x[7] or "[]") if x[7] else [],
              "skill_scan_result": _json.loads(x[8] or "[]") if x[8] else [],
              "worker_version": x[9] or "" if len(x) > 9 else "",
              "scene_tags": _json.loads(x[10]) if len(x) > 10 and x[10] else ["default"],
-             "alias": x[11] or "" if len(x) > 11 else ""}
+             "alias": x[11] or "" if len(x) > 11 else "",
+             "detached_from_scenes_at": (x[12] or "") if len(x) > 12 else "",
+             "runtime_info": (x[13] or "") if len(x) > 13 else "",
+             "credential_id": int(cid),
+             "credential_name": cred.get("name", ""),
+             "device_name": cred.get("device_name", "")}
             for x in _lr_rows
         ]
+        if not include_archived:
+            runtimes = [rt for rt in runtimes if not rt.get("detached_from_scenes_at")]
         from src.kernel.domain_read import runtime_lib as _runtime_lib_tags
         _rtl = _runtime_lib_tags()
         for rt in runtimes:
+            rt["effective"] = _runtime_effective_online(rt, now)
             if _rtl is not None:
                 try:
                     from src.kernel.gsb.provider import get_service as _gs_et
@@ -1778,8 +1948,10 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                         "cred_type": cred.get("cred_type", "worker"), "platform": cred.get("platform", ""),
                         "provider_id": cred.get("provider_id", "") or "",
                         "platform_enabled": cred.get("platform_enabled", None),
-                        "repo_key": from_repo_key(cred.get("repo_key", "")),
-                        "repo_keys": _bare_repo_keys(cred.get("repo_keys")),
+                        "repo_key": cred.get("repo_key", ""),
+                        # Issue #6713：卡片上的绑定集合（带平台前缀）——只下发主仓时
+                        # 多仓凭据在卡片上只显示一个 chip，增删仓库入口永远不出现。
+                        "repo_keys": list(cred.get("repo_keys") or ()),
                         "health": _device_health(cred.get("status", "active"), cred.get("last_seen_at"), now),
                         "worker_version": _dev_wv,
                         "worker_version_stale": _dev_wv_stale,
@@ -1799,11 +1971,14 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             continue
         if not rt.get("installed"):
             continue
+        if not include_archived and rt.get("detached_from_scenes_at"):
+            continue
         rt_owner = (rt.get("owner_id") or "").strip()
         if rt_owner and rt_owner not in valid_users:
             continue
         _dev_rt = dict(rt)
         _dev_rt["health"] = _runtime_health(_dev_rt, now)
+        _dev_rt["effective"] = _runtime_effective_online(_dev_rt, now)
         _hn = _dev_rt.get("host_name") or _local_hostname or ""
         _dev_rt["instance_name"] = instance_name(_dev_rt["name"], _hn, 0)
         from src.domains.runtime.public import to_display as _td
@@ -1816,6 +1991,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             target_device["runtimes"].append({
                 "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
                 "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "status": _dev_rt.get("status") or "offline",
+                "last_seen_at": _dev_rt.get("last_seen_at") or "",
+                "effective": bool(_dev_rt.get("effective")),
                 "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
                 "health": _dev_rt.get("health", "offline"),
                 "local_skills": _dev_rt.get("local_skills", []),
@@ -1839,6 +2017,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             _device_by_name[_local_dev_key]["runtimes"].append({
                 "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
                 "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "status": _dev_rt.get("status") or "offline",
+                "last_seen_at": _dev_rt.get("last_seen_at") or "",
+                "effective": bool(_dev_rt.get("effective")),
                 "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
                 "health": _dev_rt.get("health", "offline"),
                 "local_skills": _dev_rt.get("local_skills", []),
@@ -1857,19 +2038,19 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                if not (_mounts_to(0, None, d.get("device_name", ""))
                        and not any(bool(rt.get("installed")) for rt in d.get("runtimes", [])))]
 
-    return devices
+    return _merge_device_rows(devices, now)
 
 @router.get("/runtime-devices", operation_id="settings_runtime_devices", summary="List runtime devices (paginated)", description="Lists devices grouped by credential_id with hosted engines. Supports pagination via page/page_size and filtering via scope/type/q. total reflects the filtered count so the footer pager stays consistent with the displayed list (Issue #245). Issue #277: repo param filters repo-scoped devices to only the current repo. Issue #473: range param narrows the viewing scope - empty/all (default), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.")
 def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1, page_size: int = 20,
                         scope: str = "", type: str = "", q: str = "", repo: str = "",
-                        range: RTRange = "", sandbox_type: str = ""):
+                        range: RTRange = "", sandbox_type: str = "", include_archived: int = 0):
     from src.domains.mgmt.user import db as user_db
     from src.kernel.session_manager import db as _db, db_lock as _dl
     import time as _time
 
     uid = str(user.get("id") or "")
     uname = user.get("username") or ""
-    user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else [])}
+    user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else []) if r.get("is_join")}
     now = _time.time()
 
     cred_map = _build_cred_map(_db, _dl, include_owner=uname)
@@ -1909,7 +2090,8 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
                     or (v.get("scope") == "user" and (v.get("owner_name") or "") == uname)}
 
     devices = _build_runtime_devices(_db, _dl, cred_map, _visible_credential,
-                                     valid_users, _local_runtimes, now)
+                                     valid_users, _local_runtimes, now,
+                                     include_archived=bool(include_archived))
 
     _avail_scopes = list(set(
         ("local" if d.get("credential_id") == 0 else (d.get("scope") or "global"))
@@ -1964,6 +2146,7 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
 
     total = len(devices)
     health_stats = _health_stats(devices)
+    archive_policy = _archive_policy()
     if page_size and page_size > 0:
         _page = max(page, 1)
         _offset = (_page - 1) * page_size
@@ -1971,10 +2154,14 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         return {"devices": paged_devices, "total": total, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "facets": facets, "health_stats": health_stats,
+                "dedupe_scope": "display_only", "display_only": True,
+                "archive_policy": archive_policy,
                 "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
     return {"devices": devices, "total": total,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "facets": facets, "health_stats": health_stats,
+            "dedupe_scope": "display_only", "display_only": True,
+            "archive_policy": archive_policy,
             "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
 
 def _device_engine_types(d: dict) -> list:
@@ -2030,7 +2217,8 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
 
 @router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
 def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     for rt in result.get("runtimes", []):
         if rt.get("id") == rid:
             rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
@@ -2077,7 +2265,8 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
                                      user: dict = Depends(require_org_member_or_platform_admin),
                                      repo: str = ""):
     names = _normalize_desired_plugin_names(body.plugins)
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     if not any(rt.get("id") == rid for rt in result.get("runtimes", [])):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
     try:
@@ -2093,7 +2282,8 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
 @router.post("/agent-runtimes/{rid}/health-reset", operation_id="settings_agent_runtime_health_reset", summary="Reset runtime health score", description="Resets a single runtime engine's health score (Issue #394). Writes agent_runtimes.health_reset_at as the pardon point so the health-score window restarts from the reset moment; previously accumulated failures are pardoned. Only repo-scope (repo members) and personal-scope (owner) worker engines are resettable; global engines return 403. Invisible or missing ids return 404.")
 @audited
 def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     rt = None
     for item in result.get("runtimes", []):
         if item.get("id") == rid:
@@ -2117,7 +2307,8 @@ def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member
 @router.post("/agent-runtimes/{rid}/readd", operation_id="settings_agent_runtime_readd", summary="Re-add runtime engine to its scenes", description="Issue #2133 front-end one-click fallback for engine auto-recovery: rebuilds scene node bindings from the detach audit log, reconciles task bindings (terminalizes cancelled tasks, releases dangling dispatched bindings, converges busy slots) and clears spawn_failed degraded/alarm state. Idempotent; visibility reuses the engine list filter (invisible ids return 404).")
 @audited
 def readd_agent_runtime(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     rt = None
     for item in result.get("runtimes", []):
         if item.get("id") == rid:
@@ -2164,23 +2355,32 @@ _SCOPE_ALIAS = {"user": "user", "personal": "user", "个人": "user", "repo": "r
 
 class RuntimeCredBody(BaseModel):
     name: str
-    scope: str = "user"
-    repo_key: str = ""
+    scope: str = "user"       # user(个人)/repo(仓库)/global(全局)，默认个人
+    repo_key: str = ""        # scope=repo 时必填（目标仓库全名，如 owner/repo）
+    # Issue #5237：scope=repo 时可一次绑定多个仓库（与 repo_key 并存，取并集）；
+    # Issue #6713：主仓库改为显式 primary_repo_key（未传时保留原主仓，否则排序首个）。
     repo_keys: list[str] = []
-    cred_type: str = "worker"
-    platform: str = ""
+    primary_repo_key: str = ""
+    cred_type: str = "worker" # worker(普通设备)/sandbox(沙箱 worker)——[沙箱迁移] i7 移植
+    platform: str = ""        # cred_type=sandbox 时必填（沙箱平台，如 cubesandbox/devbox）
+    # [endpoint 直接入库] 平台连接信息——生成时直接写入 Provider（endpoint/api_key 加密），
+    # 一键命令不再携带 --platform-* 参数；worker 上报降级为模板补报，不覆盖这些字段
     platform_endpoint: str = ""
     platform_api_key: str = ""
     platform_extra_config: dict = {}
     max_sandboxes: int = 10
     provider_id: str = ""
+    # Issue #6734：worker（凭据）维度总并发上限。0=不限额；>=1=同凭据下全部引擎
+    # active 合计上限。创建时生效；-1=未提供（创建按 0 不限额，改名时不修改）。
     max_concurrent: int = -1
 
 def _apply_credential_repo_keys(cid, repo_keys, scope: str = "") -> list[str]:
-    from src.kernel.repo_key import from_repo_key as _frk
+    """把绑定集合落到 runtime 域（Issue #5237），返回生效后的集合（带平台前缀）。
 
-    keys = _rt.set_credential_repos(int(cid), list(repo_keys or []), scope=scope or "")
-    return [_frk(k) for k in keys]
+    绑定集合是授权与派发判定的事实源，写失败必须上抛（不静默丢集合）。
+    返回带前缀 key：写响应与列表读口同格式，调用方回填不用再猜平台。
+    """
+    return _rt.set_credential_repos(int(cid), list(repo_keys or []), scope=scope or "")
 
 
 def _normalize_scope(scope: str) -> str:
@@ -2190,9 +2390,8 @@ def _normalize_scope(scope: str) -> str:
     return s
 
 def _is_platform_admin(user: dict) -> bool:
-    _u = user or {}
-    return (str(_u.get("token_type") or "") == "admin"
-            or bool(_u.get("is_platform_admin")))
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user
+    return is_platform_admin_user(user)
 
 
 def _sb_cred_id_int(value) -> int:
@@ -2294,7 +2493,6 @@ def create_runtime_credential(body: RuntimeCredBody,
                                user: dict = Depends(require_org_member_or_admin)):
     import hashlib, secrets
     from src.kernel.session_manager import db, db_lock
-    from src.domains.mgmt.user.org_db import is_org_personal
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "凭据名称不能为空"})
@@ -2387,25 +2585,42 @@ def create_runtime_credential(body: RuntimeCredBody,
     if _is_admin_ctx:
         owner = f"admin:{owner}" if owner else "admin:console"
     repo_key = ""
+    # 解析当前组织 org_id（repo 凭据只把默认仓组织写进 org_id 作兼容展示，
+    # 不限制绑定仓库的项目/组织——Spec v3）
+    _org_id = user.get("org_id", "")
+    # Issue #5237：scope=repo 的多仓绑定集合（归一/去空/去重）。
+    # repo_keys 与 repo_key 并存时取并集，兼容旧客户端只传单值。
     _repo_keys: list[str] = []
     if scope in ("repo", "user"):
         _repo_keys = _norm_repo_key_list(
-            [*(body.repo_keys or []), (body.repo_key or "")])
+            [*(getattr(body, "repo_keys", []) or []), (body.repo_key or "")])
         if scope == "repo" and not _repo_keys:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库范围凭据必须指定 repo_key"})
-        repo_key = _repo_keys[0] if _repo_keys else ""
         if scope == "repo":
-            _assert_caller_owns_repos(user, _repo_keys)
-    _org_id = user.get("org_id", "")
-    _is_personal = is_org_personal(_org_id) if _org_id else True
-    _cred_org_id = "" if _is_personal else str(_org_id or "")
+            # Issue #6713：显式主仓库（未传则排序首个），主仓落到绑定集合首位。
+            _repo_keys = _order_repo_keys_by_primary(
+                _repo_keys, body.primary_repo_key)
+        repo_key = _repo_keys[0] if _repo_keys else ""
+    # [架构守护 3.0 · N1 整改] org_id 列实为 varchar(36)（D105 后新建 uuid7 组织
+    # 可直存）。创建与「切 scope」共用 `_resolve_cred_org_id`：repo scope 取绑定
+    # 主仓所属组织（个人空间/未归属为 ``''``），user/global 保留当前组织语义
+    # （个人组织归 ``''``）。旧实现 repo scope 在个人视图一律写 ``''``，与
+    # change_credential_scope 的「取仓库组织」分叉——同一凭据因入口不同归属漂移。
+    _cred_org_id = _resolve_cred_org_id(scope, _repo_keys, _org_id)
+    if scope == "repo":
+        # Issue #5237/6713 授权边界：可见仓库 + 已托管；仓库可跨项目/跨组织
+        # （Spec v3），org_id 只作兼容展示。
+        _assert_caller_owns_repos(user, _repo_keys)
     token = "rta_" + secrets.token_urlsafe(32)
+    # Issue #6734：worker 总并发上限（-1=未提供 → 0 不限额；负数一律归 0）。
     try:
         _wmc_cred = int(getattr(body, "max_concurrent", -1) or 0)
     except (TypeError, ValueError):
         _wmc_cred = 0
     if _wmc_cred < 0:
         _wmc_cred = 0
+    # P3-5f-3：runtime_credentials 在 runtime 域；重名判定由原语以返回值上报
+    # （若让唯一约束异常冒泡，意图会被判为可重试失败而无限重放）
     from src.kernel.domain_read import runtime_lib as _rt_lib_cc
     from src.kernel import cross_write as _xw_cc
     _cc_out: dict = {}
@@ -2554,6 +2769,10 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
             from src.kernel.domain_read import runtime_lib as _rt_lib_rn
             from src.kernel import cross_write as _xw_rn
             def _assert_rename_ok(_rn_rc: int) -> None:
+                """受影响行=0 时区分「不存在 / 非 active / 同名幂等」。
+                MySQL 只计数**实际变更**的行，把名字改成同值是 0 行；不能据此判失败，
+                否则「只改 max_concurrent」的 PUT 会先撞 400。
+                """
                 if _rn_rc:
                     return
                 st = _rt.read_one_any("runtime_credential_name_status", (cid,))
@@ -2561,6 +2780,7 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
                     raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
                 if (st[1] or "") != "active":
                     raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可改名"})
+                # active 且 0 行 = 名称未变（同名幂等）→ 放行，继续同步 max_concurrent。
 
             _rn_n: dict = {}
             _rn_done = False
@@ -2578,6 +2798,8 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
                 _assert_rename_ok(int(_rn_n.get("n") or 0))
             else:
                 _assert_rename_ok(_rt.rename_runtime_credential(str(cid), name))
+            # Issue #6734：同一 PUT 通道可同步 worker 总并发上限（-1=未提供→不修改，
+            # 0=不限额）。不能写 `x or -1`：0 会被吞成 -1 导致无法清空上限。
             try:
                 _mc_new = int(getattr(body, "max_concurrent", -1))
             except (TypeError, ValueError):
@@ -2599,7 +2821,12 @@ class RuntimeCredMaxConcurrentBody(BaseModel):
 
 @router.put("/runtime-credentials/{cid}/max-concurrent", operation_id="settings_runtime_credential_max_concurrent", summary="Set worker max concurrency", description="Sets the worker-level total concurrency cap for a credential (0 = unlimited). Independent of rename; owner/scope unchanged.")
 @audited
-def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurrentBody, user: dict = Depends(require_org_member)):
+def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurrentBody, user: dict = Depends(require_no_session_token)):
+    """设置凭据的 worker 维度总并发上限（0=不限额）。仅 active 凭据可改。
+
+    独立于改名通道：走 ``_any_cursor(write=True)``（单库/三库同一路由），不再复用改名
+    结果做影响行判定。
+    """
     from src.kernel.session_manager import db, db_lock
     val = int(body.max_concurrent or 0)
     if val < 0:
@@ -2620,6 +2847,11 @@ def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurre
         except Exception as _e_old:
             log.warning(f"set_runtime_credential_max_concurrent: old value read failed "
                         f"cid={cid}: {_e_old}")
+        st = _rt.read_one_any("runtime_credential_name_status", (cid,))
+        if not st:
+            raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
+        if (st[1] or "") != "active":
+            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可改并发上限"})
         try:
             _rt.set_runtime_credential_max_concurrent(str(cid), val)
             db.commit()
@@ -2641,7 +2873,10 @@ def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurre
 class CredScopeBody(BaseModel):
     scope: str = "user"
     repo_key: str = ""
+    # Issue #5237：切换为 repo 时可一次给出完整绑定集合（全量替换）
     repo_keys: list[str] = []
+    # Issue #6713：显式主仓库（未传时保留原主仓，否则按排序首个）
+    primary_repo_key: str = ""
 
 @router.put("/runtime-credentials/{cid}/scope", operation_id="settings_runtime_credential_scope", summary="Change credential scope", description="Switches a credential scope (repo/personal). Owner-only, active-only; global is not allowed.")
 @audited
@@ -2656,23 +2891,28 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "repo_key_not_allowed",
             "message": "非仓库作用域不允许指定 repo_key/repo_keys"})
+    # Issue #5237：全量替换绑定集合（repo_keys 与 repo_key 并存时取并集）。
     _scope_keys: list[str] = _norm_repo_key_list(
         [*(body.repo_keys or []), raw_key])
     if scope == "repo" and not _scope_keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库 scope 需填写 repo_key"})
+    try:
+        _cur_scope_keys = list(_rt.credential_repo_keys(int(cid)) or [])
+    except Exception:
+        _cur_scope_keys = []
     if scope == "repo":
-        _assert_caller_owns_repos(user, _scope_keys)
+        _old_primary = _cur_scope_keys[0] if _cur_scope_keys else ""
+        _scope_keys = _order_repo_keys_by_primary(
+            _scope_keys, body.primary_repo_key, _old_primary)
     repo_key = _scope_keys[0] if _scope_keys else ""
-    _new_org_id = ""
-    if scope == "repo" and repo_key:
-        try:
-            from src.domains.mgmt.user.org_db import get_org_id_by_repo_key
-            _new_org_id = get_org_id_by_repo_key(repo_key)
-        except Exception as _e:
-            log.warning(f"change_credential_scope: resolve org_id for repo_key={repo_key} failed: {_e}")
-            _new_org_id = ""
-    elif scope == "user":
-        _new_org_id = user.get("org_id") or ""
+    _new_org_id = _resolve_cred_org_id(scope, _scope_keys, user.get("org_id"))
+    if scope == "repo":
+        _same_scope_keys = (
+            {str(k).lower() for k in _cur_scope_keys}
+            == {str(k).lower() for k in _scope_keys}
+        )
+        if not _same_scope_keys:
+            _assert_caller_owns_repos(user, _scope_keys)
     with db_lock:
         c = db.cursor()
         from src.kernel.domain_read import runtime_lib as _ru_lib_ff9c0b_f
@@ -2690,7 +2930,7 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
         if _owner != _uname:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可修改 scope"})
         _new_owner_id = repo_key if (scope == "repo" and repo_key) else ""
-        _old_scope_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(int(cid)) or []]
+        _old_scope_keys = list(_cur_scope_keys)
         from src.kernel.domain_read import runtime_lib as _rt_lib_csc
         _rt_csc = _rt_lib_csc(foreign_only=True)
         if _rt_csc is not None:
@@ -2724,7 +2964,10 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
     return {"scope": scope, "repo_key": repo_key, "repo_keys": _applied}
 
 class CredReposBody(BaseModel):
+    # Issue #5237：全量替换绑定集合；空列表拒绝——repo 凭据至少绑一仓。
+    # Issue #6713：显式主仓库（未传时保留原主仓，否则按排序首个）。
     repo_keys: list[str] = []
+    primary_repo_key: str = ""
 
 @router.put("/runtime-credentials/{cid}/repos",
             operation_id="settings_runtime_credential_repo_bindings",
@@ -2738,11 +2981,11 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
     _keys: list[str] = _norm_repo_key_list(body.repo_keys or [])
     if not _keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "至少需要绑定一个仓库"})
-    _assert_caller_owns_repos(user, _keys)
     row = _rt.read_one_any("runtime_credential_scope_owner_status", (_cid,))
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
     _cscope, _cowner, _cstatus = (row[0] or ""), (row[1] or ""), (row[2] or "")
+    _corg = _org_key(row[3] if len(row) > 3 else "")
     if _cstatus != "active":
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可修改绑定仓库"})
     if _cscope != "repo":
@@ -2750,7 +2993,23 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
                           "message": "仅仓库作用域凭据支持绑定仓库（个人/全局作用域不适用）"})
     if _cowner != (user.get("username") or ""):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可修改绑定仓库"})
-    _old_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(_cid)]
+    # Issue #5237 授权边界：全量替换后的绑定集合必须都在调用方可见仓库内。
+    # 同集合重写是幂等全量替换（授权集合未变化），跳过可见性缓存门禁，避免缓存
+    # 缺行把无变更的重写打成 403；新增/替换仓库仍必须过归属校验。
+    _cur_keys = _rt.credential_repo_keys(_cid) or []
+    _cur_norm = {str(k).lower() for k in _cur_keys}
+    try:
+        _old_primary = (_cur_keys or [""])[0]
+    except Exception:
+        _old_primary = ""
+    _keys = _order_repo_keys_by_primary(
+        _keys, body.primary_repo_key, _old_primary)
+    _anchor_org = _resolve_cred_org_id("repo", _keys, "")
+    if {str(k).lower() for k in _keys} != _cur_norm:
+        _assert_caller_owns_repos(user, _keys)
+    _old_keys = list(_cur_keys)
+    if _anchor_org != _corg:
+        _rt.set_credential_org_id(_cid, _anchor_org)
     _applied = _apply_credential_repo_keys(_cid, _keys, "repo")
     log.info(f"Credential repo bindings updated: cid={_cid} repo_keys={_applied} "
              f"by={user.get('username') or ''}")
@@ -2768,6 +3027,73 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
         log.warning("runtime credential repos audit log failed: %s", _ae)
     return {"id": _cid, "repo_key": _applied[0] if _applied else "",
             "repo_keys": _applied}
+
+@router.get("/runtime-credentials/repo-options",
+            operation_id="settings_runtime_credential_repo_options",
+            summary="List selectable repos for credential binding",
+            description="Returns the current user's visible managed repos grouped by project/org, optionally filtered to one project and annotated with the bound state of a credential.")
+def runtime_credential_repo_options(org_id: str = "", project_id: str = "",
+                                    cid: str = "",
+                                    user: dict = Depends(require_org_member)):
+    """凭据绑定仓库选择器的数据源（Issue #6713）。
+
+    返回当前用户已加入（user_repos.is_join=1）的全部托管仓库，按各仓所属组织
+    跨项目分组——个人空间按 ``org_id=''`` 归组。`org_id`/`project_id` 只作视图
+    过滤，不影响授权：写入口只校验可见与托管，不要求同项目/同组织（Spec v3）。
+    `cid` 非空时标注该凭据已绑定的仓库，供编辑态回显。
+    """
+    from src.domains.mgmt.user.org_db import is_org_personal
+    from src.domains.mgmt.public import get_managed_repos
+
+    _view_org = _org_key(org_id)
+    if _view_org:
+        try:
+            # 个人组织只是一个选择入口，其仓库归 ``''`` 组；个人视图不按 org 收窄。
+            if is_org_personal(_view_org):
+                _view_org = ""
+        except Exception as _e_personal:  # noqa: BLE001 - 组织判定失败按非个人处理
+            log.warning(f"repo-options: personal org check failed org={_view_org}: {_e_personal}")
+    _project = _org_key(project_id)
+    _bound: set[str] = set()
+    if cid:
+        # 只对本人凭据标注已绑定，避免借 cid 探测他人绑定集合。
+        try:
+            _owner_row = _rt.read_one_any("runtime_credential_owner_status", (cid,))
+            if _owner_row and (_owner_row[0] or "") == (user.get("username") or ""):
+                _bound = set(_rt.credential_repo_keys(int(cid)))
+        except Exception as _e_bound:  # noqa: BLE001 - 绑定集合读失败按未绑定展示
+            log.warning(f"repo-options: credential bindings failed cid={cid}: {_e_bound}")
+    # personal_org=True 返回该用户全部托管仓库（含已关联团队组织），跨项目候选同列。
+    _repos = get_managed_repos(user.get("id") or 0, "", True) or []
+    _groups: dict[str, dict] = {}
+    for _r in _repos:
+        _r_org = _org_key(_r.get("org_id"))
+        # 与写入口的成员判据（user_repos.is_join=1）对齐：只列用户已加入的仓库，
+        # 避免选择器给出一个提交时才 403 的候选。
+        if not _r.get("is_join"):
+            continue
+        if _view_org and _r_org != _view_org:
+            continue
+        if _project and _r_org != _project:
+            continue
+        _g = _groups.setdefault(_r_org, {
+            "project_id": _r_org,
+            "project_name": (_r.get("org_name") or "").strip(),
+            # 个人空间分组 project_id 为空，与「全部项目」选项撞 value——
+            # 显式标注 is_personal，前端据此映射独立哨兵做筛选。
+            "is_personal": not _r_org,
+            "repos": [],
+        })
+        _key = str(_r.get("repo_key") or "")
+        _g["repos"].append({
+            "repo_key": _key,
+            "full_name": _r.get("full_name") or from_repo_key(_key),
+            "bound": _key in _bound,
+        })
+    for _g in _groups.values():
+        _g["repos"].sort(key=lambda x: x["full_name"])
+    return {"projects": sorted(_groups.values(), key=lambda x: x["project_name"])}
+
 
 @router.get("/runtime-credentials", operation_id="settings_runtime_credentials", summary="List runtime credentials", description="Lists runtime credentials without token_hash/plaintext.")
 def list_runtime_credentials(user: dict = Depends(require_org_member)):
@@ -2799,9 +3125,11 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
         return {"credentials": [
             {**row, "last_seen_at": normalize_event_time(row["last_seen_at"]),
              "created_at": normalize_event_time(row["created_at"]),
-             "repo_key": from_repo_key(row["repo_key"] or ""),
-             "repo_keys": _bare_repo_keys(row.get("repo_keys"))}
-            for row in _rows
+             "repo_key": row["repo_key"] or "",
+             # Issue #5237/#6713：完整绑定集合，repo_key 带平台前缀——同名仓跨平台
+             # 并存时裸名不可区分，调用方（仓库选择器/解绑）需要前缀才能精确定位。
+             "repo_keys": list(row.get("repo_keys") or [])}
+            for row in _rc_lib.list_runtime_credentials(org_id or "", _is_personal)
         ]}
     with db_lock:
         c = db.cursor()
@@ -2829,9 +3157,8 @@ def list_runtime_credentials(user: dict = Depends(require_org_member)):
                  "owner_id": r[4], "owner": r[5] or "", "status": r[6],
                  "last_seen_at": normalize_event_time(r[7]),
                  "created_at": normalize_event_time(r[8]),
-                 "repo_key": from_repo_key(r[9] or ""),
-                 "max_concurrent": int(r[10] or 0) if len(r) > 10 else 0,
-                 "repo_keys": _bare_repo_keys(_keys)})
+                 "repo_key": r[9] or "",
+                 "repo_keys": _keys})
         return {"credentials": _rc_out}
 
 def _cleanup_scene_engine_runtime_ids(rid_list: list):
@@ -2898,6 +3225,11 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
         if not _row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
         _row_owner_name = (_row[0] or "") if _row else ""
+        _revoke_tb_snap = None
+        try:
+            _revoke_tb_snap = _rt.runtime_credential_revoke_snapshot(cid)
+        except Exception as _tbf_e:
+            log.warning(f"revoke {cid}: tombstone snapshot fields unreadable: {_tbf_e}")
         _cred_type = "worker"
         try:
             _ct_row = _rt.read_one_any("runtime_credential_type_by_id", (cid,))
@@ -2965,6 +3297,20 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
             log.info(f"revoke {cid}: engines={_purged.get('engines')} "
                      f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
                      f"caps={_purged.get('caps')}")
+    if _revoke_tb_snap and _revoke_tb_snap.get("token_hash"):
+        try:
+            from src.domains.insight.public import write_tombstone as _write_tb
+            if _write_tb(cid, _revoke_tb_snap["token_hash"],
+                         name=_revoke_tb_snap["name"],
+                         device_name=_revoke_tb_snap["device_name"],
+                         owner_name=_revoke_tb_snap["owner_name"],
+                         org_id=_revoke_tb_snap["org_id"],
+                         scope=_revoke_tb_snap["scope"],
+                         owner_id=_revoke_tb_snap["owner_id"],
+                         repo_key=_revoke_tb_snap["repo_key"]):
+                log.info(f"revoke {cid}: credential tombstone recorded")
+        except Exception as _tb_e:
+            log.warning(f"revoke {cid}: tombstone write failed (non-blocking): {_tb_e}")
     _sb_cleanup = _sb_revoke_cleanup(cid, _row_owner_name)
     log.info(f"revoke {cid} sandbox cleanup: {_sb_cleanup}")
     return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {}), **({"relay_key_cleanup": _sb_cleanup["relay_key_cleanup"]} if _sb_cleanup.get("relay_key_cleanup") else {})}
@@ -3241,7 +3587,7 @@ class EventActionFilterUpdateBody(BaseModel):
     enabled: int | None = None
 
 @router.get("/event-action-filters", operation_id="settings_event_action_filters", summary="List event action filter rules", description="Lists all event action filter rules (hot-reloadable).")
-def list_event_action_filters(user: dict = Depends(require_no_session_token)):
+def list_event_action_filters(user: dict = Depends(require_admin)):
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -3266,7 +3612,7 @@ def list_event_action_filters(user: dict = Depends(require_no_session_token)):
 
 @router.post("/event-action-filters", operation_id="settings_event_action_rule_create", summary="Add event action filter rule", description="Adds an event action filter rule (idempotent: skips an existing event_type x action combo).")
 @audited
-def add_event_action_rule(body: EventActionFilterBody, user: dict = Depends(require_no_session_token)):
+def add_event_action_rule(body: EventActionFilterBody, user: dict = Depends(require_admin)):
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -3311,7 +3657,7 @@ def add_event_action_rule(body: EventActionFilterBody, user: dict = Depends(requ
 @router.put("/event-action-filters/{rule_id}", operation_id="settings_event_action_rule_update", summary="Update event action filter rule", description="Updates an event action filter rule (allow/actor/changes/side-effect/priority/enabled; hot within 30s).")
 @audited
 def update_event_action_rule(rule_id: int, body: EventActionFilterUpdateBody,
-                             user: dict = Depends(require_no_session_token)):
+                             user: dict = Depends(require_admin)):
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -3371,7 +3717,7 @@ def update_event_action_rule(rule_id: int, body: EventActionFilterUpdateBody,
 
 @router.delete("/event-action-filters/{rule_id}", operation_id="settings_event_action_rule_delete", summary="Delete event action filter rule", description="Deletes an event action filter rule (no rules = allow all).")
 @audited
-def delete_event_action_rule(rule_id: int, user: dict = Depends(require_no_session_token)):
+def delete_event_action_rule(rule_id: int, user: dict = Depends(require_admin)):
     from src.kernel.session_manager import db, db_lock
     from src.kernel.domain_read import mgmt_lib as _rt_lib_dr
     from src.kernel import cross_write as _xw_dr
@@ -3439,20 +3785,17 @@ _SERVER_FAULT_ERROR_CODES = {
 
 
 def _verification_failure(verdict: dict) -> HTTPException:
-    verdict = verdict or {}
-    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
-    if error_code in _RATE_LIMIT_ERROR_CODES:
-        status = 429
-    else:
-        status = _SERVER_FAULT_ERROR_CODES.get(error_code, 502)
-    default_message = "请求过于频繁，请稍后再试" if status == 429 else "验证码服务暂不可用，请稍后重试"
-    detail = {"code": status, "error_code": error_code,
-              "message": verdict.get("message") or default_message}
-    if status == 429:
-        retry_after = verdict.get("retry_after")
-        if retry_after:
-            detail["retry_after"] = int(retry_after)
-    return HTTPException(status_code=status, detail=detail)
+    """验证码发码失败 → HTTPException（限流 429 / 服务端故障 503）。
+
+    状态码、detail 与响应头一律取自 ``auth.verification.send_failure_response``：
+    同一 error_code 在内测申请与 auth 各发码入口必须同状态码。502 属网关语义的
+    「上游无效响应」，浏览器与客户端都按不可重试处理，不能用来表达发信失败。
+    """
+    from src.domains.mgmt.auth import verification as auth_verification
+
+    status, detail, headers = auth_verification.send_failure_response(verdict)
+    return HTTPException(status_code=status, detail=detail, headers=headers or None)
+
 
 
 _SUBMIT_WINDOW_SECONDS = 600
@@ -3496,6 +3839,7 @@ def _submit_guard(ip: str, account_key: str, ip_prefix: str = "ip") -> "dict | N
 @router.post("/beta-apply/send-code")
 @audited
 def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
+    """内测申请邮箱验证码（Issue #4481）。"""
     from src.domains.mgmt.auth.client_ip import get_client_ip
     from src.domains.mgmt.auth.email_service import is_email_configured
     from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
@@ -3521,6 +3865,7 @@ def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
     verdict = auth_verification.send_code(email, "beta_apply", get_client_ip(request))
     ba_metrics.record_send_code(ba_metrics.send_code_result_from_verdict(verdict))
     if not verdict.get("ok"):
+        ba_metrics.record_send_code_failure(auth_verification.send_failure_reason(verdict))
         raise _verification_failure(verdict)
     return {"success": True, "email_configured": True}
 
@@ -3914,22 +4259,6 @@ def _sb_cred_brief_map() -> dict:
         return {}
 
 
-def _sb_provider_ids_by_name(name: str) -> list[str]:
-    from src.kernel.bulk_read import reader
-    _sb_brief = _sb_cred_brief_map()
-    out: list[str] = []
-    with reader() as c:
-        _rows = _provider_repo.provider_id_platform_rows(c)
-    _cred_map = _sb_provider_credential_ids([str(r[0]) for r in _rows])
-    for r in _rows:
-        _cid = _sb_cred_id_int(_cred_map.get(str(r[0]), 0))
-        b = _sb_brief.get(_cid) if _cid else None
-        nm = (b[0] if b else "") or ""
-        if nm == name or (r[1] or "") == name:
-            out.append(str(r[0]))
-    return out
-
-
 def _sb_cred_report_owner(cred_id: int, user) -> bool:
     if (user.get("is_admin") or 0):
         return True
@@ -3940,11 +4269,231 @@ def _sb_cred_report_owner(cred_id: int, user) -> bool:
         return False
 
 
+def _tpl_binding_rows_sql(n: int) -> str:
+    return ("SELECT provider_id, engine_type, template_id, status "
+            "FROM grape_t_engine_template_binding WHERE template_id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
+
+
+def _tpl_provider_creds_sql(n: int) -> str:
+    return ("SELECT provider_id, credential_id FROM grape_t_sandbox_provider_workers "
+            "WHERE credential_id>0 AND provider_id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
+
+
+def _tpl_provider_cfg_creds_sql(n: int) -> str:
+    return ("SELECT id, COALESCE(runtime_credential_id,0) "
+            "FROM grape_t_sandbox_provider_config WHERE id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
+
+
+def _template_engine_visibility(user: dict, is_admin: bool, is_cloud_worker: bool):
+    if is_admin or is_cloud_worker:
+        return lambda _cid: True
+    uname = str((user or {}).get("username") or "")
+    uid = (user or {}).get("id")
+    user_repos = set()
+    try:
+        from src.domains.mgmt.user import db as _user_db
+        if uid:
+            user_repos = {r["full_name"] for r in (_user_db.get_user_repos(uid) or [])}
+    except Exception as exc:
+        log.warning(f"template binding visibility repo lookup failed: {exc}")
+    visible = _make_visible_credential_fn(uname, user_repos)
+    return lambda cid, cinfo: bool(visible(
+        cid, cinfo.get("scope", ""), cinfo.get("owner_name", ""),
+        cinfo.get("owner_id", ""), cinfo.get("repo_key", ""), ()))
+
+
+def _load_template_binding_rows(rows: list):
+    from src.kernel.bulk_read import reader
+    _tpl_provider_pids = sorted({
+        str(r.get("provider_id")) for r in rows if r.get("provider_id")
+    })
+    if not _tpl_provider_pids:
+        return None
+    _tpl_prov_cred = _sb_provider_credential_ids(_tpl_provider_pids)
+    _tpl_pid_cred = {
+        str(pid): _sb_cred_id_int(_tpl_prov_cred.get(str(pid), 0))
+        for pid in _tpl_provider_pids
+    }
+    _tpl_pid_creds: dict = {}
+    for pid, cid in _tpl_pid_cred.items():
+        if cid:
+            _tpl_pid_creds.setdefault(pid, set()).add(cid)
+    _tpl_ids = sorted({r.get("id") for r in rows if r.get("id") is not None})
+    _bind_rows = []
+    with reader() as c:
+        c.execute(_tpl_provider_creds_sql(len(_tpl_provider_pids)),
+                  tuple(_tpl_provider_pids))
+        for _pid0, _cid0 in (c.fetchall() or []):
+            _cid_i = _sb_cred_id_int(_cid0)
+            if _cid_i:
+                _tpl_pid_creds.setdefault(str(_pid0), set()).add(_cid_i)
+        c.execute(_tpl_provider_cfg_creds_sql(len(_tpl_provider_pids)),
+                  tuple(_tpl_provider_pids))
+        for _pid0, _cid0 in (c.fetchall() or []):
+            _cid_i = _sb_cred_id_int(_cid0)
+            if _cid_i:
+                _tpl_pid_creds.setdefault(str(_pid0), set()).add(_cid_i)
+        if _tpl_ids:
+            c.execute(_tpl_binding_rows_sql(len(_tpl_ids)), tuple(_tpl_ids))
+            _bind_rows = c.fetchall() or []
+    return {
+        "provider_ids": _tpl_provider_pids,
+        "pid_cred": _tpl_pid_cred,
+        "pid_creds": _tpl_pid_creds,
+        "template_ids": _tpl_ids,
+        "binding_rows": _bind_rows,
+    }
+
+
+def _aggregate_template_runtime_candidates(allowed_cred_ids: list,
+                                            binding_engine_names: list) -> dict:
+    from src.domains.runtime.engine.instances import canonical_engine_of_runtime
+    from src.domains.runtime.public import derive_runtime_health, parse_dt
+    _cred_rows = _rt.template_engine_credentials_by_ids(allowed_cred_ids)
+    _rt_rows = (_rt.template_engine_runtimes_by_credentials(
+        allowed_cred_ids, binding_engine_names)
+        if binding_engine_names else [])
+    _cred_info = {}
+    for r in _cred_rows:
+        _cred_info[int(r[0])] = {
+            "name": r[1] or "", "device_name": r[2] or "",
+            "status": r[3] or "", "cred_type": r[4] or "worker",
+            "scope": (r[5] if len(r) > 5 else "") or "",
+            "owner_name": (r[6] if len(r) > 6 else "") or "",
+            "owner_id": (r[7] if len(r) > 7 else "") or "",
+            "repo_key": (r[8] if len(r) > 8 else "") or "",
+        }
+    _engine_rts: dict = {}
+    for _rid, _rname, _rcid, _rstatus, _rhealthy, _rinst, _rlast, _rdet in _rt_rows:
+        if _rdet:
+            continue
+        _rkey = (canonical_engine_of_runtime(_rname, None) or str(_rname or "")).lower()
+        _rhealth = derive_runtime_health(_rstatus, _rlast, None)
+        _eff = (_rhealth == "online" and bool(_rhealthy) and bool(_rinst)
+                and (_cred_info.get(int(_rcid or 0), {}).get("status") == "active"))
+        _engine_rts.setdefault(_rkey, []).append({
+            "id": _rid, "credential_id": int(_rcid or 0),
+            "effective": bool(_eff),
+            "last_seen_at": _rlast or "",
+            "_ts": parse_dt(_rlast) or 0.0,
+        })
+    return {"cred_info": _cred_info, "engine_rts": _engine_rts}
+
+
+def _collect_template_binding_context(rows: list, user: dict, is_admin: bool,
+                                      is_cloud_worker: bool):
+    _bind_data = _load_template_binding_rows(rows)
+    if _bind_data is None:
+        return None
+    _tpl_pid_cred = _bind_data["pid_cred"]
+    _tpl_pid_creds = _bind_data["pid_creds"]
+    _bind_rows = _bind_data["binding_rows"]
+    _allowed_cred_ids = sorted({
+        int(cid) for creds in _tpl_pid_creds.values() for cid in creds
+    })
+    _binding_engine_names = sorted({
+        str(_et).strip() for _pid, _et, _tid, _bst in _bind_rows
+        if str(_et or "").strip()
+    })
+    _runtime_data = _aggregate_template_runtime_candidates(
+        _allowed_cred_ids, _binding_engine_names)
+    _tpl_cred_info = _runtime_data["cred_info"]
+    _tpl_engine_rts = _runtime_data["engine_rts"]
+    _visible_cred = _template_engine_visibility(user, is_admin, is_cloud_worker)
+
+    def _cred_visible(cid) -> bool:
+        cinfo = _tpl_cred_info.get(int(cid or 0))
+        if not cinfo:
+            return False
+        if is_admin or is_cloud_worker:
+            return True
+        return _visible_cred(int(cid or 0), cinfo)
+
+    _tpl_id_set = set(_bind_data["template_ids"])
+    _bind_map = {}
+    for _pid, _et, _tid, _bst in _bind_rows:
+        if _tid in _tpl_id_set:
+            _bind_map.setdefault(_tid, []).append(
+                {"provider_id": str(_pid or ""), "engine_type": _et or "",
+                 "status": _bst or ""})
+    return {
+        "pid_cred": _tpl_pid_cred,
+        "pid_creds": _tpl_pid_creds,
+        "cred_info": _tpl_cred_info,
+        "engine_rts": _tpl_engine_rts,
+        "bind_map": _bind_map,
+        "cred_visible": _cred_visible,
+    }
+
+
+def _build_bound_engine_summaries(rows: list, ctx: dict) -> None:
+    from src.domains.runtime.engine.instances import (
+        canonical_engine_of_runtime, engine_display_name)
+    _tpl_pid_cred = ctx["pid_cred"]
+    _tpl_pid_creds = ctx["pid_creds"]
+    _tpl_cred_info = ctx["cred_info"]
+    _tpl_engine_rts = ctx["engine_rts"]
+    _bind_map = ctx["bind_map"]
+    _cred_visible = ctx["cred_visible"]
+    for r in rows:
+        _tpl_pid = str(r.get("provider_id") or "")
+        _allowed_creds = _tpl_pid_creds.get(_tpl_pid, set())
+        _bindings = _bind_map.get(r.get("id", 0), [])
+        _engines = [b["engine_type"] for b in _bindings]
+        r["engines"] = json.dumps(_engines) if _engines else "[]"
+        _summaries = []
+        for b in _bindings:
+            _et = b["engine_type"]
+            _key = (canonical_engine_of_runtime(_et, None) or _et).lower()
+            _candidates = [
+                x for x in _tpl_engine_rts.get(_key, [])
+                if x["credential_id"] in _allowed_creds and _cred_visible(x["credential_id"])
+            ]
+            _rts = sorted(_candidates,
+                          key=lambda x: (1 if x["effective"] else 0,
+                                         x["_ts"], x["id"]), reverse=True)
+            _pick = _rts[0] if _rts else None
+            _cid_fallback = _tpl_pid_cred.get(_tpl_pid, 0)
+            _cid_source = int((_pick or {}).get("credential_id") or 0)
+            if not _cid_source and _cid_fallback and _cid_fallback in _allowed_creds \
+                    and _cred_visible(_cid_fallback):
+                _cid_source = _cid_fallback
+            _cinfo = _tpl_cred_info.get(_cid_source, {})
+            _eff = bool((_pick or {}).get("effective"))
+            _summaries.append({
+                "engine": _et,
+                "engine_name": engine_display_name(_et),
+                "source_device": _cinfo.get("device_name", ""),
+                "source_credential": _cinfo.get("name", ""),
+                "effective": _eff,
+                "template_probe_status": str(r.get("probe_status") or ""),
+                "binding_status": b["status"],
+                "state": ("effective" if _eff else
+                          ("offline" if _pick else "unbound")),
+            })
+        r["bound_engines"] = _summaries
+
+
+def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
+                                  is_cloud_worker: bool) -> None:
+    if not rows:
+        return
+    _ctx = _collect_template_binding_context(rows, user, is_admin, is_cloud_worker)
+    if _ctx is None:
+        for r in rows:
+            r["bound_engines"] = []
+        return
+    _build_bound_engine_summaries(rows, _ctx)
+
+
 @router.get("/sandbox-templates", operation_id="settings_sandbox_templates_list", summary="List sandbox templates")
 def list_sandbox_templates(request: Request, provider: str = "", provider_id: str = "",
                            q: str = "", page: int = 1, page_size: int = 20,
                            runtime: int = 0, published_only: int = 0):
-    from src.api.deps import get_current_user_or_api_key, _extract_api_token
+    from src.api.deps import get_current_user_or_api_key_or_admin, _extract_api_token
     from src.kernel.auth_sdk.auth_token import SESSION_TOKEN_PREFIX, API_KEY_PREFIX
     from src.kernel.session_manager import db, db_lock
     import hashlib
@@ -3964,7 +4513,7 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
         _is_cloud_worker = True
         _rt_cred_id = row[0]
     else:
-        _user = get_current_user_or_api_key(request) or {}
+        _user = get_current_user_or_api_key_or_admin(request) or {}
         _is_admin = _is_platform_admin(_user)
         _rt_cred_id = 0
     q = (q or "").strip()
@@ -3978,6 +4527,13 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
         search_conditions.append("provider_id=?")
         search_params.append(provider_id)
     if provider_id and not _is_cloud_worker and not _is_admin:
+        from src.kernel.bulk_read import reader as _reader
+        with _reader() as _c:
+            _provider_exists = bool(_provider_repo.provider_row(_c, provider_id, ("id",)))
+        if not _provider_exists:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "error_code": "PROVIDER_NOT_FOUND",
+                "message": "provider not found"})
         if not _provider_visible_to_user(provider_id, _user):
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "PROVIDER_NOT_VISIBLE",
@@ -3998,10 +4554,10 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
     use_paging = page_size and page_size > 0
     total = 0
     _USER_TPL_COLS = ("id, template_id, provider_id, name, description, review_status, "
-                      "source_status, probe_status, enabled, created_at, updated_at")
+                      "source_status, probe_status, probe_error, enabled, created_at, updated_at")
     _WORKER_TPL_COLS = ("t.id, t.template_id, t.provider_id, t.name, t.description, "
                         "t.engines, t.preinstalled, t.disk_size_mb, t.enabled, "
-                        "t.review_status, t.source_status, t.probe_status, "
+                        "t.review_status, t.source_status, t.probe_status, t.probe_error, "
                         "t.template_uid, t.created_at, t.updated_at")
     
     from src.kernel.bulk_read import reader
@@ -4036,6 +4592,9 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
             else:
                 base_where = "WHERE (pc.enabled IS NULL OR pc.enabled=1) AND t.enabled=1"
                 base_params = []
+            # Worker 只展开仍存在于平台、且当前可用的模板；扫描标记 missing/failed
+            # 的模板不再注册引擎，避免建箱必然失败。
+            base_where += " AND COALESCE(t.source_status,'') NOT IN ('missing','failed')"
             if runtime:
                 base_where += " AND t.review_status='published'"
             full_where = base_where + search_where
@@ -4057,20 +4616,8 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
                     f"{full_where} ORDER BY t.id",
                     tuple(full_params))
         else:
-            if provider:
-                _pids = _sb_provider_ids_by_name(provider)
-                if _pids:
-                    _ph = ",".join("?" * len(_pids))
-                    base_where = f"WHERE provider_id IN ({_ph})"
-                    base_params = _pids
-                else:
-                    base_where = "WHERE 1=0"
-                    base_params = []
-            else:
-                base_where = ""
-                base_params = []
-            full_where = base_where + search_where if base_where else (search_where.replace(" AND ", "WHERE ", 1) if search_where else "")
-            full_params = base_params + search_params
+            full_where = search_where.replace(" AND ", "WHERE ", 1) if search_where else ""
+            full_params = list(search_params)
             
             if use_paging:
                 c.execute(f"SELECT COUNT(*) FROM grape_t_sandbox_templates {full_where}", tuple(full_params))
@@ -4109,18 +4656,7 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
                 r["provider_name"] = _pc.get("provider_name", "")
                 r["scope"] = _pc.get("scope", "system")
                 r["provider_uid"] = _pc.get("provider_uid", "")
-        if rows:
-            with reader() as c:
-                c.execute("SELECT provider_id, engine_type, template_id FROM grape_t_engine_template_binding")
-                _bind_rows = c.fetchall()
-            _tpl_ids = set(r.get("id", 0) for r in rows)
-            _bind_map = {}
-            for _pid, _et, _tid in _bind_rows:
-                if _tid in _tpl_ids:
-                    _bind_map.setdefault(_tid, []).append(_et)
-            for r in rows:
-                _engines = _bind_map.get(r.get("id", 0), [])
-                r["engines"] = json.dumps(_engines) if _engines else "[]"
+        _build_template_bound_engines(rows, _user, _is_admin, _is_cloud_worker)
     from src.domains.mgmt.sandbox_template_model import apply_template_model as _apply_tpl_model
     rows = [_apply_tpl_model(r) for r in rows]
     for r in rows:
@@ -4150,14 +4686,27 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
         _brief = _sb_cred_brief_map()
         _provider_name = (_brief.get(int(_provider_cred), ("",))[0] if _provider_cred else "") or body.provider or ""
+        from src.domains.mgmt.sandbox_templates import (
+            sandbox_provider_scope as _sb_provider_scope,
+            sandbox_template_visibility_for_scope as _sb_visibility_for_scope,
+        )
+        _visibility = _sb_visibility_for_scope(_sb_provider_scope(body.provider_id, cursor=c))
         from src.kernel.sandbox_uid import new_row_uid as _nru_tpl
         tpl_id = _nru_tpl()
+        from src.domains.mgmt import public as _mg_pub_del
+        from src.kernel.db_errors import DB_ERRORS
+        try:
+            _mg_pub_del.clear_sandbox_template_tombstone(body.provider_id, body.template_id, cursor=c)
+        except DB_ERRORS as _cte:  # 旧库无墓碑表时保持可建
+            log.warning(f"create template tombstone clear skipped: {_cte}")
         c.execute(
             "INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, description, "
-            "engines, preinstalled, disk_size_mb, enabled, template_uid, created_at, updated_at, created_by, updated_by) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "engines, preinstalled, disk_size_mb, enabled, template_uid, source, review_status, "
+            "visibility, created_at, updated_at, created_by, updated_by) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tpl_id, body.name, body.provider_id, body.template_id, body.alias, body.description,
              "[]", body.preinstalled, body.disk_size_mb, 1, _nru_tpl(),
+             "manual", "published", _visibility,
              _now, _now, user.get("username", ""), user.get("username", "")))
         db.commit()
     _enqueue_template_check(tpl_id)
@@ -4209,13 +4758,23 @@ def delete_sandbox_template(tpl_id: str, user: dict = Depends(require_no_session
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT provider_id FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
+        c.execute("SELECT provider_id, template_id FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
         tpl_row = c.fetchone()
         if not tpl_row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "模板不存在"})
         _provider_cred = _sb_provider_credential_id(tpl_row[0], cursor=c)
         if not (_provider_cred and _sb_cred_report_owner(_provider_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
+        from src.domains.mgmt import public as _mg_pub_del
+        from datetime import datetime as _dt, timezone as _tz
+        _now_del = _dt.now(_tz.utc).isoformat()
+        from src.kernel.db_errors import DB_ERRORS
+        try:
+            _mg_pub_del.record_sandbox_template_tombstone(
+                str(tpl_row[0] or ""), str(tpl_row[1] or ""),
+                created_by=str(user.get("username") or ""), now=_now_del, cursor=c)
+        except DB_ERRORS as _tomb_e:  # 墓碑写失败不阻断删除
+            log.warning(f"delete template tombstone write failed tpl={tpl_id}: {_tomb_e}")
         c.execute("DELETE FROM grape_t_engine_template_binding WHERE template_id=?", (tpl_id,))
         c.execute("DELETE FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
         db.commit()
@@ -4258,6 +4817,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
     if use_paging:
         offset = (page - 1) * page_size
         rows = _filt[offset:offset + int(page_size)]
+    _is_admin = _is_platform_admin(user)
     result = []
     for r in rows:
         extra = json.loads(r[4]) if r[4] else {}
@@ -4267,7 +4827,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
         _cred_missing = bool(cid and b is None)
         _scope = ((b[1] if b else "") or ("global" if (_is_system or _cred_missing) else ""))
         _mask_global = ((_scope == "global" or _cred_missing)
-                        and not _is_platform_admin(user))
+                        and not _is_admin)
         result.append({
             "id": r[0], "name": ((r[9] or "") or (b[0] if b else "")),
             "platform": r[1], "endpoint": ("" if _mask_global else r[2]),
@@ -4277,7 +4837,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
             "user_id": (b[3] if b else ""),
             "repo_key": (b[4] if b else ""), "max_sandboxes": r[6] or 10,
             "updated_at": str(r[7]) if r[7] else "",
-            "runtime_credential_id": (0 if (_cred_missing or not _is_platform_admin(user))
+            "runtime_credential_id": (0 if (_cred_missing or not _is_admin)
                                       else (cid or 0)),
             "credential_ref_state": ("none" if not cid
                                     else ("missing" if _cred_missing else "ok")),
@@ -4305,7 +4865,7 @@ def create_sandbox_provider(body: dict, user: dict = Depends(require_no_session_
     enabled = 1 if body.get("enabled", True) else 0
     repo_key = (body.get("repo_key") or "").strip()
     max_sandboxes = int(body.get("max_sandboxes", 10))
-    if max_sandboxes < 1 or max_sandboxes > 20:
+    if max_sandboxes < 1 or (_MAX_SANDBOXES_CAP and max_sandboxes > _MAX_SANDBOXES_CAP):
         max_sandboxes = 10
     _scope_level = (body.get("scope_level") or "user").strip().lower()
     if _scope_level not in ("user", "repo", "global"):
@@ -4397,7 +4957,7 @@ def update_sandbox_provider(provider_id: str, body: dict, user: dict = Depends(r
 
         enabled_val = body.get("enabled")
         max_sandboxes = int(body.get("max_sandboxes", 10))
-        if max_sandboxes < 1 or max_sandboxes > 20:
+        if max_sandboxes < 1 or (_MAX_SANDBOXES_CAP and max_sandboxes > _MAX_SANDBOXES_CAP):
             max_sandboxes = 10
 
         _conn_changed = (endpoint != str(_old_endpoint or "")
@@ -4543,9 +5103,10 @@ def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session
         _bind_cred = _sb_provider_credential_id(provider_id, cursor=c)
         if not (_bind_cred and _sb_cred_report_owner(_bind_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
-        from src.kernel.sandbox_uid import new_row_uid as _nru_bd
-        c.execute("INSERT OR IGNORE INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-                  (_nru_bd(), provider_id, engine_type, tpl_id, _now, _now))
+        from src.domains.mgmt import public as _mg_pub_bind
+        _mg_pub_bind.bind_manual_sandbox_template_binding(
+            provider_id, engine_type, tpl_id, _now,
+            clear_suppression=True, cursor=c)
         db.commit()
     return {"message": "引擎已绑定"}
 
@@ -4554,6 +5115,7 @@ def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session
                 summary="Unbind engine from template")
 @audited
 def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no_session_token)):
+    from datetime import datetime, timezone
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -4565,9 +5127,18 @@ def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no
         _unbind_cred = _sb_provider_credential_id(provider_id, cursor=c)
         if not (_unbind_cred and _sb_cred_report_owner(_unbind_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
-        c.execute("DELETE FROM grape_t_engine_template_binding WHERE provider_id=? AND engine_type=? AND template_id=?", (provider_id, engine_type, tpl_id))
+        from src.domains.mgmt import public as _mg_pub_unbind
+        _mg_pub_unbind.unbind_sandbox_template_binding(
+            provider_id, engine_type, tpl_id,
+            datetime.now(timezone.utc).isoformat(),
+            created_by=str(user.get("username") or ""), cursor=c)
         db.commit()
     return {"message": "引擎已解绑"}
+
+from src.domains.mgmt.routes.sandbox_template_probe import (
+    probe_sandbox_template, router as _sandbox_template_probe_router)
+
+router.include_router(_sandbox_template_probe_router)
 
 @router.post("/sandbox-providers/{provider_id}/scan-templates", operation_id="settings_sandbox_provider_scan_templates",
              summary="Scan platform templates and import new ones")
@@ -4883,11 +5454,43 @@ def list_repo_llm_credentials(repo_key: str = "", user: dict = Depends(require_n
         for r in rows]}
 
 
+
+
+def _settings_write_error_response(request: Request, exc: BaseException, *, default_message: str,
+                                    status_code: int = 500) -> HTTPException:
+    """settings 域写路径异常按类型映射为结构化错误体，并就地落 log_api_error 的 ERROR 日志。
+
+    ``EncryptionKeyUnavailable`` 属服务端配置缺失（配置后即恢复），映射 503 + Retry-After；
+    其余异常映射 5xx，响应只带 error_code 与通用 message，异常原文仅进服务端日志。
+    """
+    from src.api.exception_handlers import log_api_error, _retry_after_s
+    from src.kernel.crypto import EncryptionKeyUnavailable
+    rid = log_api_error(request, exc)
+    if isinstance(exc, EncryptionKeyUnavailable):
+        retry_after = _retry_after_s()
+        return HTTPException(status_code=503, headers={"Retry-After": str(retry_after)}, detail={
+            "code": 503,
+            "error_code": "ENCRYPTION_KEY_UNAVAILABLE",
+            "retry_after_s": retry_after,
+            "request_id": rid,
+            "message": "LLM 凭据加密密钥未配置（GRAPE_DB_ENCRYPTION_KEY 环境变量或 "
+                       "configs/crypto.json），无法保存凭据；请配置后重试。"
+        })
+    return HTTPException(status_code=status_code, detail={
+        "code": status_code,
+        "error_code": type(exc).__name__,
+        "request_id": rid,
+        "message": default_message,
+    })
+
+
 @router.post("/llm-credentials/repo", operation_id="settings_repo_llm_credential_upsert",
              summary="Create or update repo LLM credential")
 @audited
-def upsert_repo_llm_credential(body: RepoLLMCredentialBody, user: dict = Depends(require_no_session_token)):
+def upsert_repo_llm_credential(body: RepoLLMCredentialBody, request: Request,
+                               user: dict = Depends(require_no_session_token)):
     from src.kernel.crypto import encrypt
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
     repo_key = (body.repo_key or "").strip()
@@ -4901,30 +5504,37 @@ def upsert_repo_llm_credential(body: RepoLLMCredentialBody, user: dict = Depends
     if body.provider not in VALID_PROVIDERS:
         raise HTTPException(400, detail={"code": 400, "message": f"unsupported provider: {body.provider}"})
     _now = datetime.now(timezone.utc).isoformat()
-    with db_lock:
-        c = db.cursor()
-        row = c.execute("SELECT id, api_key_enc FROM grape_t_repo_llm_credentials WHERE repo_key=? AND engine_type=?",
-                        (repo_key, body.engine_type)).fetchone()
-        if body.api_key.strip():
-            _enc = encrypt(body.api_key.strip())
-        elif row and row[1]:
-            _enc = row[1]
-        else:
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "首次配置必须提供 API key"})
-        if row:
-            c.execute("UPDATE grape_t_repo_llm_credentials SET provider=?, api_key_enc=?, base_url=?, model=?, "
-                      "enabled=?, updated_by=?, updated_at=? WHERE id=?",
-                      (body.provider, _enc, body.base_url, body.model, 1 if body.enabled else 0,
-                       user["username"], _now, row[0]))
-            rid = row[0]
-        else:
-            from src.kernel.sandbox_uid import new_row_uid as _nru_rc
-            rid = _nru_rc()
-            c.execute("INSERT INTO grape_t_repo_llm_credentials (id, repo_key, engine_type, provider, api_key_enc, "
-                      "base_url, model, enabled, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                      (rid, repo_key, body.engine_type, body.provider, _enc, body.base_url, body.model,
-                       1 if body.enabled else 0, user["username"], _now))
-        db.commit()
+    try:
+        with db_lock:
+            c = db.cursor()
+            row = c.execute("SELECT id, api_key_enc FROM grape_t_repo_llm_credentials WHERE repo_key=? AND engine_type=?",
+                            (repo_key, body.engine_type)).fetchone()
+            if body.api_key.strip():
+                _enc = encrypt(body.api_key.strip())
+            elif row and row[1]:
+                _enc = row[1]
+            else:
+                raise HTTPException(status_code=400, detail={"code": 400, "message": "首次配置必须提供 API key"})
+            if row:
+                c.execute("UPDATE grape_t_repo_llm_credentials SET provider=?, api_key_enc=?, base_url=?, model=?, "
+                          "enabled=?, updated_by=?, updated_at=? WHERE id=?",
+                          (body.provider, _enc, body.base_url, body.model, 1 if body.enabled else 0,
+                           user["username"], _now, row[0]))
+                rid = row[0]
+            else:
+                from src.kernel.sandbox_uid import new_row_uid as _nru_rc
+                rid = _nru_rc()
+                c.execute("INSERT INTO grape_t_repo_llm_credentials (id, repo_key, engine_type, provider, api_key_enc, "
+                          "base_url, model, enabled, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (rid, repo_key, body.engine_type, body.provider, _enc, body.base_url, body.model,
+                           1 if body.enabled else 0, user["username"], _now))
+            db.commit()
+    except HTTPException:
+        raise
+    except LockAcquireTimeout:
+        raise
+    except Exception as e:
+        raise _settings_write_error_response(request, e, default_message="保存仓库 LLM 凭据失败") from e
     return {"id": rid, "message": "仓库 LLM 凭据已保存"}
 
 
@@ -4972,8 +5582,10 @@ def delete_repo_llm_credential(cred_id: str, user: dict = Depends(require_no_ses
 
 @router.post("/llm-credentials", operation_id="settings_llm_credential_create", summary="Create LLM credential", description="Save LLM API key (encrypted). One credential per engine_type per user.")
 @audited
-def create_llm_credential(body: LLMCredentialBody, user: dict = Depends(require_no_session_token)):
+def create_llm_credential(body: LLMCredentialBody, request: Request,
+                          user: dict = Depends(require_no_session_token)):
     from src.kernel.crypto import encrypt
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
 
@@ -4989,9 +5601,8 @@ def create_llm_credential(body: LLMCredentialBody, user: dict = Depends(require_
         raise HTTPException(400, detail={"code": 400, "message": f"unsupported provider: {body.provider}, must be one of: {', '.join(sorted(VALID_PROVIDERS))}"})
 
     _now = datetime.now(timezone.utc).isoformat()
-    _enc = encrypt(body.api_key.strip())
-
     try:
+        _enc = encrypt(body.api_key.strip())
         with db_lock:
             c = db.cursor()
             c.execute("SELECT id FROM grape_t_user_llm_credentials WHERE user_id=? AND engine_type=?", (user["id"], body.engine_type))
@@ -5009,8 +5620,12 @@ def create_llm_credential(body: LLMCredentialBody, user: dict = Depends(require_
                     (_nru_uc(), user["id"], body.provider, _enc, body.base_url, body.model, body.engine_type, _now, _now)
                 )
             db.commit()
+    except HTTPException:
+        raise
+    except LockAcquireTimeout:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": f"保存 LLM 凭据失败: {e}"})
+        raise _settings_write_error_response(request, e, default_message="保存 LLM 凭据失败") from e
 
     log.info(f"LLM credential saved: user={user['username']} provider={body.provider} engine_type={body.engine_type}")
     return {"status": "ok", "message": "LLM 凭据已保存（加密存储）"}

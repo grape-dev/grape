@@ -84,7 +84,7 @@ def _resolve_audit_path(path: str, default_path: str) -> str:
         try:
             d = os.path.dirname(candidate)
             os.makedirs(d, exist_ok=True)
-            with open(candidate + ".test", "w") as f:
+            with open(candidate + ".test", "w", encoding="utf-8") as f:
                 f.write("test")
             os.unlink(candidate + ".test")
             if candidate != path:
@@ -133,7 +133,7 @@ def _publish_audit_paths(paths: dict) -> None:
     tmp = f"{target}.{os.getpid()}.tmp"
     try:
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(paths, f, sort_keys=True)
         os.replace(tmp, target)
     except OSError as e:
@@ -143,7 +143,7 @@ def _publish_audit_paths(paths: dict) -> None:
 def _read_published_audit_path(kind: str) -> str:
     target = _audit_path_fact_file()
     try:
-        with open(target) as f:
+        with open(target, encoding="utf-8") as f:
             facts = json.load(f)
     except FileNotFoundError:
         raise AuditPathUnpublished(f"audit path unpublished: {target}")

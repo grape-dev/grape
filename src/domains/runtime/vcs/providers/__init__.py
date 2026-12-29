@@ -1,9 +1,11 @@
+import logging
 import re
 
 from . import gitcode, github
 from . import gitee, gitlab
 from .base import apply_rules
 
+log = logging.getLogger("devops-bot")
 _MODULES = {"gitcode": gitcode, "github": github, "gitee": gitee, "gitlab": gitlab}
 
 _fallback_reported: set = set()
@@ -81,6 +83,24 @@ def translate_inbound(provider: str, resource: str, op: str, neutral: dict,
     if mod is None:
         raise ValueError(f"Git provider 未支持: {provider}")
     return mod.translate(resource, op, neutral or {}, ctx or {})
+
+
+def pull_identity_fields(provider: str, detail: dict) -> dict:
+    from ..dialects import normalize_pull_identity
+    key = str(provider or "").strip().lower()
+    mod = _MODULES.get(key)
+    if mod is not None:
+        dialect = str(getattr(mod, "PULL_IDENTITY_DIALECT", "") or "github")
+    else:
+        card = _card(provider)
+        if card is not None:
+            dialect = str(getattr(card, "dialect", "") or "github")
+        else:
+            log.warning(
+                "vcs provider %r 无 pull_identity 方言声明，按 github 方言解析",
+                provider)
+            dialect = "github"
+    return normalize_pull_identity(dialect, detail or {})
 
 
 def translate_query_state(provider: str, state: str) -> str:

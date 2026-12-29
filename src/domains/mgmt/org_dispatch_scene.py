@@ -137,9 +137,10 @@ def scene_catalog(org_id: str, *, repo_key: str = "",
     repos: list[dict] = []
     for row in sorted(rows, key=lambda r: str(r.get("full_name") or r.get("repo_key") or "")):
         key = str(row.get("repo_key") or "")
-        effective_default = str(row.get("dev_scene") or "")
         scenes = scenes_by_repo.get(key) or []
         valid_ids = {str(s.get("id") or "") for s in scenes if s.get("id")}
+        configured = str(row.get("dev_scene") or "").strip()
+        effective_default = configured if configured in valid_ids else ""
         repos.append({
             "repo_key": key,
             "full_name": str(row.get("full_name") or ""),

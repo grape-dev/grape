@@ -497,6 +497,9 @@ def test_test_notification_reports_reason():
                     al2.send_test_notification({"id": UID, "username": "u"}))
                 assert r["ok"] is True and r["message_id"], r
     finally:
+        ic._get_feishu_open_id_by_user_id = orig_oid
+        ic._resolve_user_chat_bot = orig_resolve
+        api_main.bot_manager = orig_bm
         _unbind_open_id(UID)
 
 def test_notify_route_sets_channels_and_rejects_unknown():
@@ -851,3 +854,231 @@ def _fake_feishu(fake_api, open_id="ou_test_open_id", has_ctx=True):
         ic._resolve_user_chat_bot, ic._get_feishu_open_id_by_user_id, ew.feishu_api = orig
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+
+_ALERT_POLICY_FIELDS = (
+    "enabled", "notify_channels", "repeat_sec", "aggregate_mode",
+    "aggregate_window_sec", "notify_window_json", "escalate_json",
+)
+
+
+def _snapshot_alert_rules(names):
+    al._short_cache_clear("rules")
+    rows = _rules_by_name()
+    return {
+        name: {field: rows[name].get(field) for field in _ALERT_POLICY_FIELDS}
+        for name in names
+    }
+
+
+def _restore_alert_rules(snapshot):
+    for name, fields in snapshot.items():
+        _set_rule(name, **fields)
+    al._short_cache_clear("rules")
+
+
+@contextlib.contextmanager
+def _alert_recipient_fixture():
+    import hashlib
+
+    from src.kernel.session_manager import db, db_lock
+
+    scope_repo = "gitcode:org/alert-recipient-scope"
+    unrelated_ids = list(range(990001, 990031))
+    member_ids = list(range(991101, 991124))
+    owner_id = 991010
+    admin_id = 991050
+    owner_username = "alrt_owner_account"
+    admin_username = "alrt_admin_account"
+    all_ids = [*unrelated_ids, *member_ids, owner_id, admin_id]
+    credentials = [
+        ("alrt_test_personal", "user", owner_username, ""),
+        ("alrt_test_global", "global", "", ""),
+        ("alrt_test_repo", "repo", owner_username, scope_repo),
+    ]
+    credential_ids = []
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM admin_accounts WHERE username=?", (admin_username,))
+            c.execute("INSERT INTO admin_accounts (username, password_hash, is_super)"
+                      " VALUES (?, '', 1)", (admin_username,))
+            for uid, username in ((owner_id, owner_username), (admin_id, admin_username)):
+                c.execute("INSERT OR REPLACE INTO grape_accounts (id, username, status)"
+                          " VALUES (?,?,1)", (str(uid), username))
+            for uid in member_ids:
+                c.execute("INSERT OR REPLACE INTO user_repos"
+                          " (user_id, repo_key, owner, name, is_admin, is_join)"
+                          " VALUES (?,?,?,?,0,1)",
+                          (uid, scope_repo, "org", "alert-recipient-scope"))
+            for name, scope, owner_name, repo_key in credentials:
+                c.execute("INSERT INTO runtime_credentials"
+                          " (token_hash, name, device_name, scope, owner_name, repo_key, status)"
+                          " VALUES (?,?,?,?,?,?, 'active')",
+                          (hashlib.sha256(name.encode()).hexdigest(), name, name,
+                           scope, owner_name, repo_key))
+                credential_ids.append(int(c.lastrowid))
+            for uid in all_ids:
+                c.execute("INSERT OR REPLACE INTO unified_user_mapping"
+                          " (user_id, gitcode_user, feishu_open_id, feishu_name, updated_at)"
+                          " VALUES (?,?,?,?,datetime('now'))",
+                          (uid, f"alrt_{uid}", f"ou_alrt_{uid}", "测试"))
+            db.commit()
+        yield {
+            "scope_repo": scope_repo,
+            "unrelated_ids": unrelated_ids,
+            "member_ids": member_ids,
+            "owner_id": owner_id,
+            "admin_id": admin_id,
+            "personal_id": credential_ids[0],
+            "global_id": credential_ids[1],
+            "repo_id": credential_ids[2],
+            "open_ids": {uid: f"ou_alrt_{uid}" for uid in all_ids},
+        }
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM admin_accounts WHERE username=?", (admin_username,))
+            c.execute("DELETE FROM grape_accounts WHERE username IN (?,?)",
+                      (owner_username, admin_username))
+            ph = ",".join("?" for _ in all_ids)
+            c.execute(f"DELETE FROM unified_user_mapping WHERE user_id IN ({ph})", tuple(all_ids))
+            ph = ",".join("?" for _ in member_ids)
+            c.execute(f"DELETE FROM user_repos WHERE user_id IN ({ph})", tuple(member_ids))
+            c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'alrt_test_%'")
+            db.commit()
+
+
+@contextlib.contextmanager
+def _fake_feishu_delivery(fake_api):
+    import src.domains.runtime.im.engine_wiring as ew
+    import src.domains.runtime.issues_center as ic
+
+    orig = (ic._resolve_user_chat_bot, ew.feishu_api)
+    ic._resolve_user_chat_bot = lambda bm, uid: types.SimpleNamespace(app_id="appX")
+    ew.feishu_api = lambda app_id="": fake_api
+    try:
+        yield
+    finally:
+        ic._resolve_user_chat_bot, ew.feishu_api = orig
+
+
+def test_alert_notifications_only_reach_scoped_owners():
+    from src.domains.insight.observability.alert_policy import AGGREGATOR
+
+    with _alert_recipient_fixture() as fx:
+        platform_names = [r["name"] for r in al.list_rules() if r["level"] == "platform"]
+        snapshot = _snapshot_alert_rules(["task_stuck", "runtime_silent", *platform_names])
+        fake_api = _FakeApi(ok=True)
+        expected_members = {fx["open_ids"][uid] for uid in fx["member_ids"]}
+        owner_oid = fx["open_ids"][fx["owner_id"]]
+        admin_oid = fx["open_ids"][fx["admin_id"]]
+
+        def send(event):
+            fake_api.sent.clear()
+            payload = {"severity": "warning", "silenced_until": "", "value": 1,
+                       "threshold": 0, **event}
+            stats = _run(al.notify_fired_events([payload]))
+            return {oid for oid, _ in fake_api.sent}, stats
+
+        try:
+            for name in snapshot:
+                _set_rule(name, enabled=1, notify_channels="feishu", repeat_sec=0,
+                          aggregate_mode="none", aggregate_window_sec=0,
+                          notify_window_json="", escalate_json="")
+            al._short_cache_clear("rules")
+            with _fake_feishu_delivery(fake_api):
+                sent, stats = send({
+                    "rule_name": "task_stuck", "level": "user", "metric": "task_stuck",
+                    "repo_key": fx["scope_repo"],
+                    "dim_key": f"repo:{fx['scope_repo']}",
+                })
+                assert sent == expected_members and stats["sent"] == len(fx["member_ids"]), (sent, stats)
+
+                sent, stats = send({
+                    "rule_name": "runtime_silent", "level": "user", "metric": "gap_runtime",
+                    "dim_key": f"runtime:{fx['personal_id']}", "repo_key": "",
+                })
+                assert sent == {owner_oid} and stats["sent"] == 1, (sent, stats)
+
+                sent, stats = send({
+                    "rule_name": "runtime_silent", "level": "user", "metric": "gap_runtime",
+                    "dim_key": f"runtime:{fx['global_id']}", "repo_key": "",
+                })
+                assert sent == {admin_oid} and stats["sent"] == 1, (sent, stats)
+
+                sent, stats = send({
+                    "rule_name": "runtime_silent", "level": "user", "metric": "gap_runtime",
+                    "dim_key": f"runtime:{fx['repo_id']}", "repo_key": fx["scope_repo"],
+                })
+                assert sent == expected_members, (sent, stats)
+
+                for name in platform_names:
+                    dim_key = ("cred:sha256:abcdef012345@ip:203.0.113.7"
+                               if name == "runtime_credential_rejected_repeat" else "global")
+                    sent, stats = send({
+                        "rule_name": name, "level": "platform", "dim_key": dim_key,
+                        "repo_key": "", "metric": _rules_by_name()[name]["metric"],
+                    })
+                    assert sent == {admin_oid} and stats["sent"] == 1, (name, sent, stats)
+
+                sent, stats = send({
+                    "rule_name": "runtime_silent", "level": "user", "metric": "gap_runtime",
+                    "dim_key": "runtime:999999999", "repo_key": "",
+                })
+                assert sent == set() and stats["no_recipient"] == 1, (sent, stats)
+
+                sent, stats = send({
+                    "rule_name": "task_stuck", "level": "user", "metric": "task_stuck",
+                    "repo_key": "", "dim_key": "",
+                })
+                assert sent == set() and stats["no_recipient"] == 1, (sent, stats)
+        finally:
+            _restore_alert_rules(snapshot)
+            AGGREGATOR.clear()
+
+
+def test_aggregate_alert_summaries_use_scoped_recipients():
+    from src.domains.insight.observability.alert_policy import AGGREGATOR
+
+    with _alert_recipient_fixture() as fx:
+        snapshot = _snapshot_alert_rules(["runtime_silent", "db_pool_usage"])
+        fake_api = _FakeApi(ok=True)
+        owner_oid = fx["open_ids"][fx["owner_id"]]
+        admin_oid = fx["open_ids"][fx["admin_id"]]
+        try:
+            for name in snapshot:
+                _set_rule(name, enabled=1, notify_channels="feishu", repeat_sec=0,
+                          aggregate_mode="rule", aggregate_window_sec=300,
+                          notify_window_json="", escalate_json="")
+            al._short_cache_clear("rules")
+            events = [
+                {"rule_name": "runtime_silent", "level": "user", "metric": "gap_runtime",
+                 "dim_key": f"runtime:{fx['personal_id']}", "repo_key": "",
+                 "severity": "warning", "silenced_until": "", "value": 1000, "threshold": 900},
+                {"rule_name": "runtime_silent", "level": "user", "metric": "gap_runtime",
+                 "dim_key": f"runtime:{fx['global_id']}", "repo_key": "",
+                 "severity": "warning", "silenced_until": "", "value": 1100, "threshold": 900},
+                {"rule_name": "db_pool_usage", "level": "platform", "metric": "db_pool_usage",
+                 "dim_key": "global", "repo_key": "",
+                 "severity": "warning", "silenced_until": "", "value": 0.9, "threshold": 0.8},
+            ]
+            with _fake_feishu_delivery(fake_api):
+                stats = _run(al.notify_fired_events(events))
+                assert stats["aggregated"] == 3 and fake_api.sent == [], stats
+                assert AGGREGATOR.pending() == 2
+                for group in AGGREGATOR._groups.values():
+                    group["window_end"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+                flushed = _run(al.flush_aggregates())
+            assert flushed["summaries"] == 2 and flushed["sent"] == 3, flushed
+            by_rule = {}
+            for open_id, text in fake_api.sent:
+                name = next((n for n in snapshot if n in text), "unknown")
+                by_rule.setdefault(name, set()).add(open_id)
+            assert by_rule == {
+                "runtime_silent": {owner_oid, admin_oid},
+                "db_pool_usage": {admin_oid},
+            }, by_rule
+        finally:
+            _restore_alert_rules(snapshot)
+            AGGREGATOR.clear()

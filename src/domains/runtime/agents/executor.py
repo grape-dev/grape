@@ -1,5 +1,19 @@
+"""Runtime/worker 任务执行器。
+
+数值来源（Issue #4921 B2 台账）：
+- _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
+- _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值；
+- _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC 负责 atomcode 版本探针的 3s 上限：来源=厂商 CLI 行为+实测（版本探针为本地亚秒级调用，3s 为卡死兜底；超时即回退空版本，不阻断执行）。
+- ENGINE_DIAG_TAIL_CHARS（GRAPE_ENGINE_DIAG_TAIL_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量崩溃现场 stderr/stdout 尾部所需诊断长度分布>；待决策占位（docs/issue-8330/pending-values.md）；
+- ENGINE_DIAG_STDOUT_TAIL_CHARS（GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量崩溃现场 stdout 尾部所需诊断长度分布>；待决策占位；
+- ENGINE_DIAG_TOOL_INPUT_CHARS（GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量最近工具调用输入长度>；待决策占位；
+- ENGINE_DIAG_TOOL_NAME_CHARS（GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量最近工具调用名称长度>；待决策占位；
+- ENGINE_DIAG_ERROR_CHARS（GRAPE_ENGINE_DIAG_ERROR_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需确认诊断展示字段长度约束或测量实际错误文本长度>；待决策占位；
+- GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES：未配置=跳过状态库探测；来源=五源登记：<undecided: 需测量 opencode 状态库大小分布与探测耗时>；待决策占位；
+- GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS：未配置=不传 sqlite timeout（None）；来源=五源登记：<undecided: 需测量各部署盘型下状态库探测时延>；待决策占位。
+"""
 from src.kernel.user_ids import has_user_id
-import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid
+import os, subprocess, json, time, signal, contextlib, contextvars, re, shutil, tempfile, threading, uuid
 from typing import Any, Generator, AsyncGenerator
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.kernel.config import log
@@ -12,7 +26,21 @@ from src.kernel.prompt_untrusted import (
     COMMAND_BLOCKED_ERROR_CODE,
     POLICY_BLOCKED_ERROR_CODE,
 )
+from src.kernel.host_identity import engine_host  # Issue #5362 F2：引擎/设备身份唯一入口
 from .base import AgentBackend
+from .failure_info import (
+    ENGINE_ANOMALY_ERROR_CODE,
+    ENGINE_FAILURE_ACTION_FAIL_FAST,
+    ENGINE_FAILURE_ACTION_REDISPATCH,
+    ENGINE_FAILURE_ACTION_RETRY_ONCE,
+    ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+    ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+    ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+    MAX_ENGINES,
+    MAX_MESSAGE,
+    signal_name_for_exit,
+)
+from .npm_global_path import finalize_agent_path
 from .opencode import OpencodeBackend
 from .codearts import CodeArtsBackend
 from .hermes import HermesBackend
@@ -23,7 +51,19 @@ from .hwcloud import HwcloudBackend
 from .aishell_acp import AishellDshACPBackend
 from .mock_acp import MockACPBackend
 from .codearts_acp import CodeArtsACPBackend
+from .sandbox import env_policy
 from ..engine.task_env_file import ENV_FILE_GLOB, ENV_FILE_PREFIX, ENV_FILE_VAR, split_task_env
+from ..engine.child_process_ownership import (
+    register_popen,
+    release_popen,
+    spawn_popen,
+)
+from ..engine.session_token_env import (
+    AUTH_SHIM_GLOB,
+    audit_credential_file_event,
+    ensure_auth_file_shell_shim,
+    normalize_session_token_env,
+)
 
 _bwrap_fail_notified = False
 _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
@@ -55,7 +95,136 @@ def _note_bwrap_fail_once(message: str) -> None:
     log.warning(message)
 
 
-ENGINE_ANOMALY_ERROR_CODE = "ENGINE_EXECUTION_ANOMALY"
+def _env_int_optional(name: str) -> "int | None":
+    """Optional positive int env: unset/invalid = no explicit measurement value.
+
+    Issue #8330 / PR #5206 B2: pending five-source evidence, see
+    docs/issue-8330/pending-values.md.  Explicit env values override the
+    structural diagnostics bounds; when unset the serialization boundary still
+    applies the existing failure_info.MAX_MESSAGE bound so diagnostics and
+    done payloads stay bounded under the default deployment.
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("invalid %s %r, feature disabled (pending measurement)", name, raw)
+        return None
+    return value if value > 0 else None
+
+
+def _truncate_tail(text: str, limit: "int | None") -> str:
+    if not limit:
+        return text
+    return text[-limit:]
+
+
+def _truncate_head(text: str, limit: "int | None") -> str:
+    if not limit:
+        return text
+    return text[:limit]
+
+
+ENGINE_DIAG_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TAIL_CHARS")
+ENGINE_DIAG_STDOUT_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS")
+ENGINE_DIAG_TOOL_INPUT_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS")
+ENGINE_DIAG_TOOL_NAME_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS")
+ENGINE_DIAG_ERROR_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_ERROR_CHARS")
+
+
+def _engine_diag_limit(configured: "int | None") -> int:
+    """Explicit env override wins; unset falls back to failure_info.MAX_MESSAGE."""
+    return int(configured) if configured else int(MAX_MESSAGE)
+
+
+def _engine_diag_tail_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TAIL_CHARS)
+
+
+def _engine_diag_stdout_tail_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_STDOUT_TAIL_CHARS)
+
+
+def _engine_diag_tool_input_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TOOL_INPUT_CHARS)
+
+
+def _engine_diag_tool_name_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TOOL_NAME_CHARS)
+
+
+def _engine_diag_error_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_ERROR_CHARS)
+
+
+def _diag_max_items() -> int:
+    return max(0, int(MAX_ENGINES))
+
+
+def _bound_diag_text(text, *, limit: int, tail: bool = False) -> str:
+    value = "" if text is None else str(text)
+    limit = max(0, int(limit))
+    if len(value) <= limit:
+        return value
+    return value[-limit:] if tail and limit else value[:limit]
+
+
+def _bound_diag_value(value, key: str = "", depth: int = 0):
+    if depth > 4:
+        return _bound_diag_text(value, limit=MAX_MESSAGE)
+    if isinstance(value, str):
+        if key == "stdout_tail":
+            return _bound_diag_text(
+                value, limit=_engine_diag_stdout_tail_limit(), tail=True)
+        if key == "stderr_tail":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tail_limit(), tail=True)
+        if key == "input":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tool_input_limit())
+        if key == "tool":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tool_name_limit())
+        if key in ("error", "probe_error", "integrity"):
+            return _bound_diag_text(
+                value, limit=_engine_diag_error_limit())
+        return _bound_diag_text(value, limit=MAX_MESSAGE)
+    if isinstance(value, dict):
+        return {k: _bound_diag_value(v, key=str(k), depth=depth + 1)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        limit = _diag_max_items()
+        items = list(value)[-limit:] if limit else []
+        return [_bound_diag_value(v, key=key, depth=depth + 1) for v in items]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _bound_diag_text(value, limit=MAX_MESSAGE)
+
+
+def _bound_diag_record(record):
+    return _bound_diag_value(record, depth=0)
+
+
+def _bound_diagnostics(records) -> list:
+    """Bound diagnostics list length and every field before serialization."""
+    if not isinstance(records, (list, tuple)):
+        return []
+    limit = _diag_max_items()
+    items = list(records)[-limit:] if limit else []
+    return [_bound_diag_value(r, depth=0) for r in items]
+_OPENCODE_STATE_PROBE_MAX_BYTES_ENV = "GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES"
+_OPENCODE_STATE_PROBE_TIMEOUT_ENV = "GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS"
+_ENGINE_PROMPT_PARAM_RE = re.compile(
+    r"(?:^|\n|\s)(?:error:\s*)?(?:unknown|invalid|unrecognized)\s+"
+    r"(?:option|argument|parameter|flag|subcommand)"
+    r"|\busage:\s+\S"
+    r"|missing\s+required\s+(?:argument|option|parameter)"
+    r"|prompt\s+(?:is\s+)?too\s+long"
+    r"|prompt\s+(?:too\s+)?(?:large|exceeds?|max(?:imum)?\s+(?:length|tokens?))",
+    re.I)
+_ENGINE_CRASH_SIGNALS = frozenset({"SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE"})
 ENGINE_ANOMALY_DEDUP_SECONDS = float(
     os.environ.get("GRAPE_ENGINE_ANOMALY_DEDUP_SECONDS", "300") or 300)
 _engine_anomaly_dedup_lock = threading.Lock()
@@ -93,11 +262,182 @@ def log_engine_anomaly(message: str, *, backend_name: str, exit_code,
     log.error(message)
 
 
+def _opencode_state_probe_max_bytes() -> "int | None":
+    return _env_int_optional(_OPENCODE_STATE_PROBE_MAX_BYTES_ENV)
+
+
+def _opencode_state_probe_timeout() -> "float | None":
+    raw = (os.environ.get(_OPENCODE_STATE_PROBE_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning(f"invalid {_OPENCODE_STATE_PROBE_TIMEOUT_ENV} {raw!r}, "
+                    f"probe timeout disabled (pending measurement)")
+        return None
+    if val <= 0:
+        log.warning(f"{_OPENCODE_STATE_PROBE_TIMEOUT_ENV}={val} must be positive, "
+                    f"probe timeout disabled (pending measurement)")
+        return None
+    return val
+
+
+def _probe_opencode_state_db() -> dict:
+    out: dict = {}
+    max_bytes = _opencode_state_probe_max_bytes()
+    if max_bytes is None:
+        log.debug(
+            "opencode state probe skipped: "
+            f"{_OPENCODE_STATE_PROBE_MAX_BYTES_ENV} unset "
+            "(pending measurement, docs/issue-8330/pending-values.md)")
+        return {"skipped": "unconfigured"}
+    try:
+        from src.domains.runtime.engine import opencode_state_maintenance as _oc
+        db_path = _oc.opencode_db_path()
+        backup_dir = _oc.backup_dir_default()
+    except Exception as e:
+        log.debug(f"opencode state probe path failed: {type(e).__name__}: {e}")
+        return {}
+    try:
+        out["db_exists"] = os.path.isfile(db_path)
+        out["db_bytes"] = int(os.path.getsize(db_path)) if out["db_exists"] else 0
+    except OSError as e:
+        out["db_exists"] = False
+        out["db_bytes"] = 0
+        out["error"] = _truncate_head(f"db probe failed: {e}", _engine_diag_error_limit())
+    try:
+        out["wal_bytes"] = int(os.path.getsize(db_path + "-wal"))
+    except OSError as e:
+        out["wal_bytes"] = 0
+        log.debug(f"opencode state probe wal size failed: {type(e).__name__}: {e}")
+    try:
+        out["backup_exists"] = os.path.isdir(backup_dir)
+    except OSError as e:
+        out["backup_exists"] = False
+        prev = str(out.get("error") or "")
+        out["error"] = _truncate_head(
+            (f"{prev} backup probe failed: {e}").strip(), _engine_diag_error_limit())
+    if out.get("db_exists"):
+        if int(out.get("db_bytes") or 0) > max_bytes:
+            out["integrity"] = "skipped_large"
+        else:
+            try:
+                from urllib.parse import quote
+                import sqlite3
+            except ImportError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+                return out
+            try:
+                timeout_val = _opencode_state_probe_timeout()
+                connect_kwargs = {"uri": True}
+                if timeout_val is not None:
+                    connect_kwargs["timeout"] = timeout_val
+                conn = sqlite3.connect(
+                    f"file:{quote(db_path)}?mode=ro", **connect_kwargs)
+                try:
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                finally:
+                    conn.close()
+                out["integrity"] = "ok"
+            except sqlite3.OperationalError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+            except sqlite3.DatabaseError as e:
+                out["integrity"] = _truncate_head(
+                    f"error: {type(e).__name__}: {e}", _engine_diag_error_limit())
+            except OSError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+    return out
+
+
+def _effective_signal_name(code: int, signal_name: str) -> str:
+    if signal_name:
+        return signal_name
+    if code < 0:
+        return signal_name_for_exit(code)
+    if 128 < code <= 192:
+        return signal_name_for_exit(-(code - 128))
+    return ""
+
+
+def _probe_corrupt(probe: dict) -> bool:
+    return str(probe.get("integrity") or "").strip().lower().startswith("error")
+
+
+def classify_engine_failure(*, exit_code, stderr="", errors="",
+                            parsed_count=0, text_count=0,
+                            state_db_probe=None, signal_name="",
+                            has_output=None) -> dict:
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        code = 0
+    stderr_text = str(stderr or "")
+    errors_text = str(errors or "")
+    probe = state_db_probe if isinstance(state_db_probe, dict) else {}
+    signal_text = _effective_signal_name(code, str(signal_name or ""))
+    model_output = int(parsed_count or 0) >= 1 or int(text_count or 0) > 0
+    if code < 0:
+        if signal_text in _ENGINE_CRASH_SIGNALS:
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "crash_signal"}
+        if not stderr_text.strip() and model_output:
+            return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                    "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                    "reason": "truncated_output"}
+        return {"category": "", "action": "", "reason": ""}
+    if _probe_corrupt(probe):
+        return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                "reason": "state_db_corrupt"}
+    if code > 0:
+        if signal_text in _ENGINE_CRASH_SIGNALS:
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "crash_signal"}
+        if (code == 2 and not model_output
+                and _ENGINE_PROMPT_PARAM_RE.search(f"{stderr_text}\n{errors_text}")):
+            return {"category": ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+                    "action": ENGINE_FAILURE_ACTION_FAIL_FAST,
+                    "reason": "prompt_param_error"}
+        if not stderr_text.strip():
+            if model_output:
+                return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                        "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                        "reason": "truncated_output"}
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "no_output_crash"}
+        return {"category": "", "action": "", "reason": ""}
+    if has_output is not True and int(text_count or 0) == 0:
+        return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                "reason": "empty_output"}
+    return {"category": "", "action": "", "reason": ""}
+
+
+def _engine_diag_fields(source, **overrides) -> dict:
+    out = {}
+    if isinstance(source, dict):
+        for key in ("stdout_tail", "stderr_tail", "signal", "state_db_probe",
+                    "recent_tool_call", "engine_failure_category",
+                    "engine_failure_action"):
+            if key in source:
+                out[key] = source.get(key)
+    out.update(overrides)
+    return out
+
+
 def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
                           parsed_count=0, text_count=0, tool_count=0,
-                          stdout_tail: str = "", termination_attr=None,
-                          retry_attempt=None, retry_outcome: str = "",
-                          side_effects: str = "") -> dict:
+                          termination_attr=None, retry_attempt=None,
+                          retry_outcome: str = "", side_effects: str = "",
+                          diagnostics=None) -> dict:
+    diag = diagnostics if isinstance(diagnostics, dict) else {}
     record = {
         "error_code": ENGINE_ANOMALY_ERROR_CODE,
         "message": message,
@@ -107,25 +447,43 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
         "parsed_count": int(parsed_count or 0),
         "text_count": int(text_count or 0),
         "tool_count": int(tool_count or 0),
+        "stdout_tail": _bound_diag_text(
+            str(diag.get("stdout_tail") or ""),
+            limit=_engine_diag_stdout_tail_limit(), tail=True),
+        "stderr_tail": _bound_diag_text(
+            str(diag.get("stderr_tail") or ""),
+            limit=_engine_diag_tail_limit(), tail=True),
+        "signal": str(diag.get("signal") or ""),
     }
-    if stdout_tail:
-        record["stdout_tail"] = str(stdout_tail)[-500:]
     if isinstance(termination_attr, dict) and termination_attr:
         record["termination_signal"] = termination_attr.get("termination_signal") or ""
         record["termination_source"] = termination_attr.get("termination_source") or "unknown"
         record["recoverable"] = bool(termination_attr.get("recoverable"))
+    state_db_probe = diag.get("state_db_probe")
+    if isinstance(state_db_probe, dict) and state_db_probe:
+        record["state_db_probe"] = state_db_probe
+    recent_tool_call = diag.get("recent_tool_call")
+    if isinstance(recent_tool_call, dict) and recent_tool_call:
+        record["recent_tool_call"] = recent_tool_call
+    engine_failure_category = str(diag.get("engine_failure_category") or "")
+    if engine_failure_category:
+        record["engine_failure_category"] = engine_failure_category
+    engine_failure_action = str(diag.get("engine_failure_action") or "")
+    if engine_failure_action:
+        record["engine_failure_action"] = engine_failure_action
     if retry_attempt is not None:
         record["retry_attempt"] = int(retry_attempt)
     if retry_outcome:
         record["retry_outcome"] = retry_outcome
     if side_effects:
         record["side_effects"] = side_effects
-    return record
+    return _bound_diag_record(record)
 
 
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
                                task_started_at: "float | None" = None,
-                               task_env_file: "str | None" = None) -> None:
+                               task_env_file: "str | None" = None,
+                               task_id: str = "") -> None:
     for _path in (auth_file, task_env_file):
         if not _path:
             continue
@@ -138,18 +496,62 @@ def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
             pass
         except OSError as _exc:
             log.warning("cleanup: failed to remove task file %s: %s", _path, _exc)
+            audit_credential_file_event("cleanup_remove", source="cleanup",
+                                        task_id=task_id, path=_path,
+                                        result="failed", detail=type(_exc).__name__)
+        else:
+            audit_credential_file_event("cleanup_remove", source="cleanup",
+                                        task_id=task_id, path=_path, result="ok")
+        # Issue #4758：shim 与凭据文件同 stem（<auth>.sh），随本任务文件一并收口。
+        if _path.endswith(".tok"):
+            _shim = _path[:-4] + ".sh"
+            try:
+                os.unlink(_shim)
+            except FileNotFoundError:
+                pass
+            except OSError as _exc:
+                log.warning("cleanup: failed to remove auth shim %s: %s", _shim, _exc)
+                audit_credential_file_event("shim_remove", source="cleanup",
+                                            task_id=task_id, path=_shim,
+                                            result="failed",
+                                            detail=type(_exc).__name__)
+            else:
+                audit_credential_file_event("shim_remove", source="cleanup",
+                                            task_id=task_id, path=_shim,
+                                            result="ok")
     if not cwd or not os.path.isdir(cwd):
         return
     import glob as _glob
     cutoff = (task_started_at if task_started_at is not None else time.time()) \
         - _SESSION_AUTH_FILE_STALE_SECONDS
     for _stale in _glob.glob(os.path.join(cwd, _SESSION_AUTH_FILE_GLOB)) + \
+            _glob.glob(os.path.join(cwd, AUTH_SHIM_GLOB)) + \
             _glob.glob(os.path.join(cwd, ENV_FILE_GLOB)):
         try:
-            if os.path.getmtime(_stale) < cutoff:
-                os.unlink(_stale)
-        except OSError:
+            if os.path.getmtime(_stale) >= cutoff:
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError as _exc:
+            log.warning("cleanup: failed to stat stale candidate %s: %s", _stale, _exc)
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale,
+                                        result="failed",
+                                        detail=type(_exc).__name__)
+            continue
+        try:
+            os.unlink(_stale)
+        except FileNotFoundError:
             pass
+        except OSError as _exc:
+            log.warning("cleanup: failed to remove stale file %s: %s", _stale, _exc)
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale,
+                                        result="failed",
+                                        detail=type(_exc).__name__)
+        else:
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale, result="ok")
 
 
 def _call_prepare_env(prepare_env, env: dict, cwd: str,
@@ -257,10 +659,50 @@ def _track_reader_threads(*threads: _threading.Thread):
         threads_set.update(t for t in threads if t is not None)
 
 
+def _record_spawn_pgid(proc) -> "int | None":
+    """Issue #5048：spawn 时记录进程组 id（此时 leader 必然存活，getpgid 不会 ESRCH）。"""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    pgid = None
+    if hasattr(os, "getpgid"):
+        try:
+            pgid = os.getpgid(pid)
+        except Exception:
+            pgid = None
+    if not isinstance(pgid, int) or pgid <= 1:
+        pgid = pid
+    return pgid
+
+
+def _record_spawn_session(proc) -> None:
+    """记录 spawn 时的 session id 与 leader 启动时刻；无 session 语义的平台不记录。"""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0 or not hasattr(os, "getsid"):
+        return
+    sid = None
+    try:
+        sid = os.getsid(pid)
+    except Exception:
+        sid = pid
+    if not isinstance(sid, int) or sid <= 1:
+        return
+    proc._grape_sid = sid
+    try:
+        from src.domains.runtime.engine.os_adapter import _proc_start_ticks
+        proc._grape_sid_birth = _proc_start_ticks(pid)
+    except Exception:
+        proc._grape_sid_birth = None
+    _enable_child_subreaper()
+
+
 def _track_proc(proc: subprocess.Popen, backend: str = "", cwd: str = ""):
+    register_popen(proc)
     with _active_procs_lock:
         proc._grape_backend = backend
         proc._grape_cwd = os.path.normcase(os.path.realpath(cwd)) if cwd else ""
+        proc._grape_pgid = _record_spawn_pgid(proc)
+        _record_spawn_session(proc)
         _active_procs.add(proc)
     procs = _scope_procs()
     if procs is not None:
@@ -274,6 +716,22 @@ def _untrack_proc(proc: subprocess.Popen):
     if procs is not None:
         procs.discard(proc)
     _close_proc_pipes(proc)
+    release_popen(proc)
+
+
+def _reap_and_close_proc(proc, label: str = "", grace_seconds: float | None = None) -> bool:
+    if proc is None:
+        return False
+    if proc.poll() is None:
+        _safe_terminate(proc, label, grace_seconds=grace_seconds)
+    if proc.poll() is None:
+        return False
+    try:
+        proc.wait(timeout=1)
+    except Exception:
+        pass
+    _untrack_proc(proc)
+    return True
 
 
 def _close_exec_scope(prev_scope):
@@ -283,8 +741,7 @@ def _close_exec_scope(prev_scope):
     _exec_scope.reader_threads = None
     for proc in list(procs or ()):
         try:
-            if proc.poll() is None:
-                _terminate_proc(proc, "stream-scope", grace_seconds=_STREAM_SCOPE_GRACE_SECONDS)
+            _terminate_proc(proc, "stream-scope", grace_seconds=_STREAM_SCOPE_GRACE_SECONDS)
         except Exception:
             pass
         try:
@@ -293,6 +750,7 @@ def _close_exec_scope(prev_scope):
             pass
         with _active_procs_lock:
             _active_procs.discard(proc)
+        release_popen(proc)
     for t in list(reader_threads or ()):
         try:
             if t.is_alive():
@@ -346,6 +804,7 @@ def terminate_active_agents(grace_seconds: int = 5):
         except Exception:
             pass
         _close_proc_pipes(proc)
+        release_popen(proc)
     if procs:
         log.info(f"terminate_active_agents: terminated {len(procs)} running agent subprocess(es)")
     try:
@@ -523,6 +982,37 @@ def _redact(text, tokens):
     return result
 
 
+def _redact_progress_snapshot(snapshot, tokens):
+    """Issue #7639：progress_snapshot 的字符串字段可能携带原始文本中的 token，
+    需逐字段脱敏；非 dict 或无匹配字段时原样返回。"""
+    if not isinstance(snapshot, dict):
+        return snapshot
+    _snap = dict(snapshot)
+    for _k in ("last_step", "last_text", "summary"):
+        if _k in _snap:
+            _snap[_k] = _redact(_snap.get(_k, ""), tokens)
+    return _snap
+
+
+def _redact_argv(argv, prompt, tokens) -> list:
+    """退出证据用 argv 脱敏：先抹掉内联 prompt，再抹敏感 token，最后限长。
+
+    部分引擎（如 codearts）把 prompt 作为独立 argv 元素传入；只对 token 脱敏会
+    让整段 prompt 原文落盘。prompt 先替换为占位符，再做 RedactEngine 令牌化。
+    """
+    prompt = str(prompt or "")
+    out = []
+    for arg in argv or []:
+        s = str(arg)
+        if prompt and prompt in s:
+            s = s.replace(prompt, "<<prompt:redacted>>")
+        s = _redact(s, tokens)
+        if len(s) > 4096:
+            s = s[:4096] + "...(truncated)"
+        out.append(s)
+    return out
+
+
 def _mask_prompt_arg(text: str, prompt: str) -> str:
     if not prompt or prompt not in text:
         return text
@@ -546,39 +1036,304 @@ def _done_evidence(done_errors, identity_errors) -> dict:
     }
 
 
-def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -> dict:
-    facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
-    if proc.poll() is not None:
-        return facts
+def _pgid_member_ids(pgid: int):
+    if not pgid or pgid <= 1:
+        return set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    out: set = set()
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        try:
+            if os.getpgid(pid) != pgid:
+                continue
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        parts = raw.rsplit(") ", 1)[-1].split(" ")
+        state = parts[0] if parts else ""
+        if state in ("Z", "X", "x"):
+            continue
+        start = parts[19] if len(parts) > 19 else ""
+        out.add((pid, start))
+    return out
+
+
+_PR_SET_CHILD_SUBREAPER = 36
+_subreaper_enabled = None
+
+
+def _enable_child_subreaper() -> bool:
+    """按 GRAPE_AGENT_CHILD_SUBREAPER 开关启用 Linux child subreaper，可重复调用。"""
+    global _subreaper_enabled
+    if _subreaper_enabled is not None:
+        return _subreaper_enabled
+    _subreaper_enabled = False
+    flag = str(os.environ.get("GRAPE_AGENT_CHILD_SUBREAPER", "")).strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return _subreaper_enabled
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
+        _subreaper_enabled = True
+        log.info("child subreaper enabled; orphaned grandchildren reparent to this worker")
+    except Exception as e:
+        log.warning(f"PR_SET_CHILD_SUBREAPER unavailable, stray zombies stay with init: {e}")
+    return _subreaper_enabled
+
+
+def _proc_sid(proc) -> "int | None":
+    """取 spawn 时记录的 session id；缺失且 leader 仍存活时回退 os.getsid。"""
+    sid = getattr(proc, "_grape_sid", None)
+    if isinstance(sid, int) and sid > 0:
+        return sid
+    if hasattr(os, "getsid"):
+        try:
+            if proc.poll() is None:
+                return os.getsid(proc.pid)
+        except Exception:
+            return None
+    return None
+
+
+def _reap_killed_child(pid: int) -> None:
+    for _ in range(20):
+        try:
+            reaped, _status = os.waitpid(pid, os.WNOHANG)
+        except Exception:
+            return
+        if reaped == pid:
+            return
+        time.sleep(0.01)
+
+
+def _kill_session_leftovers(sid, label: str = "", exclude_pids=(),
+                            sid_birth=None) -> int:
+    """SIGKILL 同 session 的存活进程；拒绝 worker 自身 session 与已复用的 session id。"""
+    if not isinstance(sid, int) or sid <= 0:
+        return 0
+    if not hasattr(os, "killpg") or not os.path.isdir("/proc"):
+        return 0
+    try:
+        if sid == os.getsid(0):
+            log.warning(f"{label} session sweep refused: sid {sid} is worker's own session")
+            return 0
+    except Exception:
+        return 0
     from src.domains.runtime.engine.os_adapter import (
-        TERM_GRACE_SECONDS, is_windows, terminate_process_tree)
+        _proc_start_ticks, iter_proc_pids, proc_session)
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    started_at = _proc_start_ticks(sid)
+    if isinstance(sid_birth, int) and sid_birth >= 0:
+        if started_at is not None and started_at != sid_birth:
+            if proc_session(sid) == sid:
+                log.info(f"{label} session sweep refused: sid={sid} leader start changed (reused)")
+                return 0
+            started_at = None
+        birth = sid_birth
+    else:
+        birth = started_at
+    excluded = {os.getpid(), *(pid for pid in exclude_pids
+                               if isinstance(pid, int) and pid > 0)}
+    killed = 0
+    for pid in iter_proc_pids():
+        if pid in excluded or proc_session(pid) != sid:
+            continue
+        if uid is not None:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != uid:
+                    continue
+            except OSError:
+                continue
+        start = _proc_start_ticks(pid)
+        if start is None or (birth is not None and start < birth):
+            continue
+        if not _pid_alive(pid):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+            log.info(f"{label} killed stray session process pid={pid} sid={sid}")
+        except ProcessLookupError:
+            pass
+        except Exception as e:
+            log.debug(f"{label} session sweep skip pid={pid}: {e}")
+            continue
+        _reap_killed_child(pid)
+    if killed:
+        log.info(f"{label} session sweep killed {killed} stray process(es) sid={sid}")
+    return killed
+
+
+def active_proc_pids() -> list:
+    with _active_procs_lock:
+        out = []
+        for proc in _active_procs:
+            try:
+                if proc.poll() is None:
+                    out.append(proc.pid)
+            except Exception:
+                continue
+        return out
+
+
+def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -> dict:
+    """终止 agent 进程树（Issue #5048 必达回收语义）。
+
+    流程（POSIX）：killpg(SIGTERM) 整组（leader 存活与否都发）→ 宽限
+    ≤ grace_seconds → 无条件 killpg(SIGKILL) → killpg(pgid, 0) 复核清空，
+    再按 spawn 记录的 session id SIGKILL 同 session 的逃逸进程。
+    Windows 使用 taskkill /T /F 终止整个进程树（语义保持不变，含 leader 已退出的早退）。
+    """
+    facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
+    from src.domains.runtime.engine.os_adapter import (
+        TERM_GRACE_SECONDS, _proc_start_ticks, is_windows, kill_process_tree)
     if grace_seconds is None:
         grace_seconds = TERM_GRACE_SECONDS
     if is_windows():
-        facts = terminate_process_tree(proc.pid, force=True)
-        if not facts.get("killed") and proc.poll() is None:
+        if proc.poll() is not None:
+            return facts
+        if not kill_process_tree(proc.pid, force=True) and proc.poll() is None:
             raise RuntimeError(f"{label}: failed to terminate process tree pid={proc.pid}")
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             log.warning(f"{label} process tree pid={proc.pid} still alive 5s after taskkill")
+        facts["killed"] = [proc.pid]
         return facts
-    facts = terminate_process_tree(
-        proc.pid, grace_seconds=grace_seconds,
-        workspace=getattr(proc, "_grape_cwd", "") or None)
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        pass
-    _killed = len(facts.get("killed") or ())
-    _escaped = len(facts.get("escaped") or ())
-    _failed = len(facts.get("failed") or ())
-    if facts.get("escalated"):
-        log.warning(f"{label} force killed (SIGKILL) after grace {grace_seconds}s: "
-                    f"killed={_killed} escaped={_escaped} failed={_failed}")
+    pgid = getattr(proc, "_grape_pgid", None)
+    recorded = isinstance(pgid, int) and pgid > 1
+    leader_alive = proc.poll() is None
+    sid = _proc_sid(proc)
+    sid_birth = getattr(proc, "_grape_sid_birth", None)
+    if not isinstance(sid_birth, int) and sid is not None and leader_alive and sid == proc.pid:
+        sid_birth = _proc_start_ticks(proc.pid)
+    if not recorded:
+        pgid = None
+        if hasattr(os, "getpgid") and leader_alive:
+            try:
+                pgid = os.getpgid(proc.pid)
+            except Exception:
+                pgid = None
+        if isinstance(pgid, int) and pgid > 1:
+            recorded = True
+    my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+    group_ok = recorded and pgid != my_pgid
+    initial_ids = _pgid_member_ids(pgid) if group_ok else set()
+
+    def _kill_group(sig, stage: str) -> str:
+        if not group_ok:
+            return "denied"
+        try:
+            os.killpg(pgid, sig)
+            return "sent"
+        except ProcessLookupError:
+            return "gone"
+        except PermissionError as _pe:
+            log.warning(f"{label} killpg(pgid={pgid}, {stage}) permission denied: {_pe}; "
+                        f"falling back to proc-level signal")
+            return "denied"
+        except OSError as _oe:
+            log.warning(f"{label} killpg(pgid={pgid}, {stage}) failed: {_oe}; "
+                        f"falling back to proc-level signal")
+            return "denied"
+
+    def _group_alive() -> bool:
+        if not group_ok:
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except Exception:
+            return False
+
+    term_state = _kill_group(signal.SIGTERM, "SIGTERM")
+    if term_state == "denied":
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    elif term_state == "gone" and leader_alive:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    if term_state == "sent":
+        facts["killed"].append(proc.pid)
+        if group_ok:
+            deadline = time.monotonic() + float(grace_seconds)
+            delay = 0.05
+            while True:
+                ids = _pgid_member_ids(pgid)
+                alive = _group_alive() if ids is None else bool(ids)
+                if not alive:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if leader_alive:
+                    try:
+                        proc.poll()
+                    except Exception:
+                        pass
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.5)
+        elif leader_alive:
+            try:
+                proc.wait(timeout=grace_seconds)
+            except Exception:
+                pass
+    if group_ok and term_state != "denied":
+        current_ids = _pgid_member_ids(pgid)
+        if current_ids is not None and not current_ids:
+            kill_state = "gone"
+        elif current_ids is not None and initial_ids and not (current_ids & initial_ids):
+            kill_state = "reused"
+            log.warning(f"{label} skip group SIGKILL: pgid={pgid} reused by new group "
+                        f"ids={sorted(current_ids)[:5]}")
+        elif current_ids is None and not _group_alive():
+            kill_state = "gone"
+        else:
+            kill_state = _kill_group(signal.SIGKILL, "SIGKILL")
     else:
-        log.info(f"{label} terminated gracefully (SIGTERM): "
-                 f"killed={_killed} escaped={_escaped} failed={_failed}")
+        kill_state = _kill_group(signal.SIGKILL, "SIGKILL")
+    if kill_state == "denied":
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    if kill_state == "sent":
+        facts["escalated"] = True
+        if proc.pid not in facts["killed"]:
+            facts["killed"].append(proc.pid)
+    if group_ok and _group_alive():
+        log.warning(f"{label} process group pgid={pgid} still has live members "
+                    f"after SIGKILL (unreapable members or pgid reuse)")
+    if sid is not None:
+        try:
+            _kill_session_leftovers(sid, label, exclude_pids=(proc.pid,),
+                                    sid_birth=sid_birth)
+        except Exception as e:
+            log.warning(f"{label} session sweep failed: {e}")
+    if leader_alive:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            log.warning(f"{label} process pid={proc.pid} still alive 5s after group kill")
+    if kill_state == "sent":
+        log.warning(f"{label} force killed (SIGKILL) after grace {grace_seconds}s "
+                    f"(pgid={pgid})")
+    else:
+        log.info(f"{label} terminated gracefully (SIGTERM, pgid={pgid})")
     return facts
 
 
@@ -591,9 +1346,713 @@ def _safe_terminate(proc, label: str = "", grace_seconds: float | None = None) -
         return False
 
 
+def _proc_rss_bytes(pid: int) -> int:
+    """读 /proc/<pid>/status 的 VmRSS（字节）；不可读返回 0。"""
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+                    return 0
+    except Exception:
+        return 0
+    return 0
+
+
+def _norm_cwd_key(cwd: str) -> str:
+    """归一 cwd：realpath + normcase（沙箱/软链统一形态，Issue #5048 风险表）。"""
+    try:
+        return os.path.normcase(os.path.realpath(cwd))
+    except Exception:
+        return os.path.normcase(cwd)
+
+
+def _pid_alive(pid) -> bool:
+    """pid 是否仍存活（判不了按存活处理：宁可漏报，不制造误报）。
+
+    僵尸（Z/X/x）算死——崩溃 worker 的进程等待收尸时不应继续视作存活。
+    生产（活跃工位登记校验）与 tests/runtime/issue5048_helpers.py 共用本实现。
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            state = f.read().rsplit(") ", 1)[-1].split(" ", 1)[0]
+        return state not in ("Z", "X", "x")
+    except Exception:
+        return True
+
+
+def _wait_group_gone(pgid: int, deadline: float, step: float = 0.1) -> bool:
+    """退避步进轮询进程组是否清空（killpg(pgid, 0) → ESRCH）。
+
+    返回 True=组已清空；False=到点仍存活或信号异常（EPERM 等——按存活处理，
+    交由调用方升级 SIGKILL）。_terminate_proc 宽限与 sweep 宽限共用
+    （QA 复审 Standards：两处重复轮询收敛为一个 helper）。
+    """
+    delay = min(step, 0.02)
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, step)
+
+
+
+
+
+
+
+
+_ACTIVE_MARKER_SUBDIR = ".grape-active-tasks"
+
+# ── Issue #5362：引擎协议失败证据与运行时健康 ──
+# 零输出瞬退（exit!=0、parsed=0、stderr 空、短耗时）与有帧无终态是两种可处置动作；
+# 同 runtime 窗口内连续命中零输出形态 → runtime_health=degraded 并告警。
+_RUNTIME_HEALTH_LOCK = threading.Lock()
+_RUNTIME_ZERO_OUTPUT_HITS: dict[str, list[float]] = {}
+_RUNTIME_HEALTH_WINDOW_DEFAULT = 600.0
+_RUNTIME_HEALTH_THRESHOLD_DEFAULT = 3
+
+
+def _env_float(name: str, default: float) -> float:
+    """可选浮点环境变量：缺省/非法回退默认值并告警（不阻断模块导入）。
+
+    与 ``failure_info._env_int`` 同款兜底：运维把窗口写成 ``10m`` 之类时只回退默认，
+    绝不因 ValueError/TypeError 打断 ``executor`` 模块导入（否则进程内全部 agent 执行不可用）。
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        log.warning("invalid %s %r, fallback to %s", name, raw, default)
+        return default
+    if value <= 0:
+        log.warning("non-positive %s %r, fallback to %s", name, raw, default)
+        return default
+    return value
+
+
+def _env_int(name: str, default: int) -> int:
+    """可选整数环境变量：缺省/非法回退默认值并告警（不阻断模块导入）。"""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        log.warning("invalid %s %r, fallback to %d", name, raw, default)
+        return default
+
+
+_RUNTIME_HEALTH_WINDOW_SEC = _env_float(
+    "GRAPE_RUNTIME_ZERO_OUTPUT_WINDOW", _RUNTIME_HEALTH_WINDOW_DEFAULT)
+_RUNTIME_HEALTH_THRESHOLD = max(
+    1, _env_int("GRAPE_RUNTIME_ZERO_OUTPUT_THRESHOLD", _RUNTIME_HEALTH_THRESHOLD_DEFAULT))
+_ATOMCODE_VERSION_CACHE: dict[str, str] = {}
+# Vendor CLI behavior: ``atomcode --version`` is a local version probe; measured sub-second
+# on target hosts, 3s cap bounds worst-case startup without blocking task execution.
+_ATOMCODE_VERSION_PROBE_TIMEOUT_SEC = 3
+
+# Issue #5362 复审 F3（REQ-C2/C3）：degraded 只写不读 → 补 Prometheus 指标（#4082 probe 先例）
+# 供 /metrics 与告警规则消费。worker 包闭包内无 prometheus_client/insight → 首次命中时
+# 惰性构造；仅 import/registry 不可用时永久降级为 None（不阻断执行），并发首调由锁保护。
+_RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR = "_grape_runtime_zero_output_degraded_total"
+_runtime_zero_output_degraded_total = None
+_runtime_zero_output_degraded_unavailable = False
+_RUNTIME_ZERO_OUTPUT_DEGRADED_LOCK = threading.Lock()
+_DEGRADED_COUNTER_NAMES = (
+    "grape_runtime_zero_output_degraded_total",
+    "grape_runtime_zero_output_degraded",
+)
+
+
+def _find_existing_degraded_counter(_reg):
+    """复用 registry 中已有的同名 Counter（并发首调/重复注册场景）。"""
+    for _name in (_RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR,) + _DEGRADED_COUNTER_NAMES:
+        _got = getattr(_reg, _name, None)
+        if _got is not None:
+            return _got
+    _mapping = getattr(_reg, "_names_to_collectors", None)
+    if isinstance(_mapping, dict):
+        for _name in _DEGRADED_COUNTER_NAMES:
+            _got = _mapping.get(_name)
+            if _got is not None:
+                return _got
+    _collectors = getattr(_reg, "_collector_to_names", None)
+    if isinstance(_collectors, dict):
+        for _collector, _names in _collectors.items():
+            if any(n in _DEGRADED_COUNTER_NAMES for n in (_names or ())):
+                return _collector
+    return None
+
+
+def _degraded_metric():
+    global _runtime_zero_output_degraded_total, _runtime_zero_output_degraded_unavailable
+    with _RUNTIME_ZERO_OUTPUT_DEGRADED_LOCK:
+        if _runtime_zero_output_degraded_total is not None or _runtime_zero_output_degraded_unavailable:
+            return _runtime_zero_output_degraded_total
+        try:
+            from src.domains.insight import public as _obs_public
+            _reg = _obs_public.prometheus_registry()
+            from prometheus_client import Counter
+        except Exception as _e:  # noqa: BLE001 - worker 闭包无 prometheus/insight
+            _runtime_zero_output_degraded_unavailable = True
+            _runtime_zero_output_degraded_total = None
+            log.warning(
+                f"runtime zero-output degraded metric unavailable: {type(_e).__name__}: {_e}")
+            return None
+        _existing = _find_existing_degraded_counter(_reg)
+        if _existing is not None:
+            _runtime_zero_output_degraded_total = _existing
+            return _existing
+        try:
+            _counter = Counter(
+                "grape_runtime_zero_output_degraded_total",
+                "Runtime zero-output transient exits per runtime identity within the health window "
+                "(issue #5362); a window reaching the threshold marks runtime_health=degraded.",
+                ["runtime"], registry=_reg)
+        except ValueError as _dup_e:
+            _existing = _find_existing_degraded_counter(_reg)
+            if _existing is not None:
+                _runtime_zero_output_degraded_total = _existing
+                return _existing
+            log.warning(
+                f"runtime zero-output degraded metric duplicate registration: {type(_dup_e).__name__}")
+            return None
+        except Exception as _e:  # noqa: BLE001 - 指标构造失败不阻断执行，也非永久不可用
+            log.warning(
+                f"runtime zero-output degraded metric build failed: {type(_e).__name__}")
+            return None
+        try:
+            setattr(_reg, _RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR, _counter)
+        except Exception as _anchor_e:  # noqa: BLE001 - 只读 registry 时退化为原行为
+            log.debug(f"obs counter anchor unavailable: {type(_anchor_e).__name__}: {_anchor_e}")
+        _runtime_zero_output_degraded_total = _counter
+        return _runtime_zero_output_degraded_total
+
+
+def _runtime_health_key(env: dict | None = None) -> str:
+    """健康窗口身份键：``engine_host()``（GRAPE_HOSTNAME 优先）+ ``GRAPE_RUNTIME_ID``（同源判据）。
+
+    Issue #5362 复审 F2（REQ-D14/C1）：身份必须复用 ``src/kernel/host_identity.engine_host()``
+    （容器/Pod 重建后 GRAPE_HOSTNAME 保持不变），不得自建 HOSTNAME/uname 回退链；同 host 上
+    多 runtime 并跑时必须靠平台运行态身份 ``GRAPE_RUNTIME_ID`` 区分计数。两来源均为
+    「任务 env 优先、进程 env 同源兜底」，不读非同一来源的第三套 host 判据。
+    """
+    e = env if isinstance(env, dict) else {}
+    rid = str(e.get("GRAPE_RUNTIME_ID") or os.environ.get("GRAPE_RUNTIME_ID") or "").strip()
+    host = str(e.get("GRAPE_HOSTNAME") or "").strip() or engine_host()
+    host = host or "unknown"
+    return f"{host}:{rid}" if rid else host
+
+
+def reset_runtime_health_state() -> None:
+    """清空窗口计数（测试隔离；生产不调用）。"""
+    with _RUNTIME_HEALTH_LOCK:
+        _RUNTIME_ZERO_OUTPUT_HITS.clear()
+
+
+def runtime_health_snapshot(now: float | None = None) -> dict:
+    """当前窗口内各 runtime 的零输出命中数（可查询面；只读，不改变状态）。
+
+    Issue #5362 复审 F3（REQ-C2）：degraded 此前只剩一条 ``log.warning``，进程内亦无可查询
+    入口；本函数让运维/巡检可直接读取窗口态，与 ``grape_runtime_zero_output_degraded_total``
+    指标（跨进程汇总）互补。
+    """
+    ts = float(now if now is not None else time.time())
+    runtimes: dict[str, dict] = {}
+    with _RUNTIME_HEALTH_LOCK:
+        for key, hits in list(_RUNTIME_ZERO_OUTPUT_HITS.items()):
+            live = [t for t in hits if ts - t < _RUNTIME_HEALTH_WINDOW_SEC]
+            if not live:
+                continue
+            runtimes[key] = {
+                "zero_output_hits": len(live),
+                "runtime_health": ("degraded" if len(live) >= _RUNTIME_HEALTH_THRESHOLD
+                                   else "normal"),
+            }
+    return {
+        "window_sec": int(_RUNTIME_HEALTH_WINDOW_SEC),
+        "threshold": _RUNTIME_HEALTH_THRESHOLD,
+        "runtimes": runtimes,
+    }
+
+
+def record_runtime_zero_output(env: dict | None = None,
+                               now: float | None = None) -> dict:
+    """登记一次零输出瞬退，返回窗口内命中次数与健康标记。
+
+    Issue #5362：同一 runtime 在 10 分钟内累计 3 次命中 → ``runtime_health=degraded``
+    并写告警日志。每次命中都会登记（即使受控重试成功），因为瞬退本身是运行时
+    不稳定的信号，需要可见。
+    """
+    key = _runtime_health_key(env)
+    ts = float(now if now is not None else time.time())
+    with _RUNTIME_HEALTH_LOCK:
+        for _stale_key in list(_RUNTIME_ZERO_OUTPUT_HITS):
+            if _stale_key == key:
+                continue
+            if not any(ts - t < _RUNTIME_HEALTH_WINDOW_SEC
+                       for t in _RUNTIME_ZERO_OUTPUT_HITS.get(_stale_key, [])):
+                _RUNTIME_ZERO_OUTPUT_HITS.pop(_stale_key, None)
+        hits = [t for t in _RUNTIME_ZERO_OUTPUT_HITS.get(key, [])
+                if ts - t < _RUNTIME_HEALTH_WINDOW_SEC]
+        hits.append(ts)
+        _RUNTIME_ZERO_OUTPUT_HITS[key] = hits
+        count = len(hits)
+    degraded = count >= _RUNTIME_HEALTH_THRESHOLD
+    if degraded:
+        log.warning(
+            f"runtime health degraded: runtime={key} zero-output exits={count}"
+            f" within {_RUNTIME_HEALTH_WINDOW_SEC:.0f}s"
+            f" (threshold={_RUNTIME_HEALTH_THRESHOLD})")
+        _metric = _degraded_metric()
+        if _metric is not None:
+            try:
+                _metric.labels(runtime=key).inc()
+            except Exception as _me:  # noqa: BLE001 - 指标失败不阻断执行
+                log.debug(f"runtime zero-output degraded metric bump failed: {_me}")
+    return {
+        "runtime": key,
+        "zero_output_hits": count,
+        "window_sec": int(_RUNTIME_HEALTH_WINDOW_SEC),
+        "runtime_health": "degraded" if degraded else "normal",
+    }
+
+
+def _atomcode_cli_version(env: dict | None = None, binary: str = "atomcode") -> str:
+    """采集 atomcode CLI 版本（失败路径尽力而为，不阻断执行）。"""
+    env = env or {}
+    explicit = (env.get("ATOMCODE_VERSION") or env.get("ATOMCODE_CLI_VERSION")
+                or os.environ.get("ATOMCODE_VERSION") or "")
+    if explicit:
+        return str(explicit)[:120]
+    if env.get("ATOMCODE_TEST_MODE") or os.environ.get("ATOMCODE_TEST_MODE"):
+        return ""
+    cache_key = str(binary or "")
+    if cache_key in _ATOMCODE_VERSION_CACHE:
+        return _ATOMCODE_VERSION_CACHE[cache_key]
+    version = ""
+    try:
+        proc = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True,
+            timeout=_ATOMCODE_VERSION_PROBE_TIMEOUT_SEC,
+            stdin=subprocess.DEVNULL)
+        if proc.returncode == 0:
+            version = (proc.stdout or proc.stderr or "").strip().splitlines()[0][:120]
+    except Exception:  # noqa: BLE001 - 版本采集失败只留空
+        version = ""
+    _ATOMCODE_VERSION_CACHE[cache_key] = version
+    return version
+
+
+def _classify_atomcode_failure(*, exit_code, parsed_count: int,
+                               terminal_seen: bool) -> tuple[str, str]:
+    """按退出码/解析帧数/终态标记判定引擎协议失败面；非失败返回 ('','')."""
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        code = -1
+    if code == 0 or terminal_seen:
+        return "", ""
+    if parsed_count <= 0:
+        return "ENGINE_EXITED_NO_OUTPUT", "EngineProtocolError"
+    return "ENGINE_NO_TERMINAL_EVENT", "EngineProtocolError"
+
+
+def _redact_failure_text(value, tokens, *, field: str) -> str:
+    """Fail-closed 脱敏：脱敏异常时绝不回退未脱敏明文。"""
+    try:
+        return _redact(value, tokens)
+    except Exception as _e:  # noqa: BLE001 - 脱敏失败返回占位符
+        log.warning(
+            f"failure evidence redaction failed for {field}: {type(_e).__name__}")
+        return "[REDACTED]"
+
+
+def _build_failure_evidence(*, exit_code, duration_ms, reader_total: int,
+                            parsed_count: int, stderr_output: str,
+                            log_tail: list, launch_args, tokens,
+                            terminal_seen: bool, atomcode_version: str = "",
+                            attempt: int = 1, error_code: str = "",
+                            runtime_health: str = "") -> dict:
+    """构造退出证据包（stderr/JSONL 尾采、计数、耗时、脱敏启动参数等）。
+
+    文本统一走 ``_redact``（脱敏 token），JSONL 尾采复用既有的末 50 行/4KB 环形
+    缓冲；该函数无条件采集，不再依赖「stderr 为空」这一单一触发条件。
+    脱敏异常时 fail-closed 返回占位符，绝不把未脱敏明文写入 failure_info。
+    """
+    stderr_text = _redact_failure_text(
+        stderr_output or "", tokens, field="stderr_tail")
+    jsonl_tail = "\n".join(list(log_tail or [])[-_LOG_TAIL_MAX_LINES:])
+    jsonl_tail = _redact_failure_text(
+        jsonl_tail[:_LOG_TAIL_MAX_BYTES], tokens, field="jsonl_tail")
+    launch = _redact_failure_text(
+        " ".join(str(a) for a in (launch_args or [])), tokens, field="launch_args")
+    return {
+        "exit_code": exit_code,
+        "duration_ms": int(duration_ms),
+        "reader_total": int(reader_total),
+        "parsed_count": int(parsed_count),
+        "stderr_bytes": len(str(stderr_output or "").encode("utf-8")),
+        "terminal_seen": bool(terminal_seen),
+        "attempt": int(attempt),
+        "stderr_tail": stderr_text,
+        "jsonl_tail": jsonl_tail,
+        "launch_args": launch[:2048],
+        "atomcode_version": atomcode_version,
+        "error_code": error_code,
+        "runtime_health": runtime_health,
+    }
+
+
+
+
+
+def _active_marker_dir() -> "str | None":
+    """活跃工位登记目录（WORKSPACE_DIR/<.grape-active-tasks>）；取不到返回 None。"""
+    try:
+        from src.kernel.config import WORKSPACE_DIR
+    except Exception:
+        return None
+    if not WORKSPACE_DIR:
+        return None
+    return os.path.join(WORKSPACE_DIR, _ACTIVE_MARKER_SUBDIR)
+
+
+def _marker_name(task_id: str) -> str:
+    """登记文件名：task_id 清洗（只留字母数字 . _ -）+ 截断，防路径穿越。"""
+    import re as _re
+    safe = _re.sub(r"[^\w.-]", "_", str(task_id))[:120]
+    return f"{safe or 'task'}.json"
+
+
+def note_task_active(task_id: str, cwd: str) -> None:
+    """登记活跃任务工位（任务开始调用；QA 复审 Spec#1）。
+
+    登记内容 {task_id, pid, cwd}——pid 仍存活期间，该 cwd 子树受跨 worker 活跃
+    护栏保护（_orphan_candidates 读取）。写入失败只告警，绝不影响任务执行。
+    """
+    if not task_id or not cwd:
+        return
+    d = _active_marker_dir()
+    if not d:
+        return
+    try:
+        os.makedirs(d, exist_ok=True)
+        payload = json.dumps(
+            {"task_id": str(task_id), "pid": os.getpid(),
+             "cwd": str(cwd), "ts": time.time()})
+        final = os.path.join(d, _marker_name(task_id))
+        tmp = f"{final}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, final)
+    except OSError as e:
+        log.warning(f"note_task_active({task_id}) failed: {e}")
+
+
+def note_task_done(task_id: str) -> None:
+    """注销活跃任务工位（任务终态收尾调用；幂等，缺失即 no-op）。"""
+    if not task_id:
+        return
+    d = _active_marker_dir()
+    if not d:
+        return
+    try:
+        os.unlink(os.path.join(d, _marker_name(task_id)))
+    except OSError:
+        pass
+
+
+def _marker_active_cwds() -> list:
+    """扫描活跃工位登记，返回 pid 仍存活的任务 cwd 列表（顺带清理陈旧登记）。
+
+    崩溃 worker 的登记（pid 已死/僵尸）就地剪除；坏 JSON 同样按陈旧清理。
+    """
+    d = _active_marker_dir()
+    if not d or not os.path.isdir(d):
+        return []
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(d, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            pid = int(data.get("pid") or 0)
+            cwd = str(data.get("cwd") or "")
+        except Exception:
+            pid, cwd = 0, ""
+        if pid > 0 and cwd and _pid_alive(pid):
+            out.append(cwd)
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return out
+
+
+def _orphan_candidates(workspace_root: str, active_cwds=None):
+    """扫描 workspace 根下同 uid 的残留进程候选（只读，不杀）。
+
+    返回 (targets, skipped)：targets={pgid: [{pid, rss_bytes, cwd}]}（同 pgid
+    去重、整组处置），skipped=被活跃护栏排除的进程数（供 skip_active 计数）。
+    """
+    from src.domains.runtime.engine.os_adapter import is_windows
+    if not workspace_root or is_windows() or not os.path.isdir("/proc"):
+        return {}, 0
+    root = _norm_cwd_key(workspace_root)
+    if not root:
+        return {}, 0
+    my_pid = os.getpid()
+    my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+    uid = os.getuid() if hasattr(os, "getuid") else None
+
+    active_pids: set = set()
+    active_pgids: set = set()
+    with _active_procs_lock:
+        for proc in list(_active_procs):
+            _pid = getattr(proc, "pid", None)
+            if not isinstance(_pid, int) or _pid <= 0:
+                continue
+            try:
+                if proc.poll() is not None:
+                    continue
+            except Exception:
+                continue
+            active_pids.add(_pid)
+            active_pgids.add(getattr(proc, "_grape_pgid", None) or _pid)
+    active_pids.add(my_pid)
+    if my_pgid:
+        active_pgids.add(my_pgid)
+    active_cwd_norms = {_norm_cwd_key(c) for c in (active_cwds or ()) if c}
+
+
+
+
+    for _mcwd in _marker_active_cwds():
+        _mn = _norm_cwd_key(_mcwd)
+        if _mn and _mn != root:
+            active_cwd_norms.add(_mn)
+
+    targets: dict = {}
+    skipped = 0
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return {}, 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        if uid is not None:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != uid:
+                    continue
+            except OSError:
+                continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            continue
+
+        if cwd.endswith(" (deleted)"):
+            cwd = cwd[: -len(" (deleted)")]
+        cwd_norm = _norm_cwd_key(cwd)
+        if cwd_norm != root and not cwd_norm.startswith(root + os.sep):
+            continue
+
+
+        if pid in active_pids or any(
+                cwd_norm == _a or cwd_norm.startswith(_a + os.sep)
+                for _a in active_cwd_norms):
+            skipped += 1
+            continue
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            continue
+        if pgid <= 1 or pgid == my_pgid or pgid in active_pgids:
+            skipped += 1
+            continue
+        targets.setdefault(pgid, []).append(
+            {"pid": pid, "rss_bytes": _proc_rss_bytes(pid), "cwd": cwd_norm})
+    return targets, skipped
+
+
+def _pgid_live_members(pgid: int, uid) -> list:
+    """重扫 /proc：返回 pgid 组内存活成员 (pid, cwd_norm) 列表（僵尸剔除）。
+
+    cwd 不可读的存活成员 cwd=None（调用方按「不在根内」保守处置——reuse 场景
+    宁可不杀）。sweep 在 SIGKILL 升级前调用（QA 复审 Spec#3）：宽限期组身份
+    可能被复用，凭重扫结果决定是否仍发组级 SIGKILL，防误杀复用到该 pgid 的
+    无关新组。
+    """
+    if not pgid or pgid <= 1:
+        return []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    out = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        if uid is not None:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != uid:
+                    continue
+            except OSError:
+                continue
+        try:
+            if os.getpgid(pid) != pgid:
+                continue
+        except OSError:
+            continue
+        if not _pid_alive(pid):
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            out.append((pid, None))
+            continue
+        if cwd.endswith(" (deleted)"):
+            cwd = cwd[: -len(" (deleted)")]
+        out.append((pid, _norm_cwd_key(cwd)))
+    return out
+
+
+def find_orphan_processes(workspace_root: str, active_cwds=None) -> list:
+    """只读扫描：返回 workspace 根下的残留孤儿进程列表（指标采样用，不杀）。
+
+    每项形如 {pid, rss_bytes, cwd}。
+    """
+    targets, _skipped = _orphan_candidates(workspace_root, active_cwds)
+    return [entry for procs in targets.values() for entry in procs]
+
+
+def sweep_orphan_processes(workspace_root: str, active_cwds=None,
+                           grace_seconds: float = 3.0) -> dict:
+    """Issue #5048 B：兜底回收 workspace 根下的残留孤儿进程。
+
+    对候选（同 pgid 去重后的组）依次 SIGTERM → 宽限（组清空提前结束）→ 复核
+    组内仍根内成员 → SIGKILL。返回 {sigterm, sigkill, skip_active} 计数（供 C
+    的 counter 消费）。调用点：任务收尾（后台线程）、任务开始、worker 启动
+    （engine/agent.py）。
+
+    计数口径（QA 复审 Spec#5，文档化）：
+    - **整组口径**：sigterm/sigkill 按**本轮扫描到的组内成员数**计数（deadline
+      到点升级 SIGKILL 时全组记 sigkill，含实际死于 SIGTERM 的成员）；
+    - 宽限内组清空（killpg ESRCH）或复核后组内已无存活成员（僵尸剔除）→
+      全组记 sigterm；
+    - SIGKILL 升级前复核（Spec#3）：仍有存活成员但均不在根前缀下（pgid 复用 /
+      成员移出根）→ 跳过 SIGKILL 且**不计**（处置不确定，宁缺勿滥）；
+    - SIGKILL 发出时恰逢组已消失（ESRCH）**不计**（宽限轮询未观测到清空的
+      竞态窗口）。
+    活跃护栏：_orphan_candidates 的本进程活跃集合 + 跨 worker 活跃工位登记
+    （note_task_active；含其子目录，前缀语义）。
+    """
+    counts = {"sigterm": 0, "sigkill": 0, "skip_active": 0}
+    try:
+        targets, skipped = _orphan_candidates(workspace_root, active_cwds)
+    except Exception as e:
+        log.warning(f"sweep_orphan_processes scan failed (root={workspace_root}): {e}")
+        return counts
+    counts["skip_active"] = skipped
+    if not targets:
+        return counts
+    root_norm = _norm_cwd_key(workspace_root)
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    for pgid, procs in sorted(targets.items()):
+        pids = [entry["pid"] for entry in procs]
+        rss_total = sum(entry.get("rss_bytes") or 0 for entry in procs)
+        log.info(f"sweep_orphan_processes: reaping pgid={pgid} pids={pids} "
+                 f"rss={rss_total} root={workspace_root}")
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except (PermissionError, OSError) as e:
+            log.warning(f"sweep_orphan_processes killpg(pgid={pgid}, SIGTERM) failed: {e}")
+            continue
+
+
+        deadline = time.monotonic() + max(float(grace_seconds), 0.0)
+        gone = _wait_group_gone(pgid, deadline)
+        if gone:
+            counts["sigterm"] += len(pids)
+            continue
+
+
+
+
+        members = _pgid_live_members(pgid, uid)
+        if not members:
+            counts["sigterm"] += len(pids)
+            continue
+        under_root = any(
+            _cwd and (_cwd == root_norm or _cwd.startswith(root_norm + os.sep))
+            for _pid, _cwd in members)
+        if not under_root:
+            log.warning(f"sweep_orphan_processes: pgid={pgid} has no live members "
+                        f"under root={workspace_root} at SIGKILL escalation "
+                        f"(group reused or members moved out); skip SIGKILL")
+            continue
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+            counts["sigkill"] += len(pids)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    try:
+        from src.domains.insight.observability.orphan_processes import record_orphan_reaped
+        for _reason, _n in counts.items():
+            if _n:
+                record_orphan_reaped(_reason, _n)
+    except Exception:
+        pass
+    return counts
+
+
+
 _LOG_TAIL_MAX_LINES = 50
 _LOG_TAIL_MAX_BYTES = 4096
-_OOM_KEYWORDS = ("out of memory", "oom-killer", "oom_reaper", "killed process")
 
 STDERR_TAIL_BYTES_DEFAULT = 2000
 
@@ -632,6 +2091,46 @@ class _StderrTailBuffer:
         return joined[-self.max_bytes:] if len(joined) > self.max_bytes else joined
 
 
+ENGINE_EXIT_STDERR_MAX_BYTES_DEFAULT = 1024 * 1024
+
+
+class _StderrFullBuffer:
+    """保留完整 stderr 供退出证据落盘（超过上限时保留尾部，标记截断）。
+
+    与 ``_StderrTailBuffer`` 分工：后者是 done 事件里的短尾采（口径不动），
+    本类只为 artifacts 保留尽可能完整的 stderr。
+    """
+
+    __slots__ = ("max_bytes", "_chunks", "_total", "truncated")
+
+    def __init__(self, max_bytes: int | None = None):
+        if max_bytes is None:
+            max_bytes = ENGINE_EXIT_STDERR_MAX_BYTES_DEFAULT
+        self.max_bytes = max(int(max_bytes), 4096)
+        self._chunks: list[str] = []
+        self._total = 0
+        self.truncated = False
+
+    def append(self, s: str):
+        if not s:
+            return
+        self._chunks.append(s)
+        self._total += len(s)
+        if self._total > self.max_bytes * 2:
+            joined = "".join(self._chunks)
+            keep = joined[-self.max_bytes:]
+            self._chunks = [keep]
+            self._total = len(keep)
+            self.truncated = True
+
+    def text(self) -> str:
+        joined = "".join(self._chunks)
+        if len(joined) > self.max_bytes:
+            self.truncated = True
+            return joined[-self.max_bytes:]
+        return joined
+
+
 STDERR_LOG_HEAD_CHARS = 120
 STDERR_LOG_TAIL_CHARS = 800
 ARGV_EVIDENCE_MAX_CHARS = STDERR_LOG_TAIL_CHARS
@@ -655,29 +2154,44 @@ def _push_log_tail(tail: list, line: str):
         tail.pop(0)
 
 
-def _oom_kill_evidence() -> bool:
-    if not hasattr(os, "getpgid"):
-        return False
-    for cmd in (["dmesg"], ["journalctl", "-k", "--no-pager", "-n", "200"]):
-        try:
-            _out = subprocess.run(cmd, capture_output=True, timeout=5).stdout
-            _txt = _out.decode("utf-8", "replace").lower()
-            if any(k in _txt for k in _OOM_KEYWORDS):
-                return True
-        except Exception:
-            continue
-    for _path in ("/var/log/syslog", "/var/log/messages", "/var/log/kern.log"):
-        try:
-            with open(_path, "rb") as _f:
-                _f.seek(0, 2)
-                _size = _f.tell()
-                _f.seek(max(0, _size - _LOG_TAIL_MAX_BYTES))
-                _txt = _f.read().decode("utf-8", "replace").lower()
-            if any(k in _txt for k in _OOM_KEYWORDS):
-                return True
-        except Exception:
-            continue
-    return False
+def _push_exit_tail(tail: list, line: str):
+    """退出证据用 stdout 尾采：裁剪口径由 artifacts 模块单点持有。
+
+    与 ``_log_tail``（50 行/4KB，只服务 errors 文案）分开——证据落盘需要更宽的
+    尾部，且不得让 artifacts 口径倒逼 errors 文案膨胀。
+    """
+    if not line:
+        return
+    tail.append(line)
+    from src.domains.runtime.engine.engine_exit_evidence import cap_stdout_tail
+    cap_stdout_tail(tail)
+
+
+def _verifiable_oom_evidence(termination_attr) -> "dict | None":
+    if not isinstance(termination_attr, dict):
+        return None
+    ctx = termination_attr.get("worker_context")
+    if not isinstance(ctx, dict):
+        return None
+    cg = ctx.get("cgroup")
+    if not isinstance(cg, dict):
+        return None
+    events = cg.get("memory_events")
+    if not isinstance(events, dict):
+        return None
+    oom_kill = events.get("oom_kill")
+    if isinstance(oom_kill, bool) or not isinstance(oom_kill, int):
+        return None
+    baseline = cg.get("oom_kill_baseline")
+    if isinstance(baseline, bool) or not isinstance(baseline, int):
+        return None
+    if oom_kill > baseline:
+        return {
+            "oom_kill": oom_kill - baseline,
+            "oom_kill_total": oom_kill,
+            "oom_kill_baseline": baseline,
+        }
+    return None
 
 
 def _attach_session_tmpdir_guard(env: dict, cwd: str, label: str) -> str:
@@ -699,6 +2213,76 @@ def _attach_session_tmpdir_guard(env: dict, cwd: str, label: str) -> str:
     return guard_path
 
 
+def _engine_startup_gate(*, label: str, backend_name: str, binary: str,
+                         repo: str, task_id: str = "",
+                         session_id: str = "") -> dict | None:
+    """适配层启动健康检查：启动即失败 → 打点/落盘后返回提前收口的 done。
+
+    返回 ``None`` 表示可以继续执行（ok / skip / 探活自身异常）。探活只把「启动
+    即失败」提前暴露，二进制缺失仍由 find_cli 的报错负责，两条路径不互相顶替。
+    """
+    try:
+        from src.domains.runtime.engine import engine_exit_evidence as eee
+        health = eee.engine_startup_health_check(binary)
+    except Exception as exc:
+        log.debug(f"{label}engine startup health check skipped: {exc}")
+        return None
+    if health.get("status") != "fail":
+        if health.get("status") == "ok" and health.get("version"):
+            log.info(f"{label}{backend_name} startup health check ok "
+                     f"(version={health['version']})")
+        return None
+    detail = str(health.get("detail") or "")[:500]
+    log.error(f"{label}{backend_name} startup health check failed: {detail} "
+              f"— engine fails at startup, fail fast instead of mid-task")
+    try:
+        eee.record_engine_exit(
+            -1, backend=backend_name, binary=binary, repo=repo,
+            agent_type=_runtime_agent_type(label), task_id=task_id,
+            session_id=session_id, stderr=detail, stdout_tail=[], argv=[binary])
+    except Exception as exc:
+        log.debug(f"{label}startup health exit evidence skipped: {exc}")
+    return {"exit_code": -1, "text": "", "oc_session_id": session_id,
+            "errors": [f"{backend_name} startup health check failed: {detail}"],
+            "stderr": detail, "error_frames": []}
+
+
+def _acp_exit_evidence(done: dict) -> tuple[str, list, dict]:
+    """从 ACP done 里取可落盘的退出证据，附带各字段的取证口径。
+
+    ACP 走协议层：引擎原始 stdout/stderr 管道不经过 worker，能拿到的一手证据只有
+    process_results 的工具输出尾部、done.stderr 与 done.errors。三者都空时返回空
+    文本并在 ``capture_basis`` 注明，避免把「协议层不回传」读成「引擎无遗言」。
+    """
+    stderr_text = str(done.get("stderr") or "")
+    stderr_basis = "done_stderr" if stderr_text.strip() else ""
+    lines: list = []
+    for proc_result in (done.get("process_results") or []):
+        if not isinstance(proc_result, dict):
+            continue
+        for key in ("stdout_tail", "stderr_tail"):
+            lines.extend(str(proc_result.get(key) or "").splitlines())
+        if not stderr_basis:
+            tail_err = str(proc_result.get("stderr_tail") or "")
+            if tail_err.strip():
+                stderr_text, stderr_basis = tail_err, "process_results_stderr_tail"
+    if not stderr_basis:
+        errors_text = "\n".join(str(e) for e in (done.get("errors") or [])
+                                if str(e).strip())
+        if errors_text:
+            stderr_text, stderr_basis = errors_text, "done_errors"
+    stdout_basis = "process_results" if lines else ""
+    if not lines:
+        text = str(done.get("text") or "")
+        if text.strip():
+            lines, stdout_basis = text.splitlines(), "done_text"
+    if not stderr_basis:
+        stderr_basis = "acp_protocol_no_raw_stderr"
+    if not stdout_basis:
+        stdout_basis = "acp_protocol_no_raw_stdout"
+    return stderr_text, lines, {"stderr": stderr_basis, "stdout": stdout_basis}
+
+
 def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 account, user_id, env_extra, bot_token, user_token,
                 agent_name, agent_label, max_exec_seconds,
@@ -706,6 +2290,19 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     acp = backend.acp_backend()
 
     label = f"{agent_label} " if agent_label else ""
+
+    _acp_agent_cmd = ""
+    try:
+        from src.domains.runtime.engine.os_adapter import find_cli as _find_cli_acp
+        _acp_agent_cmd = _find_cli_acp(getattr(backend, "binary", "") or "") or ""
+    except Exception:
+        _acp_agent_cmd = ""
+    _acp_health_fail = _engine_startup_gate(
+        label=label, backend_name=(getattr(backend, "name", "") or ""),
+        binary=_acp_agent_cmd, repo=repo_key or "", session_id=session_id or "")
+    if _acp_health_fail is not None:
+        yield ("done", _acp_health_fail)
+        return
 
     task_started_at = time.time()
 
@@ -735,12 +2332,21 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    normalize_session_token_env(env, source=f"{label}task env", cwd=cwd,
+                                task_id=str(env.get("GRAPE_TASK_ID") or ""))
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
                                 repo_key=repo_key, label=label,
                                 backend_name=(getattr(backend, "name", "") or ""),
                                 event_seq=event_seq)
+    _wb_block = _work_branch_missing_block_payload(
+        env, label=label, backend_name=(getattr(backend, "name", "") or ""),
+        event_type=event_type, event_seq=event_seq, repo_key=repo_key)
+    if _wb_block:
+        yield ("done", _wb_block)
+        return
 
     _auth_file = None
     _task_env_file = None
@@ -764,15 +2370,21 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     if _guard_path:
         _task_env_file = _guard_path
 
+    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
     _log_task_env_keys(env, label=label,
                        backend_name=(getattr(backend, "name", "") or ""))
 
+    # Issue #6562：唯一发布点——只认 prepare_env 的返回值（不回读 env），
+    # 避免 prepare_env 失败时把 ambient/上一任务残留的合规文件当凭据。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
     _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
                              backend_name=(getattr(backend, "name", "") or ""))
-
+    if _auth_file:
+        ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
+                                    task_id=str(env.get("GRAPE_TASK_ID") or ""))
     try:
         from src.kernel.config import replace_skill_dir_placeholders
         prompt = replace_skill_dir_placeholders(prompt)
@@ -802,7 +2414,16 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                     data["input"] = _redact_text(json.dumps(data.get("input", {}), ensure_ascii=False, default=str))
                 yield ("tool_use", data)
             elif evt_type == "tool_result":
-                yield ("tool_result", _redact_text(data))
+                # Issue #7639：dict 契约（text/tool/tool_call_id）逐字段脱敏并保持
+                # dict 透传；直接 str() 会丢 tool_call_id 且把 output 落成字典 repr。
+                if isinstance(data, dict):
+                    for _k in ("text", "content", "tool", "stdout_tail",
+                               "stderr_tail", "summary"):
+                        if _k in data:
+                            data[_k] = _redact_text(data.get(_k, ""))
+                else:
+                    data = _redact_text(data)
+                yield ("tool_result", data)
             elif evt_type == "tool_finish":
                 if isinstance(data, dict):
                     data["text"] = _redact_text(data.get("text", ""))
@@ -823,11 +2444,36 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                             _pr["stderr_tail"] = _redact_text(_pr.get("stderr_tail", ""))
                             if "summary" in _pr:
                                 _pr["summary"] = _redact_text(_pr.get("summary", ""))
+                    # Issue #7639：progress_snapshot.last_step 等字段可能携带
+                    # 原始文本中的 token，需逐字段脱敏。
+                    _ps = data.get("progress_snapshot")
+                    if isinstance(_ps, dict):
+                        for _k in ("last_step", "last_text", "summary"):
+                            if _k in _ps:
+                                _ps[_k] = _redact_text(_ps.get(_k, ""))
+                    try:
+                        from src.domains.runtime.engine import engine_exit_evidence as _eee
+                        _acp_stderr, _acp_tail, _acp_basis = _acp_exit_evidence(data)
+                        _eee.record_engine_exit(
+                            data.get("exit_code", 0),
+                            backend=(getattr(backend, "name", "") or ""),
+                            binary=_acp_agent_cmd,
+                            repo=(env.get("REPO_FULL_NAME") or repo_key or ""),
+                            agent_type=_runtime_agent_type(label),
+                            task_id=str(env.get("GRAPE_TASK_ID") or ""),
+                            session_id=(data.get("oc_session_id") or session_id or ""),
+                            stderr=_redact_text(_acp_stderr),
+                            stdout_tail=[_redact_text(_ln) for _ln in _acp_tail],
+                            argv=[_acp_agent_cmd], capture_basis=_acp_basis)
+                    except Exception as _acp_rec_e:
+                        log.debug(f"{label}ACP engine exit evidence skipped: {_acp_rec_e}")
                 yield ("done", data)
             else:
                 yield (evt_type, _redact_text(data) if isinstance(data, str) else data)
     finally:
-        _cleanup_session_auth_file(cwd, _auth_file, task_started_at, _task_env_file)
+        _cleanup_session_auth_file(
+            cwd, _auth_file, task_started_at, _task_env_file,
+            task_id=str(env.get("GRAPE_TASK_ID") or ""))
 
 
 def _assemble_env(env: dict, *, kind: str, label: str = "",
@@ -916,19 +2562,15 @@ def _assemble_env(env: dict, *, kind: str, label: str = "",
             else:
                 log.warning(f"Failed to inject user credentials: {e}")
 
-_RUNTIME_CONTRACT_ENV = (
-    "DEVOPS_EVENT_TYPE",
-    "ACCOUNT",
-    "GRAPE_ISSUE_ID",
-    "GRAPE_WORK_BRANCH",
-    "REPO_FULL_NAME",
-    "REPO_OWNER",
-    "REPO_NAME",
-)
+_RUNTIME_CONTRACT_ENV = env_policy.RUNTIME_CONTRACT_ENV_KEYS
 
 _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
-_RUNTIME_CONTRACT_NOT_APPLICABLE_ENV = ("GRAPE_ISSUE_ID",)
+# Issue #5030 / #7751：按适用性降级的条件变量——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域任务、
+# 事件无 issue 行）/ 卡片未建时确无卡片 id 可取；GRAPE_WORK_BRANCH 在无场景声明且无
+# 注入/回退基线的 PR 任务或派发侧标不适用的推荐任务上降级，只打 debug 并计独立
+# not-applicable；有场景声明时仍按声明补齐并告警不一致。
+_RUNTIME_CONTRACT_NOT_APPLICABLE_ENV = ("GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
 RUNTIME_CONTRACT_STREAK_ALERT = int(os.environ.get("GRAPE_ENV_CONTRACT_STREAK_ALERT", "10") or 10)
 
@@ -1117,8 +2759,36 @@ def _fill_repo_identity_env(env: dict, *, repo_key: str = "", label: str = "",
     return changed
 
 
+def _work_branch_not_applicable(env: dict, issue_ctx: bool,
+                                declared_wb: str, injected_wb: str) -> bool:
+    """Issue #7751：GRAPE_WORK_BRANCH 在结构上无场景基线的任务上不适用。
+
+    有声明或注入/回退基线时始终适用，继续补齐与不一致告警；否则只认派发侧显式
+    不适用标记与无 Issue 上下文的 PR 票据结构形态。缺显式标记且非 PR 票据形态的
+    任务始终按适用处理，由缺失告警暴露。
+    """
+    from src.domains.runtime.pipeline.event_pipeline import WORK_BRANCH_NOT_APPLICABLE_ENV
+    if injected_wb or declared_wb:
+        return False
+    if str(env.get(WORK_BRANCH_NOT_APPLICABLE_ENV) or "").strip():
+        return True
+    if (not issue_ctx
+            and (str(env.get("PR_NUMBER") or "").strip()
+                 or str(env.get("GRAPE_PR_TICKET_ID") or "").strip())):
+        return True
+    return False
+
+
 def _grade_contract_vars(env: dict, scope, not_applicable,
                         *, repo_key: str = "") -> tuple[list[str], list[str]]:
+    """按适用性对契约变量分级，返回 ``(missing, skipped)``。
+
+    - ``missing``：真正缺失、须 WARNING 并计入缺失指标；
+    - ``skipped``：条件不适用（PR 伪卡片 / 卡片未建的 GRAPE_ISSUE_ID、无场景基线的
+      PR 伪卡片/scene_recommend GRAPE_WORK_BRANCH），只打 debug 并计入独立「不适用」计数；
+    无仓库上下文的通用 chat 任务不把仓库三变量视为必需；仓库三变量在有仓库上下文时
+    仍属必需，缺失进 ``missing``。
+    """
     _has_repo_context = bool(
         any((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV)
         or ((repo_key or "").strip()
@@ -1140,6 +2810,17 @@ def _grade_contract_vars(env: dict, scope, not_applicable,
 
 
 def _resolve_event_type(event_type: str, env: dict, event_seq: int = 0) -> str:
+    """Issue #6851：任务真实事件类型的统一取值口径（入参 → env 快照 → events 行）。
+
+    派发快照（env_extra）已是同源真值来源，worker 传参为空时不得把它一并抹成空串；
+    两者皆空再按 ``event_seq`` 回查 events 行，覆盖「任务行 event_type 为空」的遗留任务。
+    仍取不到返回空串，交由契约告警暴露，绝不臆造其它事件类型。
+
+    与派发侧 ``event_pipeline.resolve_dispatch_event_type`` 的分叉：本函数运行在已建好
+    任务之后，只认入参/快照/events 行这些可核对来源，不做 chat 内在来源兜底——此刻
+    丢失的 event_type 也可能是非 chat 任务（快照未持久化），据 agent_type 臆造 chat 会把
+    「派发丢值」伪装成正常；chat 的真实来源由派发侧在建任务时按内在来源写入快照。
+    """
     _et = str(event_type or "").strip()
     if not _et:
         _et = str((env or {}).get("DEVOPS_EVENT_TYPE") or "").strip()
@@ -1147,13 +2828,18 @@ def _resolve_event_type(event_type: str, env: dict, event_seq: int = 0) -> str:
         try:
             from src.domains.runtime.event_store import event_type_for_seq
             _et = str(event_type_for_seq(event_seq) or "").strip()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 查询失败只降级，不阻断任务
             log.debug(f"event_type resolve skipped (seq={event_seq}): "
                       f"{type(exc).__name__}: {exc}")
     return _et
 
 
 def _log_task_env_keys(env: dict, label: str = "", backend_name: str = "") -> None:
+    """Issue #6851：任务启动日志记录注入的 env 键集合，供 agent/运维核对派发口径。
+
+    只列键名，敏感键也只留名字、绝不打印值；不阻断执行。缺失契约变量的诊断由
+    ``_apply_runtime_env_contract`` 的告警行负责，本函数只提供可对账的键清单。
+    """
     if not env:
         return
     try:
@@ -1163,13 +2849,175 @@ def _log_task_env_keys(env: dict, label: str = "", backend_name: str = "") -> No
         plain = [k for k in keys if k not in sensitive]
         log.info(f"{label}task env keys (backend={backend_name or '-'}): "
                  f"plain={','.join(plain) or '-'} sensitive={','.join(sensitive) or '-'}")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 诊断日志失败不阻断执行
         log.debug(f"{label}task env keys log skipped: {type(exc).__name__}: {exc}")
+
+
+_WORK_BRANCH_MISSING_ERROR_CODE = "WORK_BRANCH_MISSING"
+
+
+def _work_branch_missing_custom_field(env: dict, repo_key: str, name: str) -> str:
+    _val = str((env or {}).get(name) or "").strip()
+    if _val:
+        return _val
+    _scene_id = str((env or {}).get("GRAPE_SCENE_ID") or "").strip()
+    if _scene_id and repo_key:
+        try:
+            from src.api.session_store import get_scene_advanced_options
+            from src.kernel.scene_custom_env import normalize_scope
+            _opts = get_scene_advanced_options(repo_key, _scene_id) or {}
+            for _f in (_opts.get("custom_fields") or []):
+                if not isinstance(_f, dict):
+                    continue
+                if str(_f.get("name") or "").strip() != name:
+                    continue
+                _scope = normalize_scope(_f.get("scope"))
+                if "coding" not in _scope and "all" not in _scope:
+                    continue
+                return str(_f.get("value") or "").strip()
+        except Exception as _ce:
+            log.debug(f"work branch missing override lookup skipped ({name}): {_ce}")
+    return str(os.environ.get(name) or "").strip()
+
+
+def _work_branch_missing_exempt(env: dict, repo_key: str = "") -> str:
+    _allow = _work_branch_missing_custom_field(
+        env, repo_key, "GRAPE_WORK_BRANCH_MISSING_ALLOW")
+    if _allow == "1":
+        return "GRAPE_WORK_BRANCH_MISSING_ALLOW"
+    _exempt = _work_branch_missing_custom_field(
+        env, repo_key, "GRAPE_WORK_BRANCH_EXEMPT_REPOS")
+    if not _exempt:
+        return ""
+    _names = set()
+    if repo_key:
+        _names.add(str(repo_key).strip().lower())
+        try:
+            from src.kernel.repo_key import from_repo_key
+            _full = str(from_repo_key(repo_key) or "").strip().lower()
+            if _full:
+                _names.add(_full)
+        except Exception:
+            pass
+    _full_env = str((env or {}).get("REPO_FULL_NAME") or "").strip().lower()
+    if _full_env:
+        _names.add(_full_env)
+    _entries = {x.strip().lower() for x in _exempt.split(",") if x.strip()}
+    if _names & _entries:
+        return "repo_allowlist"
+    return ""
+
+
+def _work_branch_missing_block_payload(env: dict, *, label: str = "",
+                                       backend_name: str = "",
+                                       event_type: str = "",
+                                       event_seq: int = 0,
+                                       repo_key: str = "") -> dict:
+    if str((env or {}).get("GRAPE_WORK_BRANCH_BLOCKED") or "").strip() != "1":
+        return {}
+    _agent_type = _runtime_agent_type(label)
+    _declared = str((env or {}).get("GRAPE_WORK_BRANCH_DECLARED") or "").strip()
+    _injected = str((env or {}).get("GRAPE_WORK_BRANCH_INJECTED") or "").strip()
+    _event_type = str(event_type or (env or {}).get("DEVOPS_EVENT_TYPE") or "").strip()
+    _repo = str((env or {}).get("REPO_FULL_NAME") or repo_key or "").strip()
+    _msg = (
+        f"{_WORK_BRANCH_MISSING_ERROR_CODE}: coding node blocked before execution; "
+        f"no declared scene baseline and no GRAPE_WORK_BRANCH injected; "
+        f"refusing to fall back to repo default branch "
+        f"(work_branch_source=missing, declared='{_declared}', injected='{_injected}', "
+        f"event_type={_event_type or '-'}, backend={backend_name or '-'}, "
+        f"agent_type={_agent_type or '-'}, repo={_repo or '-'})"
+    )
+    _entry = {
+        "error_code": _WORK_BRANCH_MISSING_ERROR_CODE,
+        "phase": "dispatch",
+        "error_type": "WorkBranchMissing",
+        "message": _msg,
+        "work_branch_source": "missing",
+        "work_branch_declared": _declared,
+        "work_branch_injected": _injected,
+        "event_type": _event_type,
+        "backend": backend_name or "",
+        "agent_type": _agent_type or "",
+        "repo": _repo,
+    }
+    _issue_num = str((env or {}).get("ISSUE_NUMBER") or "").strip().lstrip("#")
+    if not _issue_num or not _issue_num.isdigit():
+        _issue_num = ""
+    if _issue_num and repo_key:
+        try:
+            from src.domains.runtime.issues_center import declare_issue_awaiting_input
+            _aw = declare_issue_awaiting_input(
+                repo_key, int(_issue_num), questions=_msg, notify=True)
+            log.info(f"{label}issue #{_issue_num} awaiting_input declared "
+                     f"changed={_aw.get('changed')} reason={_aw.get('reason') or 'ok'}")
+        except Exception as _ae:
+            log.warning(f"{label}declare awaiting_input for work branch missing failed: {_ae}")
+    log.info(
+        f"{label}runtime env contract: GRAPE_WORK_BRANCH missing blocked coding "
+        f"(task_id={(env or {}).get('GRAPE_TASK_ID') or '-'}, "
+        f"issue_id={(env or {}).get('GRAPE_ISSUE_ID') or _issue_num or '-'}, "
+        f"seq={event_seq or '-'}, repo={_repo or '-'}, "
+        f"backend={backend_name or '-'}, event_type={_event_type or '-'})")
+    return {
+        "exit_code": 1,
+        "text": _msg,
+        "error_code": _WORK_BRANCH_MISSING_ERROR_CODE,
+        "oc_session_id": "",
+        "errors": [_entry],
+        "error_frames": [_entry],
+        "stderr": "",
+    }
+
+
+
+def _resolve_import_failure_detail(exc: Exception) -> str:
+    if isinstance(exc, ImportError):
+        _missing = str(getattr(exc, "name", "") or "").strip()
+        _available: list[str] = []
+        try:
+            import pkgutil
+            from src import api as _api_pkg
+            _available = sorted(m.name for m in pkgutil.iter_modules(_api_pkg.__path__))
+        except Exception as _e:
+            log.debug(f"runtime env contract: available api modules probe failed: "
+                      f"{type(_e).__name__}: {_e}")
+        _detail = f"missing_module={_missing or '-'}"
+        if _available:
+            _detail += f" available_api_modules={','.join(_available)}"
+        return _detail
+    return f"{type(exc).__name__}: {exc}"
+
 
 
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
                                 backend_name: str = "", event_seq: int = 0) -> dict:
+    """任务级 env 合并后统一补齐运行时契约变量（Issue #2395 / #4363 / #5030）。
+
+    - DEVOPS_EVENT_TYPE 以本次真实 event_type 为权威值（覆盖 env_extra 中的空串/旧值）；
+    - ACCOUNT 缺失时回退调用方 account，但拒绝把仓库标识（含 `/`/`:`）误当账号；
+    - GRAPE_ISSUE_ID 缺失时按 ISSUE_NUMBER（仓库 Issue 编号）解析内部卡片 id，
+      语义与 ISSUE_NUMBER 区分：前者是 issue 表主键，后者是仓库 Issue 编号；
+    - GRAPE_WORK_BRANCH 缺失/不一致时以场景声明为准补齐并显式告警（Issue #6419，
+      见 ``_injected_wb``/``_declared_wb`` 一致性校验；查询故障经 strict=True 上抛）；
+    - REPO_FULL_NAME/REPO_OWNER/REPO_NAME 逐变量 setdefault 补齐（derive_repo_identity
+      同源派生，不再以 REPO_OWNER 存在性为整块闸门）。
+    - GRAPE_AUTH_READY 不在本函数推导：就绪标记统一由装配入口在凭据就绪后发布
+      （``_publish_auth_ready``），避免同一判据多处实现、语义分叉（#6562）。
+    任一必需变量仍缺失 → WARNING（只列变量名 + 引擎/agent 标签，不打印值），不阻断；
+    Issue #3905 / #6299：非 Issue 域任务（autopilot / chat）只校验 DEVOPS_EVENT_TYPE +
+    ACCOUNT（见 ``_runtime_contract_scope`` 显式 agent_type/label_kind 分级），缺失同时
+    进结构化指标，连续三变量全缺升级 ERROR。
+    Issue #5030 / #7751：**告警按适用性分级**——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域
+    任务、事件无 issue 行）/卡片未建时视为「不适用」；GRAPE_WORK_BRANCH 在 PR 伪卡片 /
+    场景未选定的推荐任务上无场景基线且无可回退基线时同样不适用，只打 debug、不计缺失，
+    另记独立结构化计数；其余变量（DEVOPS_EVENT_TYPE / ACCOUNT / 仓库三元组 / 有场景
+    声明的 GRAPE_WORK_BRANCH）缺失仍打 WARNING，文案带 seq / task_id / issue / backend
+    便于定位。
+    """
+    # Issue #6851：本次真实 event_type 优先，其次 env 快照、最后 events 行按 seq 回查；
+    # 解析结果回写 env，保证 direct 与 worker 两条路径同源同口径。
     event_type = _resolve_event_type(event_type, env, event_seq)
     if event_type:
         env["DEVOPS_EVENT_TYPE"] = event_type
@@ -1177,6 +3025,10 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         candidate = (account or "").strip()
         if candidate and "/" not in candidate and ":" not in candidate:
             env["ACCOUNT"] = candidate
+    # Issue #5030 / #7751：条件适用变量的不适用标记——只有确实无从取值时才置位，
+    # 解析异常（真故障）保持 applicable，继续按缺失告警。
+    _task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
+    _task_tag = f"[task {_task_id}] " if _task_id else ""
     _not_applicable = set()
     if not (env.get("GRAPE_ISSUE_ID") or "").strip():
         issue_number = str(env.get("ISSUE_NUMBER") or "").lstrip("#").strip()
@@ -1188,14 +3040,26 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                         where=f"{label}runtime env contract", strict=True):
                     _not_applicable.add("GRAPE_ISSUE_ID")
             except Exception as exc:
-                log.warning(f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
-                            f"(backend={backend_name or '-'}): {exc}")
+                from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
+                from src.domains.runtime.pipeline.event_pipeline import emit_issue_id_env
+                _msg = (f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
+                        f"{_task_tag}seq={event_seq or '-'} "
+                        f"backend={backend_name or '-'} repo={repo_key or '-'} "
+                        f"issue_number={issue_number}: {_resolve_import_failure_detail(exc)}")
+                _issue_id_metrics.report_exception(log, exc, _msg)
+                if not emit_issue_id_env(
+                        env, repo_key, "", "resolve_failed",
+                        issue_number, where=f"{label}runtime env contract"):
+                    _not_applicable.add("GRAPE_ISSUE_ID")
+
         elif str(env.get("PR_NUMBER") or "").strip():
             _not_applicable.add("GRAPE_ISSUE_ID")
     _injected_wb = (env.get("GRAPE_WORK_BRANCH") or "").strip()
+    _agent_type = _runtime_agent_type(label)
     _issue_ctx = bool(str(env.get("ISSUE_NUMBER") or "").strip()) or \
         bool(str(env.get("GRAPE_ISSUE_ID") or "").strip())
     _declared_wb = ""
+    _declared_lookup_failed = False
     if repo_key:
         try:
             from src.domains.runtime.engine.repogit import _read_scene_work_branch
@@ -1208,43 +3072,38 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                 _declared_wb = (_read_scene_work_branch(
                     repo_key, env.get("ISSUE_NUMBER") or "") or "").strip()
         except Exception as exc:
+            _declared_lookup_failed = True
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH declared lookup failed "
                         f"(backend={backend_name or '-'}): {exc}")
-    _agent_type = _runtime_agent_type(label)
-    if _issue_ctx:
-        if _declared_wb and not _injected_wb:
-            log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH missing from dispatch; "
-                        f"using declared scene baseline '{_declared_wb}' instead of repo default "
-                        f"branch (backend={backend_name or '-'})")
-            env["GRAPE_WORK_BRANCH"] = _declared_wb
-            env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
-        elif _declared_wb and _injected_wb != _declared_wb:
-            log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH inconsistent "
-                        f"(dispatch='{_injected_wb}', declared='{_declared_wb}'); "
-                        f"using declared scene baseline (backend={backend_name or '-'})")
-            env["GRAPE_WORK_BRANCH"] = _declared_wb
-            env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
-        elif not _declared_wb and not _injected_wb:
-            env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
-            _fallback_note = (f"{label}runtime env contract: no declared scene baseline and no "
-                             f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo "
-                             f"default branch (work_branch_source=repo_default, "
-                             f"backend={backend_name or '-'})")
-            if _agent_type in ("coding", "qa"):
-                log.warning(_fallback_note)
-            else:
-                log.info(_fallback_note)
+    _wb_not_applicable = _work_branch_not_applicable(
+        env, _issue_ctx, _declared_wb, _injected_wb)
+    if _wb_not_applicable:
+        _not_applicable.add("GRAPE_WORK_BRANCH")
     elif _declared_wb and not _injected_wb:
+        log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH missing from dispatch; "
+                    f"using declared scene baseline '{_declared_wb}' instead of repo default "
+                    f"branch (backend={backend_name or '-'})")
         env["GRAPE_WORK_BRANCH"] = _declared_wb
-        env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
-    _agent_type = _runtime_agent_type(label)
+    elif _declared_wb and _injected_wb != _declared_wb:
+        log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH inconsistent "
+                    f"(dispatch='{_injected_wb}', declared='{_declared_wb}'); "
+                    f"using declared scene baseline (backend={backend_name or '-'})")
+        env["GRAPE_WORK_BRANCH"] = _declared_wb
+    elif _issue_ctx and not _injected_wb:
+        log.warning(f"{label}runtime env contract: no declared scene baseline and no "
+                    f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo default "
+                    f"branch (backend={backend_name or '-'})")
+    # Issue #4363 / #4819：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
+    # 不覆盖 env_extra 显式值；补齐后由同一入口做一致性收敛并留告警/标记。
+    # chat 的显式 REPO_* 视为用户意图（#4363），不参与收敛。
+    # Issue #6890：解释器路径按「执行侧主机」校验，派发主机与 worker/沙箱可能不同。
     if _agent_type.strip().lower() == "qa":
         try:
             from src.domains.runtime.pipeline.dispatch_env_declaration import (
                 validate_task_interpreter,
             )
             validate_task_interpreter(env, agent_type="qa")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - interpreter check must not block execution
             log.warning(f"{label}runtime env contract: GRAPE_PYTHON validation failed: {exc}")
     _is_chat_context = ((event_type or "").strip().lower() == "chat"
                         or _agent_type == "chat"
@@ -1256,7 +3115,10 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                                      label_kind=_runtime_label_kind(label))
     _missing, _skipped = _grade_contract_vars(env, _scope, _not_applicable,
                                               repo_key=repo_key)
+    if _missing and str(env.get("GRAPE_WORK_BRANCH_MISSING") or "").strip() == "1":
+        _missing = [n for n in _missing if n != "GRAPE_WORK_BRANCH"]
     _alert_task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
+
     _alert_issue_id = str(env.get("GRAPE_ISSUE_ID") or "").strip()
     _alert_repo = str(env.get("REPO_FULL_NAME") or repo_key or "").strip()
     _alert_event_type = str(event_type or env.get("DEVOPS_EVENT_TYPE") or "").strip()
@@ -1264,6 +3126,11 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                    f"issue_id={_alert_issue_id or '-'} repo={_alert_repo or '-'} "
                    f"backend={backend_name or '-'} agent_type={_agent_type} "
                    f"event_type={_alert_event_type or '-'}")
+    # Issue #6851：DEVOPS_EVENT_TYPE 是运行侧入口分档的唯一权威来源，缺值不再静默——
+    # 单独打一条稳定可检索的告警（marker=DEVOPS_EVENT_TYPE_MISSING + 任务/事件定位），
+    # 便于按 marker 聚合「哪条派发链路丢了事件类型」。该变量的缺失计数由下方
+    # _record_contract_missing 按 _missing 统一上报，此处不得再单独计数——否则
+    # grape_runtime_env_contract_missing_total{var="DEVOPS_EVENT_TYPE"} 每次 +2。
     _event_type_missing = not (env.get("DEVOPS_EVENT_TYPE") or "").strip()
     if _event_type_missing:
         log.warning(f"{label}DEVOPS_EVENT_TYPE_MISSING: task continues with empty event "
@@ -1273,12 +3140,20 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                   f"({_alert_dims})")
         _record_contract_not_applicable(_skipped, backend_name, label)
     if _missing:
+        # DEVOPS_EVENT_TYPE 缺失已由上面的 marker 行告警，通用缺失行不再重复列出，
+        # 避免同一缺值打两条同义 WARNING；指标与连续全缺判定仍用完整 _missing。
         _listed_missing = ([n for n in _missing if n != "DEVOPS_EVENT_TYPE"]
                            if _event_type_missing else _missing)
         if _listed_missing:
             log.warning(f"{label}runtime env contract missing: "
                         f"missing={','.join(_listed_missing)} "
                         f"({_alert_dims}); task continues with degraded env")
+        # Issue #3905：单行 WARNING 无法聚合/告警 → 结构化计数（backend/agent_type/var）
+        # + 连续三变量全缺升级 ERROR（派发侧整链丢 env 的确定性信号）。
+        # 连续计数只统计 Issue 域任务（autopilot/chat 无 ISSUE 变量，不得稀释告警）。
+        # Issue #5030（PR 审查 Optional）：全缺判定只用 missing（真缺失），条件不适用
+        # 变量已从 missing 排除——若用 absent，PR 伪卡片任务会凑出误报 ERROR，
+        # 稀释「派发整链丢 env」主信号。
         _record_contract_missing(_missing, backend_name, label,
                                  issue_scoped=(_scope == _RUNTIME_CONTRACT_ENV),
                                  dims=_alert_dims)
@@ -1434,6 +3309,10 @@ def _auth_file_usable(path: str, cwd: str = "") -> bool:
 def _publish_auth_ready(env: dict, *, cwd: str = "", file_channel: bool = False,
                         auth_file: str | None = None, label: str = "",
                         backend_name: str = "") -> bool:
+    try:
+        finalize_agent_path(env, cwd=cwd, label=label)
+    except Exception as _np_e:  # noqa: BLE001 - PATH 收口失败不得中断凭据发布
+        log.warning(f"{label}agent PATH finalize skipped: {type(_np_e).__name__}: {_np_e}")
     env.pop("GRAPE_AUTH_READY", None)
     env.pop("GRAPE_AUTH_FILE", None)
     if file_channel:
@@ -1552,7 +3431,8 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
         if _auth_state.get("prepare_env_attempted") or _auth_state.get("task_env_file"):
             _cleanup_session_auth_file(
                 cwd, _auth_state.get("auth_file"), _auth_state.get("started_at"),
-                _auth_state.get("task_env_file"))
+                _auth_state.get("task_env_file"),
+                task_id=str(_auth_state.get("task_id") or ""))
         _close_exec_scope(prev_scope)
 
 
@@ -1630,8 +3510,30 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                   user_id=user_id, repo_key=repo_key)
     if agent_name:
         env["AGENT_NAME"] = agent_name
+    # Issue #7464：与 ACP 入口同一判据——自报 task_env_file_channel 且有 prepare_env
+    # 钩子的引擎（dsh 原生后端）才分离命中清洗正则的任务级变量；不命中正则的键原样进 env。
+    _file_channel = bool(getattr(backend, "task_env_file_channel", False)
+                         and callable(getattr(backend, "prepare_env", None)))
+    _task_env_items: dict = {}
+    if _file_channel:
+        env_extra, _task_env_items = split_task_env(env_extra)
     if env_extra:
         env.update(env_extra)
+    if _file_channel:
+        try:
+            from ..engine.session_tmpdir import session_tmpdir_fact_items
+            # split_task_env 已把敏感名（含 GRAPE_SESSION_TMP_KEY）挪进 _task_env_items，
+            # 以 items 打底 + env 覆盖才能拿到完整决策视图（同 _stream_acp）。
+            _fact_src = dict(_task_env_items)
+            _fact_src.update(env)
+            for _k, _v in session_tmpdir_fact_items(_fact_src).items():
+                _task_env_items.setdefault(_k, _v)
+        except Exception as _sfe:
+            log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    normalize_session_token_env(env, source=f"{label}task env", cwd=cwd,
+                                task_id=str(env.get("GRAPE_TASK_ID") or ""))
+    # Issue #7320：临时目录事件按引擎归属。
     env.setdefault("GRAPE_ENGINE_NAME", getattr(backend, "name", "") or "")
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
@@ -1640,22 +3542,46 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                                 repo_key=repo_key, label=label,
                                 backend_name=(getattr(backend, "name", "") or ""),
                                 event_seq=event_seq)
+    _wb_block = _work_branch_missing_block_payload(
+        env, label=label, backend_name=(getattr(backend, "name", "") or ""),
+        event_type=event_type, event_seq=event_seq, repo_key=repo_key)
+    if _wb_block:
+        yield ("done", _wb_block)
+        return
 
     _auth_file = None
     try:
         _prepare_env = getattr(backend, "prepare_env", None)
         if callable(_prepare_env):
             if _auth_state is not None:
+                _auth_state["task_id"] = str(env.get("GRAPE_TASK_ID") or "")
                 _auth_state["prepare_env_attempted"] = True
-            _auth_file = _call_prepare_env(_prepare_env, env, cwd)
+            _auth_file = _call_prepare_env(_prepare_env, env, cwd, _task_env_items)
             if _auth_state is not None:
                 _auth_state["auth_file"] = _auth_file
+                # Issue #7464：记下本任务落盘的任务级 env 文件供 finally 显式删（同 _stream_acp）；
+                # 只认本次确有过分离 + 前缀一致 + mtime 不早于本任务起点。
+                if _file_channel:
+                    _candidate = env.get(ENV_FILE_VAR) or ""
+                    if _candidate and os.path.basename(_candidate).startswith(ENV_FILE_PREFIX):
+                        try:
+                            if os.path.getmtime(_candidate) >= _auth_state["started_at"] - 1:
+                                _auth_state["task_env_file"] = _candidate
+                        except OSError as _mtime_err:
+                            log.debug(f"task env file mtime probe skipped: "
+                                      f"{type(_mtime_err).__name__}: {_mtime_err}")
     except Exception as _pe:
         log.warning(f"{label}prepare_env failed: {_pe}")
+    if _auth_file:
+        ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
+                                    task_id=str(env.get("GRAPE_TASK_ID") or ""))
 
+    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
     _log_task_env_keys(env, label=label,
                        backend_name=(getattr(backend, "name", "") or ""))
 
+    # Issue #6562：唯一发布点（同 _stream_acp）；只认 prepare_env 返回值。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
@@ -1692,14 +3618,37 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             f"prefer installing the engine's .exe"
         )
 
-    def _run_once(use_session_id: str):
+    _exit_evidence: dict = {"binary": agent_cmd, "argv": [], "stderr_full": "",
+                            "stdout_tail": [], "stderr_truncated": False}
+
+    def _record_engine_exit_for(done_payload):
+        if not isinstance(done_payload, dict):
+            return
+        exit_code = done_payload.get("exit_code", 0)
+        try:
+            from src.domains.runtime.engine import engine_exit_evidence as _eee
+            _eee.record_engine_exit(
+                exit_code, backend=backend.name,
+                binary=_exit_evidence.get("binary") or agent_cmd,
+                repo=(env.get("REPO_FULL_NAME") or repo_key or ""),
+                agent_type=_runtime_agent_type(label),
+                task_id=str(env.get("GRAPE_TASK_ID") or ""),
+                session_id=(done_payload.get("oc_session_id") or session_id or ""),
+                stderr=_exit_evidence.get("stderr_full") or done_payload.get("stderr", ""),
+                stdout_tail=_exit_evidence.get("stdout_tail") or [],
+                argv=_exit_evidence.get("argv") or [],
+                stderr_truncated=bool(_exit_evidence.get("stderr_truncated")))
+        except Exception as _eee_e:
+            log.debug(f"{label}engine exit evidence skipped: {_eee_e}")
+
+    def _run_once(use_session_id: str, attempt: int = 1):
         _prepare = getattr(backend, "prepare_prompt", None)
         if _prepare is None:
             with contextlib.nullcontext(prompt) as invocation_prompt:
-                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt)
+                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, attempt=attempt)
         else:
             with _prepare(prompt, cwd) as invocation_prompt:
-                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt)
+                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, attempt=attempt)
 
 
     run_gen = _run_once(session_id)
@@ -1756,7 +3705,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 parsed_count=_first_session_run.get("parsed_count"),
                 text_count=_first_session_run.get("text_count"),
                 tool_count=_first_session_run.get("tool_count"),
-                stdout_tail=_first_session_run.get("stdout_tail", ""),
+                diagnostics=_engine_diag_fields(_first_session_run),
                 retry_attempt=1, retry_outcome=_session_outcome)
             done.setdefault("diagnostics", [])
             done["diagnostics"] = list(done["diagnostics"]) + [_session_rec]
@@ -1766,12 +3715,56 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 backend_name=backend.name, exit_code=done.get("exit_code"),
                 kind="session_retry_result")
 
+    # ── Issue #5362：零输出瞬退受控重试（最多 1 次）──
+    # 仅当「非零退出 + parsed_count==0 + stderr 空 + 耗时 <60s」时重试；有真实
+    # stderr/长耗时/有帧无终态一律不重试，避免对真实错误做无效重试。
+    # 幂等：重试复用同一事件执行（event_active_guard 已原子抢占），不新建事件/
+    # 不重复调度；只追加 attempt 标记，usage/task_messages 由各轮自身事件流驱动。
+    _zero_output_transient = (
+        backend.name == "atomcode"
+        and done.get("error_code") == "ENGINE_EXITED_NO_OUTPUT"
+        and done.get("exit_code", 0) != 0
+        and (done.get("parsed_count") or 0) == 0
+        and not (done.get("stderr") or "").strip()
+        and (done.get("duration_ms") or 0) < 60000
+    )
+    if _zero_output_transient:
+        _first_attempt = {
+            "first_exit_code": done.get("exit_code"),
+            "first_parsed_count": done.get("parsed_count") or 0,
+            "first_reader_total": done.get("reader_total") or 0,
+            "first_stderr_bytes": (done.get("evidence") or {}).get("stderr_bytes", 0),
+            "first_duration_ms": done.get("duration_ms") or 0,
+        }
+        _first_runtime_health = done.get("runtime_health") or ""
+        log.warning(f"{label}{backend.name} zero-output transient exit="
+                    f"{done.get('exit_code')} (parsed=0 stderr=0 "
+                    f"duration={done.get('duration_ms')}ms), retrying once")
+        run_gen_z = _run_once("", attempt=2)
+        done_z = None
+        for evt_type, data in run_gen_z:
+            if evt_type == "done":
+                done_z = data
+            else:
+                yield (evt_type, data)
+        if done_z is not None:
+            done = done_z
+            done["attempt"] = 2
+            if _first_runtime_health and not done.get("runtime_health"):
+                done["runtime_health"] = _first_runtime_health
+            if isinstance(done.get("evidence"), dict):
+                done["evidence"].update(_first_attempt)
+                done["evidence"]["attempt"] = 2
+
     _abrupt_exit = (
         backend.name != "atomcode"
         and done.get("exit_code", 0) != 0
         and not (done.get("stderr") or "").strip()
         and (done.get("parsed_count") or 0) >= 1
         and not session_missing
+        and str(done.get("engine_failure_category") or "") not in (
+            ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+            ENGINE_FAILURE_CATEGORY_ENGINE_CRASH)
     )
     if _abrupt_exit:
         _first_run = done
@@ -1790,7 +3783,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 yield (evt_type, data)
         if done_ar is not None:
             _abrupt_notes = [e for e in (done.get("errors") or [])
-                             if e.startswith(("suspected OOM", "killed by SIGKILL"))]
+                             if e.startswith(("OOM kill (", "killed by SIGKILL"))]
             done = done_ar
             _retry_outcome = ("recovered" if done.get("exit_code", 0) == 0
                               else "still_failed")
@@ -1801,7 +3794,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 parsed_count=_first_run.get("parsed_count"),
                 text_count=_first_run.get("text_count"),
                 tool_count=_first_run.get("tool_count"),
-                stdout_tail=_first_run.get("stdout_tail", ""),
+                diagnostics=_engine_diag_fields(
+                    _first_run,
+                    engine_failure_category=_first_run.get(
+                        "engine_failure_category", ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY),
+                    engine_failure_action=_first_run.get(
+                        "engine_failure_action", ENGINE_FAILURE_ACTION_RETRY_ONCE)),
                 termination_attr=_first_run.get("termination_attribution"),
                 retry_attempt=1, retry_outcome=_retry_outcome)
             done.setdefault("diagnostics", [])
@@ -1822,7 +3820,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
     if (model_retry_max > 0 and not session_missing and not _abrupt_exit
             and done.get("exit_code", 0) != 0
-            and not (done.get("text") or "").strip()):
+            and not (done.get("text") or "").strip()
+            and str(done.get("engine_failure_category") or "")
+            != ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR):
         try:
             from src.domains.runtime.engine.model_failure import (
                 RETRYABLE_CATEGORIES, classify_model_failure, log_failure)
@@ -1862,6 +3862,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     done["errors"] = list(done.get("errors") or []) + [
                         f"recovered after transient model retry {_ra}/{model_retry_max}"]
                     break
+                if str(done.get("engine_failure_category") or "") == \
+                        ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR:
+                    break
                 try:
                     _mf_retry = classify_model_failure(
                         " ".join(done.get("errors") or []) + " " + (done.get("stderr") or ""),
@@ -1888,7 +3891,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             parsed_count=first.get("parsed_count"),
             text_count=first.get("text_count"),
             tool_count=first.get("tool_count"),
-            stdout_tail=first.get("stdout_tail") or first.get("text") or "",
+            diagnostics=_engine_diag_fields(
+                first,
+                stdout_tail=(first.get("stdout_tail") or first.get("text") or ""),
+                engine_failure_category=ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                engine_failure_action=ENGINE_FAILURE_ACTION_RETRY_ONCE),
             retry_attempt=1, retry_outcome=retry_outcome,
             side_effects=side_effects)
         target.setdefault("diagnostics", [])
@@ -1898,6 +3905,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         if backend.name == "atomcode":
             done["exit_code"] = 1
             done.setdefault("errors", []).append("AtomCode completed without a text response; session preserved")
+            _record_engine_exit_for(done)
             yield ("done", done)
             return
         _tc = done.get("text_count") or 0
@@ -1927,6 +3935,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         "invalid completion: engine exited 0 with empty output after "
                         "one auto-retry (model stream anomaly)")
                     done3["exit_code"] = 1
+                    done3["engine_failure_category"] = ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY
+                    done3["engine_failure_action"] = ENGINE_FAILURE_ACTION_RETRY_ONCE
                     log_engine_anomaly(
                         f"{label}{backend.name} invalid completion retry still empty, "
                         f"marking terminal failure (side_effects={_side_effects})",
@@ -1942,7 +3952,10 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                          f"after {_tc} text/{_kc} tool events, no auto-retry"),
                 backend_name=backend.name, exit_code=0,
                 parsed_count=done.get("parsed_count"), text_count=_tc, tool_count=_kc,
-                stdout_tail=done.get("stdout_tail") or "",
+                diagnostics=_engine_diag_fields(
+                    done,
+                    engine_failure_category=ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                    engine_failure_action=ENGINE_FAILURE_ACTION_RETRY_ONCE),
                 retry_outcome="no-retry")
             done.setdefault("diagnostics", [])
             done["diagnostics"] = list(done["diagnostics"]) + [record]
@@ -1951,6 +3964,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 f"after {_tc} text/{_kc} tool events, no auto-retry",
                 backend_name=backend.name, exit_code=0,
                 kind="invalid_completion_no_retry")
+            log.warning(f"{label}{backend.name} invalid completion: exit=0 with 0 text/{_kc} tools, "
+                        f"no auto-retry (side effects unknown)")
+    _record_engine_exit_for(done)
     yield ("done", done)
 
 
@@ -1966,6 +3982,7 @@ _EXEC_CONTEXT_ANNOTATIONS = dict(
     _tokens=dict,
     agent_cmd=list,
     args=list,
+    attempt=int,
     collected_text=list,
     cwd=str,
     diagnostics=list,
@@ -1976,6 +3993,7 @@ _EXEC_CONTEXT_ANNOTATIONS = dict(
     label=str,
     new_session_id=str,
     prompt=str,
+    _recent_tool_call=object,
     step_count=int,
     use_session_id=str,
 )
@@ -2004,10 +4022,12 @@ class ExecutionContext:
         "_last_output",
         "_last_reasoning",
         "_last_tool_call",
+        "_recent_tool_call",
         "_line_queue",
         "_line_queue_lock",
         "_log_tail",
         "_now",
+        "_oom_kill_baseline",
         "_parsed",
         "_parsed_count",
         "_pgid",
@@ -2058,6 +4078,7 @@ class ExecutionContext:
         "_wrap",
         "agent_cmd",
         "args",
+        "attempt",
         "backend",
         "build_bwrap_cmd",
         "build_termination_attribution",
@@ -2156,7 +4177,9 @@ def _run_once_start(ctx):
             _note_bwrap_fail_once(
                 f"{ctx.label}{ctx.backend.name} bwrap wrap failed, running unsandboxed: {_bw_e}")
 
-    ctx.proc = subprocess.Popen(
+    ctx._proc_env = env_policy.build_agent_env(ctx._serve_env)
+
+    ctx.proc = spawn_popen(
         ctx._cmd,
         stdin=ctx.stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         cwd=ctx.cwd, env=ctx._proc_env, bufsize=0, **ctx._popen_kwargs
@@ -2202,7 +4225,7 @@ def _run_once_stream(ctx):
             if not isinstance(ctx.frame, dict):
                 ctx.frame = {"message": ctx.frame}
             ctx.frame["synthetic"] = True
-            ctx.diagnostics.append(ctx.frame)
+            ctx.diagnostics.append(_bound_diag_record(ctx.frame))
         else:
             ctx.error_frames.append(ctx.frame)
     ctx._terminal_seen = False
@@ -2210,9 +4233,20 @@ def _run_once_stream(ctx):
     ctx._usage_fallback = None
     ctx._log_tail = []
     ctx.step_count = 0
-    ctx._last_output = time.time()
-    ctx._run_started_at = time.time()
+    ctx._last_output = time.monotonic()
+    ctx._run_started_at = time.monotonic()
+    try:
+        from src.domains.runtime.agents.termination_attribution import (
+            collect_cgroup_evidence)
+        _cg_start = collect_cgroup_evidence()
+        _events_start = _cg_start.get("memory_events")
+        ctx._oom_kill_baseline = (
+            _events_start.get("oom_kill")
+            if isinstance(_events_start, dict) else None)
+    except Exception:
+        ctx._oom_kill_baseline = None
     ctx._last_tool_call = None
+    ctx._recent_tool_call = None
     ctx._last_reasoning = None
     _reader_total = 0
     ctx._text_count = 0
@@ -2238,7 +4272,7 @@ def _run_once_stream(ctx):
         ctx._heartbeat_interval = 0.0
         ctx._timeout_tier = "standard"
     ctx._heartbeat_enabled = ctx._heartbeat_interval >= 1.0
-    ctx._last_heartbeat = time.time()
+    ctx._last_heartbeat = time.monotonic()
     ctx._silent_extend_total = 0.0
     if _tp is not None:
         ctx._silent_extend_cap = min(float(ctx._policy.get("extend_cap", ctx.max_exec_seconds)),
@@ -2312,7 +4346,7 @@ def _run_once_stream_2(ctx):
             else:
                 ctx.raw_lines = []
         if ctx.raw_lines:
-            ctx._last_output = time.time()
+            ctx._last_output = time.monotonic()
             for raw_line in ctx.raw_lines:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -2326,7 +4360,8 @@ def _run_once_stream_2(ctx):
                         yield ("raw", _redact(line, ctx._tokens))
                     continue
                 ctx._parsed_count += 1
-                ctx._terminal_seen = ctx._terminal_seen or ctx.parsed.get("terminal", False)
+                ctx._terminal_seen = (ctx._terminal_seen or ctx.parsed.get("terminal", False)
+                                   or bool(ctx.parsed.get("recoverable")))
                 if ctx.backend.name == "atomcode" and ctx.parsed.get("usage_total"):
                     ctx._usage_fallback = ctx.parsed["usage_total"]
                 ctx.et = ctx.parsed["type"]
@@ -2340,14 +4375,24 @@ def _run_once_stream_2(ctx):
                     ctx._text_count += 1
                     yield ("text", _redact(ctx.parsed["text"], ctx._tokens))
                 elif ctx.et == "reasoning":
-                    ctx._last_reasoning = time.time()
+                    ctx._last_reasoning = time.monotonic()
                     yield ("reasoning", _redact(ctx.parsed["text"], ctx._tokens))
                 elif ctx.et == "tool_use":
                     ctx._tool_count += 1
-                    ctx._last_tool_call = time.time()
+                    ctx._last_tool_call = time.monotonic()
+                    _tool_input = _redact(
+                        json.dumps(ctx.parsed.get("input", {}), ensure_ascii=False,
+                                   default=str),
+                        ctx._tokens)
+                    ctx._recent_tool_call = {
+                        "tool": _truncate_head(str(ctx.parsed.get("tool") or ""),
+                                               _engine_diag_tool_name_limit()),
+                        "input": _truncate_head(_tool_input,
+                                                _engine_diag_tool_input_limit()),
+                    }
                     yield ("tool_use", {
                         "tool": ctx.parsed.get("tool", ""),
-                        "input": _redact(json.dumps(ctx.parsed.get("input", {}), ensure_ascii=False, default=str), ctx._tokens),
+                        "input": _tool_input,
                     })
                 elif ctx.et == "step_finish":
                     if ctx.backend.name == "atomcode" and ctx.parsed.get("usage"):
@@ -2370,7 +4415,7 @@ def _run_once_stream_2(ctx):
             log.info(f"{ctx.label}{ctx.backend.name} loop break on reader EOF: raw={ctx._raw_count} parsed={ctx._parsed_count} total_lines={_reader_total}")
             break
         else:
-            ctx._now = time.time()
+            ctx._now = time.monotonic()
             ctx._proc_alive = ctx.proc.poll() is None
             ctx._heartbeat_age = (None if not ctx._heartbeat_enabled
                               else ctx._now - ctx._last_heartbeat)
@@ -2380,7 +4425,7 @@ def _run_once_stream_2(ctx):
                 ctx._last_heartbeat = ctx._now
                 ctx._heartbeat_age = 0.0
                 yield ("heartbeat", {
-                    "ts": round(ctx._now, 3),
+                    "ts": round(time.time(), 3),
                     "silent_sec": round(ctx._silent_before_hb, 3),
                     "heartbeat_interval": ctx._heartbeat_interval,
                     "tier": ctx._timeout_tier,
@@ -2433,7 +4478,7 @@ def _run_once_stream_2(ctx):
                         if not line:
                             break
                         ctx._grace_tail += line.decode("utf-8", errors="replace")
-                        ctx._last_output = time.time()
+                        ctx._last_output = time.monotonic()
                 except Exception:
                     pass
                 for _gl in ctx._grace_tail.strip().split("\n"):
@@ -2444,7 +4489,8 @@ def _run_once_stream_2(ctx):
                     if ctx._parsed:
                         ctx._parsed_count += 1
                         if ctx.backend.name == "atomcode":
-                            ctx._terminal_seen = ctx._terminal_seen or ctx._parsed.get("terminal", False)
+                            ctx._terminal_seen = (ctx._terminal_seen or ctx._parsed.get("terminal", False)
+                                   or bool(ctx._parsed.get("recoverable")))
                             if ctx._parsed.get("usage_total"):
                                 ctx._usage_fallback = ctx._parsed["usage_total"]
                             if ctx._parsed["type"] == "error":
@@ -2494,16 +4540,18 @@ def _run_once_stream_2(ctx):
                     "oc_session_id": ctx.new_session_id,
                     "errors": ctx.error_events + ([ctx._timeout_txt] if ctx._timeout_txt else []),
                     "error_frames": list(ctx.error_frames),
-                    "diagnostics": list(ctx.diagnostics) + (
-                        [{"message": ctx._timeout_txt, "synthetic": True}]
-                        if ctx._timeout_txt else []),
+                    "diagnostics": _bound_diagnostics(
+                        list(ctx.diagnostics) + (
+                            [{"message": ctx._timeout_txt, "synthetic": True}]
+                            if ctx._timeout_txt else [])),
                     "stderr": _redact(ctx._stderr_tail.text(), ctx._tokens),
                     "backend": ctx.backend.name, "parsed_count": ctx._parsed_count,
                     "text_count": ctx._text_count, "tool_count": ctx._tool_count,
-                    "progress_snapshot": ctx._progress_snapshot,
+                    "progress_snapshot": _redact_progress_snapshot(
+                        ctx._progress_snapshot, ctx._tokens),
                     "timeout_tier": ctx._timeout_tier,
                 })
-                _untrack_proc(ctx.proc)
+                _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
                 if ctx._serve_proc and ctx._serve_proc.poll() is None:
                     try:
                         if hasattr(os, "getpgid"):
@@ -2537,6 +4585,119 @@ def _run_once_stream_2(ctx):
     ctx._tp = _tp
     ctx.timeout_error_text = timeout_error_text
 
+
+def _executor_obs_span(name: str, attrs: dict | None = None):
+    """A13: trace span; worker closure may lack otel -> no-op, never block."""
+    try:
+        from src.kernel.otel import feature_span
+    except ImportError as _e:
+        log.debug("executor otel span unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_span(name, attrs)
+
+
+def _executor_obs_profile(labels: dict):
+    """A13: profile tags; profiling unavailable -> no-op, never block."""
+    try:
+        from src.kernel.profiling import feature_profile
+    except ImportError as _e:
+        log.debug("executor profile unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_profile(labels)
+
+
+def _record_engine_failure_classified(category: str, action: str,
+                                      reason: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import (
+            record_engine_failure_classified,
+        )
+    except ImportError as _e:
+        log.debug("engine failure metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_failure_classified(category, action, reason)
+
+
+def _record_engine_anomaly_metric(backend: str, kind: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_engine_anomaly
+    except ImportError as _e:
+        log.debug("engine anomaly metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_anomaly(backend, kind)
+
+
+def _collect_engine_exit_diagnostics(ctx) -> dict:
+    backend_name = str(ctx.backend.name or "")
+    attrs = {"feature": "executor",
+             "operation": "engine_failure_diagnostics",
+             "backend": backend_name}
+    with _executor_obs_span("executor.engine_failure_diagnostics", attrs), \
+            _executor_obs_profile({"feature": "executor",
+                                   "operation": "engine_failure_diagnostics",
+                                   "backend": backend_name}):
+        out = _collect_engine_exit_diagnostics_impl(ctx)
+        _record_engine_failure_classified(
+            str(out.get("engine_failure_category") or ""),
+            str(out.get("engine_failure_action") or ""),
+            str(out.get("engine_failure_reason") or ""))
+        return out
+
+
+def _collect_engine_exit_diagnostics_impl(ctx) -> dict:
+    signal_name = ""
+    if isinstance(ctx._termination_attr, dict):
+        signal_name = str(ctx._termination_attr.get("termination_signal") or "")
+    if not signal_name:
+        signal_name = signal_name_for_exit(ctx._exit_code)
+    state_db_probe = (_probe_opencode_state_db()
+                      if ctx.backend.name == "opencode" else {})
+    tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
+    err_text = " ".join(str(e) for e in (ctx._final_errors or []))
+    cls = classify_engine_failure(
+        exit_code=ctx._exit_code, stderr=ctx.stderr_output,
+        errors=err_text, parsed_count=ctx._parsed_count,
+        text_count=ctx._text_count, state_db_probe=state_db_probe,
+        signal_name=signal_name)
+    return {
+        "stdout_tail": _bound_diag_text(tail_text,
+                                        limit=_engine_diag_stdout_tail_limit(),
+                                        tail=True),
+        "stderr_tail": _bound_diag_text(
+            _redact(ctx.stderr_output, ctx._tokens),
+            limit=_engine_diag_tail_limit(), tail=True),
+        "signal": signal_name,
+        "state_db_probe": state_db_probe,
+        "recent_tool_call": (ctx._recent_tool_call
+                             if isinstance(ctx._recent_tool_call, dict) else None),
+        "engine_failure_category": str(cls.get("category") or ""),
+        "engine_failure_action": str(cls.get("action") or ""),
+        "engine_failure_reason": str(cls.get("reason") or ""),
+    }
+
+
+def _append_engine_anomaly(ctx, meta: dict, *, message: str, kind: str) -> None:
+    backend_name = str(ctx.backend.name or "")
+    attrs = {"feature": "executor", "operation": "engine_anomaly",
+             "backend": backend_name, "kind": str(kind or "")}
+    with _executor_obs_span("executor.engine_anomaly", attrs), \
+            _executor_obs_profile({"feature": "executor",
+                                   "operation": "engine_anomaly",
+                                   "backend": backend_name}):
+        ctx.diagnostics.append(engine_anomaly_record(
+            message=message,
+            backend_name=ctx.backend.name, exit_code=ctx._exit_code,
+            parsed_count=ctx._parsed_count, text_count=ctx._text_count,
+            tool_count=ctx._tool_count,
+            termination_attr=ctx._termination_attr,
+            diagnostics=meta,
+            retry_outcome="no-retry"))
+        log_engine_anomaly(
+            f"{ctx.label}{ctx.backend.name} {message}",
+            backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind=kind)
+        _record_engine_anomaly_metric(backend_name, str(kind or ""))
+
+
 def _run_once_terminal(ctx):
     yield from ()
     _diag = ctx._diag
@@ -2553,7 +4714,7 @@ def _run_once_terminal(ctx):
             _record_error(f"{ctx.backend.name} terminate failed", synthetic=True)
         ctx._reader_thread.join(timeout=5)
         ctx._stderr_thread.join(timeout=2)
-        _untrack_proc(ctx.proc)
+        _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
         if ctx._serve_proc and ctx._serve_proc.poll() is None:
             try:
                 os.killpg(os.getpgid(ctx._serve_proc.pid), signal.SIGTERM)
@@ -2592,7 +4753,8 @@ def _run_once_terminal(ctx):
                 continue
             ctx.parsed = ctx.backend.parse_output(line)
             if ctx.parsed and ctx.backend.name == "atomcode":
-                ctx._terminal_seen = ctx._terminal_seen or ctx.parsed.get("terminal", False)
+                ctx._terminal_seen = (ctx._terminal_seen or ctx.parsed.get("terminal", False)
+                                   or bool(ctx.parsed.get("recoverable")))
                 if ctx.parsed.get("usage_total"):
                     ctx._usage_fallback = ctx.parsed["usage_total"]
                 if ctx.parsed["type"] == "error":
@@ -2608,6 +4770,7 @@ def _run_once_terminal(ctx):
     ctx.stderr_output = ctx._stderr_tail.text()
 
     log.info(f"{ctx.label}{ctx.backend.name} done: exit={ctx.proc.returncode} text_len={len(ctx.full_text)} stderr={stderr_log_excerpt(ctx.stderr_output)!r}")
+    _safe_terminate(ctx.proc, f"{ctx.label}{ctx.backend.name}")
     _untrack_proc(ctx.proc)
 
     if ctx._serve_proc and ctx._serve_proc.poll() is None:
@@ -2637,11 +4800,24 @@ def _run_once_terminal(ctx):
         ctx._termination_attr = build_termination_attribution(
             _attr_code,
             had_output=bool(ctx.full_text.strip()),
-            elapsed_seconds=time.time() - ctx._run_started_at)
+            elapsed_seconds=time.monotonic() - ctx._run_started_at,
+            oom_kill_baseline=ctx._oom_kill_baseline)
 
     def _diag(text: str) -> None:
         ctx._final_errors.append(text)
-        ctx.diagnostics.append({"message": text, "synthetic": True})
+        ctx.diagnostics.append(_bound_diag_record(
+            {"message": text, "synthetic": True}))
+
+    _engine_diag_meta: dict = {
+        "stdout_tail": "",
+        "stderr_tail": "",
+        "signal": "",
+        "state_db_probe": {},
+        "recent_tool_call": (ctx._recent_tool_call
+                             if isinstance(ctx._recent_tool_call, dict) else None),
+        "engine_failure_category": "",
+        "engine_failure_action": "",
+    }
 
     if ctx.backend.name == "atomcode":
         if not ctx._terminal_seen:
@@ -2657,34 +4833,43 @@ def _run_once_terminal(ctx):
             _diag(f"{ctx.backend.name} exited rc={ctx._exit_code}")
         if ctx._exit_code != 0:
             if ctx._exit_code == -9:
-                if _oom_kill_evidence():
+                _oom_ev = _verifiable_oom_evidence(ctx._termination_attr)
+                if _oom_ev:
                     _diag(
-                        "suspected OOM (SIGKILL, kernel oom-killer evidence in system logs)")
+                        f"OOM kill (cgroup memory.events oom_kill={_oom_ev['oom_kill']} "
+                        f"delta, baseline={_oom_ev['oom_kill_baseline']}, "
+                        f"total={_oom_ev['oom_kill_total']})")
                 else:
-                    _diag(
-                        "killed by SIGKILL (no oom-killer evidence in system logs)")
+                    _diag("killed by SIGKILL")
+            _engine_diag_meta.update(_bound_diag_record(
+                _collect_engine_exit_diagnostics(ctx)))
+            _diag_cat = str(_engine_diag_meta.get("engine_failure_category") or "")
+            _diag_act = str(_engine_diag_meta.get("engine_failure_action") or "")
+            _tail_text = str(_engine_diag_meta.get("stdout_tail") or "")
             if not ctx.stderr_output.strip():
-                _tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
                 if ctx._log_tail:
                     _diag(
                         "agent_logs tail (last 50 lines/4KB):\n" + _tail_text)
-                ctx.diagnostics.append(engine_anomaly_record(
-                    message=(f"{ctx.backend.name} exited rc={ctx._exit_code} with empty stderr "
-                             f"(no engine last words)"),
-                    backend_name=ctx.backend.name, exit_code=ctx._exit_code,
-                    parsed_count=ctx._parsed_count, text_count=ctx._text_count,
-                    tool_count=ctx._tool_count, stdout_tail=_tail_text,
-                    termination_attr=ctx._termination_attr,
-                    retry_outcome="no-retry"))
-                log_engine_anomaly(
-                    f"{ctx.label}{ctx.backend.name} abnormal exit={ctx._exit_code} with empty stderr, "
-                    f"parsed={ctx._parsed_count} text={ctx._text_count} tool={ctx._tool_count}, "
-                    f"supplemented errors from stdout tail ({len(ctx._log_tail)} lines)",
-                    backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind="empty_stderr")
+                _append_engine_anomaly(
+                    ctx, _engine_diag_meta,
+                    message=(f"abnormal exit={ctx._exit_code} with empty stderr "
+                             f"(no engine last words; parsed={ctx._parsed_count} "
+                             f"text={ctx._text_count} tool={ctx._tool_count}, "
+                             f"supplemented errors from stdout tail "
+                             f"({len(ctx._log_tail)} lines))"),
+                    kind="empty_stderr")
+            elif _diag_cat:
+                _append_engine_anomaly(
+                    ctx, _engine_diag_meta,
+                    message=(f"exited rc={ctx._exit_code} ({_diag_cat}) "
+                             f"action={_diag_act}"),
+                    kind="engine_failure")
             _diag(f"{ctx.backend.name} argv: {_argv_evidence(ctx._cmd or (), ctx.prompt or '', ctx._tokens)}")
     if ctx._completion_self_report:
         ctx._final_errors = []
         ctx.diagnostics.clear()
+        _engine_diag_meta["engine_failure_category"] = ""
+        _engine_diag_meta["engine_failure_action"] = ""
 
     if ctx.backend.name == "atomcode" and not ctx._usage_seen and ctx._usage_fallback:
         yield ("usage", ctx._usage_fallback)
@@ -2719,18 +4904,56 @@ def _run_once_terminal(ctx):
                      f"signal={ctx._termination_attr.get('termination_signal')} "
                      f"source={ctx._termination_attr.get('termination_source')}")
 
-    yield ("done", {
+    # Issue #5362：退出收敛点无条件采集结构化证据包，并判定引擎协议失败面。
+    _duration_ms = int((time.monotonic() - ctx._run_started_at) * 1000)
+    _evidence_error_code = ""
+    _evidence_error_type = ""
+    _runtime_health = ""
+    if ctx.backend.name == "atomcode":
+        _evidence_error_code, _evidence_error_type = _classify_atomcode_failure(
+            exit_code=ctx._exit_code, parsed_count=ctx._parsed_count,
+            terminal_seen=ctx._terminal_seen)
+        if _evidence_error_code == "ENGINE_EXITED_NO_OUTPUT" and ctx.attempt <= 1:
+            _runtime_health = record_runtime_zero_output(ctx.env)["runtime_health"]
+    _evidence = _build_failure_evidence(
+        exit_code=ctx._exit_code, duration_ms=_duration_ms,
+        reader_total=_reader_total, parsed_count=ctx._parsed_count,
+        stderr_output=ctx.stderr_output, log_tail=ctx._log_tail, launch_args=ctx.args,
+        tokens=ctx._tokens, terminal_seen=ctx._terminal_seen,
+        atomcode_version=(_atomcode_cli_version(ctx.env, ctx.backend.binary)
+                          if ctx.backend.name == "atomcode" else ""),
+        attempt=ctx.attempt, error_code=_evidence_error_code,
+        runtime_health=_runtime_health)
+    _done_payload = {
         "exit_code": ctx._exit_code, "text": _redact(ctx.full_text, ctx._tokens),
         "oc_session_id": ctx.new_session_id,
         "errors": ctx._final_errors, "stderr": _redact(ctx.stderr_output, ctx._tokens),
-        "progress_snapshot": ctx._progress_snapshot,
+        "progress_snapshot": _redact_progress_snapshot(
+            ctx._progress_snapshot, ctx._tokens),
         "error_frames": list(ctx.error_frames),
-        "diagnostics": list(ctx.diagnostics),
-        "stdout_tail": _redact("\n".join(ctx._log_tail), ctx._tokens),
+        "diagnostics": _bound_diagnostics(list(ctx.diagnostics)),
+        "stdout_tail": _bound_diag_text(
+            _redact("\n".join(ctx._log_tail), ctx._tokens),
+            limit=_engine_diag_stdout_tail_limit(), tail=True),
+        "stderr_tail": _engine_diag_meta["stderr_tail"],
+        "signal": _engine_diag_meta["signal"],
+        "state_db_probe": _bound_diag_record(_engine_diag_meta["state_db_probe"]),
+        "recent_tool_call": _bound_diag_record(
+            _engine_diag_meta["recent_tool_call"]),
+        "engine_failure_category": _engine_diag_meta["engine_failure_category"],
+        "engine_failure_action": _engine_diag_meta["engine_failure_action"],
         "termination_attribution": ctx._termination_attr,
         "backend": ctx.backend.name, "reader_total": _reader_total, "parsed_count": ctx._parsed_count,
         "text_count": ctx._text_count, "tool_count": ctx._tool_count,
-    })
+        "duration_ms": _duration_ms, "evidence": _evidence, "attempt": ctx.attempt,
+    }
+    if _evidence_error_code:
+        _done_payload["error_code"] = _evidence_error_code
+        _done_payload["error_type"] = _evidence_error_type
+        _done_payload["phase"] = "engine_protocol"
+    if _runtime_health:
+        _done_payload["runtime_health"] = _runtime_health
+    yield ("done", _done_payload)
     ctx._diag = _diag
     ctx._reader_total = _reader_total
     ctx._record_error = _record_error
@@ -2742,8 +4965,8 @@ EXEC_CONTEXT_STAGE_FUNCS = (_run_once_env, _run_once_start, _run_once_stream,
                             _run_once_stream_2, _run_once_terminal)
 
 
-def _run_once_impl(use_session_id, invocation_prompt, _text_sep=None, _tokens=None, agent_cmd=None, backend=None, cwd=None, env=None, label=None, max_exec_seconds=None, prompt=None):
-    ctx = ExecutionContext(_text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, invocation_prompt=invocation_prompt, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, use_session_id=use_session_id)
+def _run_once_impl(use_session_id, invocation_prompt, _text_sep=None, _tokens=None, agent_cmd=None, backend=None, cwd=None, env=None, label=None, max_exec_seconds=None, prompt=None, attempt=1):
+    ctx = ExecutionContext(_text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, invocation_prompt=invocation_prompt, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, use_session_id=use_session_id, attempt=attempt)
     
     for _seg in EXEC_CONTEXT_STAGE_FUNCS:
         yield from _seg(ctx)
@@ -2906,7 +5129,13 @@ _ACP_CONTEXT_ENV_KEYS = (
     "GRAPE_AUTH_READY",
 )
 
-_ACP_PLAIN_ENV_KEYS = ("NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED")
+_ACP_PLAIN_ENV_KEYS = (
+    "NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED",
+    "npm_config_registry", "npm_config_cache", "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_CACHE", "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER",
+    "YARN_CACHE_FOLDER", "pnpm_config_registry", "pnpm_config_store_dir",
+    "PNPM_CONFIG_REGISTRY", "PNPM_CONFIG_STORE_DIR",
+)
 
 
 def _drop_long_lived_vcs_tokens(env: dict) -> None:
@@ -3299,7 +5528,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             from pathlib import Path as _Path
             _wrapper_path = _Path(__file__).parent / "sandbox" / "wrappers" / _wrapper_name
             try:
-                _wrapper_code = _wrapper_path.read_text()
+                _wrapper_code = _wrapper_path.read_text(encoding="utf-8")
             except Exception as _e:
                 log.error(f"{label}failed to read {_wrapper_name}: {_e}")
                 raise RuntimeError(f"{_wrapper_name} not found: {_e}")
@@ -3308,7 +5537,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             if backend.pty_use_ndjson_common():
                 _common_path = _Path(__file__).parent / "sandbox" / "wrappers" / "_ndjson_common.py"
                 try:
-                    _common_code = _common_path.read_text()
+                    _common_code = _common_path.read_text(encoding="utf-8")
                     sandbox.write_file("/tmp/_ndjson_common.py", _common_code)
                 except Exception as _e:
                     log.error(f"{label}failed to read _ndjson_common.py: {_e}")
@@ -3520,7 +5749,14 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                         "tool_call_id": item.get("tool_call_id", ""),
                     })
                 elif evt_type == "tool_result":
-                    yield ("tool_result", _redact_text(item.get("content", "")))
+                    _tr_text = _redact_text(item.get("content", ""))
+                    _tr_tool = _redact_text(item.get("tool", ""))
+                    _tr_id = item.get("tool_call_id", "")
+                    if _tr_tool or _tr_id:
+                        yield ("tool_result", {"text": _tr_text, "tool": _tr_tool,
+                                               "tool_call_id": _tr_id})
+                    else:
+                        yield ("tool_result", _tr_text)
                 elif evt_type == "error":
                     _err_msg = _redact_text(item.get("content", ""))
                     log.warning(f"{label}engine error event: {_err_msg[:200]}")

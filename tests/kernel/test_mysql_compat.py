@@ -314,6 +314,20 @@ class TestTranslateCreateTable:
         assert "payload TEXT DEFAULT" not in out
         assert "payload TEXT, id INT" in out, out
 
+    def test_create_table_pins_utf8mb4(self):
+        """Issue #7518：建表不得继承库默认字符集——SQLite TEXT 恒 UTF-8，MySQL 按库默认。
+
+        连接 utf8mb4 + 表 latin1 时服端把 CJK 转成 0x3F 落库（反馈原文变 '?'）。
+        """
+        out = mc.translate_sql("CREATE TABLE t (title TEXT, description TEXT, id INT)")
+        assert "CHARSET=utf8mb4" in out, out
+        assert "COLLATE=utf8mb4_unicode_ci" in out, out
+
+    def test_explicit_charset_preserved(self):
+        """DDL 自带字符集时不追加（合法尾缀无法解析 → 原样返回，不得改写）。"""
+        sql = "CREATE TABLE t (name TEXT) ENGINE=InnoDB DEFAULT CHARSET=latin1"
+        assert mc.translate_sql(sql) == sql
+
 
 
 
@@ -517,6 +531,22 @@ class TestIssueStatusWriteGeneration:
             cur.execute("UPDATE issue SET title=? WHERE id=?", ("t", 1))
             assert db.issue_status_write_generation == before, backend
 
+
+    @pytest.mark.parametrize("sql", [
+        "UPDATE issue SET stage=? WHERE id=?",
+        "UPDATE `rt_issue` SET stage=? WHERE id=?",
+        "UPDATE `grape_runtime`.`issue` SET status=?, stage=? WHERE id=?",
+    ])
+    def test_issue_stage_updates_detected(self, sql):
+        assert mc._is_issue_status_write(sql) is True, sql
+
+    def test_cursor_advances_generation_for_stage_updates(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+        monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+        db, cur, _raw = self._cursor_with_raw()
+        assert db.issue_status_write_generation == 0
+        cur.execute("UPDATE issue SET stage=? WHERE id=?", ("qa", 1))
+        assert db.issue_status_write_generation == 1
 
 class TestCompatDB:
     def test_raw_cursor_connects_on_first_use(self):

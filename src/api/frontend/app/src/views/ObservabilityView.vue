@@ -3,9 +3,26 @@
     <!-- ═══ 头部：标题 + 刷新控制 ═══ -->
     <div class="cd obv-shell">
       <div class="obv-head">
-        <h2 class="obv-title">{{ t('workbench_title') }}</h2>
+        <div class="obv-headleft">
+          <h2 class="obv-title">{{ t('workbench_title') }}</h2>
+          <button
+            v-if="fbLoggedIn"
+            type="button"
+            class="bt bt-o bt-s obv-fb-entry"
+            :title="t('fb.entry')"
+            :aria-label="t('fb.entry')"
+            @click="openFeedback()"
+          >
+            <span class="obv-fb-ico" aria-hidden="true">💭</span>
+            <span class="obv-fb-full">
+              <span class="obv-fb-main">{{ t('fb.entry') }}</span>
+              <span class="obv-fb-sub">{{ t('fb.entry_sub') }}</span>
+            </span>
+          </button>
+        </div>
         <div v-if="section === 'overview'" class="obv-headtools">
           <span class="ts t3">{{ lastUpdate }}</span>
+          <span v-if="ovStale" class="ts t3 obv-stale">{{ ovStaleText }}</span>
           <span class="stabs obv-rangbar">
             <a
               v-for="r in ['1h', '6h', '24h', '7d']"
@@ -82,7 +99,7 @@
             <div class="obv-kpigrid">
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_queue') }}</div>
-                <div class="obv-kpi-v">{{ ovKpis.queue_depth || 0 }}</div>
+                <div class="obv-kpi-v">{{ ovKpiQueue }}</div>
               </div>
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_success') }}</div>
@@ -98,23 +115,26 @@
               </div>
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_tokens') }}</div>
-                <div class="obv-kpi-v">{{ (ovKpis.tokens || 0).toLocaleString() }}</div>
-                <div class="ts t3">{{ t('ov.scope') }}{{ (ovScope && ovScope.repos) || 0 }}</div>
+                <div class="obv-kpi-v">{{ ovKpiTokens }}</div>
+                <div class="ts t3">{{ t('ov.scope') }}{{ ovScopeRepos }}</div>
               </div>
             </div>
             <!-- 图表 -->
             <div class="obv-chartgrid">
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_outcome') }}</div>
-                <div :ref="(el) => setChartEl('chartOutcome', el)" class="obv-chart240"></div>
+                <div v-if="ovChartEmpty('task_outcome')" class="obv-empty">{{ t('no_data') }}</div>
+                <div v-else :ref="(el) => setChartEl('chartOutcome', el)" class="obv-chart240"></div>
               </div>
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_model') }}</div>
-                <div :ref="(el) => setChartEl('chartModel', el)" class="obv-chart240"></div>
+                <div v-if="ovChartEmpty('model_share')" class="obv-empty">{{ t('no_data') }}</div>
+                <div v-else :ref="(el) => setChartEl('chartModel', el)" class="obv-chart240"></div>
               </div>
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_token') }}</div>
-                <div :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
+                <div v-if="ovChartEmpty('token_trend')" class="obv-empty">{{ t('no_data') }}</div>
+                <div v-else :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
               </div>
             </div>
           </template>
@@ -390,7 +410,7 @@
           </select>
           <select v-model="sbx.stateFilter" class="obv-sbxsel" @change="sbxFilter()">
             <option value="">{{ t('sbx.sbx_all_states') }}</option>
-            <option v-for="st in ['running', 'killed', 'kill_failed', 'stale', 'creating', 'setup_failed']" :key="st" :value="st">{{ st }}</option>
+            <option v-for="st in ['running', 'killed', 'kill_failed', 'stale', 'creating', 'setup_failed']" :key="st" :value="st">{{ sbxStateLabel(st) }}</option>
           </select>
           <button class="bt bt-o bt-s" @click="sbxFilter()">{{ t('sbx.sbx_search_btn') }}</button>
           <button class="bt bt-o bt-s" @click="sbxLoad()">{{ t('sbx.sbx_refresh') }}</button>
@@ -439,7 +459,7 @@
                 </td>
                 <td class="mono" :title="s.engine || ''">{{ s.engine || '—' }}</td>
                 <td :style="{ color: sbxStateColor(s.state) }">
-                  {{ s.state
+                  {{ sbxStateLabel(s.state)
                   }}<span
                     v-if="s.state === 'setup_failed' && s.last_error"
                     style="cursor: pointer; margin-left: 4px"
@@ -850,6 +870,11 @@
           </template>
         </template>
 
+        <!-- 用户自定义看板 -->
+        <template v-else-if="section === 'mine'">
+          <UserDashboards />
+        </template>
+
         <!-- 任务与日志 -->
         <template v-else>
           <!-- tasks 子 Tab -->
@@ -881,8 +906,6 @@
                 <div class="obv-kpiv">{{ kpiVal(taskStats.failed) }}</div>
               </div>
             </div>
-            <!-- Token 卡 -->
-            <div v-html="tokCardHtml"></div>
             <!-- Issue 任务列表 -->
             <TinyLoadingTip v-if="timelineLoading" :text="t('loading_tasks')" />
             <div v-else-if="timelineError" class="error">{{ timelineError }}</div>
@@ -892,6 +915,21 @@
                 <span class="obv-sec-sub">{{
                   t('task_list_subtitle', { count: timelineIssues.length })
                 }}</span>
+                <span class="stabs obv-rangbar obv-taskrangbar">
+                  <a
+                    v-for="r in ['1h', '6h', '24h', '7d']"
+                    :key="r"
+                    :class="{ ac: taskTokRange === r }"
+                    @click="switchTaskTokRange(r)"
+                    >{{ r }}</a
+                  >
+                </span>
+              </div>
+              <div v-if="taskIssueTokensError" class="error">
+                {{ taskIssueTokensError }}
+                <button class="bt bt-s bt-o" @click="loadTaskIssueTokens">
+                  {{ t('refresh') }}
+                </button>
               </div>
               <input
                 v-model="timelineSearch"
@@ -926,6 +964,9 @@
                     <b v-else class="obv-issue-id">{{ iss.issueId }}</b>
                     <span v-if="iss.title" class="obv-issue-title">{{ iss.title }}</span>
                     <span v-else style="flex: 1"></span>
+                    <span class="ts t2 obv-issue-tok"
+                      >{{ t('col_token') }}: {{ issueTokenTotal(iss) }}</span
+                    >
                     <span class="ts t3">{{ t('events_count', { count: iss.eventCount }) }}</span>
                     <span
                       :class="
@@ -941,6 +982,31 @@
                     <span class="ts t3">{{ fmtLocal(iss.lastAt || '').substring(0, 16) }}</span>
                   </div>
                   <div v-if="expandedIssues.has(iss.issueId)" class="obv-issue-body">
+                    <div v-if="issueTokenStages(iss).length" class="obv-issue-tokdetail">
+                      <div class="obv-sec">
+                        <h2>{{ t('tok_title') }}</h2>
+                      </div>
+                      <table class="obv-evtable">
+                        <thead>
+                          <tr>
+                            <th>{{ t('tok_col_stage') }}</th>
+                            <th>{{ t('tok_col_tasks') }}</th>
+                            <th>{{ t('ov.s_input') }}</th>
+                            <th>{{ t('ov.s_output') }}</th>
+                            <th>{{ t('tok_col_total') }}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr v-for="st in issueTokenStages(iss)" :key="st.stage">
+                            <td>{{ st.stage || '—' }}</td>
+                            <td class="ts t2">{{ st.tasks != null ? st.tasks : 0 }}</td>
+                            <td class="ts t2">{{ tokNum(st.input) }}</td>
+                            <td class="ts t2">{{ tokNum(st.output) }}</td>
+                            <td class="ts t2">{{ tokNum(st.total) }}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
                     <div class="obv-viewmode">
                       <button
                         :class="[
@@ -1527,6 +1593,49 @@
           </div>
         </div>
         <div :ref="(el) => setChartEl('chartRes', el)" class="obv-reschart"></div>
+      </div>
+    </div>
+
+    <div v-if="fbOpen" class="obv-fb-overlay" @click.self="closeFeedback()">
+      <div class="obv-fb-panel">
+        <div class="obv-fb-title">{{ t('fb.title') }}</div>
+        <div class="obv-fb-kinds">
+          <button
+            v-for="k in fbKinds"
+            :key="k.key"
+            type="button"
+            class="obv-fb-kind-btn"
+            :class="{ active: fbKind === k.key }"
+            @click="fbKind = k.key"
+          >
+            <span class="obv-fb-kind-ico" aria-hidden="true">{{ k.icon }}</span>
+            <span>{{ k.label }}</span>
+          </button>
+        </div>
+        <textarea
+          ref="fbTextarea"
+          v-model="fbText"
+          class="obv-fb-text"
+          rows="4"
+          :maxlength="FB_MAX_LEN"
+          :placeholder="t('fb.placeholder')"
+        ></textarea>
+        <div class="obv-fb-meta">
+          <span class="ts t3">{{ t('fb.count', { n: fbText.length, max: FB_MAX_LEN }) }}</span>
+        </div>
+        <div class="obv-fb-actions">
+          <button type="button" class="bt bt-o bt-s" @click="closeFeedback()">
+            {{ t('fb.cancel') }}
+          </button>
+          <button
+            type="button"
+            class="obv-fb-submit"
+            :disabled="!canSubmitFeedback(fbText, fbPending)"
+            @click="submitFeedback()"
+          >
+            {{ fbPending ? t('fb.submitting') : t('fb.submit') }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -2211,6 +2320,7 @@ const ECHARTS_INIT_OPTS = {
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import UserDashboards from '@/components/UserDashboards.vue'
 
 const G = globalThis
 
@@ -2324,6 +2434,11 @@ const resData = ref(null)
 const tokEngines = ref({})
 const tokTasks = ref({})
 let tokColAt = 0
+const taskTokRange = ref('24h')
+const taskIssueTokens = ref([])
+const taskIssueStagesAll = ref([])
+const taskIssueTokensError = ref('')
+let taskIssueTokensSeq = 0
 // 任务列表
 const timelineLoading = ref(false)
 const timelineError = ref('')
@@ -2421,6 +2536,13 @@ function t(key, vars) {
   const v = G.I18N.t('observability.' + key, vars)
   return v && v !== 'observability.' + key ? v : key
 }
+function sbxStateLabel(state) {
+  const st = String(state || '').trim().toLowerCase()
+  if (!st) return '—'
+  const key = 'sbx.sbx_state_' + st
+  const v = t(key)
+  return v === key ? t('sbx.sbx_state_unknown') : v
+}
 const isZh = computed(function () {
   return !!(G.I18N && G.I18N.getLang && G.I18N.getLang() === 'zh')
 })
@@ -2471,6 +2593,167 @@ function currentRepo() {
 function repoFull() {
   const r = currentRepo()
   return r && r.fullName ? String(r.fullName) : ''
+}
+const FB_MAX_LEN = 500
+const fbLoggedIn = ref(false)
+const fbOpen = ref(false)
+const fbPending = ref(false)
+const fbKind = ref('missing_metric')
+const fbText = ref('')
+const fbTextarea = ref(null)
+const FB_KINDS = [
+  { key: 'missing_metric', icon: '📉' },
+  { key: 'want_content', icon: '🔍' },
+  { key: 'other', icon: '📝' },
+]
+const fbKinds = computed(function () {
+  return FB_KINDS.map(function (k) {
+    return { key: k.key, icon: k.icon, label: t('fb.kind_' + k.key) }
+  })
+})
+function isFbLoggedIn() {
+  try {
+    return !!G.localStorage.getItem('token')
+  } catch (e) {
+    return false
+  }
+}
+function trackFeedback(name, attrs) {
+  try {
+    const faro = G.__faro || (G.window && G.window.__faro)
+    if (faro && faro.api && typeof faro.api.pushEvent === 'function') {
+      faro.api.pushEvent('obs_feedback', Object.assign({ action: name }, attrs || {}))
+    } else {
+      console.info('[obs_feedback]', name, attrs || {})
+    }
+  } catch (e) {}
+}
+function buildObsFeedbackPageUrl(ctx) {
+  ctx = ctx || {}
+  const max = ctx.maxLen || FB_MAX_LEN
+  const q = ['view=observability']
+  if (ctx.section) q.push('section=' + encodeURIComponent(ctx.section))
+  if (ctx.tab) q.push('tab=' + encodeURIComponent(ctx.tab))
+  if (ctx.range) q.push('range=' + encodeURIComponent(ctx.range))
+  if (ctx.repo) q.push('repo=' + encodeURIComponent(ctx.repo))
+  if (ctx.user) q.push('user=' + encodeURIComponent(ctx.user))
+  let url = (ctx.hash || '') + '?' + q.join('&')
+  if (url.length > max) {
+    url = url.substring(0, max)
+    let m
+    while ((m = url.match(/%[0-9a-fA-F]{0,2}$/)) && m[0].length < 3) {
+      url = url.substring(0, url.length - m[0].length)
+    }
+  }
+  return url
+}
+function buildObsFeedbackPayload(description, kind, pageUrl, repoKey) {
+  return {
+    category: 'suggestion',
+    title: t('fb.title'),
+    description: description,
+    page_url: pageUrl,
+    repo_key: repoKey,
+    feedback_kind: kind,
+  }
+}
+function canSubmitFeedback(text, pending) {
+  const desc = String(text || '').trim()
+  return !pending && desc.length > 0 && desc.length <= FB_MAX_LEN
+}
+function feedbackPageUrl() {
+  let hash = ''
+  let repo = ''
+  let user = ''
+  try {
+    hash = G.location.hash || ''
+  } catch (e) {}
+  try {
+    const r = currentRepo()
+    if (r && r.fullName) repo = r.fullName
+  } catch (e) {}
+  try {
+    const u = JSON.parse(G.localStorage.getItem('user') || '{}')
+    if (u && u.username) user = u.username
+  } catch (e) {}
+  let range = ''
+  if (section.value === 'overview') range = ovRange.value
+  else if (section.value === 'devices') range = resRange.value
+  return buildObsFeedbackPageUrl({
+    hash: hash,
+    section: section.value,
+    tab: tab.value,
+    range: range,
+    repo: repo,
+    user: user,
+  })
+}
+function trackFbExposeOnce() {
+  if (!G.__obsFbExposed) {
+    G.__obsFbExposed = true
+    trackFeedback('expose', { section: section.value })
+  }
+}
+function openFeedback() {
+  if (!isFbLoggedIn()) {
+    if (G.app && G.app.showToast) G.app.showToast(t('fb.login_required'))
+    return
+  }
+  trackFeedback('click', { section: section.value })
+  fbKind.value = 'missing_metric'
+  fbText.value = ''
+  fbOpen.value = true
+  nextTick(function () {
+    const el = fbTextarea.value
+    if (el && typeof el.focus === 'function') el.focus()
+  })
+}
+function closeFeedback() {
+  fbOpen.value = false
+}
+function submitFeedback() {
+  if (fbPending.value) return Promise.resolve()
+  const desc = String(fbText.value || '').trim()
+  if (!desc) return Promise.resolve()
+  if (desc.length > FB_MAX_LEN) {
+    if (G.app && G.app.showToast) G.app.showToast(t('fb.failed'))
+    return Promise.resolve()
+  }
+  let repoKey = ''
+  try {
+    const r = currentRepo()
+    if (r) repoKey = (r.owner || '') + '/' + (r.name || '')
+  } catch (e) {}
+  fbPending.value = true
+  return API()
+    .post('/feedback', buildObsFeedbackPayload(desc, fbKind.value, feedbackPageUrl(), repoKey))
+    .then(function (resp) {
+      fbPending.value = false
+      if (resp && resp.error) {
+        if (G.app && G.app.showToast) G.app.showToast(resp.error)
+        trackFeedback('submit_fail', {
+          section: section.value,
+          kind: fbKind.value,
+          reason: String(resp.error),
+        })
+        console.error('[obs_feedback] submit failed:', resp.error)
+        return
+      }
+      fbOpen.value = false
+      if (G.app && G.app.showToast) G.app.showToast(t('fb.success'))
+      trackFeedback('submit_ok', { section: section.value, kind: fbKind.value })
+    })
+    .catch(function (err) {
+      fbPending.value = false
+      const msg = (err && err.message) || t('fb.failed')
+      if (G.app && G.app.showToast) G.app.showToast(msg)
+      trackFeedback('submit_fail', {
+        section: section.value,
+        kind: fbKind.value,
+        reason: msg,
+      })
+      console.error('[obs_feedback] submit failed:', msg)
+    })
 }
 function alertTime(iso) {
   if (!iso) return '—'
@@ -2544,6 +2827,8 @@ function switchSection(v) {
   } else if (v === 'plugins') {
     // 插件观测：一次性拉三端点；手动刷新（与总览一致，不进 10s 轮询）
     loadPluginAll()
+  } else if (v === 'mine') {
+    // 自定义看板组件自行加载（onMounted），无需页面级刷新
   } else {
     refreshObs()
     if (autoOn.value) startAuto()
@@ -2739,6 +3024,52 @@ function _obsVisibilityHandler() {
 G.window.stopObsAuto = stopAuto
 
 // ═══ 总览 ═══
+const ovStaleAt = ref('')
+const ovDegraded = computed(() => {
+  const d = (ovData.value || {}).degraded
+  return Array.isArray(d) ? d : []
+})
+const ovStale = computed(() => !!ovStaleAt.value || ovDegraded.value.length > 0)
+const ovStaleText = computed(() =>
+  ovStaleAt.value ? t('obs_stale_since', { time: ovStaleAt.value }) : t('obs_partial')
+)
+const ovSectionDegraded = (name) => ovDegraded.value.indexOf(name) >= 0
+const ovKpiQueue = computed(() =>
+  ovSectionDegraded('tasks') ? '—' : kpiVal(ovKpis.value.queue_depth)
+)
+const ovKpiTokens = computed(() =>
+  ovSectionDegraded('tokens')
+    ? '—'
+    : kpiVal(ovKpis.value.tokens, (v) => Number(v).toLocaleString())
+)
+const ovScopeRepos = computed(() => kpiVal((ovScope.value || {}).repos))
+function ovChartEmpty(name) {
+  const chartSource = (ovCharts.value || {}).source
+  if (name === 'task_outcome' && ovSectionDegraded('tasks') && chartSource !== 'rollup') return true
+  if (name === 'token_trend' && ovSectionDegraded('tokens') && chartSource !== 'rollup') return true
+  if (name === 'model_share' && ovSectionDegraded('tokens')) return true
+  const v = (ovCharts.value || {})[name]
+  return v === null || v === undefined || (Array.isArray(v) && !v.length)
+}
+function obsErrorStatus(e) {
+  const n = Number((e && e.status) || 0)
+  return isFinite(n) ? n : 0
+}
+function obsErrorMessage(e) {
+  const d = e && e.detail
+  if (typeof d === 'string' && d.trim()) return d.trim()
+  if (d && typeof d === 'object' && d.message) return String(d.message).trim()
+  const m = e && e.message
+  return m ? String(m).trim() : ''
+}
+function obsLoadError(e, label) {
+  const msg = obsErrorMessage(e)
+  if (obsErrorStatus(e) === 403) {
+    return msg || tOr('common.permission_denied_title', '权限不足')
+  }
+  const base = t('load_failed', { msg: label || 'overview' })
+  return msg ? base + ': ' + msg : base
+}
 function loadOverview() {
   ovLoading.value = true
   ovError.value = ''
@@ -2747,25 +3078,45 @@ function loadOverview() {
     (full ? 'repo=' + encodeURIComponent(full) + '&' : '') +
     'range=' +
     encodeURIComponent(ovRange.value)
-  Promise.all([
-    API()
-      .get('/obs/overview?' + qs)
-      .catch(() => null),
-    API()
-      .get('/obs/alerts?' + qs)
-      .catch(() => null),
-  ])
+  const ovReq = API()
+    .get('/obs/overview?' + qs)
+    .then(
+      (d) => ({ ok: true, data: d }),
+      (e) => ({ ok: false, error: e })
+    )
+  const alReq = API()
+    .get('/obs/alerts?' + qs)
+    .then(
+      (d) => ({ ok: true, data: d }),
+      (e) => ({ ok: false, error: e })
+    )
+  Promise.all([ovReq, alReq])
     .then(function (results) {
       if (G.window._currentView !== 'observability' || section.value !== 'overview') return
-      const d = results[0] || {}
+      const ovRes = results[0]
+      const alRes = results[1]
+      ovLoading.value = false
+      if (!ovRes.ok) {
+        alertsCache = null
+        ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
+        ovError.value = obsLoadError(ovRes.error, 'overview')
+        return
+      }
       // 横幅读 `ovData.alerts`：必须把第二份响应（/obs/alerts）接进来，
       // 否则首屏与定时刷新恒走"当前无告警"分支，只有点开面板后才正确（T1）。
-      alertsCache = results[1] || null
+      if (!alRes.ok) {
+        alertsCache = null
+        ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
+        ovError.value = obsLoadError(alRes.error, 'alerts')
+        return
+      }
+      const d = ovRes.data
+      alertsCache = alRes.data || null
+      ovStaleAt.value = ''
       ovData.value = Object.assign({}, d, { alerts: alertsCache })
       ovKpis.value = d.kpis || {}
       ovScope.value = d.scope || null
       ovCharts.value = d.charts || {}
-      ovLoading.value = false
       lastUpdate.value = new Date().toLocaleTimeString('zh-CN')
       loadSlo()
       // 图表渲染（nextTick 等 DOM 就位）
@@ -2775,7 +3126,8 @@ function loadOverview() {
     })
     .catch(function (e) {
       ovLoading.value = false
-      ovError.value = t('load_failed', { msg: e.message || e })
+      ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
+      ovError.value = obsLoadError(e, 'overview')
     })
 }
 function renderOverviewCharts() {
@@ -3182,7 +3534,7 @@ function refreshObs(isAuto) {
   if (_repoKey !== lastOpsRepoKey) {
     lastOpsRepoKey = _repoKey
     workerPage.value = 0
-  }''
+  }
   if (!isAuto) {
     API()
       .get('/dashboard/ops/probe-now')
@@ -3253,10 +3605,16 @@ const opsRuntimes = computed(() => {
 })
 const opsFailedAt = ref('')
 const opsStale = computed(() => !!opsFailedAt.value || opsDegraded.value.length > 0)
-function kpiVal(v) {
-  return v === null || v === undefined ? '—' : v
+function kpiVal(v, fmt) {
+  if (v === null || v === undefined) return '—'
+  return fmt ? fmt(v) : v
 }
-const taskStats = computed(() => ((realOps.value || {}).tasks || {}).issue_stats || {})
+const taskStats = computed(() => {
+  if (opsDegraded.value.indexOf('tasks') >= 0) {
+    return { total: null, completed: null, in_progress: null, failed: null, blocked: null }
+  }
+  return ((realOps.value || {}).tasks || {}).issue_stats || {}
+})
 const sortedWorkers = computed(() =>
   (opsWorkers.value.list || [] || []).slice().sort((a, b) => {
     const na = workerDisplayName(a).toLowerCase()
@@ -3518,6 +3876,73 @@ function tokForEngine(id) {
 function tokForTask(id) {
   return id ? tokNum(tokTasks.value[String(id)]) : '—'
 }
+function tokKey(repoKey, issueId) {
+  return String(repoKey || '') + '|' + String(issueId || '').replace(/^#/, '')
+}
+function issueTokenKey(iss) {
+  return tokKey(iss && iss.repoKey, iss && iss.issueId)
+}
+function tokRowKey(it) {
+  return tokKey(it && it.repo_key, it && it.issue_id)
+}
+const taskIssueTokenMap = computed(() => {
+  const m = {}
+  taskIssueTokens.value.forEach(function (it) {
+    m[tokRowKey(it)] = it
+  })
+  return m
+})
+const taskIssueStagesMap = computed(() => {
+  const m = {}
+  taskIssueStagesAll.value.forEach(function (st) {
+    const k = tokRowKey(st)
+    if (!m[k]) m[k] = []
+    m[k].push(st)
+  })
+  return m
+})
+function issueTokenTotal(iss) {
+  const it = taskIssueTokenMap.value[issueTokenKey(iss)]
+  return tokNum(it && it.total)
+}
+function issueTokenStages(iss) {
+  return taskIssueStagesMap.value[issueTokenKey(iss)] || []
+}
+function setTaskIssueTokens(d) {
+  if (!d || typeof d !== 'object') return
+  const stages = Array.isArray(d.stages) ? d.stages : []
+  const issues = Array.isArray(d.issues) ? d.issues : []
+  taskIssueTokens.value = issues.slice().sort(function (a, b) {
+    return Number(b.total || 0) - Number(a.total || 0)
+  })
+  taskIssueStagesAll.value = stages
+}
+function loadTaskIssueTokens() {
+  const full = repoFull()
+  const qs =
+    (full ? 'repo=' + encodeURIComponent(full) + '&' : '') +
+    'range=' +
+    encodeURIComponent(taskTokRange.value)
+  const seq = ++taskIssueTokensSeq
+  taskIssueTokensError.value = ''
+  API()
+    .get('/obs/tokens/stages?' + qs)
+    .then(function (d) {
+      if (seq !== taskIssueTokensSeq) return
+      setTaskIssueTokens(d)
+    })
+    .catch(function (e) {
+      if (seq !== taskIssueTokensSeq) return
+      taskIssueTokens.value = []
+      taskIssueStagesAll.value = []
+      taskIssueTokensError.value = t('load_failed', { msg: (e && e.message) || e })
+      console.error('[obs_tokens] load failed:', (e && e.message) || e)
+    })
+}
+function switchTaskTokRange(r) {
+  taskTokRange.value = r
+  loadTaskIssueTokens()
+}
 // 资源曲线
 function loadResHistory() {
   const repo = currentRepo()
@@ -3628,6 +4053,7 @@ watch(resRt, function () {
 function loadTimeline() {
   timelineLoading.value = true
   timelineError.value = ''
+  loadTaskIssueTokens()
   const full = repoFull()
   if (timelineCache && timelineCache.repo === full && Date.now() - timelineCache.ts < 30000) {
     timelineIssues.value = timelineCache.issues
@@ -4437,33 +4863,7 @@ function renderPgTrend() {
   }
 }
 
-// ═══ Token 卡（tasks Tab） ═══
-const tokCardHtml = computed(() => {
-  const items = Object.keys(tokEngines.value).map(function (id) {
-    return { id: id, total: tokEngines.value[id] }
-  })
-  if (!items.length) return ''
-  const rows = items
-    .map(function (it) {
-      return (
-        '<tr><td>engine #' +
-        esc(it.id) +
-        '</td><td class="ts t2">' +
-        tokNum(it.total) +
-        '</td></tr>'
-      )
-    })
-    .join('')
-  return (
-    '<div class="cd obv-tokcard"><div class="obv-tokhead"><span style="font-weight:600">' +
-    t('tok_title') +
-    '</span><span class="ts t3">' +
-    t('tok_hint', { n: tokNum(items.reduce((s, i) => s + Number(i.total || 0), 0)) }) +
-    '</span></div><div class="tw"><table><tbody>' +
-    rows +
-    '</tbody></table></div></div>'
-  )
-})
+
 
 // ═══ 弹窗：任务日志 ═══
 function openTaskLogModal(taskId, info) {
@@ -4867,10 +5267,12 @@ function testNotify() {
 
 // ═══ 总览 KPI 格式化 ═══
 const ovKpiSuccess = computed(() => {
+  if (ovSectionDegraded('tasks')) return '—'
   const k = ovKpis.value
   return k.success_rate === null || k.success_rate === undefined ? '—' : k.success_rate + '%'
 })
 const ovKpiP95 = computed(() => {
+  if (ovSectionDegraded('tasks')) return '—'
   const k = ovKpis.value
   if (k.p95_duration_s === null || k.p95_duration_s === undefined) return '—'
   return k.p95_duration_s >= 60
@@ -4878,13 +5280,17 @@ const ovKpiP95 = computed(() => {
     : Math.round(k.p95_duration_s) + 's'
 })
 const ovKpiEngines = computed(() => {
+  if (ovSectionDegraded('engines')) return '—'
   const k = ovKpis.value
-  return k.engines_total ? k.engines_online + ' / ' + k.engines_total : '—'
+  if (k.engines_total === null || k.engines_total === undefined) return '—'
+  return k.engines_online + ' / ' + k.engines_total
 })
 
 // ═══ 生命周期 ═══
 onMounted(function () {
   G.window._currentView = 'observability'
+  fbLoggedIn.value = isFbLoggedIn()
+  if (fbLoggedIn.value) trackFbExposeOnce()
   // Issue #2132 A3：可见性启停（后台停表、回前台立即刷一次）
   G.document.addEventListener('visibilitychange', _obsVisibilityHandler)
   // [B3 深链] #observability/sandboxes?provider_id=<id> —— SandboxView「查看沙箱实例」入口
@@ -4921,6 +5327,8 @@ onMounted(function () {
     loadOverview()
   } else if (sec === 'plugins') {
     loadPluginAll()
+  } else if (sec === 'mine') {
+    // 自定义看板组件自行加载（onMounted）
   } else {
     refreshObs()
     if (autoOn.value) startAuto()
@@ -5403,6 +5811,146 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.obv-headleft {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.obv-fb-entry {
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.obv-fb-ico {
+  font-size: 14px;
+  line-height: 1;
+}
+.obv-fb-full {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.25;
+}
+.obv-fb-main {
+  display: block;
+  text-align: left;
+}
+.obv-fb-sub {
+  display: block;
+  text-align: left;
+  font-weight: 400;
+  opacity: 0.65;
+  font-size: 10px;
+}
+.obv-fb-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1001;
+  background: rgba(0, 0, 0, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.obv-fb-panel {
+  width: 440px;
+  max-width: 92vw;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--c, #fff);
+  border-radius: 16px;
+  padding: 20px 24px;
+  box-shadow: 0 12px 50px rgba(0, 0, 0, 0.18);
+}
+.obv-fb-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--t1, #1d1d1f);
+  margin-bottom: 12px;
+}
+.obv-fb-kinds {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.obv-fb-kind-btn {
+  flex: 1;
+  padding: 8px 4px;
+  border-radius: 10px;
+  border: 1.5px solid var(--b, rgba(0, 0, 0, 0.1));
+  background: var(--c, #fff);
+  color: var(--t2, #3a3a3c);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  transition: all 0.15s;
+}
+.obv-fb-kind-btn.active {
+  border-color: var(--a-text, var(--a, #0071e3));
+  background: rgba(0, 113, 227, 0.06);
+  color: var(--a-text, var(--a, #0071e3));
+}
+.obv-fb-kind-ico {
+  font-size: 16px;
+}
+.obv-fb-text {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1.5px solid var(--b, rgba(0, 0, 0, 0.12));
+  background: var(--c, #fff);
+  font-size: 13px;
+  color: var(--t1, #1d1d1f);
+  font-family: inherit;
+  outline: none;
+  resize: vertical;
+  line-height: 1.5;
+}
+.obv-fb-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 6px 0 12px;
+  gap: 8px;
+}
+
+.obv-fb-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+.obv-fb-submit {
+  padding: 8px 22px;
+  border-radius: 10px;
+  border: none;
+  background: var(--a, #0071e3);
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  cursor: pointer;
+  font-family: inherit;
+}
+.obv-fb-submit:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+@media (max-width: 768px) {
+  .obv-fb-entry .obv-fb-full {
+    display: none;
+  }
+  .obv-fb-entry {
+    padding: 4px 8px;
+  }
 }
 .obv-autolbl {
   display: flex;
@@ -7136,6 +7684,66 @@ onBeforeUnmount(function () {
   background: var(--c);
   color: var(--t2);
   outline: none;
+}
+.obv-empty {
+  padding: 24px 8px;
+  text-align: center;
+  color: var(--t3);
+  font-size: 12px;
+}
+.obv-stale {
+  color: var(--o);
+}
+@media (max-width: 1440px) {
+  .obv-kpigrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 1280px) {
+  .obv-chartgrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-kpirow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .obv-wkgrid {
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  }
+}
+@media (max-width: 960px) {
+  .obv-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .obv-headtools {
+    flex-wrap: wrap;
+  }
+  .obv-bigtabs {
+    flex-wrap: wrap;
+  }
+  .obv-bigtabs a {
+    flex: 1 1 45%;
+  }
+  .obv-kpigrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .obv-kpirow {
+    grid-template-columns: 1fr;
+  }
+  .obv-wkgrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-content {
+    padding: 12px;
+  }
+}
+@media (max-width: 640px) {
+  .obv-kpigrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-bigtabs a {
+    flex: 1 1 100%;
+  }
 }
 @media (max-width: 1100px) {
   .eff-stats {

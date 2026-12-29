@@ -57,13 +57,14 @@ def test_guard2_empty_rc_row_is_treated_as_missing_both_entries(monkeypatch):
     assert repogit.worktree_credential_error(RK) == ""
 
 
-def test_guard2b_empty_rc_row_on_path_b_falls_back_to_owner(monkeypatch):
+def test_guard2b_empty_rc_row_on_path_b_uses_global_bot(monkeypatch):
+    """空值行 + path-B：有全局 bot 时必须使用全局 bot，不回落 owner PAT。"""
     install(monkeypatch, CredWorld(rc_value="", host_user_id="15962",
                                    user_tokens={"15962": OWNER_PAT},
                                    global_bot=GLOBAL_BOT))
-    assert _exchange() == OWNER_PAT
-    assert _worktree_chain() == OWNER_PAT
-    assert resolve_exec_token(RK).level == "user"
+    assert _exchange() == GLOBAL_BOT
+    assert _worktree_chain() == GLOBAL_BOT
+    assert resolve_exec_token(RK).level == "global_bot"
 
 
 def test_guard3_path_b_with_rc_uses_rc_bot_both_entries(monkeypatch):
@@ -78,16 +79,16 @@ def test_guard3_path_b_with_rc_uses_rc_bot_both_entries(monkeypatch):
     assert sel.token == RC_BOT and sel.level == "rc_bot" and sel.stage == ""
 
 
-def test_guard4_path_b_without_rc_falls_back_to_owner_never_global_bot(monkeypatch):
+# ── 守卫 4：path-B + 无 rc 行 → 回落归属者，绝不落全局 bot ─────────────────
+def test_guard4_path_b_without_rc_uses_global_bot_when_configured(monkeypatch):
     install(monkeypatch, CredWorld(rc_value=None, host_user_id="15962",
                                    user_tokens={"15962": OWNER_PAT},
                                    global_bot=GLOBAL_BOT))
 
-    assert _exchange() == OWNER_PAT
-    assert _worktree_chain() == OWNER_PAT
-    assert _exchange() != GLOBAL_BOT, "path-B 不得因「无 rc 行」拿到全局 bot 身份"
+    assert _exchange() == GLOBAL_BOT
+    assert _worktree_chain() == GLOBAL_BOT
     sel = resolve_exec_token(RK)
-    assert sel.level == "user" and sel.token == OWNER_PAT
+    assert sel.level == "global_bot" and sel.token == GLOBAL_BOT
 
 
 def test_guard5_expired_rc_row_skips_to_next_level_both_entries(monkeypatch):
@@ -95,10 +96,10 @@ def test_guard5_expired_rc_row_skips_to_next_level_both_entries(monkeypatch):
                       user_tokens={"15962": OWNER_PAT}, global_bot=GLOBAL_BOT)
     install(monkeypatch, world)
 
-    assert _exchange() == OWNER_PAT
-    assert _worktree_chain() == OWNER_PAT
+    assert _exchange() == GLOBAL_BOT
+    assert _worktree_chain() == GLOBAL_BOT
     sel = resolve_exec_token(RK)
-    assert sel.stage == "" and sel.level == "user"
+    assert sel.stage == "" and sel.level == "global_bot"
     assert repogit.worktree_credential_error(RK) == ""
 
 

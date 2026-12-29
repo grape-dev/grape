@@ -49,6 +49,11 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3892_install_worker_register_window.py -v
 
+      - name: Windows worker reinstall identity regression (pytest)
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_windows_worker_reinstall_identity.py -v
+
       - name: Worker boot registration tests (issue #7690)
         # 该用例带 skipif(win32)：Linux 恒 skip，只有本 job 能真正执行
         # -RegisterAtStartup 的开机触发器、S4U 身份、旧任务迁移、单实例守卫，
@@ -56,6 +61,13 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_windows_worker_startup.py -v
+      - name: "Session gitdir alternates LF + ref batch sync (issue #7396)"
+        # Windows 文本模式写 alternates 会落 CRLF，git 按 LF 断行后对象库全不可见；
+        # 同时 ref 同步改批量 --stdin 需覆盖 clone 形态的 symref（origin/HEAD）。
+        # 修复的行为在 Linux 上与默认换行不可区分，故按字节断言并放进 Windows 门禁。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_5284_session_gitdir_alternates.py -v
 
       - name: "Post-registration probe budget + stall watchdog (issue #5371, PR #2859)"
         # PR #2859 QA 复审 F1/F2：看门狗按 worker-heartbeat 的 mtime 判停滞，
@@ -74,6 +86,12 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_7691_windows_tmpdir.py -v
+
+
+      - name: "Skill materialization line-ending fidelity (issue #8145)"
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_lf_script_and_runs_bash" "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_crlf_bytes" "tests/mgmt/test_skill_materialize.py::test_pack_skill_dir_preserves_line_endings" -v
 
 
   linux-backend:
@@ -376,6 +394,23 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_runtime_install.py -v
 
+      - name: "Windows installer import smoke check via temp file (issue #8227)"
+        # Issue #8227：install-worker.ps1 用 `$VenvPy -c $smokeCode` 传多行 here-string，
+        # PowerShell 5.1 原生命令参数拼接剥掉内层双引号 → 首装 SyntaxError 中止；修复改为
+        # 写临时 .py 文件后按文件执行。静态守护（禁 -c $smokeCode / 临时文件+finally 清理 /
+        # 三安装器模块清单同源 / 冒烟按脚本路径执行）接入 linux-backend 门禁，行为面由 Windows 真机（PowerShell 5.1）复测。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_8227_install_smoke_ps1.py -v
+      - name: "Create task with scene_id triggers pipeline regression (issue #8228)"
+        # Issue #8228：set_issue_scene(ensure_row=True) 在 ensure_issue_task 之前预建 issue 行，
+        # 使 _task_created=False → created 翻 False → pipeline 不触发（无 issue_opened 事件与
+        # agent_tasks 行）。修复把 scene 写入挪到 ensure_issue_task 之后；用例覆盖 created=True
+        # + 触发一次 pipeline + scene 落库，并保留预存行复用的 #6645 语义。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_8228_create_scene_pipeline.py -v
+
       - name: Skills repo param + auth route regression tests (issues #1790/#1786)
         # Issue #1790/#1786 移植用例（repo 参数三态校验）与 tests/api/test_auth_routes.py
         # 此前未接入 linux-backend 门禁，回退只能靠人工 pytest；本 PR 修复 NameError 后
@@ -455,8 +490,8 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: |
-          python -m pytest tests/test_issue_3822_engine_model_prefix.py \
-            tests/test_issue_3822_hermes_fallback.py \
+          python -m pytest tests/runtime/test_issue_3822_engine_model_prefix.py \
+            tests/runtime/test_issue_3822_hermes_fallback.py \
             tests/runtime/test_issue_3822_model_config_alert.py \
             tests/insight/test_issue_3822_obs_model_config_alert.py -v
       - name: Deploy gateway upstream guard (issue #3764)
@@ -614,6 +649,8 @@ jobs:
             tests/runtime/test_issue_2706_branch_guard_lease_fallback.py \
             tests/runtime/test_issue_2933_readonly_log_failopen.py \
             tests/runtime/test_issue_7740_prepush_tmpdir.py \
+            tests/runtime/test_issue_8232_head_ref_terminal_marker.py \
+            tests/runtime/test_issue_7475_head_ref_alignment.py \
             tests/runtime/test_issue_993_branch_guard.py -v \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_agent_linked_push_path_uses_guard \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_direct_linked_push_path_uses_guard

@@ -141,6 +141,16 @@ def split_owner_repo(owner_repo: str) -> tuple[str, str]:
     return owner, repo
 
 
+def account_from_repo_key(repo_key: str) -> str:
+    """repo_key → 账号形态的属主缺省值（取顶层一段）。
+
+    账号字段不接受含斜杠的路径值；GitLab 子组 owner 只取其顶层组，
+    与历史缺省口径一致。
+    """
+    owner = split_owner_repo(repo_key)[0]
+    return owner.split("/", 1)[0] if owner else ""
+
+
 def _warn(msg: str) -> None:
     _log.warning(msg)
 
@@ -718,6 +728,14 @@ A2A_TARGET_SCENE_MISSING_NODE = "A2A_TARGET_SCENE_MISSING_NODE"
 A2A_MISSING_CROSS_PIPELINE_FIELDS = "A2A_MISSING_CROSS_PIPELINE_FIELDS"
 
 A2A_ISSUE_SYNC_ALREADY_HANDED_OFF = "A2A_ISSUE_SYNC_ALREADY_HANDED_OFF"
+
+A2A_ISSUE_SYNC_ALREADY_HANDED_OFF = "A2A_ISSUE_SYNC_ALREADY_HANDED_OFF"
+"""Issue #7007：生命周期锚在本轮 TTL 内已绑定活跃/完成交棒事件 → 不重派。
+
+与 ``duplicate_handoff``（目标场景已有前序交办在跑、前序终态后可重派）区分：
+本码表示「同一 PR→Issue 的生命周期交棒已经发生」，需 ``force=true`` 显式重派，
+不是等待前序完成的临时重复。
+"""
 
 A2A_GATE_DUPLICATE_FINGERPRINT = "A2A_GATE_DUPLICATE_FINGERPRINT"
 

@@ -16,6 +16,19 @@ os.environ["DEVOPS_DB_PATH"] = "/tmp/test_issue_372_round2.db"
 if os.path.exists("/tmp/test_issue_372_round2.db"):
     os.remove("/tmp/test_issue_372_round2.db")
 
+
+@pytest.fixture(autouse=True)
+def _isolate_global_bot_identity(monkeypatch):
+    import src.kernel.token_resolver as tr
+
+    class _EmptyResolution:
+        token = ""
+        agent_identity = ""
+
+    monkeypatch.setattr(tr, "global_bot_identity_required", lambda repo_key: False)
+    monkeypatch.setattr(tr, "global_bot_identity_preferred", lambda repo_key: False)
+    monkeypatch.setattr(tr, "resolve_exec_token", lambda repo_key: _EmptyResolution())
+
 class TestR10ErrorsFormat:
 
     def test_t2_01_r10_errors_is_json_list(self):
@@ -52,7 +65,7 @@ class TestR7EmailVerified:
 
     def test_t2_03_no_email_config_email_verified_false(self):
         from src.domains.mgmt.auth.grape_account_db import create_grape_account
-        with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
+        with patch("src.domains.mgmt.auth.grape_account_db._mg_db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"), \
              patch("src.domains.mgmt.auth.grape_account_db.hash_password", return_value="hash"):
             cursor = MagicMock()
@@ -64,7 +77,7 @@ class TestR7EmailVerified:
 
     def test_t2_04_with_email_config_email_verified_true(self):
         from src.domains.mgmt.auth.grape_account_db import create_grape_account
-        with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
+        with patch("src.domains.mgmt.auth.grape_account_db._mg_db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"), \
              patch("src.domains.mgmt.auth.grape_account_db.hash_password", return_value="hash"):
             cursor = MagicMock()
@@ -90,7 +103,7 @@ class TestWebhookSecretFallback:
 
     def test_t2_06_get_webhook_token_fallback_to_old_token(self):
         from src.domains.mgmt.user.db import get_webhook_token_by_repo
-        with patch("src.domains.mgmt.user.db.db") as mock_db, \
+        with patch("src.domains.mgmt.user.db._mg_db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"):
             cursor = MagicMock()
             cursor.fetchone.return_value = ("", "old_bot_token", "")
@@ -120,39 +133,48 @@ class TestServiceGetTaskToken:
 
 class TestRepairHostGithubBotInvite:
 
-    def test_t2_09_github_bot_no_permission_calls_add_collaborator(self):
-        import inspect
-        from src.domains.mgmt.routes.repos import repair_host
-        source = inspect.getsource(repair_host)
-        assert "invite_bot_collaborator" in source, \
-            "repair_host should call invite_bot_collaborator (card-driven)"
-        lines = source.split("\n")
-        found_if_not_bot_ok = False
-        found_add_github = False
-        for line in lines:
-            stripped = line.lstrip()
-            indent = len(line) - len(stripped) if stripped else 0
-            if "if not bot_ok:" in stripped and indent <= 8:
-                found_if_not_bot_ok = True
-            if "invite_bot_collaborator" in stripped and found_if_not_bot_ok:
-                found_add_github = True
-        assert found_if_not_bot_ok, "if not bot_ok should be at if/else sibling level (indent <= 8)"
-        assert found_add_github, "invite_bot_collaborator (card-driven) should be called after if not bot_ok"
+    def test_t2_09_github_bot_no_permission_calls_add_collaborator(self, monkeypatch):
+        """T2-09: 编排层调用 ensure_bot_maintainer 成功时返回 bot 身份并持久化绑定。"""
+        import src.domains.mgmt.routes.repos as repos_mod
+        import src.domains.mgmt.user.repo_manager as rm
+        calls, persisted = [], []
+        monkeypatch.setattr(rm, "ensure_bot_maintainer",
+                            lambda *a, **kw: calls.append((a, kw)) or {
+                                "ok": True, "access_level": 30})
+        monkeypatch.setattr(repos_mod, "_persist_repo_bot_binding",
+                            lambda *a, **kw: persisted.append((a, kw)) or True)
+        out = repos_mod._ensure_bot_identity_for_hosting(
+            "gitcode:o/r", "o", "r", "BT", "bot", "OT", "gitcode")
+        assert out["identity"] == "bot" and out["bot_username"] == "bot"
+        assert calls and persisted
 
-    def test_t2_10_github_bot_still_missing_fallback_to_path_b(self):
-        import inspect
-        from src.domains.mgmt.routes.repos import repair_host
-        source = inspect.getsource(repair_host)
-        assert 'return {"status": "error", "host_status": "bot_missing"' not in source, \
-            "repair_host should not return error bot_missing (should fallback to path B)"
-        assert "falling back to path B" in source, \
-            "repair_host should fallback to path B when bot fails"
+    def test_t2_10_github_bot_still_missing_fallback_to_path_b(self, monkeypatch):
+        """T2-10: 全局 bot 管理档复核失败必须抛 409 bot_permission_required，不落绑定。"""
+        import pytest
+        from fastapi import HTTPException
+        import src.domains.mgmt.routes.repos as repos_mod
+        import src.domains.mgmt.user.repo_manager as rm
+        persisted = []
+        monkeypatch.setattr(rm, "ensure_bot_maintainer",
+                            lambda *a, **kw: {"ok": False,
+                                              "bot_status": "bot_missing",
+                                              "access_level": 0})
+        monkeypatch.setattr(repos_mod, "_persist_repo_bot_binding",
+                            lambda *a, **kw: persisted.append(a) or True)
+        monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
+                            lambda *a, **kw: None)
+        with pytest.raises(HTTPException) as ei:
+            repos_mod._ensure_bot_identity_for_hosting(
+                "gitcode:o/r", "o", "r", "BT", "bot", "OT", "gitcode")
+        assert ei.value.status_code == 409
+        assert ei.value.detail["error_code"] == "bot_permission_required"
+        assert not persisted
 
 class TestHasRefreshTokenStatus4:
 
     def test_t2_11_has_refresh_token_true_for_status_4(self):
         from src.domains.mgmt.auth.grape_account_db import _has_refresh_token
-        with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
+        with patch("src.domains.mgmt.auth.grape_account_db._mg_db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"), \
              patch("src.domains.mgmt.auth.grape_account_db._safe_decrypt", return_value="refresh_token_value"):
             cursor = MagicMock()
@@ -167,7 +189,7 @@ class TestHasRefreshTokenStatus4:
 
     def test_t2_12_has_refresh_token_false_for_status_0(self):
         from src.domains.mgmt.auth.grape_account_db import _has_refresh_token
-        with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
+        with patch("src.domains.mgmt.auth.grape_account_db._mg_db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"):
             cursor = MagicMock()
             cursor.fetchone.return_value = None
@@ -266,22 +288,28 @@ class TestR10IssueCommentBestEffort:
 class TestCreateNewRepoGithubPathB:
 
     def test_t2_20_create_new_repo_github_with_global_bot_uses_path_a(self):
-        import inspect
-        from src.domains.mgmt.routes.repos import create_new_repo
-        source = inspect.getsource(create_new_repo)
-        assert "_use_path_b = True" not in source or "_use_path_b = not" in source, \
-            "create_new_repo GitHub should not hardcode _use_path_b = True"
-        assert "get_global_bot_token_for" in source, \
-            "create_new_repo should call get_global_bot_token_for (card-driven unified entry)"
+        """T2-20: 平台卡 webhook 形态派生 path B 与 owner webhook 模式。"""
+        from src.domains.mgmt.user.repo_manager import (
+            owner_webhook_mode, resolve_use_path_b)
+        assert resolve_use_path_b({"webhook_secret_mode": "random_secret"}, "") is True
+        assert resolve_use_path_b({"webhook_secret_mode": "token_compare"},
+                                  "bot-token") is False
+        assert resolve_use_path_b({"webhook_secret_mode": "token_compare"}, "") is True
+        assert owner_webhook_mode({"webhook_dialect": "github_web"}, False) is True
+        assert owner_webhook_mode({"webhook_dialect": "gitcode_standard"}, False) is False
 
     def test_t2_21_create_new_repo_github_without_global_bot_uses_path_b(self):
-        import inspect
-        from src.domains.mgmt.routes.repos import create_new_repo
-        source = inspect.getsource(create_new_repo)
-        assert "_use_path_b = not" in source, \
-            "create_new_repo GitHub should set _use_path_b = not <bot_token>"
-        assert "if _use_path_b else" in source, \
-            "create_new_repo GitHub should conditionally generate webhook_secret"
+        """T2-21: 随机 webhook 密钥每次不同；webhook 模式按平台卡方言派生。"""
+        from src.domains.mgmt.routes.repos import _new_webhook_secret
+        from src.domains.mgmt.user.repo_manager import owner_webhook_mode
+        a = _new_webhook_secret()
+        b = _new_webhook_secret()
+        assert a and b and a != b and len(a) >= 32
+        assert owner_webhook_mode({"webhook_dialect": "github_web"}, False) is True
+        assert owner_webhook_mode(
+            {"webhook_dialect": "gitcode_standard",
+             "webhook_secret_mode": "token_compare",
+             "webhook_owner_required": True}, False) is False
 
 class TestGithubUserTokenWorktreePr:
 
@@ -361,7 +389,7 @@ class TestExistingWebhookRemoveFailSecret:
 
     def test_webhook_token_by_repo_empty_secret_fallback_to_old_token(self):
         from src.domains.mgmt.user.db import get_webhook_token_by_repo
-        with patch("src.domains.mgmt.user.db.db") as mock_db, \
+        with patch("src.domains.mgmt.user.db._mg_db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"):
             cursor = MagicMock()
             cursor.fetchone.return_value = ("", "OLD_BOT_TOKEN", "")
@@ -441,13 +469,16 @@ class TestR10IssueCommentDedup:
                 break
         assert _already_notified is False, "should not detect existing Token expired notification"
 
-    def test_t4_04_fetch_issue_comments_provider_dispatch(self):
-        import inspect
+    def test_t4_04_fetch_issue_comments_provider_dispatch(self, monkeypatch):
+        """T4-04: _fetch_issue_comments 委托卡驱动读评论入口并透传参数。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
         from src.domains.runtime.engine.service import _fetch_issue_comments
-        source = inspect.getsource(_fetch_issue_comments)
-        assert "_github_req" in source, "_fetch_issue_comments should use _github_req for GitHub"
-        assert "api.github.com" in source, "GitHub branch should hit api.github.com"
-        assert "VcsApiClient" in source, "_fetch_issue_comments should use VcsApiClient for non-GitHub"
+        got = []
+        monkeypatch.setattr(ep, "_list_issue_comments_card",
+                            lambda *a: got.append(a) or [{"id": 1, "body": "x"}])
+        out = _fetch_issue_comments("gitcode:o/r", "o/r", "42", "tok")
+        assert out == [{"id": 1, "body": "x"}]
+        assert got == [("gitcode:o/r", "o/r", "42", "tok")]
 
     def test_t4_05_fetch_issue_comments_failure_returns_empty_list(self):
         from src.domains.runtime.engine.service import _fetch_issue_comments

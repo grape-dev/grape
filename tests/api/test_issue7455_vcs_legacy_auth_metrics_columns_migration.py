@@ -4,7 +4,7 @@ import pytest
 
 from src.api import db_setup as ds
 
-MIG_VERSION = "202612180001"
+MIG_VERSION = "202612270007"
 MIG_NAME = "issue7455-vcs-legacy-auth-metrics-columns"
 TABLE = "runtime_credentials"
 COLUMNS = (

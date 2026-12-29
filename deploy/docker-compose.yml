@@ -39,7 +39,8 @@
 #     last-good 时缺失按空配置、坏 JSON 返回空并重试，生产判据需同时设 GRAPE_HOST_ENV/prod DB 标记兜底。
 #   - 仓库根目录 .env 经下面每个服务的 env_file: ../.env 注入容器：ADMIN_JWT_SECRET /
 #     GRAPE_LLM_TOKEN_SECRET（均为可选兼容回退：单密钥无 kid 轮换；首次上线直接用池时可省略；仅已上过
-#     env-only 版本或分支前已有旧 env 时用于兼容旧 token/旧票据）、GRAPE_HOST_ENV、DEVOPS_DB_*、OBS_* 等
+#     env-only 版本或分支前已有旧 env 时用于兼容旧 token/旧票据）、GRAPE_AUTHZ_TOKEN（/v1/* 服务令牌，未配置默认 fail-closed 503；本地开发可显式 GRAPE_AUTHZ_ALLOW_LOOPBACK=1）、GRAPE_HOST_ENV、DEVOPS_DB_*、OBS_*、
+#     GRAPE_CHAT_FILE_ENC_KEY（OBS 存储时 chat 附件加密必配，四进程与多实例共享同一 key；64 位 hex 或 32 字节标准 base64，禁用 urlsafe；生成命令：python3 -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"）等
 #     写在这里；environment 列表中的同名变量会覆盖 env_file。
 #   - 四个容器均不再由 environment 注入 JWT_SECRET（生产只认 security.json jwt 池）；开发/单机
 #     quickstart 由仓库根 .env 的 JWT_SECRET 兼容回退，经 env_file 注入，生产部署不要把 JWT_SECRET
@@ -85,16 +86,21 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_server:app", "--host", "0.0.0.0", "--port", "38080",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--no-proxy-headers"]
     container_name: grape-server
+    networks:
+      - grape-net
     environment:
       - TZ=Asia/Shanghai
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=server
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
+      - GRAPE_GIT_PROXY_BASE=${GRAPE_GIT_PROXY_BASE:-}
     env_file:
       - path: ../.env
         required: false
@@ -126,12 +132,16 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_event_server:app", "--host", "0.0.0.0", "--port", "38081",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--no-proxy-headers"]
     container_name: grape-event-server
+    networks:
+      - grape-net
     environment:
       - TZ=Asia/Shanghai
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=event
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
@@ -160,19 +170,30 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_worker_server:app", "--host", "0.0.0.0", "--port", "38082",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--no-proxy-headers"]
     container_name: grape-worker-server
+    networks:
+      - grape-net
     environment:
       - TZ=Asia/Shanghai
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=worker
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
+      - GRAPE_GIT_PROXY_BASE=${GRAPE_GIT_PROXY_BASE:-}
       # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
       # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}
+      - GRADLE_USER_HOME=${GRADLE_USER_HOME:-/opt/gradle-user-home}
+      - ANDROID_HOME=${ANDROID_HOME:-/opt/android-sdk}
+      - ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-/opt/android-sdk}
+      - GRADLE_VERSION=${GRADLE_VERSION:-8.13}
+      - ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK:-35}
+      - ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS:-35.0.0}
     env_file:
       - path: ../.env
         required: false
@@ -180,6 +201,7 @@ services:
       - grape-data:/app/data
       # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
+      - grape-gradle-cache:/opt/gradle-user-home
       # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
       # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
       # entrypoint 对 worker 跳过写盘。
@@ -200,12 +222,16 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_insight_server:app", "--host", "0.0.0.0", "--port", "38083",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--no-proxy-headers"]
     container_name: grape-insight-server
+    networks:
+      - grape-net
     environment:
       - TZ=Asia/Shanghai
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=insight
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
@@ -230,6 +256,10 @@ services:
   nginx:
     image: nginx:1.27-alpine
     container_name: grape-nginx
+    networks:
+      - grape-net
+    environment:
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
     depends_on:
       - grape-server
       - grape-event-server
@@ -252,6 +282,7 @@ services:
       # 的自动 include，产生重复 upstream / 重复 listen 冲突。
       - ./nginx-grape-upstream.inc:/etc/nginx/conf.d/nginx-grape-upstream.inc:ro
       - ./nginx-grape-upstream-keepalive.inc:/etc/nginx/conf.d/nginx-grape-upstream-keepalive.inc:ro
+      - ./nginx-grape-proxy-mark.inc.template:/etc/nginx/templates/nginx-grape-proxy-mark.inc.template:ro
     restart: unless-stopped
     # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
     stop_grace_period: 45s
@@ -263,6 +294,35 @@ services:
       retries: 3
       start_period: 30s
 
+  alloy:
+    image: grafana/alloy:v1.5.1
+    container_name: grape-alloy
+    depends_on:
+      - grape-server
+      - grape-event-server
+      - grape-worker-server
+      - grape-insight-server
+      - nginx
+    env_file:
+      - path: ../.env
+        required: false
+    volumes:
+      - ./alloy-config.compose.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+
+networks:
+  grape-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.240.0/24
+
 volumes:
   grape-data:
   grape-audit:
+  grape-gradle-cache:

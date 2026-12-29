@@ -130,7 +130,7 @@ def test_fetch_pr_state_uses_paginated_client(monkeypatch):
     from src.domains.runtime.vcs.api_client import VcsApiClient
     captured = {}
 
-    def _list_prs(self, state="all", head="", max_pages=20):
+    def _list_prs(self, state="all", head="", max_pages=20, **kwargs):
         captured["state"], captured["head"] = state, head
         return [{"number": 5, "state": "closed", "merged": True,
                  "head": {"ref": BRANCH}, "base": {"ref": "weekly-mys"}}]
@@ -146,7 +146,7 @@ def test_list_prs_gitcode_paginates_until_short_page():
 
     calls = []
 
-    def _req(method, path):
+    def _req(method, path, **kwargs):
         import re as _re
         calls.append(path)
         page = int(_re.search(r"[?&]page=(\d+)", path).group(1))
@@ -173,7 +173,7 @@ def test_list_prs_github_uses_head_owner_branch():
 
     calls = []
 
-    def _req(method, path):
+    def _req(method, path, **kwargs):
         calls.append(path)
         return []
 
@@ -192,7 +192,7 @@ def test_list_prs_gitlab_encodes_project_path():
 
     calls = []
 
-    def _req(method, path):
+    def _req(method, path, **kwargs):
         calls.append(path)
         return []
 
@@ -213,7 +213,7 @@ def test_list_prs_error_passthrough():
     monkeypatch = pytest.MonkeyPatch()
     try:
         monkeypatch.setattr(c, "_request",
-                            lambda method, path: {"error": "HTTP 403"})
+                            lambda method, path, **kwargs: {"error": "HTTP 403"})
         assert c.list_prs() == {"error": "HTTP 403"}
     finally:
         monkeypatch.undo()

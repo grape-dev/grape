@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import re
@@ -63,74 +64,212 @@ def chat_file_key(conv_id: str, filename: str) -> str:
 _ENC_MAGIC = b"ENC1"
 _ENC_LOCK = threading.Lock()
 _enc_key = None
+_enc_key_state = "unset"
+_enc_key_reason = ""
+_enc_key_error = None
+_enc_selfcheck_logged = False
+_enc_reject_logged = False
+_ENC_KEY_ENV = "GRAPE_CHAT_FILE_ENC_KEY"
+_ENC_KEY_INVALID_REASONS = ("decode_failed", "illegal_char", "length_mismatch")
+
+
+def _enc_generation_command() -> str:
+    return "python3 -c \"import os,base64;print(base64.b64encode(os.urandom(32)).decode())\""
+
+
+def _enc_key_fingerprint(key: bytes) -> str:
+    return hashlib.sha256(key).hexdigest()[:8]
+
+
+def _enc_key_guidance(reason: str) -> str:
+    return (
+        f"chat file encryption key issue ({reason}): set {_ENC_KEY_ENV} in `/etc/grape/grape.env` "
+        "(file mode 0600) to 64 hex characters or standard base64 of 32 bytes "
+        "(urlsafe base64 containing '-' or '_' is rejected). Generate with: "
+        + _enc_generation_command()
+        + ". All processes (mgmt/worker/legacy) and all instances sharing OBS storage must use the same key; "
+        "configuration changes take effect after restart. "
+        f"MissingEnv={_ENC_KEY_ENV}"
+    )
+
+
+def _parse_enc_key(raw: str) -> tuple[bytes | None, str]:
+    if "-" in raw or "_" in raw:
+        return None, "illegal_char"
+    if len(raw) == 64:
+        try:
+            key = bytes.fromhex(raw)
+        except ValueError:
+            try:
+                decoded = base64.b64decode(raw, validate=True)
+            except Exception:
+                return None, "decode_failed"
+            return None, f"length_mismatch:{len(decoded)}"
+        if len(key) != 32:
+            return None, f"length_mismatch:{len(key)}"
+        return key, ""
+    try:
+        key = base64.b64decode(raw, validate=True)
+    except Exception:
+        return None, "decode_failed"
+    if len(key) != 32:
+        return None, f"length_mismatch:{len(key)}"
+    return key, ""
+
+
+def _ensure_enc_key_loaded() -> str:
+    global _enc_key, _enc_key_state, _enc_key_reason, _enc_key_error
+    if _enc_key_state != "unset":
+        return _enc_key_state
+    with _ENC_LOCK:
+        if _enc_key_state != "unset":
+            return _enc_key_state
+        raw = (os.environ.get(_ENC_KEY_ENV) or "").strip()
+        if raw:
+            key, reason = _parse_enc_key(raw)
+            if key is None:
+                _enc_key = None
+                _enc_key_state = "invalid"
+                _enc_key_reason = reason
+                _enc_key_error = None
+                return _enc_key_state
+            _enc_key = key
+            _enc_key_state = "ok"
+            _enc_key_reason = ""
+            _enc_key_error = None
+            return _enc_key_state
+        try:
+            from src.domains.runtime.storage import get_storage as _get_obs
+            obs_backend = _get_obs() is not None
+        except Exception as e:
+            err = EncryptionUnavailable(
+                f"chat file storage probe failed: {e}",
+                missing_env=_ENC_KEY_ENV,
+                reason="storage_probe_failed")
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = err.reason
+            _enc_key_error = err
+            raise err from e
+        if obs_backend:
+            _enc_key = None
+            _enc_key_state = "missing"
+            _enc_key_reason = "env_missing"
+            _enc_key_error = None
+            return _enc_key_state
+        key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
+        key = None
+        try:
+            os.makedirs(CHAT_FILE_STORAGE_DIR, exist_ok=True)
+            try:
+                with open(key_path, "rb") as f:
+                    key = f.read()
+            except FileNotFoundError:
+                key = None
+            if key is not None and len(key) != 32:
+                raise EncryptionUnavailable(
+                    f"chat file local .enc_key corrupt (length={len(key)}, expect 32); "
+                    f"fix or remove the file, or set {_ENC_KEY_ENV}",
+                    missing_env=_ENC_KEY_ENV,
+                    reason="local_key_corrupt")
+            if key is None:
+                import secrets as _secrets
+                key = _secrets.token_bytes(32)
+                with open(key_path, "wb") as f:
+                    f.write(key)
+                os.chmod(key_path, 0o600)
+                log.info("chat file encryption: generated local .enc_key "
+                         f"(set {_ENC_KEY_ENV} for multi-instance deployments)")
+        except EncryptionUnavailable as e:
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = e.reason or "local_key_corrupt"
+            _enc_key_error = e
+            raise
+        except OSError as e:
+            err = EncryptionUnavailable(
+                f"chat file enc key persist failed: {e}",
+                missing_env=_ENC_KEY_ENV,
+                reason="local_key_persist_failed")
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = err.reason
+            _enc_key_error = err
+            raise err from e
+        _enc_key = key
+        _enc_key_state = "ok"
+        _enc_key_reason = ""
+        _enc_key_error = None
+        return _enc_key_state
 
 
 def _load_enc_key() -> bytes | None:
-    global _enc_key
-    if _enc_key is not None:
+    state = _ensure_enc_key_loaded()
+    if state == "ok":
         return _enc_key
-    with _ENC_LOCK:
-        if _enc_key is not None:
-            return _enc_key
-        raw = (os.environ.get("GRAPE_CHAT_FILE_ENC_KEY") or "").strip()
-        if raw:
-            try:
-                if len(raw) == 64:
-                    key = bytes.fromhex(raw)
-                else:
-                    key = base64.b64decode(raw)
-                if len(key) != 32:
-                    log.warning("chat file enc key must be 32 bytes, got %d; encryption disabled" % len(key))
-                    key = None
-            except Exception as e:
-                log.warning(f"chat file enc key parse failed, encryption disabled: {e}")
-                key = None
-        else:
+    if _enc_key_error is not None:
+        raise _enc_key_error
+    return None
+
+
+def chat_file_enc_status() -> str:
+    if _enc_key_state != "unset":
+        return _enc_key_state
+    try:
+        if not (os.environ.get(_ENC_KEY_ENV) or "").strip():
             from src.domains.runtime.storage import get_storage as _get_obs
-            if _get_obs() is not None:
-                log.error("chat file encryption: GRAPE_CHAT_FILE_ENC_KEY required with "
-                          "OBS-backed storage; refusing unencrypted writes")
-                _enc_key = None
-                return _enc_key
-            key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
-            key = None
-            try:
-                os.makedirs(CHAT_FILE_STORAGE_DIR, exist_ok=True)
-                try:
-                    with open(key_path, "rb") as f:
-                        key = f.read()
-                except FileNotFoundError:
-                    key = None
-                if key is not None and len(key) != 32:
-                    raise EncryptionUnavailable(
-                        f"chat file local .enc_key corrupt (length={len(key)}, expect 32); "
-                        "fix or remove the file, or set GRAPE_CHAT_FILE_ENC_KEY")
-                if key is None:
-                    import secrets as _secrets
-                    key = _secrets.token_bytes(32)
-                    with open(key_path, "wb") as f:
-                        f.write(key)
-                    os.chmod(key_path, 0o600)
-                    log.info("chat file encryption: generated local .enc_key "
-                             "(set GRAPE_CHAT_FILE_ENC_KEY for multi-instance deployments)")
-            except EncryptionUnavailable:
-                raise
-            except OSError as e:
-                raise EncryptionUnavailable(
-                    f"chat file enc key persist failed: {e}") from e
-        _enc_key = key
-        return _enc_key
+            if _get_obs() is None:
+                key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
+                if not os.path.exists(key_path):
+                    return "ok"
+        return _ensure_enc_key_loaded()
+    except EncryptionUnavailable:
+        return "invalid"
+    except Exception:
+        return "invalid"
+
+
+def chat_file_enc_selfcheck() -> str:
+    global _enc_selfcheck_logged
+    try:
+        state = _ensure_enc_key_loaded()
+        reason = _enc_key_reason
+    except EncryptionUnavailable as e:
+        state = "invalid"
+        reason = e.reason or "local_key_corrupt"
+    except Exception as e:
+        state = "invalid"
+        reason = f"selfcheck_failed:{e}"
+    if state == "ok":
+        if not _enc_selfcheck_logged:
+            _enc_selfcheck_logged = True
+            log.info("chat file encryption selfcheck: ok fingerprint=sha256:%s",
+                     _enc_key_fingerprint(_enc_key))
+        return "ok"
+    if not _enc_selfcheck_logged:
+        _enc_selfcheck_logged = True
+        log.warning("%s", _enc_key_guidance(reason or state))
+    return state
 
 
 def reset_chat_file_enc_key() -> None:
-    global _enc_key
+    global _enc_key, _enc_key_state, _enc_key_reason, _enc_key_error, _enc_selfcheck_logged, _enc_reject_logged
     _enc_key = None
+    _enc_key_state = "unset"
+    _enc_key_reason = ""
+    _enc_key_error = None
+    _enc_selfcheck_logged = False
+    _enc_reject_logged = False
 
 
 def _encrypt_bytes(data: bytes) -> bytes:
     key = _load_enc_key()
     if key is None:
-        raise EncryptionUnavailable("chat file encryption key unavailable; set GRAPE_CHAT_FILE_ENC_KEY")
+        reason = _enc_key_reason or _enc_key_state
+        raise EncryptionUnavailable(
+            _enc_key_guidance(reason),
+            missing_env=_ENC_KEY_ENV,
+            reason=reason)
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     nonce = os.urandom(12)
     ct = AESGCM(key).encrypt(nonce, data, None)
@@ -153,7 +292,10 @@ class StorageReadError(RuntimeError):
 
 
 class EncryptionUnavailable(RuntimeError):
-    pass
+    def __init__(self, message: str, missing_env: str = "", reason: str = ""):
+        super().__init__(message)
+        self.missing_env = missing_env
+        self.reason = reason
 
 
 def _safe_chat_file_name(name: str, ext: str) -> str:
@@ -216,6 +358,7 @@ def _parse_chat_file_items(file_data: str) -> list:
 
 
 def _save_chat_files(file_data: str, conv_id: str) -> list:
+    global _enc_reject_logged
     if not file_data or not _RE_CONV_ID.match(conv_id or ""):
         return []
     storage = get_chat_file_storage()
@@ -232,6 +375,23 @@ def _save_chat_files(file_data: str, conv_id: str) -> list:
         key = chat_file_key(conv_id, fname)
         try:
             storage.save_bytes(key, _encrypt_bytes(rec["raw"]))
+        except EncryptionUnavailable as e:
+            reason_raw = str(e.reason or "")
+            code = ("file_encryption_key_invalid"
+                    if reason_raw.startswith(_ENC_KEY_INVALID_REASONS)
+                    else "file_encryption_unavailable")
+            missing_env = e.missing_env or _ENC_KEY_ENV
+            detail = str(e)
+            if f"MissingEnv={missing_env}" not in detail:
+                detail = f"{detail} (MissingEnv={missing_env})"
+            if not _enc_reject_logged:
+                _enc_reject_logged = True
+                log.warning(f"Chat: save file rejected key={key} code={code} {detail}")
+            saved.append({"name": rec["name"], "ext": rec["ext"],
+                          "error": {"code": code, "message": f"附件保存失败: {detail}",
+                                    "missing_env": missing_env,
+                                    "reason": e.reason or "unknown"}})
+            continue
         except Exception as e:
             log.warning(f"Chat: save file to storage failed (key={key}): {e}")
             saved.append({"name": rec["name"], "ext": rec["ext"],

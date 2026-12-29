@@ -87,7 +87,7 @@
                   <span class="ev__lbl">Seq:</span> <b>#{{ data.seq || '—' }}</b>
                 </div>
                 <div id="evEngineRow" v-html="engineText"></div>
-                <div><span class="ev__lbl">Skill:</span> {{ data.skill || agentType }}</div>
+                <div><span class="ev__lbl">Skill:</span> {{ data.skill || agentName }}</div>
                 <div id="evDurationRow" v-html="durationText"></div>
                 <div id="evStatusRow" @click="onInfoClick($event)" v-html="statusText"></div>
                 <div id="evFailReason" @click="onInfoClick($event)" v-html="failReasonText"></div>
@@ -150,7 +150,7 @@
       </div>
 
       <!-- 右栏：对话面板 -->
-      <div id="convPanel" class="cd ev__convpanel" :class="{ 'ev__convpanel--fs': convFs }">
+      <div id="convPanel" v-show="convPanelVisible" class="cd ev__convpanel" :class="{ 'ev__convpanel--fs': convFs }">
         <div class="ev__convhdr">
           <h3 class="ev__convtitle">{{ t('section_conversation', { name: agentName }) }}</h3>
           <div class="ev__convbtns">
@@ -196,7 +196,7 @@
             </div>
           </div>
           <div v-if="!convMessages.length" class="ev__convhint">
-            {{ t('conv_start_hint', { name: agentType }) }}
+            {{ t('conv_start_hint', { name: agentName }) }}
           </div>
         </div>
         <div v-if="gateOpen" id="convInputRow" class="ev__convinput">
@@ -208,7 +208,12 @@
             @input="autoResize($event)"
             @keydown.enter.exact.prevent="sendConversation"
           ></textarea>
-          <button class="bt bt-p bt-s" @click="sendConversation">{{ t('btn_send') }}</button>
+          <button
+            type="button"
+            class="ev__convsend"
+            :disabled="!convDraft.trim()"
+            @click="sendConversation"
+          >{{ t('btn_send') }}</button>
         </div>
       </div>
     </div>
@@ -319,7 +324,7 @@
           </div>
           <div class="ev__a2a-list">
             <div
-              v-for="a in ['vod', 'issue', 'coding', 'qa', 'sre']"
+              v-for="a in STAGE_ORDER"
               :key="a"
               :class="[
                 'ev__a2a-item',
@@ -330,8 +335,8 @@
               ]"
               @click="pickA2aRedo(a)"
             >
-              <span class="ev__a2a-ic">{{ A2A_ICONS[a] }}</span>
-              <span class="ev__a2a-name">{{ A2A_NAMES[a] }}</span>
+              <span class="ev__a2a-ic">{{ a2aIcon(a) }}</span>
+              <span class="ev__a2a-name">{{ a2aName(a) }}</span>
               <span v-if="a2aRedo.hasSceneInfo && !a2aRedo.inScene.includes(a)" class="ev__a2a-hint"
                 >{{ t('a2a_not_in_loop') }}</span
               >
@@ -444,7 +449,8 @@ import { createSessionPoller } from '../lib/pollGuard.js'
 // Issue #6693：事件所属需求号解析（PR 订阅伪 id / #0 不当作 Issue）
 import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
 // Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
-import { normalizeStage, stageLabel } from '../lib/stage-meta.js'
+import { normalizeStage, stageLabel, STAGE_ORDER } from '../lib/stage-meta.js'
+import { ROLES, toRole, toLegacy, agentText } from '../lib/roles.js'
 import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
 // Issue #7421：失败/挂起/阻塞回执与普通事件共用同一展示映射（列表/详情/看板）
 import { eventDisplay, traceOutcomeKind } from '../lib/event-receipt-status.js'
@@ -602,14 +608,28 @@ const scopeLabels = computed(() => ({
   issue_agent: t('scope_agent_solo'),
 }))
 const scopeIcons = { project: '📦', issue: '📋', issue_agent: '🤖' }
-const A2A_NAMES = {
-  vod: 'VOD Agent',
-  issue: 'Issue Agent',
-  coding: 'Coding Agent',
-  qa: 'QA Agent',
-  sre: 'SRE Agent',
+const A2A_NAME_FALLBACK = {
+  aligner: 'VOD Agent',
+  planner: 'Issue Agent',
+  generator: 'Coding Agent',
+  validator: 'QA Agent',
+  releaser: 'SRE Agent',
 }
-const A2A_ICONS = { vod: '🔍', issue: '📝', coding: '🤖', qa: '✅', sre: '🔧' }
+const A2A_ICONS = { aligner: '🔍', planner: '📝', generator: '🤖', validator: '✅', releaser: '🔧' }
+function a2aName(value) {
+  const role = toRole(value)
+  return agentText(
+    function (key) {
+      return G.I18N.t(key)
+    },
+    role,
+    'name',
+    A2A_NAME_FALLBACK[role] || role
+  )
+}
+function a2aIcon(value) {
+  return A2A_ICONS[toRole(value)] || ''
+}
 
 // ── helpers ──
 function fmtLocalTime(utcStr) {
@@ -631,17 +651,20 @@ function esc(s) {
 // ── props & 数据 ──
 const props = defineProps({ initialData: { type: Object, default: null } })
 const data = ref(props.initialData || {})
-const agentType = computed(() => data.value.agent_type || 'vod')
 const agentName = computed(() => {
-  const at = data.value.agent_type
-  return (
-    (G.window._AGENT_TYPES &&
-      at &&
-      G.window._AGENT_TYPES[at] &&
-      G.window._AGENT_TYPES[at].display_name) ||
-    at ||
-    'vod'
+  const raw = data.value.agent_type || ROLES[0]
+  const localized = agentText(
+    function (key) {
+      return G.I18N.t(key)
+    },
+    raw,
+    'name'
   )
+  if (localized) return localized
+  const meta =
+    G.window._AGENT_TYPES &&
+    (G.window._AGENT_TYPES[raw] || G.window._AGENT_TYPES[toLegacy(toRole(raw))])
+  return (meta && meta.display_name) || toRole(raw)
 })
 const backToTask = computed(() => G.window._eventFromTask && G.window._eventFromTask.taskId)
 // 「返回需求详情」打开事件所属 Issue 的具体详情，而不是回落需求列表。
@@ -660,11 +683,11 @@ const PREV_VIEW_CRUMB_KEYS = {
   tasks: 'app.crumb.requirements',
   pipe: 'app.nav.pipeline',
   dash: 'dashboard.scene_detail',
-  coding: 'agents.event.history_title',
-  qa: 'agents.event.history_title',
-  sre: 'agents.event.history_title',
-  vod: 'agents.event.history_title',
-  issue: 'agents.event.history_title',
+  aligner: 'agents.event.history_title',
+  planner: 'agents.event.history_title',
+  generator: 'agents.event.history_title',
+  validator: 'agents.event.history_title',
+  releaser: 'agents.event.history_title',
 }
 function goTaskBoard() {
   G.window._eventFromTask = null
@@ -683,7 +706,7 @@ const eventCrumbs = computed(function () {
     for (let i = trail.length - 1; i >= 0; i--) {
       const v = String((trail[i] && trail[i].view) || '')
       if (v === 'event') continue
-      const k = PREV_VIEW_CRUMB_KEYS[v]
+      const k = PREV_VIEW_CRUMB_KEYS[toRole(v)]
       if (k) { idx = i; key = k; break }
     }
     if (key) {
@@ -2005,11 +2028,11 @@ function openA2aRedo(seq) {
     })
 }
 function showA2aRedo(seq, sceneInfo) {
-  const agents = ['vod', 'issue', 'coding', 'qa', 'sre']
+  const agents = STAGE_ORDER
   a2aRedo.seq = seq
-  a2aRedo.inScene = sceneInfo.agents_in_scene || []
-  a2aRedo.doneAgents = sceneInfo.upstream_agents || []
-  a2aRedo.next = sceneInfo.next_agent || ''
+  a2aRedo.inScene = (sceneInfo.agents_in_scene || []).map(toRole)
+  a2aRedo.doneAgents = (sceneInfo.upstream_agents || []).map(toRole)
+  a2aRedo.next = toRole(sceneInfo.next_agent || '')
   a2aRedo.hasSceneInfo = a2aRedo.inScene.length > 0
   a2aRedo.sel = a2aRedo.next && agents.includes(a2aRedo.next) ? a2aRedo.next : ''
   a2aRedo.open = true
@@ -2024,7 +2047,7 @@ function doA2aRedo() {
   if (!agent) return
   const fire = function () {
     a2aRedo.open = false
-    G.API.post('/events/' + seq + '/a2a-redo', { agent: agent })
+    G.API.post('/events/' + seq + '/a2a-redo', { agent: toLegacy(agent) })
       .then(function (d) {
         if (d && d.skipped) G.app.showToast(t('a2a_redo_skipped', { reason: d.skipped }))
         else if (d && d.seq) {
@@ -2666,11 +2689,11 @@ onMounted(function () {
   line-height: 1.55;
   white-space: nowrap;
 }
-.ev__stagebadge--vod { color: #1d5db3; background: #e8f1fd; }
-.ev__stagebadge--issue { color: #c53030; background: #fdecec; }
-.ev__stagebadge--coding { color: #b26a00; background: #fff4e3; }
-.ev__stagebadge--qa { color: #8b3fbf; background: #f6ecfc; }
-.ev__stagebadge--sre { color: #1f8a3b; background: #e6f6ec; }
+.ev__stagebadge--aligner { color: #1d5db3; background: #e8f1fd; }
+.ev__stagebadge--planner { color: #c53030; background: #fdecec; }
+.ev__stagebadge--generator { color: #b26a00; background: #fff4e3; }
+.ev__stagebadge--validator { color: #8b3fbf; background: #f6ecfc; }
+.ev__stagebadge--releaser { color: #1f8a3b; background: #e6f6ec; }
 .ev__nonpipeline {
   font-size: 11px;
   color: var(--t3);
@@ -3376,18 +3399,26 @@ onMounted(function () {
 .ev__bubble--progress { color: var(--wb-muted, #6e6e73); }
 .ev__convinput {
   align-items: flex-end;
-  gap: 6px;
-  padding-top: 12px;
-  border-top: 1px solid var(--wb-line, #ececee);
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 12px;
+  background: var(--c);
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.ev__convinput:focus-within {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
 }
 .ev__convinput textarea {
   box-sizing: border-box;
   flex: 1;
-  min-height: 38px;
-  padding: 8px 10px;
-  border: 1px solid var(--wb-field-line, #e3e3e7);
-  border-radius: 8px;
-  background: var(--c);
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--wb-ink, #1d1d1f);
   font-family: inherit;
   font-size: 13px;
@@ -3400,8 +3431,34 @@ onMounted(function () {
 }
 .ev__convinput textarea::placeholder { color: var(--wb-subtle, #86868b); }
 .ev__convinput textarea:focus {
-  border-color: var(--wb-blue, #0071e3);
-  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
+  border-color: transparent;
+  box-shadow: none;
+}
+.ev__convsend {
+  flex-shrink: 0;
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--wb-ink, #1d1d1f);
+  border-radius: 9px;
+  background: var(--wb-ink, #1d1d1f);
+  color: var(--c, #fff);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .14s ease, border-color .14s ease, opacity .14s ease;
+}
+.ev__convsend:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, var(--c, #fff));
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, var(--c, #fff));
+}
+.ev__convsend:disabled {
+  opacity: .35;
+  cursor: not-allowed;
 }
 
 /* 任务日志 / 重派发等弹框对齐工作台弹窗规范 */
@@ -3523,11 +3580,11 @@ onMounted(function () {
 .ev__convinput #convInput,
 #convInputRow textarea {
   box-sizing: border-box;
-  min-height: 38px !important;
-  padding: 8px 10px !important;
-  border: 1px solid var(--wb-field-line, #e3e3e7) !important;
-  border-radius: 8px !important;
-  background: var(--c) !important;
+  min-height: 32px !important;
+  padding: 6px 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
   color: var(--wb-ink, #1d1d1f) !important;
   font-family: inherit !important;
   font-size: 13px !important;
@@ -3538,9 +3595,25 @@ onMounted(function () {
 }
 .ev__convinput #convInput:focus,
 #convInputRow textarea:focus {
-  border-color: var(--wb-blue, #0071e3) !important;
-  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
 }
+.ev__convinput .ev__convsend {
+  height: 32px !important;
+  min-height: 32px !important;
+  padding: 0 14px !important;
+  border: 1px solid var(--wb-ink, #1d1d1f) !important;
+  border-radius: 9px !important;
+  background: var(--wb-ink, #1d1d1f) !important;
+  color: var(--c, #fff) !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+}
+.ev__convinput .ev__convsend:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, var(--c, #fff)) !important;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, var(--c, #fff)) !important;
+}
+.ev__convinput .ev__convsend:disabled { opacity: .35 !important; cursor: not-allowed; }
 
 /* ── 事件详情主卡内容：对齐工作台视觉规范 ── */
 .ev .ev__main { border-color: var(--wb-card-line, #e7e7e7) !important; }

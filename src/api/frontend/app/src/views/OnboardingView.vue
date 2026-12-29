@@ -74,6 +74,7 @@
       @close="bindOpen = false"
       @bound="onBound"
     />
+
   </div>
 </template>
 
@@ -319,4 +320,5 @@ onMounted(function () {
   justify-content: center;
   box-shadow: 0 2px 8px rgba(52, 199, 89, 0.4);
 }
+
 </style>

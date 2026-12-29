@@ -108,6 +108,20 @@ def verify_session_token_for_repo(token: str, repo_key: str) -> dict | None:
     return None
 
 
+def session_token_matches_task(info: dict | None, task_id: str,
+                               repo_key: str, agent_type: str) -> bool:
+    if not info:
+        return False
+    if info.get("session_key") != task_id:
+        return False
+    if not info.get("repo_key") or not repo_key:
+        return False
+    from src.kernel.repo_key import same_repo_key
+    if not same_repo_key(info.get("repo_key"), repo_key):
+        return False
+    return info.get("agent_type") == agent_type
+
+
 SESSION_TOKEN_REVOKE_GRACE = 180
 
 TOKEN_REVOKED_OR_TASK_FINISHED = "TOKEN_REVOKED_OR_TASK_FINISHED"
@@ -127,7 +141,8 @@ SESSION_TOKEN_FAILURE_HINTS = {
     ),
     SNAPSHOT_EXPIRED: (
         "Invalid or expired session token; the shell environment snapshot is stale, "
-        "re-read GRAPE_SESSION_TOKEN from the agent runtime process environment and retry"
+        "re-fetch the platform-delivered task env (GET /api/runtime/tasks/{id}/env, "
+        "sync_task_session_token) for a fresh GRAPE_SESSION_TOKEN and retry"
     ),
     MISSING_TOKEN: (
         "Missing session token; GRAPE_SESSION_TOKEN was not injected by the dispatcher, "
@@ -170,11 +185,18 @@ def inspect_session_token(token: str) -> dict:
     except (TypeError, ValueError):
         _expires_at = 0
         expired = True
+    try:
+        _revoked_at = int(row[6] or 0)
+    except (TypeError, ValueError):
+        _revoked_at = 0
+    revoked = _revoked_at > 0
     if expired:
         return {"status": "expired", "info": info, "session_key": row[1],
-                "expires_at": _expires_at}
+                "expires_at": _expires_at, "revoked": revoked,
+                "revoked_at": _revoked_at}
     return {"status": "valid", "info": info, "session_key": row[1],
-            "expires_at": _expires_at}
+            "expires_at": _expires_at, "revoked": revoked,
+            "revoked_at": _revoked_at}
 
 
 def _is_task_finished(task_status: str) -> bool:
@@ -188,6 +210,8 @@ def classify_session_token_failure(token: str, task_status: str = "") -> str:
         return MISSING_TOKEN
     if status == "valid":
         return ""
+    if state.get("revoked"):
+        return TOKEN_REVOKED_OR_TASK_FINISHED
     if _is_task_finished(task_status):
         return TOKEN_REVOKED_OR_TASK_FINISHED
     return SNAPSHOT_EXPIRED
@@ -243,7 +267,8 @@ def purge_expired_session_tokens() -> int:
 
 SESSION_TOKEN_RECOVERY_HINT = (
     "Invalid or expired session token; if the shell environment snapshot is stale, "
-    "re-read GRAPE_SESSION_TOKEN from the agent runtime process environment and retry"
+    "re-fetch the platform-delivered task env (GET /api/runtime/tasks/{id}/env, "
+    "sync_task_session_token) for a fresh GRAPE_SESSION_TOKEN and retry"
 )
 
 
@@ -370,7 +395,7 @@ def verify_api_token(token: str) -> dict | None:
         if api_key_expired(row[5]):
             return {"error": "API_KEY_EXPIRED"}
         try:
-            _tokens.api_token_touch(row[0], str(_now()))
+            _tokens.api_token_touch(row[0], _utc_iso())
         except Exception:
             pass
         return {"api_token_id": row[0], "user_id": row[1], "name": row[2],

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 
@@ -99,8 +100,59 @@ def _release_half_open(rid: int, text: str, exit_code) -> None:
         log.debug(f"backend_failover: release half-open failed (runtime={rid}): {e}")
 
 
+def _is_engine_crash_errors(task_errors) -> bool:
+    from src.domains.runtime.agents.failure_info import (
+        ENGINE_FAILURE_CATEGORY_ENGINE_CRASH, engine_failure_category)
+    return engine_failure_category(task_errors) == ENGINE_FAILURE_CATEGORY_ENGINE_CRASH
+
+
+def _obs_span(name: str, attrs: dict | None = None):
+    try:
+        from src.kernel.otel import feature_span
+    except ImportError as _e:
+        log.debug("backend failover otel unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_span(name, attrs)
+
+
+def _obs_profile(labels: dict):
+    try:
+        from src.kernel.profiling import feature_profile
+    except ImportError as _e:
+        log.debug("backend failover profile unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_profile(labels)
+
+
+def _record_failover_metric(outcome: str, engine_crash: bool) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_engine_failover
+    except ImportError as _e:
+        log.debug("backend failover metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_failover(outcome, engine_crash)
+
+
 def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1,
-                        error_kind: str = "") -> str:
+                        error_kind: str = "", task_errors=None) -> str:
+    engine_crash = _is_engine_crash_errors(task_errors)
+    attrs = {"feature": "engine_failover",
+             "operation": "handle_task_failure",
+             "engine_crash": "true" if engine_crash else "false"}
+    with _obs_span("engine_failover.handle_failure", attrs), \
+            _obs_profile({"feature": "engine_failover",
+                          "operation": "handle_task_failure",
+                          "engine_crash": "true" if engine_crash else "false"}):
+        outcome = _handle_task_failure_impl(
+            task_id, task, error, exit_code=exit_code,
+            error_kind=error_kind, task_errors=task_errors)
+        _record_failover_metric(outcome, engine_crash)
+        return outcome
+
+
+def _handle_task_failure_impl(task_id: str, task: dict | None, error,
+                              exit_code=-1, error_kind: str = "",
+                              task_errors=None) -> str:
     if not task:
         return "not_backend"
     rid = int(task.get("runtime_id") or 0)
@@ -108,12 +160,14 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1,
         return "not_backend"
 
     text = str(error or "")
-    if is_retriable_finish_reason(error_kind) or \
-            classify_provider_response(text).get("kind"):
+    _engine_crash = _is_engine_crash_errors(task_errors)
+    if not _engine_crash and (
+            is_retriable_finish_reason(error_kind)
+            or classify_provider_response(text).get("kind")):
         _release_half_open(rid, text, exit_code)
         return _handle_provider_empty_failover(
             task_id, task, text, error_kind=error_kind)
-    if not is_backend_unavailable_error(text):
+    if not _engine_crash and not is_backend_unavailable_error(text):
         _release_half_open(rid, text, exit_code)
         return "not_backend"
 
@@ -129,35 +183,43 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1,
         return "not_backend"
     status, attempts, _event_seq, _pool_tag, _pool_agent_type, _agent_type = row
     if status == "queued":
+        if _engine_crash:
+            _persist_engine_anomaly(task_id, task_errors)
         return "already_requeued"
     if status != "running":
         return "not_backend"
 
     engine = _runtime_name(rid) or str(task.get("engine_name_snapshot") or "") or "-"
-    reason = text[:500]
+    reason = (text or ("engine crash" if _engine_crash else ""))[:500]
     attempts = int(attempts or 0)
     max_attempts = _failover_max()
+    _code_prefix = "ENGINE_CRASH" if _engine_crash else "BACKEND_UNAVAILABLE"
+    _exhausted_note = ("engine crash and failover attempts exhausted; task will be failed"
+                       if _engine_crash else
+                       "backend unavailable and failover attempts exhausted; task will be failed")
 
     circuit = backend_health.note_backend_failure(rid, reason)
     if attempts >= max_attempts:
         _append_error(task_id, {
-            "error_code": "BACKEND_UNAVAILABLE_EXHAUSTED",
+            "error_code": f"{_code_prefix}_EXHAUSTED",
             "attempts": attempts,
             "max": max_attempts,
             "runtime_id": rid,
             "engine": canonical_engine_type(engine) or engine,
             "reason": reason[:120],
-            "note": "backend unavailable and failover attempts exhausted; task will be failed",
+            "note": _exhausted_note,
         })
         log.warning(
-            f"BACKEND_FAILOVER_EXHAUSTED: task_id={task_id} runtime_id={rid} engine={engine} "
+            f"{_code_prefix}_EXHAUSTED: task_id={task_id} runtime_id={rid} engine={engine} "
             f"attempts={attempts}/{max_attempts} reason={reason[:120]}")
         return "exhausted"
 
     if not _requeue_with_recheck(task_id, "backend_failover"):
         return "not_backend"
+    if _engine_crash:
+        _persist_engine_anomaly(task_id, task_errors)
     _append_error(task_id, {
-        "error_code": "BACKEND_UNAVAILABLE_FAILOVER",
+        "error_code": f"{_code_prefix}_FAILOVER",
         "attempt": attempts + 1,
         "max": max_attempts,
         "runtime_id": rid,
@@ -166,7 +228,7 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1,
         "note": "requeued to another healthy runtime; failed runtime circuit-opened",
     })
     log.info(
-        f"BACKEND_FAILOVER_REQUEUE: task_id={task_id} runtime_id={rid} engine={engine} "
+        f"{_code_prefix}_FAILOVER_REQUEUE: task_id={task_id} runtime_id={rid} engine={engine} "
         f"attempt={attempts + 1}/{max_attempts} "
         f"circuit_open_until={circuit.get('circuit_open_until', '')}")
     return "requeued"
@@ -201,6 +263,13 @@ def provider_empty_response_text(task_errors) -> str:
 def recover_provider_empty_on_complete(task_id: str, task: dict | None,
                                        exit_code=1, task_errors=None,
                                        structured_kind: str = "") -> str:
+    from src.domains.runtime.agents.failure_info import (
+        ENGINE_FAILURE_CATEGORY_ENGINE_CRASH, engine_failure_category)
+    if engine_failure_category(task_errors) == ENGINE_FAILURE_CATEGORY_ENGINE_CRASH:
+        return handle_task_failure(
+            task_id, task,
+            provider_empty_response_text(task_errors) or "engine crash",
+            exit_code, task_errors=task_errors)
     coded = str(structured_kind or "").strip().lower() \
         or structured_empty_kind(task_errors)
     if coded and coded != FINISH_PROVIDER_EMPTY_RESPONSE:
@@ -209,7 +278,7 @@ def recover_provider_empty_on_complete(task_id: str, task: dict | None,
     if not coded and not text:
         return "not_backend"
     return handle_task_failure(task_id, task, text, exit_code,
-                               error_kind=coded)
+                               error_kind=coded, task_errors=task_errors)
 
 
 def _engine_label(rid: int, task: dict) -> str:
@@ -338,6 +407,16 @@ def _handle_provider_empty_failover(task_id: str, task: dict, text: str,
             task_id, rid, engine, text, attempts, max_attempts, tool_count)
     return _requeue_provider_empty(
         task_id, rid, engine, text, attempts, max_attempts, tool_count, decision)
+
+
+def _persist_engine_anomaly(task_id: str, task_errors) -> None:
+    try:
+        from src.domains.runtime.agents.failure_info import engine_anomaly_task_entry
+        entry = engine_anomaly_task_entry(task_errors)
+        if entry:
+            _append_error(task_id, entry)
+    except Exception as e:
+        log.warning(f"backend_failover: persist engine anomaly failed for {task_id}: {e}")
 
 
 def _append_error(task_id: str, entry: dict) -> None:

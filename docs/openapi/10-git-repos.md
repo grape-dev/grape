@@ -411,6 +411,15 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 **返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。请求带 `priority`/`issue_type` 时写后回读核验，上游 200 未落地返回 422（附已建 Issue 号）。
 
+> **幂等合并（Issue #7714）**：当入站来单匹配到既有开放 Issue（同题/同源），返回 **201** + 既有 Issue 对象，并增补以下增量字段：
+> - `created`（bool，false）— 未实际新建
+> - `merged`（bool，true）— 已合并入既有 Issue
+> - `merged_into`（int）— 目标 Issue 号
+> - `matched_by`（string）— 匹配依据
+> - `merge_note_posted`（bool）— 合并说明是否回写成功
+>
+> 回读失败时返回 **502** `merged_issue_readback_failed`（附 `merged_into`/`matched_by`）。
+
 ### GET /api/git-repo/{owner}/{repo}/issues/{number}
 
 **返回（200）**：单个 Issue 对象（结构同上）。**错误**：404。
@@ -504,6 +513,10 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 ### GET /api/git-repo/{owner}/{repo}/pulls/{number}
 
 **返回（200）**：单个 PR 对象（结构同上）。**错误**：404。
+
+> **Issue #7696（PR 标识三字段回读与 create 同构）**：响应恒带 `source_branch` / `target_branch` / `web_url`，分别取上游 PR 对象的 `head.ref` / `base.ref` / `html_url`（provider 原生 `source_branch` / `target_branch` / `web_url` 形态兼容读取），与 `pulls create` 返回的三字段同口径。三字段均为可空 `string | null`：上游未给出或为空值时输出**显式 `null`**（不出现空串）。
+
+> **Issue #8177（分支与 sha 字段归一）**：响应同时恒带 `sha`，取上游 PR 的 `head.sha`（GitLab 优先 `head.sha`，缺失时依次回退顶层 `sha`/`head_sha` 与 `diff_refs.head_sha`），并与 `source_branch` / `target_branch` / `web_url` 一起经 provider 入站映射归一；上述身份字段均为可空 `string | null`，上游未给出或为空值时输出**显式 `null`**，原有 `head` / `base` 结构保持不变。`pulls get` 另从归一结果派生四个扁平字段：`head_sha`（= `sha`）、`base_sha`、`head_ref`（= `source_branch`）、`base_ref`（= `target_branch`），缺省时输出空串 `""`（与身份字段的显式 `null` 形态区分）。
 
 > **Issue #5204（head 分支删除重建后的重解析）**：当 PR 的 head 同名分支被删除后重建、首次推送或 force-push，provider 可能仍返回旧 `head.sha`（只有 close→open 才刷新）。本接口会比对记录 `head.sha` 与远端 head 分支 tip：失配时用远端 tip 覆盖 `head.sha`（`head_sha_refreshed=true`、`head_sha_source=remote_branch_tip`、`recorded_head_sha=<旧值>`），并附加显式告警块：
 > ```json

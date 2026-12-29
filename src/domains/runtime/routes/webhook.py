@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from src.kernel.config import log
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
+from src.domains.runtime.issue_intake import _DEDUP_LOOKUP_WINDOW
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.domains.runtime.event_store import REPLAYABLE_EVENT_STATUSES
 from src.kernel.issue_ident import (
@@ -32,9 +33,13 @@ from src.kernel.repo_key import (
     a2a_gate_error_code,
 )
 from src.api.deps import get_user_or_none
+from src.domains.runtime.a2a_repo_scope import (
+    InvalidRepositoryError,
+    normalize_a2a_repository,
+)
 from src.api.auth_caps import is_jwt_or_api_key
 from src.domains.runtime.pipeline.event_pipeline import run_pipeline, resolve_actor_account
-from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
+from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
 from src.kernel import webhook_metrics as _webhook_metrics
 from src.api.pipeline_constants import (
     DISPATCHABLE_AGENTS,
@@ -117,10 +122,53 @@ def persist_webhook_event(repo_key: str, provider: str, event_header: str,
 
     result = enqueue_webhook(repo_key=repo_key, provider=provider,
                              event_header=event_header, body=body, headers=headers)
-    from src.domains.runtime.grape_context_handoff import deliver_webhook
-
-    deliver_webhook(repo_key, provider, event_header, body, headers)
+    _context_on_webhook(repo_key, provider, event_header, body, result)
     return result
+
+
+def _context_on_webhook(repo_key: str, provider: str, event_header: str, body: bytes, result: dict) -> None:
+    import hashlib
+    import json
+
+    if not repo_key or not event_header:
+        return
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return
+    delivery_id = str((result or {}).get("id") or "")
+    if not delivery_id:
+        delivery_id = str(payload.get("delivery_id") or payload.get("id") or "")
+    if not delivery_id:
+        return
+    try:
+        from src.kernel import cross_write
+        from src.kernel import db_registry
+        from src.domains.mgmt import public as _mgmt_public
+
+        digest = hashlib.sha256(f"{repo_key}:{delivery_id}".encode("utf-8")).hexdigest()
+        item = {"repo_key": repo_key, "provider": provider, "event_header": event_header,
+                "payload": payload, "delivery_id": delivery_id}
+
+        def _apply() -> None:
+            if db_registry.domain_route("mgmt") == "unavailable":
+                raise RuntimeError("mgmt domain unavailable for context webhook ingest")
+            _mgmt_public.context_ingest_webhook(
+                repo_key, provider, event_header, payload, delivery_id)
+
+        result = cross_write.submit(
+            "mgmt", "context_webhook_ingest", f"context-webhook:{digest}", item, _apply)
+        if result.get("status") == "failed":
+            import logging
+            logging.getLogger(__name__).warning(
+                f"context webhook ingress queued for retry repo={repo_key} delivery={delivery_id}: "
+                f"{result.get('error')}")
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning(
+            f"context webhook ingress failed repo={repo_key} delivery={delivery_id}: {exc}")
 
 
 def _issue_opened_number(payload: dict) -> str:
@@ -376,11 +424,17 @@ def _has_active_a2a_event(repo_key: str, issue_id: str, agent_type: str,
         from src.kernel.db_registry import cursor_for
         with cursor_for("runtime") as c:
             if scene_id:
-                c.execute(
+                _agent = str(agent_type or "").strip()
+                _sql = (
                     "SELECT seq FROM events WHERE repo_key=? AND issue_id=? "
                     "AND event_type='a2a_event' AND status IN ('running','dispatched') "
-                    "AND scene_id=? ORDER BY seq DESC LIMIT 1",
-                    (repo_key, issue_id, scene_id))
+                    "AND scene_id=?")
+                _params = [repo_key, issue_id, scene_id]
+                if _agent:
+                    _sql += " AND agent_type=?"
+                    _params.append(_agent)
+                _sql += " ORDER BY seq DESC LIMIT 1"
+                c.execute(_sql, tuple(_params))
                 row = c.fetchone()
                 return (row[0] if row else 0)
             c.execute(
@@ -401,6 +455,98 @@ def _has_active_a2a_event(repo_key: str, issue_id: str, agent_type: str,
         _a2a_gate_degraded("dedup_unavailable", repo_key=repo_key, issue_id=issue_id,
                            agent=agent_type, exc=_de, sink=degraded)
         return 0
+
+
+def _handoff_event_source_seq(payload) -> int:
+    """Issue #7727：取事件 payload 中的源事件 seq（兼容历史字段名）。"""
+    if not isinstance(payload, dict):
+        return 0
+    for _key in ("source_event_seq", "source_seq", "ref_seq"):
+        try:
+            _seq = int(payload.get(_key) or 0)
+        except (TypeError, ValueError):
+            _seq = 0
+        if _seq > 0:
+            return _seq
+    return 0
+
+
+def _handoff_event_idempotency_key(row_key, payload) -> str:
+    """Issue #7727：事件幂等键列优先，缺失回退 payload.idempotency_key。"""
+    _key = str(row_key or "").strip()
+    if _key:
+        return _key
+    if isinstance(payload, dict):
+        return str(payload.get("idempotency_key") or "").strip()
+    return ""
+
+
+def _find_duplicate_handoff_event(repo_key: str, issue_id: str, target_agent: str,
+                                  *, source_seq: int = 0, idempotency_key: str = "",
+                                  target_scene_id: str = "", exclude_seq: int = 0,
+                                  degraded: dict | None = None) -> dict:
+    """Issue #7727：跨流水线 handoff 只按真实历史事件判重。
+
+    身份维度是 issue + 目标 agent；source_event_seq / 显式 idempotency_key 把
+    匹配扩展到已终态（completed）事件。payload.target_scene_id / target_node
+    是路由输入，不单独构成重复证据；仅在「同源事件扇往不同目标场景」时保留
+    #7406 的扇出放行语义（候选事件场景非空且不同于目标场景）。
+    返回 ``{"seq", "agent", "status", "checked_dimensions"}``；无命中返回 ``{}``。
+    查询失败 fail-open 并写 degraded，不因 DB 抖动误报重复。
+    """
+    _agent = str(target_agent or "").strip()
+    _issue = str(issue_id or "").strip()
+    if not (repo_key and _issue and _agent):
+        return {}
+    _checked = ["issue", "target_agent"]
+    if int(source_seq or 0) > 0:
+        _checked.append("source_event_seq")
+    if str(idempotency_key or "").strip():
+        _checked.append("idempotency_key")
+    _exclude = int(exclude_seq or 0)
+    _target_scene = str(target_scene_id or "").strip()
+    try:
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
+            c.execute(
+                "SELECT seq, agent_type, status, scene_id, idempotency_key, payload "
+                "FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
+                "AND event_type='a2a_event' "
+                "AND status IN ('running','dispatched','completed') "
+                "ORDER BY seq DESC LIMIT ?",
+                (repo_key, _issue, _agent, _DEDUP_LOOKUP_WINDOW))
+            rows = c.fetchall() or []
+    except Exception as _exc:  # noqa: BLE001 - 查询失败 fail-open + 降级留痕
+        _a2a_gate_degraded("dedup_unavailable", repo_key=repo_key, issue_id=_issue,
+                           agent=_agent, exc=_exc, sink=degraded)
+        return {}
+    for _seq, _row_agent, _status, _row_scene, _row_ik, _raw_payload in rows:
+        _seq_i = int(_seq or 0)
+        if _exclude and _seq_i == _exclude:
+            continue
+        try:
+            _payload = json.loads(_raw_payload or "{}")
+        except Exception:
+            _payload = {}
+        _row_status = str(_status or "").strip()
+        _row_src = _handoff_event_source_seq(_payload)
+        _row_idem = _handoff_event_idempotency_key(_row_ik, _payload)
+        _src_match = bool(int(source_seq or 0) > 0
+                          and _row_src == int(source_seq))
+        _idem_match = bool(str(idempotency_key or "").strip()
+                           and _row_idem == str(idempotency_key).strip())
+        if _row_status == "completed" and not (_src_match or _idem_match):
+            # 终态事件只在同一幂等维度下才构成重复，否则属合法新一轮交接（#587）。
+            continue
+        _scene = str(_row_scene or "").strip()
+        if (_src_match and _target_scene and _scene and _scene != _target_scene):
+            # Issue #7406：同一 source_seq 扇往不同目标场景各自成派，不互相判重。
+            continue
+        return {"seq": _seq_i,
+                "agent": str(_row_agent or _agent),
+                "status": _row_status,
+                "checked_dimensions": list(_checked)}
+    return {}
 
 
 def _active_a2a_event_seqs(repo_key: str, issue_id: str, agent_type: str,
@@ -518,6 +664,32 @@ def _duplicate_a2a_original_refs(repo_key: str, existing_seq: int) -> dict:
         evt["task_ref"] = dict(_UNAVAILABLE_TASK_REF)
         evt["result_ref"] = dict(_UNAVAILABLE_RESULT_REF)
     return evt
+
+
+def _a2a_event_observed_head(repo_key: str, seq: int) -> str:
+    """既有在途事件实际读取的 PR head（Issue #7640）。
+
+    handoff 409 的 ``existing_seq`` 指向 dispatch 在途执行时，调用方需要知道该执行
+    是否已覆盖最新提交；head 从事件 payload 按 ``observed_head_sha`` 同源规则取值，
+    读不到返回空串（响应只少一个可选字段，不阻断拦截本身）。
+    """
+    if not (repo_key and int(seq or 0) > 0):
+        return ""
+    try:
+        from src.kernel.db_registry import cursor_for
+        from src.kernel.sha_snapshot import observed_head_sha_from_payload
+
+        with cursor_for("runtime") as c:
+            c.execute("SELECT payload FROM events WHERE repo_key=? AND seq=? LIMIT 1",
+                      (repo_key, int(seq)))
+            row = c.fetchone()
+        if not row or not row[0]:
+            return ""
+        return observed_head_sha_from_payload(row[0])
+    except Exception as exc:  # noqa: BLE001 - head 为诊断增量字段，读取失败不阻断 409
+        log.warning(f"A2A #7640: read observed head failed "
+                    f"repo={repo_key} seq={seq}: {exc}")
+        return ""
 
 
 def _a2a_force_resend_hint() -> str:
@@ -707,7 +879,8 @@ def _a2a_idempotent_dispatch_response(
 def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                              scene_id: str, kind: str, info: dict) -> JSONResponse:
     from src.api.a2a_dispatch_guard import (
-        record_skip, detect_dispatch_storm, window_key as _guard_window_key)
+        ISSUE_NODE_INFLIGHT_REASON, record_skip, detect_dispatch_storm,
+        window_key as _guard_window_key)
     _seq = int((info or {}).get("seq") or 0)
     _wkey = _guard_window_key(issue_number, scene_id, agent_name)
     _existing_status = str((info or {}).get("status") or "")
@@ -715,6 +888,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
               "existing_seq": _seq, "existing_status": _existing_status}
     _resp_detail = {"existing_seq": _seq, "existing_status": _existing_status}
     _status = "ok"
+    _mutex_reason = str((info or {}).get("mutex_reason") or "")
     if kind == "downstream_running":
         _reason = f"downstream_running:{_seq}"
         _detail = (f"target={agent_name} downstream={info.get('agent', '')} "
@@ -766,30 +940,64 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                     "behind the active event (returns skipped=queued). "
                     + _a2a_force_resend_hint())
     elif kind == "cross_channel_active":
+        # Issue #5119：同 Issue 同阶段已有 issue_updated/a2a 在跑（共用
+        # event_active_guard 抢占），本路跳过并复用已有执行，不新建 runtime。
+        # Issue #7613：Issue 级在途互斥（issue_node_inflight_mutex）下 queue=true
+        # 也无法入队，响应按 mutex_reason 分型给出 queue_allowed=false。
         _reason = f"cross_channel_active:{_seq}"
+        _existing_state = str(info.get("status") or "")
+        _queue_allowed = _mutex_reason != ISSUE_NODE_INFLIGHT_REASON
         _detail = (f"target={agent_name} stage={info.get('stage_key', '')} "
-                   f"existing_seq={_seq} event_type={info.get('event_type', '')} "
-                   f"status={info.get('status', '')}")
+                   f"existing_seq={_seq} existing_state={_existing_state} "
+                   f"queue_allowed={'true' if _queue_allowed else 'false'} "
+                   f"mutex_reason={_mutex_reason} "
+                   f"event_type={info.get('event_type', '')} "
+                   f"status={_existing_state}")
         _resp_detail.update({
-            "status": info.get("status", ""),
             "existing_status": info.get("status", ""),
+            "status": _existing_state,
+            "existing_state": _existing_state,
+            "queue_allowed": _queue_allowed,
+            "mutex_reason": _mutex_reason,
             "event_type": info.get("event_type", ""),
             "stage_key": info.get("stage_key", ""),
         })
         if _seq <= 0:
             _resp_detail["pending_claim"] = True
+        if _queue_allowed:
+            _queue_fields = {
+                "queueable": True,
+                "retry_with_queue": True, "action": "retry_with_queue_true",
+            }
+            _queue_message = (
+                f"same issue+agent stage already has a running event from another "
+                f"trigger channel (issue_updated/a2a; agent={agent_name}, "
+                f"existing_seq={_seq}); duplicate dispatch skipped and the existing "
+                "execution is reused. Retry after it reaches a terminal state, or "
+                "retry with queue=true to queue it behind the blocking execution "
+                "(returns skipped=queued). "
+                + _a2a_force_resend_hint())
+        else:
+            _queue_fields = {
+                "queueable": False,
+                "retry_with_queue": False, "action": "wait_for_terminal",
+            }
+            _queue_message = (
+                f"same issue already has an in-flight issue node "
+                f"(agent={agent_name}, existing_seq={_seq}); this handoff was NOT "
+                "queued and NOT dispatched (queue=true cannot enqueue a second "
+                "in-flight issue node). Retry after the existing node reaches a "
+                "terminal state. "
+                + _a2a_force_resend_hint())
         _extra.update(
             existing_seq=_seq, active_event=info,
             stage_key=info.get("stage_key", ""),
-            queueable=True, retry_with_queue=True, action="retry_with_queue_true",
+            **_queue_fields,
             pending_claim=_seq <= 0,
-            message=f"same issue+agent stage already has a running event from another "
-                    f"trigger channel (issue_updated/a2a; agent={agent_name}, "
-                    f"existing_seq={_seq}); duplicate dispatch skipped and the existing "
-                    "execution is reused. Retry after it reaches a terminal state, or "
-                    "retry with queue=true to queue it behind the blocking execution "
-                    "(returns skipped=queued). "
-                    + _a2a_force_resend_hint())
+            existing_state=info.get("status", ""),
+            queue_allowed=_queue_allowed,
+            mutex_reason=_mutex_reason,
+            message=_queue_message)
         if str((info or {}).get("mutex_reason") or "") == "coding_node_inflight_mutex":
             _task = str(info.get("inflight_task_id") or "")
             _branch = str(info.get("inflight_branch") or "")
@@ -835,9 +1043,14 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                     "idempotency time window; duplicate dispatch dropped. "
                     + _a2a_force_resend_hint(),
             original_event=_duplicate_a2a_original_refs(repo_key, _seq))
-    _queueable = kind in _A2A_QUEUEABLE_SKIPS
-    if str((info or {}).get("mutex_reason") or "") == "coding_node_inflight_mutex":
-        _queueable = False
+    # Issue #7640：409 冲突响应附既有执行的 head，调用方可判断是否覆盖最新提交。
+    _observed_head = _a2a_event_observed_head(repo_key, _seq)
+    if _observed_head:
+        _resp_detail["observed_head_sha"] = _observed_head
+        _extra["observed_head_sha"] = _observed_head
+    _queueable = (kind in _A2A_QUEUEABLE_SKIPS
+                  and not (kind == "cross_channel_active"
+                           and _mutex_reason == ISSUE_NODE_INFLIGHT_REASON))
     if kind in ("downstream_running", "active_dispatch", "cross_channel_active"):
         _extra.setdefault("dedup_reason_code", "duplicate_active_event")
     _idempotent = kind in _A2A_IDEMPOTENT_DISPATCH_KINDS
@@ -872,10 +1085,21 @@ def _qa_verdict_dispatch_markers(gate: dict) -> dict:
     if not isinstance(gate, dict):
         return {}
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        REASON_BASELINE_EVIDENCE_CHANGED,
         REASON_VERDICT_MUSTFIX_UNRESOLVED,
         REASON_VERDICT_SUPERSEDED,
     )
-    if str(gate.get("reason") or "") not in (
+    _reason = str(gate.get("reason") or "")
+    # Issue #7686：基线证据冲突同步派发——写入 _qa_dispatch_baseline_* 键，
+    # 供 find_coding_dispatch_for_baseline_evidence 读侧去重匹配。
+    if _reason == REASON_BASELINE_EVIDENCE_CHANGED:
+        return {
+            "_qa_dispatch_baseline_head_sha": str(gate.get("live_head_sha") or ""),
+            "_qa_dispatch_baseline_base_sha": str(gate.get("live_base_sha") or ""),
+            "_qa_dispatch_baseline_mergeable": gate.get("mergeable"),
+            "_qa_dispatch_baseline_conflict_passed": gate.get("conflict_passed"),
+        }
+    if _reason not in (
             "verdict_fail_dispatch", REASON_VERDICT_MUSTFIX_UNRESOLVED,
             REASON_VERDICT_SUPERSEDED):
         return {}
@@ -1312,6 +1536,15 @@ def _qa_review_retry_after_seconds() -> int:
 
 
 def _qa_review_same_head_force_guide(ctx: dict) -> dict:
+    """Issue #6540：``qa_review_same_head_duplicate`` 拒绝响应的可执行 ``force`` 指引。
+
+    入参为单条结构化上下文（``repository`` / ``issue_number`` / ``pr_number`` /
+    ``agent`` / ``dedupe_reason`` / ``last_qa_seq`` / ``head_sha`` / ``round`` /
+    ``anchor_source``）；``anchor_source`` 在无 completed 事件（``last_qa_seq=0``）
+    时把判重原因归到审查锚点，输出字段名、放置位置、可复制示例与命令、判重原因与
+    合规边界，调用方一次即可正确重推，无需失败试错。force 只越过派发去重门禁，不改 QA 结论、不修复真实
+    head 不一致。
+    """
     repository = str(ctx.get("repository") or "").strip()
     issue_number = str(ctx.get("issue_number") or "").strip()
     pr_number = str(ctx.get("pr_number") or "").strip()
@@ -1335,8 +1568,8 @@ def _qa_review_same_head_force_guide(ctx: dict) -> dict:
         "pr_number": pr_number,
         "context": "仅评论/登记类整改，未改代码，请同 head 复审",
     }
-    example_body = {"agent": agent, "force": True, "payload": dict(payload_body)}
-    example_payload_force = {
+    example_payload_force = {"agent": agent, "force": True, "payload": dict(payload_body)}
+    example_body = {
         "agent": agent,
         "payload": {**payload_body, "force": True},
     }
@@ -1375,6 +1608,24 @@ def _qa_same_head_force_message(lead: str, guide: dict) -> str:
 def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
                                  gate: dict, pr_number,
                                  repository: str = "") -> JSONResponse:
+    """Issue #5132 / #5202：QA 复审幂等/延迟门禁命中响应（先留痕，再返回）。
+
+    - ``qa_review_same_head_duplicate``：同 ``(repo, pr, head_sha, round)`` 已
+      完成复审，或（无已完成事件、``last_qa_seq=0``）同 head 已由审查锚点记为
+      已审时，重复触发不再产出审查报告、不再重复 A2A；事件命中直接复用既有
+      结论（``reuse_conclusion=true``），锚点单独命中不声称复用具体 QA 事件
+      结论（``reuse_conclusion=false``、``dedupe_kind=platform_anchor``）；
+    - ``qa_review_downstream_coding_active``：下游 coding 仍 running/queued，
+      本次复审合并/延迟，待其终态或 head/轮次变更后再触发。
+
+    Issue #5202：响应显式给出 ``duplicate / skip / downstream_running`` 标识与
+    可执行指引（复用结论 / 新轮次键 / queue=true / retry_after），调用方无需
+    靠字符串猜「是重复还是丢单」。
+
+    Issue #6540：``qa_review_same_head_duplicate`` 响应附结构化 ``force`` 指引
+    （字段名 / 放置位置 / 可复制示例 / 判重原因 / 合规边界），并在 hint 指明
+    「仅评论/登记类整改、未改代码」的自动放行写法，调用方无需失败重试反推。
+    """
     from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
     from src.domains.runtime.pr_review_anchor import SOURCE_PLATFORM
 
@@ -1417,6 +1668,9 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
                 f"(source={_anchor_label}); duplicate review trigger dropped. "
                 "No completed QA event conclusion is reused.",
                 _force_guide)
+            message = ("same PR head is already recorded in the review anchor "
+                       f"(source={_anchor_label}); duplicate review trigger dropped. "
+                       "No completed QA event conclusion is reused.")
             extra = {
                 "decision": "duplicate",
                 "duplicate": True,
@@ -1440,6 +1694,8 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
                 "same (repo, pr, head_sha, round) already reviewed by QA; "
                 "duplicate review trigger dropped and existing conclusion reused.",
                 _force_guide)
+            message = ("same (repo, pr, head_sha, round) already reviewed by QA; "
+                       "duplicate review trigger dropped and existing conclusion reused.")
             extra = {
                 "decision": "duplicate",
                 "duplicate": True,
@@ -1562,7 +1818,7 @@ _A2A_SKIP_REASON_STATIC = {
     "target_scene_not_found": "目标场景不存在，跨流水线交办被拦截；请确认目标场景配置后重试。",
     "target_scene_not_in_repo": "目标场景未在本仓库应用，跨流水线交办被拦截；请先在场景中心将该场景应用到本仓库，或改用本仓库已有场景。",
     "target_scene_missing_node": "目标场景未配置对应节点，跨流水线交办被拦截；请确认目标场景配置后重试。",
-    "duplicate_handoff": "目标场景已有进行中的同类交接事件，本次交办被判定为重复；请等待前序交接完成后再试。",
+    "duplicate_handoff": "同一 Issue 的目标节点已有真实历史事件判定为重复；请等待前序交接完成，或带 force=true 重派。",
     "issue_sync_already_handed_off": "该 PR 关联 Issue 的生命周期交棒已在 TTL 内完成，本次交办被幂等锚判定为已交棒；确需重派请带 force=true。",
     "dispatch_failed": "跨流水线交办派发失败，事件未能启动；请稍后重试或检查运行节点状态。",
     "pr_subscription_a2a_disabled": "PR 订阅触发的 QA 仅做审查、不参与流水线流转，本次 A2A 已禁用；如需流转请从 Issue 流水线发起。",
@@ -1739,6 +1995,9 @@ def _cross_pipeline_missing_fields_detail(missing: list[str]) -> dict:
         "hint": ("请在 payload 同时提供 target_scene_id 与 target_node；"
                  "target_scene_id 为目标流水线 ID，target_node 为目标场景内起始节点"),
         "example": _CROSS_PIPELINE_HANDOFF_EXAMPLE,
+        # Issue #6986：可用端点提示由内核单点构造，mgmt 代理失败信封同字段。
+        # reason 由 _a2a_http_error 的 reason_code（missing_target_scene）占用，
+        # 这里剔除，否则 setdefault 前已存在的 reason 会覆盖顶层原因而漂移。
         **{k: v for k, v in _build_handoff_endpoint_hint(
             available_endpoint=_PIPELINE_HANDOFF_PATH).items() if k != "reason"},
     }
@@ -2374,6 +2633,15 @@ async def _notify_skipped_nodes(repo_key: str, repository: str, issue_number,
         log.warning(f"A2A #2792: resolve bot identity for notice failed "
                     f"issue=#{issue_number}: {e}")
     if not _bot_tok:
+        try:
+            from src.domains.runtime.pipeline.event_pipeline import _record_result_comment_skipped
+            _record_result_comment_skipped("bot_identity_missing", repo_key, issue_number,
+                                           "", "", None)
+            from src.domains.runtime.pipeline.event_pipeline import _audit_comment_identity_block
+            _audit_comment_identity_block(repo_key, issue_number, target_agent,
+                                          "bot_identity_missing")
+        except Exception as e:
+            log.warning(f"A2A skipped_nodes identity audit failed repo={repo_key}: {e}")
         log.warning(f"A2A #2792: skipped_nodes notice skipped (no bot identity) "
                     f"issue=#{issue_number} target={target_agent} skipped={skipped_nodes}")
         return False
@@ -2786,6 +3054,15 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
     return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),
             "duplicate": bool(_enq.get("duplicate")),
             "event_type": event_header, "message": "event persisted"}
+
+
+def _normalize_a2a_repository_or_400(repository):
+    try:
+        return normalize_a2a_repository(repository)
+    except InvalidRepositoryError as _repo_invalid:
+        raise _a2a_http_error(
+            400, reason_code="invalid_repository", retryable=True,
+            message=str(_repo_invalid))
 
 
 def _resolve_a2a_repo_scope(repository: str):
@@ -3238,6 +3515,14 @@ def _repo_scene_options(repo_key: str) -> list[dict]:
             for _s in _rows]
 
 
+def _handoff_release_claim(state):
+    if not state.anchor_claimed:
+        return
+    from src.api.a2a_handoff_anchor import (
+        release_issue_sync_anchor as _release_anchor)
+    _release_anchor(state.repo_key, state.issue_sync_anchor)
+
+
 _CROSS_PIPELINE_HANDOFF_ANNOTATIONS = dict(
     repo_key=str,
     issue_number=str,
@@ -3257,6 +3542,7 @@ _CROSS_PIPELINE_HANDOFF_ANNOTATIONS = dict(
     queue_explicit=bool,
     issue_sync_anchor=dict | None,
     force=bool,
+    idempotency_key=str,
     target_cfg=dict | None,
     target_scene_name=str | None,
     target_nodes=list | None,
@@ -3275,6 +3561,8 @@ _CROSS_PIPELINE_HANDOFF_ANNOTATIONS = dict(
     seq=int | None,
     target_branch_source_scene_work_branch=str | None,
 )
+
+
 
 class CrossPipelineHandoffState:
     __slots__ = (
@@ -3296,6 +3584,7 @@ class CrossPipelineHandoffState:
         "queue_explicit",
         "issue_sync_anchor",
         "force",
+        "idempotency_key",
         "target_cfg",
         "target_scene_name",
         "target_nodes",
@@ -3327,12 +3616,6 @@ class CrossPipelineHandoffState:
         init_slotted(self, fields, type(self).__required__)
 
 
-def _handoff_release_claim(state):
-    if not state.anchor_claimed:
-        return
-    from src.api.a2a_handoff_anchor import (
-        release_issue_sync_anchor as _release_anchor)
-    _release_anchor(state.repo_key, state.issue_sync_anchor)
 
 
 def _handoff_validate_scene(state):
@@ -3468,17 +3751,38 @@ def _handoff_source_scene(state):
 
 def _handoff_duplicate_guard(state):
     from src.kernel.config import log
-    _existing_seq = (0 if (state.force and state.issue_sync_anchor) else
-                     _has_active_a2a_event(state.repo_key, f"#{state.issue_number}", "",
-                                           scene_id=state.target_scene_id, degraded=state.degraded))
-    if not _existing_seq:
-        return
-    log.info(f"A2A #329: duplicate handoff skip — issue=#{state.issue_number} already has running event in scene={state.target_scene_id} seq={_existing_seq}")
-    _handoff_release_claim(state)
-    return {
-        "ok": False, "error": "duplicate_handoff",
-        "original_event": _duplicate_a2a_original_refs(state.repo_key, _existing_seq),
-    }
+    # 2. Duplicate handoff check: match real a2a_event history by issue + target agent
+    #    (Issue #7727). payload target_scene_id/target_node are routing inputs and are
+    #    never duplicate evidence on their own; source_seq / idempotency_key extend the
+    #    match to completed events. Issue #587: terminal events do not block a new round.
+    #    Issue #7007: force explicitly redistributes even when an active event exists.
+    _dup_handoff = {}
+    if not state.force:
+        _dup_handoff = _find_duplicate_handoff_event(
+            state.repo_key, f"#{state.issue_number}", state.target_node,
+            source_seq=int(state.source_seq or 0),
+            idempotency_key=str(state.idempotency_key or "").strip(),
+            target_scene_id=state.target_scene_id,
+            exclude_seq=int(state.source_seq or 0),
+            degraded=state.degraded)
+    if _dup_handoff:
+        _existing_seq = int(_dup_handoff.get("seq") or 0)
+        _existing_agent = str(_dup_handoff.get("agent") or state.target_node or "")
+        _checked_dims = list(_dup_handoff.get("checked_dimensions") or [])
+        log.info(f"A2A #7727: duplicate handoff skip — issue=#{state.issue_number} "
+                 f"target={state.target_node} existing_seq={_existing_seq} "
+                 f"existing_agent={_existing_agent} dims={_checked_dims}")
+        _handoff_release_claim(state)
+        # Issue #729：拦截时携带原事件的任务产物引用（task_ref/result_ref），
+        # 跨流水线下游凭引用可定位并续接原任务产物
+        return {
+            "ok": False, "error": "duplicate_handoff",
+            "existing_seq": _existing_seq,
+            "existing_agent": _existing_agent,
+            "checked_dimensions": _checked_dims,
+            "original_event": _duplicate_a2a_original_refs(state.repo_key, _existing_seq),
+        }
+
 
 
 def _handoff_update_issue_state(state):
@@ -3560,7 +3864,34 @@ def _handoff_persist_context_and_audit(state):
 
     try:
         from src.domains.runtime.event_store import append_event
-        append_event(
+    except Exception:
+        pass
+    from src.domains.runtime.event_store import (
+        close_inflight_events_for_handoff_on_cursor as _close_on_cursor_6892,
+    )
+    from src.domains.runtime.event_store import reopen_handed_off_events as _reopen_6892
+    from src.domains.runtime.event_store import (
+        stamp_superseded_by_seq_on_cursor as _stamp_superseded_by_6892,
+    )
+    from src.domains.runtime.event_store import (
+        withdraw_cross_scene_handoff as _withdraw_handoff_7613,
+    )
+    _closed_snapshots_6892 = []
+    _handoff_seq_7613 = 0
+
+    def _rollback_handoff_closure(reason: str = "") -> list:
+        _reopened = []
+        if _closed_snapshots_6892:
+            _reopened = _reopen_6892(_closed_snapshots_6892)
+        if _handoff_seq_7613:
+            _withdraw_handoff_7613(_handoff_seq_7613, reason)
+        return _reopened
+
+    # 6. Create cross_scene_handoff audit event（同一事务内收口旧场景同阶段事件）
+    try:
+        from src.domains.runtime.event_store import append_event
+
+        _handoff_seq_7613 = append_event(
             repo_key=state.repo_key,
             event_type="cross_scene_handoff",
             title=f"Cross-pipeline handoff → {state.target_scene_name}/{state.target_node}",
@@ -3584,7 +3915,13 @@ def _handoff_persist_context_and_audit(state):
             status="completed",
             scene_id=state.target_scene_id,
         )
+        if not _handoff_seq_7613:
+            _closed_snapshots_6892.clear()
+            log.warning(f"A2A #329: cross_scene_handoff event record failed "
+                        f"for issue=#{state.issue_number}")
     except Exception as _ce:
+        _closed_snapshots_6892.clear()
+        _handoff_seq_7613 = 0
         log.warning(f"A2A #329: cross_scene_handoff event record failed: {_ce}")
 
 
@@ -3634,8 +3971,7 @@ def _handoff_compose_context(state):
             {}, _handoff_context, state.repo_key, _handoff_skill, _handoff_skill_id,
             _handoff_skill_path, _handoff_skill_origin)
     except Exception as _hs_e:
-        from src.domains.mgmt.user.db import SkillDispatchBindingError as _SDE_HS
-        if isinstance(_hs_e, _SDE_HS):
+        if type(_hs_e).__name__ == "SkillDispatchBindingError":
             raise
         log.warning(f"A2A #6233: cross-pipeline target skill selection failed: {_hs_e}")
 
@@ -3676,12 +4012,25 @@ def _handoff_append_event(state):
                     target_node=state.target_node,
                     reason=(f"cross-pipeline handoff to "
                             f"{state.target_scene_id}/{state.target_node}"),
-                    exclude_seqs=(_target_seq,)))
+                    exclude_seqs=(_target_seq,),
+                    superseded_by_seq=_target_seq))
         except Exception as _close_err_6892:
             log.warning(f"A2A #6892: close source in-flight nodes failed "
                         f"issue=#{state.issue_number}, rolling back handoff: "
                         f"{_close_err_6892}")
             raise
+
+    # Issue #7727: idempotency_key handling — force re-dispatch derives a new round key
+    _append_idem_key = str(state.idempotency_key or "").strip()
+    if _append_idem_key and state.force:
+        try:
+            from src.domains.runtime.event_store import find_event_by_idempotency_key
+            _existing_idem = find_event_by_idempotency_key(state.repo_key, _append_idem_key)
+        except Exception:
+            _existing_idem = None
+        if _existing_idem:
+            _append_idem_key = _force_round_idempotency_key(
+                state.repo_key, _append_idem_key, int(_existing_idem.get("seq") or 0))
 
     seq = append_event(
         repo_key=state.repo_key,
@@ -3704,6 +4053,7 @@ def _handoff_append_event(state):
             "engine_config": state.engine_config,
             "source_seq": int(state.source_seq or 0),
             "ref_seq": int(state.source_seq or 0),
+            **({"idempotency_key": _append_idem_key} if _append_idem_key else {}),
             **({"skill_name": state.handoff_skill} if state.handoff_skill else {}),
             **({"skill_id": int(state.handoff_skill_id)} if state.handoff_skill_id else {}),
             **({"skill_origin": state.handoff_skill_origin} if state.handoff_skill_origin else {}),
@@ -3714,10 +4064,27 @@ def _handoff_append_event(state):
         },
         status="running",
         scene_id=state.target_scene_id,
+        idempotency_key=_append_idem_key,
         on_insert=_close_source_on_insert_6892,
         skill=state.handoff_skill,
     )
     log.info(f"A2A #329: cross-pipeline a2a_event created seq={seq}")
+    if seq < 0:
+        # Issue #7727: concurrent window hit idempotency unique index → return existing event diagnostics
+        _dup_seq = -int(seq)
+        try:
+            from src.domains.runtime.event_store import find_event_by_seq
+            _dup_evt = find_event_by_seq(state.repo_key, _dup_seq) or {}
+        except Exception:
+            _dup_evt = {}
+        _handoff_release_claim(state)
+        log.info(f"A2A #7727: duplicate handoff on idempotency race — "
+                 f"issue=#{state.issue_number} target={state.target_node} existing_seq={_dup_seq}")
+        return {"ok": False, "error": "duplicate_handoff",
+                "existing_seq": _dup_seq,
+                "existing_agent": str(_dup_evt.get("agent_type") or state.target_node or ""),
+                "checked_dimensions": ["issue", "target_agent", "idempotency_key"],
+                "original_event": _duplicate_a2a_original_refs(state.repo_key, _dup_seq)}
     if not seq:
         log.error(f"A2A #2327: cross-pipeline event store failed for issue=#{state.issue_number}")
         _handoff_release_claim(state)
@@ -3729,6 +4096,40 @@ def _handoff_append_event(state):
         _bind_anchor(state.repo_key, state.issue_sync_anchor, int(seq))
         log.info(f"A2A #7007: issue-sync anchor bound key="
                  f"{state.issue_sync_anchor.get('key')} seq={seq}")
+
+
+
+
+def _handoff_event_and_dispatch(state):
+    from src.kernel.config import log
+    try:
+        _res = _handoff_append_event(state)
+        if _res is not None:
+            return _res
+        return _handoff_dispatch_and_respond(state)
+    except Exception as _de:
+        log.warning(f"A2A #329: dispatch failed: {_de}")
+        if state.seq:
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import _fail_event
+                _fail_event(
+                    state.seq, "跨流水线 A2A 派发异常，目标事件未接续",
+                    diag={"code": "dispatch_failed",
+                          "phase": "cross_pipeline_handoff",
+                          "target_node": state.target_node,
+                          "ref_seq": int(state.source_seq or 0)})
+            except Exception as _fe_6892:
+                log.warning(f"A2A #6892: fail target event seq={state.seq} failed: {_fe_6892}")
+        if state.closed_snapshots_6892:
+            from src.domains.runtime.event_store import reopen_handed_off_events as _reopen_6892
+            _reopened_6892 = _reopen_6892(state.closed_snapshots_6892)
+            if _reopened_6892:
+                log.info(f"A2A #6892: dispatch raised → reopened source nodes "
+                         f"issue=#{state.issue_number} seqs={_reopened_6892}")
+        _handoff_release_claim(state)
+        if type(_de).__name__ == "SkillDispatchBindingError":
+            raise
+        return {"ok": False, "error": "dispatch_failed"}
 
 
 def _handoff_dispatch_and_respond(state):
@@ -3857,36 +4258,6 @@ def _handoff_dispatch_and_respond(state):
     }}
 
 
-def _handoff_event_and_dispatch(state):
-    from src.kernel.config import log
-    try:
-        _res = _handoff_append_event(state)
-        if _res is not None:
-            return _res
-        return _handoff_dispatch_and_respond(state)
-    except Exception as _de:
-        log.warning(f"A2A #329: dispatch failed: {_de}")
-        if state.seq:
-            try:
-                from src.domains.runtime.pipeline.event_pipeline import _fail_event
-                _fail_event(
-                    state.seq, "跨流水线 A2A 派发异常，目标事件未接续",
-                    diag={"code": "dispatch_failed",
-                          "phase": "cross_pipeline_handoff",
-                          "target_node": state.target_node,
-                          "ref_seq": int(state.source_seq or 0)})
-            except Exception as _fe_6892:
-                log.warning(f"A2A #6892: fail target event seq={state.seq} failed: {_fe_6892}")
-        if state.closed_snapshots_6892:
-            from src.domains.runtime.event_store import reopen_handed_off_events as _reopen_6892
-            _reopened_6892 = _reopen_6892(state.closed_snapshots_6892)
-            if _reopened_6892:
-                log.info(f"A2A #6892: dispatch raised → reopened source nodes "
-                         f"issue=#{state.issue_number} seqs={_reopened_6892}")
-        _handoff_release_claim(state)
-        return {"ok": False, "error": "dispatch_failed"}
-
-
 CROSS_PIPELINE_HANDOFF_STAGE_FUNCS = (
     _handoff_validate_scene,
     _handoff_claim_anchor,
@@ -3916,6 +4287,7 @@ def _cross_pipeline_handoff(
     queue_explicit: bool = False,
     issue_sync_anchor: dict | None = None,
     force: bool = False,
+    idempotency_key: str = "",
 ) -> dict:
     state = CrossPipelineHandoffState(
         repo_key=repo_key, issue_number=issue_number,
@@ -3927,6 +4299,7 @@ def _cross_pipeline_handoff(
         workspace_strict=workspace_strict, queue_requested=queue_requested,
         queue_explicit=queue_explicit, issue_sync_anchor=issue_sync_anchor,
         force=force, closed_snapshots_6892=[],
+        idempotency_key=idempotency_key,
     )
     for _stage in CROSS_PIPELINE_HANDOFF_STAGE_FUNCS:
         _res = _stage(state)
@@ -3983,10 +4356,7 @@ def a2a_status_endpoint(request: Request,
             raise _a2a_http_error(
                 400, reason_code="invalid_event", retryable=True,
                 message="event must be a positive integer event seq (e.g. '2048')")
-    if not repository or repository.count("/") != 1:
-        raise _a2a_http_error(
-            400, reason_code="invalid_repository", retryable=True,
-            message="repository is required in 'owner/repo' format")
+    repository = _normalize_a2a_repository_or_400(repository)
     if not (_event_seq or idempotency_key or _issue_query):
         raise _a2a_http_error(
             400, reason_code="missing_query", retryable=True,
@@ -4026,7 +4396,6 @@ def a2a_status_endpoint(request: Request,
         _authorize_a2a(request, repo_key)
 
     import hashlib as _hashlib
-    import json as _json
     from src.kernel.session_manager import db_lock
     _cols = ("seq, issue_id, agent_type, status, title, summary, "
              "created_at, payload, idempotency_key")
@@ -4070,44 +4439,21 @@ def a2a_status_endpoint(request: Request,
                     " AND event_type='a2a_event' ORDER BY seq DESC",
                     (repo_key, _issue_key))
                 _rows = c.fetchall()
+            # Issue #7640：a2a 事件与 dispatch 在途记录共用同一序列化，字段不再两路各写。
+            import json as _json
+            from src.domains.runtime.a2a_event_entry import build_event_entry
             for row in _rows:
-                try:
-                    _p = _json.loads(row[7] or "{}")
-                except Exception:
-                    _p = {}
-                if not isinstance(_p, dict):
-                    _p = {}
-                _qinfo = _p.get("_a2a_queue") if isinstance(_p.get("_a2a_queue"), dict) else {}
-                from src.domains.runtime.a2a_event_identity import read_a2a_identity
-                _source_agent, _target_agent = read_a2a_identity(_p, row[2])
-                _superseded_by = int(_p.get("superseded_by_seq") or 0)
                 _status_value = row[3] or ""
-                events.append({"seq": row[0], "issue_id": row[1], "agent": row[2],
-                               "status": row[3], "title": row[4],
-                               "summary": row[5] or row[4] or "",
-                               "created_at": row[6],
-                               "source_agent": _source_agent,
-                               "target_agent": _target_agent,
-                               "a2a_trace": bool(_p.get("a2a_trace")),
-                               "fingerprint": _p.get("fingerprint", ""),
-                               "idempotency_key": _p.get("idempotency_key", "") or (row[8] or ""),
-                               "superseded_by_seq": _superseded_by,
-                               "effective": _superseded_by == 0
-                                            and _status_value not in _A2A_EFFECTIVE_TERMINAL,
-                               "terminal": _status_value in _A2A_EFFECTIVE_TERMINAL,
-                               "active": _status_value in A2A_ACTIVE_EVENT_STATUSES,
-                               "queued": bool(_qinfo) and row[3] == "queued",
-                               "existing_seq": int(_qinfo.get("existing_seq") or 0),
-                               "queue_seq": row[0] if (_qinfo and row[3] == "queued") else 0,
-                               "queue_state": _qinfo.get("state") or row[3],
-                               "queue_kind": _qinfo.get("queue_kind") or "",
-                               "queue_reason": _qinfo.get("reason") or "",
-                               "dedup_key": _qinfo.get("dedup_key") or "",
-                               "ttl_seconds": int(_qinfo.get("ttl_seconds") or 0),
-                               "expires_at": _qinfo.get("expires_at") or "",
-                               "enqueued_at": _qinfo.get("enqueued_at") or "",
-                               "delivered_at": _qinfo.get("delivered_at") or "",
-                               "queue_attempts": int(_qinfo.get("attempts") or 0)})
+                _entry = build_event_entry(
+                    payload_raw=row[7], seq=row[0], issue_id=row[1], agent=row[2],
+                    status=row[3], created_at=row[6], event_type="a2a_event",
+                    idempotency_key=row[8] or "", title=row[4] or "",
+                    summary=row[5] or "", dispatch_inflight=False)
+                _entry["effective"] = (_entry["superseded_by_seq"] == 0
+                                       and _status_value not in _A2A_EFFECTIVE_TERMINAL)
+                _entry["terminal"] = _status_value in _A2A_EFFECTIVE_TERMINAL
+                _entry["active"] = _status_value in A2A_ACTIVE_EVENT_STATUSES
+                events.append(_entry)
     except Exception as e:
         log.warning(f"A2A status lookup failed: {e}")
         raise _a2a_http_error(
@@ -4127,6 +4473,28 @@ def a2a_status_endpoint(request: Request,
             _kept[_gkey] = _e
         events = list(_kept.values())
 
+    # Issue #7640：并入 dispatch 层在途记录——handoff 409 的 existing_seq 指向
+    # 阶段守卫/在途事件（可能是 issue_updated 等非 a2a 事件），只查 a2a 事件会让
+    # 两处视图漂移。按 seq 去重合并后，409 的 seq 能在同一结果里按同一 seq 命中。
+    from src.domains.runtime.a2a_aggregate import (
+        dispatch_inflight_record_by_seq, dispatch_inflight_records)
+    if _event_seq:
+        if all(int(e.get("seq") or 0) != _event_seq for e in events):
+            _inflight_seq = dispatch_inflight_record_by_seq(repo_key, _event_seq)
+            if _inflight_seq:
+                events.append(_inflight_seq)
+    elif not idempotency_key and _issue_query:
+        _inflight = dispatch_inflight_records(repo_key, _issue_key, agent)
+        _seen_seqs = {int(e.get("seq") or 0) for e in events}
+        for _rec in _inflight:
+            _rec_seq = int(_rec.get("seq") or 0)
+            if _rec_seq and _rec_seq not in _seen_seqs:
+                events.append(_rec)
+                _seen_seqs.add(_rec_seq)
+    events.sort(key=lambda e: int(e.get("seq") or 0), reverse=True)
+
+    # Issue #2741：对最新一次尝试给出可否重派结论与建议键，减少 Agent 试错轮次。
+    # 若最新行已 superseded，沿 superseded_by_seq 回溯到真正的最新尝试。
     _latest = events[0] if events else None
     if _latest:
         from src.domains.runtime.event_store import find_event_by_seq
@@ -4332,8 +4700,27 @@ def a2a_cancel_endpoint(body: A2ASupersedeBody, request: Request,
 
 def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
                                pr_query: str = "", event_seq: int = 0) -> dict:
+    """Issue #6609：定位需要回写 base 快照的最近 a2a 事件。
+
+    Issue #7649：PR 锚点找不到派发事件时回退同 Issue 历史派发事件。无初始 PR 的
+    编码派发事件挂在 ``#<issue>`` 上，直到 PR 建成才有 ``#pr_<n>`` 锚点；只按 PR
+    锚点查会让已建 PR 的旧事件永远解析不到快照。
+    """
     from src.kernel.issue_ident import issue_id_candidates
     from src.kernel.session_manager import db_lock
+
+    def _latest_issue_row(c) -> tuple | None:
+        cands = issue_id_candidates(issue_query)
+        if not cands:
+            return None
+        marks = ",".join(["?"] * len(cands))
+        c.execute(
+            "SELECT seq, payload FROM events WHERE repo_key=? "
+            f"AND issue_id IN ({marks}) AND event_type='a2a_event' "
+            "ORDER BY seq DESC LIMIT 1",
+            (repo_key, *cands))
+        return c.fetchone()
+
     try:
         with db_lock:
             c = _runtime_db().cursor()
@@ -4341,18 +4728,12 @@ def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
                 c.execute("SELECT seq, payload FROM events WHERE repo_key=? AND seq=?",
                           (repo_key, int(event_seq)))
                 row = c.fetchone()
-            elif issue_query:
-                cands = issue_id_candidates(issue_query)
-                if not cands:
-                    return {}
-                marks = ",".join(["?"] * len(cands))
-                c.execute(
-                    "SELECT seq, payload FROM events WHERE repo_key=? "
-                    f"AND issue_id IN ({marks}) AND event_type='a2a_event' "
-                    "ORDER BY seq DESC LIMIT 1",
-                    (repo_key, *cands))
-                row = c.fetchone()
             elif pr_query:
+                # PR 锚点优先：带 pr_query 的请求先查 PR 锚点，未命中再回退同 Issue
+                # 历史派发事件，避免 issue_query 分支先截获而让回退不可达。
+                # 主流 PR 订阅伪 id 为 `#pr_<n>_<scene>`，PR 锚点为 `#pr_<n>`；统一走
+                # `_pr_number_from_pr_sub_issue_id` 同源口径，避免 `#pr_1_%` 误命中
+                # `#pr_10_<scene>` 这类前缀相同的兄弟 PR。
                 from src.domains.runtime.pipeline.event_pipeline import (
                     _pr_number_from_pr_sub_issue_id,
                 )
@@ -4367,6 +4748,12 @@ def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
                      for _seq, _payload, _iid in c.fetchall()
                      if _pr_number_from_pr_sub_issue_id(_iid) == str(pr_query)),
                     None)
+                # Issue #7649：PR 锚点无事件 → 回退同 Issue 历史派发事件，使已建 PR
+                # 的旧编码派发事件也能回填快照。
+                if row is None and issue_query:
+                    row = _latest_issue_row(c)
+            elif issue_query:
+                row = _latest_issue_row(c)
             else:
                 return {}
     except Exception as e:  
@@ -4423,17 +4810,14 @@ def a2a_base_sha_resolve_endpoint(request: Request,
         normalize_pr_ref, resolve_target_base_sha,
     )
     from src.kernel.sha_snapshot import (
-        SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
+        EMPTY_REPO_FIELD, SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
         SNAPSHOT_PR_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
         SNAPSHOT_UNRESOLVED_FIELD,
         target_base_ref_from_payload, target_base_sha_from_payload,
     )
 
-    repository = str(body.repository or "").strip()
-    if not repository or repository.count("/") != 1:
-        raise _a2a_http_error(
-            400, reason_code="invalid_repository", retryable=True,
-            message="repository is required in 'owner/repo' format")
+    repository = _normalize_a2a_repository_or_400(
+        str(body.repository or "").strip())
     _issue_query = str(body.issue_number or "").strip().lstrip("#")
     if _issue_query and not _is_valid_issue_number(_issue_query):
         raise _a2a_http_error(
@@ -4543,12 +4927,13 @@ def a2a_base_sha_resolve_endpoint(request: Request,
 
     _backfilled = False
     _backfill_seq = 0
-    if resolved.get(SNAPSHOT_FIELD) and _target:
+    _empty_repo = bool(resolved.get(EMPTY_REPO_FIELD))
+    if (resolved.get(SNAPSHOT_FIELD) or _empty_repo) and _target:
         _fields = {key: resolved.get(key) for key in (
             SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
-            SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD,
-            SNAPSHOT_UNRESOLVED_FIELD)}
-        
+            SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+            EMPTY_REPO_FIELD)}
+        # 来源 PR 键缺失时写空串覆盖旧值：分支 tip / 既有快照不得沿用上一派的 PR 号。
         _fields[SNAPSHOT_PR_FIELD] = str(resolved.get(SNAPSHOT_PR_FIELD) or "")
         try:
             from src.domains.runtime.event_store import merge_event_payload
@@ -4561,6 +4946,9 @@ def a2a_base_sha_resolve_endpoint(request: Request,
 
     _sha = str(resolved.get(SNAPSHOT_FIELD) or "").strip()
     _error = str(resolved.get(SNAPSHOT_ERROR_FIELD) or "").strip()
+    _spec_ready = bool(_sha) or bool(_empty_repo)
+    # Issue #6771：base sha 解析成功只代表「规范/基线 ready」，不等于「运行环境
+    # ready」。携 task_id 时回读 commit binding，单独给出环境就绪判定。
     _runtime = {}
     if _task_id:
         try:
@@ -4585,10 +4973,13 @@ def a2a_base_sha_resolve_endpoint(request: Request,
                 "runtime_binding_recovery": "",
                 "workspace_id": "", "task_sha": "",
             }
-    out = {"ok": bool(_sha), "repository": repository, "repo_key": repo_key,
+    out = {"ok": _spec_ready, "repository": repository, "repo_key": repo_key,
            "issue_number": _issue_query, "pr_number": _pr_query,
            "target_branch": _target_branch or _existing_ref,
-           "spec_ready": bool(_sha),
+           # spec_ready：目标 base 已确定（空仓为确定性 empty_repo 状态）；
+           # 与 environment_ready 相互独立。
+           "spec_ready": _spec_ready,
+           EMPTY_REPO_FIELD: _empty_repo,
            SNAPSHOT_FIELD: _sha,
            SNAPSHOT_REF_FIELD: str(resolved.get(SNAPSHOT_REF_FIELD) or ""),
            SNAPSHOT_SOURCE_FIELD: str(resolved.get(SNAPSHOT_SOURCE_FIELD) or ""),
@@ -5076,13 +5467,11 @@ def _a2a_dispatch_deps():
         resolve_actor_account=resolve_actor_account,
         run_a2a_dispatch=run_a2a_dispatch,
     )
-
-
 @router.post("/api/a2a", operation_id="a2a_handoff", tags=["a2a"], summary="Hand off to another agent (A2A)", description="Agent-to-Agent handoff: dispatches a new event to the target agent. Accepts JWT/session token/API key (public) plus internal bot-token. A status-gate rejection (issue_closed / task_cancelled / issue_closed_prematurely) returns HTTP 200 with ok=false and skipped=<reason>, the same envelope as other skipped handoffs; skipped is a closed enum documented in contracts/a2a_handoff_response.schema.json and an unregistered code is returned as a failure (HTTP 500, handoff_result=failed), never as a skipped success.")
 @audited
 async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None = Depends(get_user_or_none)):
     from src.domains.runtime.a2a_dispatch import a2a_endpoint as _a2a_business_endpoint
-    return await _a2a_business_endpoint(request, body, user, _a2a_dispatch_deps())
+    return await _a2a_business_endpoint(request, body, user, **_a2a_dispatch_deps().as_dict())
 
 
 @router.post(

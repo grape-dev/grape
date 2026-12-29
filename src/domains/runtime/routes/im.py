@@ -32,8 +32,8 @@ def _audit_im(user: dict, request: Request | None, action: str, *,
             detail.update({k: v for k, v in extra.items() if v is not None})
         from src.kernel.user_ids import norm_uid
         auth_audit("im_installation_change",
-                             user_id=norm_uid(user.get("id") or 0),
-                             operator_id=norm_uid(user.get("id") or 0),
+                             user_id=str(user.get("id") or ""),
+                             operator_id=str(user.get("id") or ""),
                              ip=ip, detail=detail)
     except Exception as e:
         log.warning(f"IM audit log failed (action={action}): {e}")
@@ -52,8 +52,7 @@ def _engine():
             _ie = getattr(_m, "im_engine", None)
             if _ie is not None:
                 return _ie
-    from src.api import main as _main_mod
-    return getattr(_main_mod, "im_engine", None)
+    return None
 
 
 def _masked_config(raw: str) -> dict:
@@ -190,11 +189,15 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
     from src.domains.runtime.im.notify import notify_user, stats
     from src.kernel.user_ids import norm_uid
     kind = body.kind if body.kind in ("task", "awaiting", "pending_review", "done", "error") else "task"
+    from src.kernel.user_ids import norm_uid
     res = await notify_user(norm_uid(user.get("id") or 0), kind,
                             (body.text or "这是一条多渠道通知测试。"),
                             repo_key=body.repo_key, issue_number=body.issue_number,
                             dedupe=False)
-    return {"ok": bool(res.get("sent")), **res, "stats": stats()}
+    out = dict(res)
+    out["ok"] = bool(res.get("sent"))
+    out["stats"] = stats()
+    return out
 
 
 @router.put("/installations/{installation_id}")
@@ -230,7 +233,8 @@ class DingtalkCardSetupBody(BaseModel):
     template_id: str = ""
 
 
-def _load_dingtalk_install(installation_id: str, user: dict) -> dict:
+def _load_dingtalk_install(installation_id: str, user: dict, *,
+                           require_write: bool = False) -> dict:
     row = _mgmt_public().installation_detail_by_id_any(installation_id)
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "安装不存在"})
@@ -243,7 +247,10 @@ def _load_dingtalk_install(installation_id: str, user: dict) -> dict:
         raise HTTPException(status_code=403, detail={"code": 403,
                                                      "message": "无权操作其他用户的安装"})
     if scope == "repo":
-        check_repo_access(user, repo_key)
+        if require_write:
+            check_repo_write_access(user, repo_key, "repo.settings.write")
+        else:
+            check_repo_access(user, repo_key)
     try:
         cfg = json.loads(raw or "{}")
     except Exception:
@@ -281,7 +288,7 @@ async def im_dingtalk_card_setup_save(
     user: dict = Depends(get_current_user_or_api_key),
 ):
     mgmt = _mgmt_public()
-    cfg = _load_dingtalk_install(body.installation_id, user)
+    cfg = _load_dingtalk_install(body.installation_id, user, require_write=True)
     tpl = (body.template_id or "").strip()
     if tpl:
         app_id = str(cfg.get("app_id") or "")

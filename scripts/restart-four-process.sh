@@ -63,7 +63,7 @@ start_one() {
         GRAPE_OTLP_ENDPOINT="${GRAPE_OTLP_ENDPOINT:-http://127.0.0.1:4317}" \
         GRAPE_TRACE_SERVICE="grape-$role" \
         GRAPE_TRACE_RATIO="${GRAPE_TRACE_RATIO:-0.5}" \
-            nohup "$PY" -m uvicorn "$module:app" --host 0.0.0.0 --port "$port" --workers 1 \
+            nohup "$PY" -m uvicorn "$module:app" --host 0.0.0.0 --port "$port" --workers 1 --no-proxy-headers \
             >> "${LOG_PREFIX}-${log}.log" 2>&1 &
         echo $! > "/tmp/grape-four-${role}.pid"
     )
@@ -104,6 +104,21 @@ if [ "$ok" -eq 1 ]; then
     echo "[restart] all 4 processes healthy."
 else
     echo "[restart] WARNING: not all processes healthy, check /tmp/grape-*.log"
+fi
+
+
+_skip_db_init="$(printf '%s' "${GRAPE_SKIP_DB_INIT:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+case "$_skip_db_init" in
+    1|true|yes|on) _skip_db_init=1 ;;
+    *) _skip_db_init=0 ;;
+esac
+_process_role="$(printf '%s' "${GRAPE_PROCESS_ROLE:-${GRAPE_SERVICE_NAME:-}}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+if [ "$_skip_db_init" = "0" ] && [ "$_process_role" != "worker" ] && [ -n "${GRAPE_3DB_ENV:-}" ] && [ -f "${GRAPE_3DB_ENV}" ]; then
+    if "$PY" scripts/mirror_accounts.py --check; then
+        echo "[restart] accounts mirror consistent"
+    else
+        echo "[restart] WARNING: accounts mirror inconsistent (run python scripts/mirror_accounts.py to repair)"
+    fi
 fi
 
 # metrics 端点验证

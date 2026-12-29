@@ -119,7 +119,9 @@ def test_routes_keep_attach_and_repo_list_caches():
     src = Path("src/domains/runtime/routes/issues.py").read_text(encoding="utf-8")
     assert "_ATTACH_CACHE" in src, "附件批量缓存被删 → 看板 6 并发各自 OBS 枚举 3.2s"
     assert "_cached_repo_list" in src, "列表 TTL 缓存被删 → db_lock 串行叠加顶穿 8s 看门狗"
-    assert "@_cached_repo_list(5.0)" in src
+    assert "@_cached_repo_list(30.0)" in src, "列表缓存 TTL 应对齐看板 30s 轮询"
+    assert '_PR_SUB_CACHE_TTL = _env_float("GRAPE_PR_SUB_CACHE_TTL", 30.0)' in src
+    assert "_ATTACH_TTL = 30.0" in src
 
 
 def test_watchdog_survives_board_changes():

@@ -211,7 +211,8 @@ def test_host_repo_add_collaborator_401_reports_user_credential_not_global_bot(m
         "src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
         lambda *a, **k: types.SimpleNamespace(
             ok=True, token="api-token", source="user", degraded=(), login="owner"))
-    monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **k: _pat_token(fallback=lambda: ""))
+    _pat = _pat_token(fallback=lambda: "")
+    monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **k: _pat)
     monkeypatch.setattr(repos_mod, "_repo_listable_providers", lambda: ["gitcode"])
     monkeypatch.setattr(repos_mod, "_hosting_implemented_providers", lambda: ["gitcode"])
     monkeypatch.setattr(repos_mod, "_v5_host_precheck", lambda *a, **k: None)
@@ -238,8 +239,20 @@ def test_host_repo_add_collaborator_401_reports_user_credential_not_global_bot(m
         "setup_webhook_kwargs": lambda secret, token, path_b: {},
         "webhook_dialect": "gitee_v5",
     })
-    fake = _FakeRequests([_Resp(401, _BAD_CREDENTIALS)])
-    monkeypatch.setattr(rm, "_requests", fake)
+    # base 侧托管在 precheck 前先用 global bot 探维护者权限，缺权限时
+    # ensure_bot_maintainer 用 owner_token 邀请机器人；此处模拟该路径上
+    # owner PAT 401（_pat_fb_status=401 / outcome=unavailable），host_repo
+    # 必须归因为用户凭据 502，而不是误报全局 bot。
+    monkeypatch.setattr(rm, "bot_is_maintainer", lambda *a, **k: False)
+
+    def _fake_ensure_maintainer(*_a, **_k):
+        rm._mark_pat_fallback_outcome(_pat, 401, "unavailable")
+        return {"ok": False, "bot_status": "invite_failed", "reason": "invite_failed"}
+
+    monkeypatch.setattr(rm, "ensure_bot_maintainer", _fake_ensure_maintainer)
+    monkeypatch.setattr(
+        repos_mod, "_ensure_bot_identity_for_hosting",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not reach later invite")))
     monkeypatch.setattr(credential_health, "record_credential_failure",
                         lambda *a: {"push_credential_health": "expired"})
 

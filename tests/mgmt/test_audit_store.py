@@ -5,6 +5,8 @@ import threading
 import time
 import uuid
 
+import pytest
+
 from src.domains.mgmt.audit import queue as audit_queue
 from src.domains.mgmt.audit.queue import drain_once
 from src.domains.mgmt.audit.retention import cleanup
@@ -24,6 +26,90 @@ def _store(tmp_path):
     conn = sqlite3.connect(str(tmp_path / "audit.db"), check_same_thread=False)
     ensure_schema(conn, "sqlite")
     return conn, AuditStore(conn, dialect="sqlite")
+
+
+class _FakeMySQLCursor:
+    def __init__(self, state):
+        self.state = state
+        self.description = None
+        self._one = None
+        self._all = []
+
+    def execute(self, sql, params=None):
+        self.state["queries"].append((sql, params))
+        normalized = sql.strip().upper()
+        if normalized.startswith("SELECT * FROM AUDIT_LOGS LIMIT"):
+            self.description = [(name,) for name in self.state["columns"]]
+        elif "INFORMATION_SCHEMA.VIEWS" in normalized:
+            self._one = (1,) if self.state["view_exists"] else None
+        elif "INFORMATION_SCHEMA.STATISTICS" in normalized:
+            self._all = []
+        elif normalized.startswith("CREATE VIEW") and self.state["create_error"] is not None:
+            raise self.state["create_error"]
+        return None
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return self._all
+
+    def close(self):
+        pass
+
+
+class _FakeMySQLConnection:
+    def __init__(self, state):
+        self.state = state
+
+    def cursor(self):
+        return _FakeMySQLCursor(self.state)
+
+    def commit(self):
+        self.state["commits"] += 1
+
+
+def _mysql_state(view_exists=False, create_error=None):
+    from src.domains.mgmt.audit.store import _V2_COLUMNS
+
+    return {
+        "queries": [],
+        "view_exists": view_exists,
+        "create_error": create_error,
+        "columns": list(_V2_COLUMNS),
+        "commits": 0,
+    }
+
+
+def test_mysql_view_bootstrap_creates_only_when_absent_and_tolerates_race():
+    state = _mysql_state(view_exists=False)
+    ensure_schema(_FakeMySQLConnection(state), "mysql")
+    creates = [sql for sql, _ in state["queries"] if sql.upper().startswith("CREATE VIEW")]
+    assert len(creates) == 1
+    assert "audit_logs_admin_v" in creates[0]
+    assert all("OR REPLACE" not in sql.upper() for sql, _ in state["queries"])
+    assert state["commits"] == 1
+
+    state = _mysql_state(view_exists=True)
+    ensure_schema(_FakeMySQLConnection(state), "mysql")
+    creates = [sql for sql, _ in state["queries"] if sql.upper().startswith("CREATE VIEW")]
+    assert creates == []
+    assert state["commits"] == 1
+
+    state = _mysql_state(
+        view_exists=False,
+        create_error=RuntimeError(1050, "Table 'audit_logs_admin_v' already exists"),
+    )
+    ensure_schema(_FakeMySQLConnection(state), "mysql")
+    assert state["commits"] == 1
+
+    state = _mysql_state(
+        view_exists=False,
+        create_error=RuntimeError(1142, "CREATE VIEW command denied"),
+    )
+    with pytest.raises(RuntimeError):
+        ensure_schema(_FakeMySQLConnection(state), "mysql")
+    assert state["commits"] == 0
 
 
 def test_audit_store_concurrent_chain(tmp_path):
@@ -179,6 +265,42 @@ def test_write_batch_chain_and_duplicate(tmp_path):
     conn.row_factory = sqlite3.Row
     rows = [dict(row) for row in conn.execute("SELECT * FROM audit_logs ORDER BY seq")]
     assert len(rows) == 4
+    assert verify_chain(rows)["ok"]
+
+
+def test_write_batch_uses_multi_row_insert(tmp_path):
+    conn, store = _store(tmp_path)
+    sqls: list[str] = []
+    conn.set_trace_callback(sqls.append)
+    events = [AuditEvent(event_type="http_write", route=f"/api/batch-multi/{i}",
+                         method="POST", domain="mgmt", event_uid=uuid.uuid4().hex)
+              for i in range(60)]
+    assert store.write_batch(events) == (60, 0)
+    conn.set_trace_callback(None)
+    inserts = [s for s in sqls if s.lstrip().upper().startswith("INSERT INTO AUDIT_LOGS")]
+    assert inserts, "write_batch 没有发出 INSERT"
+    assert len(inserts) < len(events), "write_batch 退化成逐行长往返（每次持锁一整批往返）"
+    assert any("),(" in s.replace(" ", "") for s in inserts), "不是多行 VALUES 插入"
+    conn.row_factory = sqlite3.Row
+    rows = [dict(row) for row in conn.execute("SELECT * FROM audit_logs ORDER BY seq")]
+    assert len(rows) == 60
+    assert verify_chain(rows)["ok"]
+
+
+def test_write_batch_falls_back_to_per_row_and_keeps_chain(tmp_path, monkeypatch):
+    conn, store = _store(tmp_path)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("batch insert failed")
+
+    monkeypatch.setattr(store, "_insert_rows", boom)
+    events = [AuditEvent(event_type="http_write", route=f"/api/batch-fb/{i}",
+                         method="POST", domain="mgmt", event_uid=uuid.uuid4().hex)
+              for i in range(3)]
+    assert store.write_batch(events) == (3, 0)
+    conn.row_factory = sqlite3.Row
+    rows = [dict(row) for row in conn.execute("SELECT * FROM audit_logs ORDER BY seq")]
+    assert len(rows) == 3
     assert verify_chain(rows)["ok"]
 
 
@@ -368,3 +490,64 @@ def test_audit_operator_width_migration_sqlite(monkeypatch):
     stats = migrate_audit_operator_width(conn)
     assert stats["engine"] == "sqlite"
     assert stats["after"] == {"operator_id": 512}
+
+
+class _LockCursor:
+    def __init__(self, log):
+        self.log = log
+        self._row = None
+
+    def execute(self, sql, params=None):
+        self.log.append((sql, params))
+        if "GET_LOCK" in sql or "RELEASE_LOCK" in sql:
+            self._row = (1,)
+        else:
+            self._row = None
+
+    def fetchone(self):
+        return self._row
+
+    def fetchall(self):
+        return []
+
+    def close(self):
+        pass
+
+
+class _LockConn:
+    def __init__(self):
+        self.log = []
+
+    def cursor(self):
+        return _LockCursor(self.log)
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+
+def test_mysql_chain_lock_uses_single_reentrant_advisory_lock():
+    conn = _LockConn()
+    store = AuditStore(conn, dialect="mysql")
+    before = len(conn.log)
+    with store._chain_lock():
+        with store._chain_lock():
+            pass
+    entered = conn.log[before:]
+    gets = [(sql, params) for sql, params in entered if "GET_LOCK" in sql]
+    releases = [(sql, params) for sql, params in entered if "RELEASE_LOCK" in sql]
+    assert len(gets) == 1
+    assert len(releases) == 1
+    assert gets[0][1] == ("grape_audit_logs_chain", 30)
+    assert releases[0][1] == ("grape_audit_logs_chain",)
+
+
+def test_sqlite_chain_lock_is_noop(tmp_path):
+    conn = sqlite3.connect(str(tmp_path / "audit.db"), check_same_thread=False)
+    ensure_schema(conn, "sqlite")
+    store = AuditStore(conn, dialect="sqlite")
+    with store._chain_lock():
+        with store._chain_lock():
+            pass

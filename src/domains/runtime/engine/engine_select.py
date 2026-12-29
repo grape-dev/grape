@@ -152,6 +152,8 @@ def _all_engines_snapshot() -> list:
         "COALESCE(r.role_tags,'')")
     _join = (" FROM agent_runtimes r LEFT JOIN runtime_credentials rc "
              "ON rc.id=r.credential_id ORDER BY r.id")
+    # 逐级降级：凭据联表 + 广播开关 → 缺 broadcast_enabled 列时补空（fail-open）→
+    # 缺 runtime_credentials 时退回镜像列。任一缺列都不得把候选集退化成空。
     _attempts = (
         (_cols_joined + ", COALESCE(r.broadcast_enabled,'')" + _join, ()),
         (_cols_joined + _join, ("",)),
@@ -174,6 +176,9 @@ def _all_engines_snapshot() -> list:
             "last_seen_at": r[6] or "", "scope": (r[10] or r[7] or "global"),
             "owner_id": (r[11] or r[8] or ""),
             "role_tags": r[9] or "", "broadcast_enabled": r[12]} for r in rows]
+    # Issue #5294：开关开启后本机直连行（credential_id=0）不进入任何候选底表——
+    # 场景引擎候选、命中预览、派发池都以本快照为底，此处分层过滤后下游零本机引擎。
+    # 判定在列表外取一次，避免逐成员重复读配置文件（快照是列表/派发热路径）。
     if disable_recognize_local_engine():
         out = [m for m in out if not is_local_direct_member(m)]
     return out
@@ -342,6 +347,17 @@ def engine_allows_role(runtime_id: int, agent_type: str) -> bool:
 
 def broadcast_claim_role_runtime_ids(agent_type: str, repo_key: str = "",
                                      user_id: int = 0) -> list[int]:
+    """可认领该角色的在线广播候选引擎 runtime id（未绑定节点解析目标集用）。
+
+    非已知角色 / 空角色返回 []（自定义路由 tag 不是角色，不做角色过滤）。
+    查询异常由 ``_all_engines_snapshot`` 降级为空快照。
+
+    Issue #6913：候选必须与派发/认领同尺——健康不足（``_health_ok``：离线/心跳过期/
+    不健康）或关闭广播（``_broadcast_on_member``）的引擎认领不到本任务的池分支，
+    不能被算进「该节点的目标引擎」，否则它们的缺失会让未装载信号永久为真。
+    候选再按 claim 的 scope 隔离同尺过滤（``_selector_scope_blocks``）——跨仓库/
+    跨用户的同角色引擎同样认领不到本仓任务。
+    """
     at = (agent_type or "").strip().lower()
     if not at or not is_agent_role(at):
         return []
@@ -667,7 +683,10 @@ def _repo_user_id(repo_key: str, issue_creator: str = "") -> int:
                 return _uid
             _uid = _mgmt_public.repo_user_id_by_platform_login(
                 _provider, issue_creator, repo, f"{_provider}:{repo}")
-            return _uid if _uid is not None else 0
+            if _uid:
+                return _uid
+            _uid = _mgmt_public.resolve_user_id_by_pat_login(_provider, issue_creator)
+            return _uid or 0
         _uid = _mgmt_public.first_join_user_id_by_repo(repo, f"gitcode:{repo}")
         return _uid if _uid is not None else 0
     except Exception:
@@ -821,6 +840,34 @@ def _filter_by_health(members: list[dict]) -> list[dict]:
     except Exception as e:
         log.warning(f"_filter_by_health failed, skipping health filter: {e}")
         return members
+
+def _filter_by_device_capacity(members: list[dict], decision_out: dict | None = None) -> list[dict]:
+    if not members:
+        return members
+    try:
+        from src.domains.runtime.public import (
+            capacity_device_key, device_capacity_snapshot, log_device_capacity_skip)
+        snapshot = device_capacity_snapshot()
+    except Exception as e:
+        log.debug(f"_filter_by_device_capacity unavailable: {e}")
+        return members
+    if not snapshot:
+        return members
+    allowed = []
+    skipped = {}
+    for member in members:
+        key = capacity_device_key(member.get("device_name"), member.get("credential_id"))
+        info = snapshot.get(key)
+        if info is None or info.get("capacity_ok", True):
+            allowed.append(member)
+        else:
+            skipped[key] = info
+    if skipped:
+        if decision_out is not None:
+            decision_out["capacity_skipped_devices"] = sorted(skipped)
+        for key, info in skipped.items():
+            log_device_capacity_skip(key, info, "engine_select")
+    return allowed
 
 def _tmp_headroom_guard_on() -> bool:
     return (os.environ.get("DISPATCH_TMP_HEADROOM_GUARD", "on") or "on").strip().lower() != "off"
@@ -1043,6 +1090,20 @@ def _engine_loads(engine_ids: list[int]) -> dict[int, int]:
         return {}
     db, lock = _db()
     with lock:
+        try:
+            c = db.cursor()
+            placeholders = ",".join("?" * len(engine_ids))
+            c.execute(
+                "SELECT ar.id, COALESCE(ar.busy_slots, 0), "
+                "(SELECT COUNT(*) FROM agent_tasks t WHERE t.runtime_id=ar.id "
+                " AND t.status IN ('running','dispatched','pending_self_report')) "
+                "FROM agent_runtimes ar "
+                f"WHERE ar.id IN ({placeholders})",
+                tuple(engine_ids))
+            return {int(r[0]): max(int(r[1] or 0), int(r[2] or 0))
+                    for r in c.fetchall()}
+        except Exception as e:
+            log.debug(f"_engine_loads busy query degraded: {e}")
         try:
             c = db.cursor()
             placeholders = ",".join("?" * len(engine_ids))
@@ -1383,7 +1444,7 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
 
 def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                 scene_id: str = "", user_id: int = 0,
-                issue_creator: str = "") -> int | None:
+                issue_creator: str = "", decision_out: dict | None = None) -> int | None:
     cfg = load_engine_selection()
 
     def _log_pick_decision(result: str, selected=None, reason: str = "",
@@ -1423,6 +1484,10 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
         all_members = _attach_loads(dedupe_engines(_engines_by_uids(engine_uids, repo, cfg)))
     elif engine_ids:
         all_members = _attach_loads(dedupe_engines(_engines_by_ids(engine_ids, repo, cfg, repo_sets)))
+    if all_members:
+        all_members = _filter_by_device_capacity(all_members, decision_out)
+        if not all_members and decision_out is not None:
+            decision_out["capacity_blocked"] = True
     if engine_uids or engine_ids:
         members = _filter_by_tags(all_members, agent_type)
         if members:
@@ -1440,6 +1505,18 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                                reason="fallback_runtime_id_local_engine_hidden",
                                members=all_members)
             return None
+        try:
+            _fallback_members = _engines_by_ids([int(fallback_runtime_id)], repo, cfg)
+            if _fallback_members and not _filter_by_device_capacity(
+                    _fallback_members, decision_out):
+                if decision_out is not None:
+                    decision_out["capacity_blocked"] = True
+                _log_pick_decision("fallback", selected=None,
+                                   reason="device_capacity_blocked",
+                                   members=_fallback_members)
+                return None
+        except Exception as _fc_e:
+            log.debug(f"pick_engine fallback capacity check skipped: {_fc_e}")
         _log_pick_decision("fallback", selected=int(fallback_runtime_id),
                            reason="fallback_runtime_id", members=all_members)
         return int(fallback_runtime_id)
@@ -1931,7 +2008,23 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
         })
     return out
 
-_ENGINE_DETACH_AFTER_SECONDS = int(os.environ.get("ENGINE_DETACH_AFTER_SECONDS", "0"))
+_ENGINE_DETACH_SUGGESTED_SECONDS = 8 * 3600
+
+
+def engine_detach_after_seconds() -> int:
+    from src.kernel.config import env_int
+    return env_int("ENGINE_DETACH_AFTER_SECONDS", 0, minimum=0,
+                   why="失联引擎软归档阈值（秒）；0 表示禁用，建议 28800（8h）；"
+                       "8h 建议值来源 docs/weekly-06/engine-binding-truth-sync-design.md")
+
+
+def engine_archive_policy() -> dict:
+    _after = engine_detach_after_seconds()
+    return {
+        "enabled": _after > 0,
+        "after_seconds": _after,
+        "suggested_after_seconds": _ENGINE_DETACH_SUGGESTED_SECONDS,
+    }
 
 def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
     if not rid_list:
@@ -2010,46 +2103,6 @@ def merge_duplicate_engine_rows(credential_id: int, c=None) -> dict:
     return _merge_duplicate_engine_rows_locked(credential_id, c, _own_tx)
 
 
-def _find_scene_bindings_for_runtime(c, runtime_id: int) -> list:
-    import json as _json
-    hits = []
-    try:
-        from src.domains.mgmt import public as _mgmt_scene_find
-        rows = _mgmt_scene_find.list_active_scene_bindings()
-    except Exception as _e:
-        log.warning(f"_find_scene_bindings_for_runtime: query failed: {_e}")
-        return hits
-    for row_id, repo_key, scene_id, nodes_str in rows:
-        try:
-            nodes = _json.loads(nodes_str or "[]") if nodes_str else []
-        except Exception:
-            continue
-        for node in nodes:
-            eids = node.get("engine_runtime_ids") or []
-            if runtime_id in eids:
-                hits.append((row_id, repo_key or "", scene_id or "",
-                             node.get("tag") or node.get("id") or "", eids))
-    return hits
-
-def _find_autopilot_tasks_for_runtime(c, runtime_id: int) -> list:
-    import json as _json
-    out = []
-    try:
-        from src.domains.mgmt import public as _mgmt_apb
-        rows = _mgmt_apb.list_enabled_autopilot_engine_ids()
-    except Exception as _e:
-        log.warning(f"_find_autopilot_tasks_for_runtime: query failed: {_e}")
-        return out
-    for tid, tname, eids_str in rows:
-        try:
-            eids = _json.loads(eids_str) if eids_str else []
-        except Exception:
-            continue
-        if isinstance(eids, list) and runtime_id in eids:
-            out.append({"id": tid, "name": tname or f"task-{tid}"})
-    return out
-
-
 def _engine_uid_by_rid(c, runtime_id) -> str:
     try:
         row = c.execute("SELECT COALESCE(engine_uid,'') FROM agent_runtimes WHERE id=?",
@@ -2119,24 +2172,36 @@ def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = 
 
 
 def soft_archive_zombie_runtime(c, runtime_id: int, runtime_name: str = "",
-                                now_iso: str = "") -> bool:
+                                now_iso: str = "", *, reference_index=None,
+                                unfinished_ids=None, unfinished_error: str = "") -> bool:
+    from src.kernel.db_errors import DB_ERRORS
+    from src.domains.runtime.engine.archive_guard import runtime_archive_block_reason
     try:
         row = c.execute(
-            "SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?",
+            "SELECT detached_from_scenes_at, COALESCE(engine_uid,'') "
+            "FROM agent_runtimes WHERE id=?",
             (runtime_id,)).fetchone()
-    except Exception as e:
+    except DB_ERRORS as e:
         log.warning(f"soft_archive_zombie_runtime: read runtime={runtime_id} failed: {e}")
         return False
     if not row:
         return False
     if row[0]:
         return False
+    runtime_uid = str(row[1] or "") if len(row) > 1 else ""
+    block = runtime_archive_block_reason(
+        c, runtime_id, runtime_uid, index=reference_index,
+        unfinished_ids=unfinished_ids, unfinished_error=unfinished_error)
+    if block:
+        log.warning(
+            f"soft_archive_zombie_runtime: skip referenced runtime={runtime_id} reason={block}")
+        return False
     stamp = now_iso or datetime.now(timezone.utc).isoformat()
     try:
         c.execute(
             "UPDATE agent_runtimes SET status='offline', detached_from_scenes_at=? "
             "WHERE id=?", (stamp, runtime_id))
-    except Exception as e:
+    except DB_ERRORS as e:
         log.warning(f"soft_archive_zombie_runtime: mark runtime={runtime_id} failed: {e}")
         return False
     try:
@@ -2154,18 +2219,26 @@ def _detach_dead_engine_bindings() -> dict:
     from src.domains.runtime.engine.health import parse_dt
     from src.kernel.session_manager import db, db_lock
 
-    if _ENGINE_DETACH_AFTER_SECONDS <= 0:
-        return {"detached": 0, "disabled": True}
+    _detach_after = engine_detach_after_seconds()
+    if _detach_after <= 0:
+        return {"detached": 0, "disabled": True, "threshold_seconds": 0}
+
+    from src.domains.runtime.engine.archive_guard import (
+        load_archive_reference_index, find_scene_bindings, find_autopilot_tasks,
+        unfinished_task_runtime_ids,
+    )
 
     now = _time.time()
-    cutoff_ts = now - _ENGINE_DETACH_AFTER_SECONDS
+    cutoff_ts = now - _detach_after
     stats = {"detached": 0, "scenes_cleaned": 0, "audit_rows": 0}
+    reference_index = load_archive_reference_index()
 
     with db_lock:
         c = db.cursor()
         try:
             c.execute(
-                "SELECT id, name, last_seen_at FROM agent_runtimes "
+                "SELECT id, name, last_seen_at, COALESCE(engine_uid,'') "
+                "FROM agent_runtimes "
                 "WHERE (detached_from_scenes_at='' OR detached_from_scenes_at IS NULL)")
             candidates = c.fetchall()
         except Exception as e:
@@ -2173,17 +2246,20 @@ def _detach_dead_engine_bindings() -> dict:
             return stats
 
         dead = []
-        for rid, rname, last_seen in candidates:
+        for rid, rname, last_seen, ruid in candidates:
             ts = parse_dt(last_seen)
             if ts is None or ts <= cutoff_ts:
-                dead.append((rid, rname))
+                dead.append((rid, rname, ruid or ""))
         if not dead:
             return stats
 
+        unfinished_ids, unfinished_error = unfinished_task_runtime_ids(
+            c, [rid for rid, _rname, _ruid in dead])
+
         now_iso = datetime.now(timezone.utc).isoformat()
-        for rid, rname in dead:
-            bindings = _find_scene_bindings_for_runtime(c, rid)
-            affected_tasks = _find_autopilot_tasks_for_runtime(c, rid)
+        for rid, rname, ruid in dead:
+            bindings = find_scene_bindings(reference_index, rid, ruid)
+            affected_tasks = find_autopilot_tasks(reference_index, rid, ruid)
 
             try:
                 cleaned = cleanup_scene_engine_bindings([rid])
@@ -2206,14 +2282,18 @@ def _detach_dead_engine_bindings() -> dict:
                     log.warning(f"_detach_dead_engine_bindings: audit insert scene={row_id} failed: {e}")
 
             try:
-                if soft_archive_zombie_runtime(c, rid, rname or "", now_iso=now_iso):
+                if soft_archive_zombie_runtime(
+                        c, rid, rname or "", now_iso=now_iso,
+                        reference_index=reference_index,
+                        unfinished_ids=unfinished_ids,
+                        unfinished_error=unfinished_error):
                     stats["detached"] += 1
             except Exception as e:
                 log.warning(f"_detach_dead_engine_bindings: mark runtime={rid} failed: {e}")
         db.commit()
 
     if stats["detached"]:
-        log.info(f"_detach_dead_engine_bindings: {stats} (threshold={_ENGINE_DETACH_AFTER_SECONDS}s)")
+        log.info(f"_detach_dead_engine_bindings: {stats} (threshold={_detach_after}s)")
     return stats
 
 def _candidate_reject_reasons(m: dict, cfg: dict, agent_type: str = "",

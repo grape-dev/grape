@@ -115,7 +115,11 @@
         },
         "args": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:/=@+,-]+$",
+            "description": "结构化参数：受信字符集，不含空白/引号/shell 元字符；长度/条目数上限由部署环境变量决定（未设不限制），解释器代码执行原语由服务端探测链路另行拒绝"
+          }
         },
         "url": {
           "type": "string",

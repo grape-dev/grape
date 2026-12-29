@@ -228,7 +228,7 @@ class _Visitor(ast.NodeVisitor):
 def collect() -> Counter:
     hits: Counter = Counter()
     for path in sorted(SRC.rglob("*.py")):
-        rel = str(path.relative_to(REPO))
+        rel = path.relative_to(REPO).as_posix()
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (SyntaxError, UnicodeDecodeError) as e:

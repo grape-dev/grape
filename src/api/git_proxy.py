@@ -28,10 +28,22 @@ from src.kernel.auth_sdk.auth_token import (
 )
 from src.kernel.config import log
 from src.kernel.credential_errors import classify_failure_layer
+from src.kernel.db_errors import DB_ERRORS
+_TOKEN_PROBE_EXPECTED_ERRORS = (
+    ImportError, AttributeError, RuntimeError) + DB_ERRORS
 from src.kernel.repo_archive import (
     FAILURE_LAYER_GIT_PROXY,
     build_error_payload,
     classify as _archive_reason,
+)
+from src.kernel.upstream_repo import (
+    FAILURE_LAYER_GIT_PROXY as UPSTREAM_FAILURE_LAYER_GIT_PROXY,
+    UPSTREAM_REPO_UNAVAILABLE,
+    build_error_payload as build_upstream_error_payload,
+    classify as _upstream_reason,
+)
+from src.domains.runtime.vcs.upstream_repo_runtime import (
+    observe_upstream_repo_unavailable,
 )
 from src.kernel.repo_key import parse_repo_key, to_repo_key
 from src.kernel.vcs_token_metrics import record_auth_failure_safe as _record_vcs_auth_failure
@@ -96,9 +108,37 @@ async def _body_with_prefix(prefix: bytes, rest) -> AsyncIterator[bytes]:
         yield chunk
 
 
+def _receive_pack_pr_query_token(repo_key: str) -> str:
+    try:
+        from src.domains.mgmt.public import workflow_probe_token
+        tok = str(workflow_probe_token(repo_key) or "")
+        if tok:
+            return tok
+    except _TOKEN_PROBE_EXPECTED_ERRORS as e:
+        log.debug(f"git_proxy workflow_probe_token fallback failed repo={repo_key}: {e}")
+    except Exception as e:
+        log.warning(
+            f"git_proxy workflow_probe_token unexpected failure "
+            f"repo={repo_key} type={e.__class__.__name__}: {e}")
+    try:
+        from src.domains.mgmt.user.db import get_gitcode_token
+        return str(get_gitcode_token(repo_key) or "")
+    except _TOKEN_PROBE_EXPECTED_ERRORS as e:
+        log.debug(f"git_proxy get_gitcode_token fallback failed repo={repo_key}: {e}")
+        return ""
+    except Exception as e:
+        log.warning(
+            f"git_proxy get_gitcode_token unexpected failure "
+            f"repo={repo_key} type={e.__class__.__name__}: {e}")
+        return ""
+
+
 async def _receive_pack_head_ref_check(user: dict, repo_key: str,
-                                       ref_names: list[str]) -> dict:
-    from src.domains.runtime.engine.branch_guard import check_receive_pack_refs
+                                       ref_names: list[str],
+                                       token: str = "") -> dict:
+    from src.domains.runtime.engine.branch_guard import (
+        MARKER_PR_HEAD_CLEANUP_KEY, apply_marker_pr_head_cleanup,
+        check_receive_pack_refs, clear_pr_query_cache)
     task_id = _session_task_id(user)
     if not task_id:
         return {"blocked": False}
@@ -117,16 +157,26 @@ async def _receive_pack_head_ref_check(user: dict, repo_key: str,
     cwd = str(task.get("cwd") or "")
     if not cwd:
         return {"blocked": False}
+    _pr_token = str(token or "").strip() or _receive_pack_pr_query_token(repo_key)
     try:
-        verdict = await asyncio.to_thread(check_receive_pack_refs, ref_names, cwd)
+        verdict = await asyncio.to_thread(
+            check_receive_pack_refs, ref_names, cwd, repo_key,
+            token=_pr_token)
     except Exception as e:
+        clear_pr_query_cache()
         log.warning(f"git_proxy receive-pack head.ref check failed repo={repo_key}: {e}")
         return {"blocked": True, "reason": "consistency_check_failed",
                 "message": "推送分支一致性校验异常，已阻断本次推送（fail-closed）"}
-    if verdict.get("checked") and not verdict.get("ok"):
-        return {"blocked": True, "reason": verdict.get("reason"),
-                "message": verdict.get("message") or "branch head.ref mismatch"}
-    return {"blocked": False}
+    try:
+        if verdict.get(MARKER_PR_HEAD_CLEANUP_KEY):
+            await asyncio.to_thread(
+                apply_marker_pr_head_cleanup, verdict, cwd, repo_key)
+        if verdict.get("checked") and not verdict.get("ok"):
+            return {"blocked": True, "reason": verdict.get("reason"),
+                    "message": verdict.get("message") or "branch head.ref mismatch"}
+        return {"blocked": False}
+    finally:
+        clear_pr_query_cache()
 
 
 def _basic_password(request: Request) -> str:
@@ -340,7 +390,8 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
         from src.domains.runtime.engine.branch_guard import parse_receive_pack_refs
         _prefix, _rest = await _buffer_receive_pack_head(request.stream())
         _ref_names = parse_receive_pack_refs(_prefix)
-        _verdict = await _receive_pack_head_ref_check(user, repo_key, _ref_names)
+        _verdict = await _receive_pack_head_ref_check(
+            user, repo_key, _ref_names, token=upstream_token)
         if _verdict.get("blocked"):
             _audit_access(user, repo_key, request, 403)
             return JSONResponse(status_code=403, content={
@@ -402,6 +453,27 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
                 _headers["x-request-id"] = str(payload["request_id"])
             return JSONResponse(status_code=resp.status_code, content=payload,
                                 headers=_headers)
+        _up_reason = _upstream_reason(resp.status_code, _err_text)
+        if _up_reason:
+            _up_payload = build_upstream_error_payload(
+                status_code=resp.status_code, text=_err_text, headers=_resp_headers,
+                repo_key=repo_key, repo=f"{_owner}/{_repo}", provider=provider,
+                layer=UPSTREAM_FAILURE_LAYER_GIT_PROXY, reason=_up_reason)
+            try:
+                await asyncio.to_thread(
+                    observe_upstream_repo_unavailable, repo_key,
+                    source="git_proxy", payload=_up_payload,
+                    evidence=f"{request.method} {suffix}")
+            except Exception as e:  # noqa: BLE001 - 观测失败不改变代理错误语义
+                log.warning(f"upstream_repo observe failed source=git_proxy repo={repo_key}: {e}")
+            _up_headers = {"x-grape-error-code": UPSTREAM_REPO_UNAVAILABLE}
+            if _up_payload.get("request_id"):
+                _up_headers["x-request-id"] = str(_up_payload["request_id"])
+            return JSONResponse(status_code=resp.status_code, content=_up_payload,
+                                headers=_up_headers)
+        # 非归档失败：保留上游状态码/响应头，body 已读入内存（错误体量小）。
+        # Issue #6006：401/403 不改 body（git smart-HTTP 客户端依赖上游原文），
+        # 仅追加失败层响应头，让「本会话全端点 403」下一次可直接归因。
         if resp.status_code in (401, 403):
             _resp_headers = dict(_resp_headers)
             _resp_headers["x-grape-failure-layer"] = classify_failure_layer(

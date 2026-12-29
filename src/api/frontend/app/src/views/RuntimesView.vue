@@ -322,6 +322,12 @@
                 <span class="rtv-k">{{ t('label.model') }}</span>
                 <span class="rtv-vellipsis">{{ engineModelDisplay(rt) }}</span>
               </div>
+              <details v-if="(rt.sources || []).length > 1" class="rtv-sources rtv-kv-full" @click.stop>
+                <summary>{{ t('label.merged_sources', { n: rt.sources.length }) }}</summary>
+                <div v-for="s in rt.sources" :key="'src' + rt.id + '-' + s.id" class="rtv-source-item">
+                  {{ sourceItemText(s) }}
+                </div>
+              </details>
             </div>
           </div>
         </div>
@@ -407,6 +413,20 @@
 
       <!-- Workers 卡片网格 -->
       <template v-else>
+        <div v-if="needsReissue.length" class="rtv-reissue">
+          <div class="rtv-reissue-title">{{ t('reissue.title') }}</div>
+          <div
+            v-for="it in needsReissue"
+            :key="it.credential_id"
+            class="rtv-reissue-row"
+          >
+            <span class="rtv-reissue-dot">!</span>
+            <span class="rtv-reissue-name"
+              >{{ it.device_name || it.name || t('reissue.unnamed') }}</span
+            >
+          </div>
+        </div>
+
         <EmptyState
           v-if="!devices.length"
           :kind="hasActiveFilters ? 'search' : 'empty'"
@@ -420,6 +440,7 @@
             + {{ t('action.add_device') }}
           </button>
         </EmptyState>
+
         <div v-else class="rtv-grid">
           <div
             v-for="d in sortedDevices"
@@ -491,11 +512,32 @@
                       :key="rk"
                       class="rtv-repo-chip"
                       :class="{ primary: rk === (d.repo_key || repoKeysOf(d)[0]) }"
+                      :title="rk"
                     >
-                      {{ rk }}
+                      {{ repoLabel(d, rk) }}
+                      <b
+                        v-if="d.credential_id && isOwner(d) && repoKeysOf(d).length > 1"
+                        class="rtv-repo-chip-x"
+                        @click="unbindRepo(d, rk)"
+                        >×</b
+                      >
                     </span>
                   </span>
-                  <!-- 卡片的仓库芯片只读；绑定增删走「仓库」作用域弹窗 -->
+                  <span v-if="d.credential_id && isOwner(d)" class="rtv-repo-add">
+                    <button class="bt bt-o rtv-repo-add-btn" @click="toggleRepoPicker(d)">
+                      {{ t('label.repo_keys_add') }}
+                    </button>
+                  </span>
+                  <div v-if="repoEditOpen[d.credential_id]" class="rtv-repo-picker">
+                    <RepoPicker
+                      v-model="repoEditSel[d.credential_id]"
+                      v-model:primary="repoEditPrimary[d.credential_id]"
+                      :cid="d.credential_id"
+                    />
+                    <button class="bt bt-p bt-s rtv-repo-add-btn" @click="saveRepos(d)">
+                      {{ tc('confirm') }}
+                    </button>
+                  </div>
                 </div>
               </div>
               <button
@@ -525,16 +567,38 @@
               <span class="rtv-wcard-clis">
                 <template v-if="(d.runtimes || []).length">
                   <span
-                    v-for="rt in d.runtimes"
+                    v-for="rt in hostedOnlineEngines(d)"
                     :key="rt.id"
                     class="rtv-cli"
                     @click.stop="openEngineDetail(rt.id)"
                     >{{ rt.alias || rt.name }} v{{ rt.version || ''
-                    }}{{ rt.healthy ? ' ✓' : ' ✗' }}</span
+                    }}{{ _runtimeEffective(rt) ? ' ✓' : ' ✗' }}</span
                   >
+                  <details
+                    v-if="hostedOfflineEngines(d).length"
+                    class="rtv-cli-offline"
+                  >
+                    <summary class="rtv-cli rtv-cli-off">
+                      {{ t('label.offline_engines') }} {{ hostedOfflineEngines(d).length }}
+                    </summary>
+                    <span
+                      v-for="rt in hostedOfflineEngines(d)"
+                      :key="rt.id"
+                      class="rtv-cli rtv-cli-off"
+                      @click.stop="openEngineDetail(rt.id)"
+                      >{{ rt.alias || rt.name }} v{{ rt.version || ''
+                      }}{{ healthLabel(rt.health || rt.status || 'offline') }}</span
+                    >
+                  </details>
                 </template>
                 <template v-else>—</template>
               </span>
+              <details v-if="deviceSourceRows(d).length > 1" class="rtv-cli-offline" @click.stop>
+                <summary class="rtv-cli rtv-cli-off">{{ t('label.merged_sources', { n: deviceSourceRows(d).length }) }}</summary>
+                <span v-for="s in deviceSourceRows(d)" :key="'ds' + d.credential_id + '-' + s.id" class="rtv-cli rtv-cli-off">
+                  {{ sourceItemText(s) }}
+                </span>
+              </details>
             </div>
           </div>
         </div>
@@ -1122,18 +1186,17 @@
             type="radio"
             :value="sc"
             name="scopeRadio"
+            :disabled="sc === 'repo' && repoAvailable === false"
             :style="{ accentColor: 'var(--a)', width: '16px', height: '16px' }"
           />
           <span>{{ scopeShort(sc) }}</span>
         </label>
         <div v-if="scopeSwitcher.scope === 'repo'" class="rtv-sm-repo">
-          <!-- Issue #5237：仓库作用域支持绑定多个仓库（逗号/换行分隔，首个为主仓库） -->
-          <textarea
-            v-model="scopeSwitcher.repoKeysText"
-            class="rtv-sm-input rtv-sm-textarea"
-            rows="3"
-            :placeholder="t('label.repo_keys_prompt')"
-          ></textarea>
+          <RepoPicker
+            v-model="scopeSwitcher.repoKeys"
+            v-model:primary="scopeSwitcher.primaryRepoKey"
+            :cid="scopeSwitcher.cid"
+          />
         </div>
         <div class="rtv-sm-btns">
           <button class="bt bt-o" @click="scopeSwitcher.open = false">
@@ -1237,17 +1300,15 @@
                     <label>{{ t('label.scope') }}</label>
                     <select v-model="credForm.scope" class="rtv-cred-input">
                       <option value="user">{{ t('scope.user') }}</option>
-                      <option value="repo">{{ t('scope.repo') }}</option>
+                      <option value="repo" :disabled="repoAvailable === false">{{ t('scope.repo') }}</option>
                     </select>
                   </div>
                   <div v-if="credForm.scope === 'repo'" class="rtv-cred-fld">
                     <label>{{ t('label.repo_keys') }}</label>
-                    <textarea
-                      v-model="credForm.repoKeysText"
-                      class="rtv-cred-input"
-                      rows="3"
-                      :placeholder="t('label.repo_keys_prompt')"
-                    ></textarea>
+                    <RepoPicker
+                      v-model="credForm.repoKeys"
+                      v-model:primary="credForm.primaryRepoKey"
+                    />
                   </div>
                   <div class="rtv-cred-btns">
                     <button class="bt bt-p rtv-cred-gen" @click="doCreateCredential()">
@@ -1367,15 +1428,14 @@
                     <label>{{ t('label.scope') }}</label>
                     <select v-model="sbCredForm.scope" class="rtv-cred-input">
                       <option value="user">{{ t('scope.user') }}</option>
-                      <option value="repo">{{ t('scope.repo') }}</option>
+                      <option value="repo" :disabled="repoAvailable === false">{{ t('scope.repo') }}</option>
                     </select>
                   </div>
                   <div v-if="sbCredForm.scope === 'repo'" class="rtv-cred-fld">
-                    <label>{{ t('label.repo_key') }}</label>
-                    <input
-                      v-model="sbCredForm.repoKey"
-                      class="rtv-cred-input"
-                      placeholder="owner/repo"
+                    <label>{{ t('label.repo_keys') }}</label>
+                    <RepoPicker
+                      v-model="sbCredForm.repoKeys"
+                      v-model:primary="sbCredForm.primaryRepoKey"
                     />
                   </div>
                   <!-- 沙箱平台（后台注册表驱动，不硬编码） -->
@@ -1746,7 +1806,7 @@
                       v-model.number="dbxForm.maxSandbox"
                       type="number"
                       min="1"
-                      max="20"
+                      :max="DBX_MAX_SANDBOXES || ''"
                       class="rtv-cred-input"
                       style="width: 120px"
                       :placeholder="t('devbox.max_sandboxes_ph')"
@@ -1806,7 +1866,7 @@
                   </button>
                   <div class="rtv-cred-desc">{{ t('devbox.result_install_desc') }}</div>
                   <div class="rtv-cred-btns" style="margin-top: 12px">
-                    <button class="bt bt-o" @click="dbxResult = null; dbxForm.name = ''; dbxForm.maxSandbox = 10">{{ t('action.close') }}</button>
+                    <button class="bt bt-o" @click="dbxResult = null; dbxForm.name = ''; dbxForm.maxSandbox = DBX_DEFAULT_SANDBOXES">{{ t('action.close') }}</button>
                   </div>
                 </template>
               </div>
@@ -1834,10 +1894,11 @@ import {
 } from './runtime-plugin-scope.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { pluginsEnabled, isFeatureEnabled, uiConfig } from '@/lib/features'
-import { loadEngineMeta } from '@/lib/engineMeta.js'
+import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
+import RepoPicker from '@/components/RepoPicker.vue'
 import { useDevboxCredentials } from '../composables/useDevboxCredentials.js'
 
 const G = globalThis
@@ -1928,6 +1989,7 @@ const loaded = ref(false)
 const loadError = ref('')
 const runtimes = ref([])
 const devices = ref([])
+const needsReissue = ref([])
 const rtTotal = ref(0)
 const devTotal = ref(0)
 // Issue #4952：统计口径改用服务端匹配结果集的健康分布（与分页解耦）
@@ -2024,7 +2086,7 @@ const skillScanning = ref(false)
 const skillDetail = ref(null)
 let skillScanDirty = false
 // scope 切换
-const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: '', repoKeysText: '' })
+const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: '', repoKeys: [], primaryRepoKey: '' })
 // 添加设备侧边栏
 const addPanel = reactive({ open: false })
 const credExpanded = ref(false)
@@ -2034,7 +2096,8 @@ const devboxAutoEnabled = isFeatureEnabled('devbox_auto', false)
 const {
   dbxExpanded, dbxBusy, dbxForm, dbxResult, dbxError, DBX_CONSOLE_LABEL,
   dbxExisting, dbxLlmReady, dbxPoolOk, dbxInstall,
-  loadDevboxStatus, stopDbxInstallPoll, doDevboxAutoCreate,
+  loadDevboxStatus, startDbxInstallPoll, stopDbxInstallPoll, doDevboxAutoCreate,
+  checkDbxLlmReady,
   dbxValidationState, dbxValidationLabel, doDevboxRevalidate, doDevboxRegenerateAfterRevoke,
 } = useDevboxCredentials({
   api: () => G.API,
@@ -2045,7 +2108,39 @@ const {
   revoke: revokeCredential,
   devboxAutoEnabled,
 })
-const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '', maxConcurrent: 0 })
+// DevBox 沙箱上限/默认值（五源：1.来源=后端 devbox 凭据约束 2.约束=单用户沙箱数帽
+// 数值来源：env VITE_DEVBOX_MAX_SANDBOXES / VITE_DEVBOX_DEFAULT_SANDBOXES 覆盖
+// F8: PLACEHOLDER 20/10 → null=功能禁用（同 1221-2 B2 终极配方：env 未设=null=禁用+console.info）
+// 登记 docs/issue-6890/pending-values.md — 不得作为最终默认，仅占位待决策
+const DBX_MAX_SANDBOXES = import.meta.env.VITE_DEVBOX_MAX_SANDBOXES ? Number(import.meta.env.VITE_DEVBOX_MAX_SANDBOXES) : null  // F8: null=禁用
+const DBX_DEFAULT_SANDBOXES = import.meta.env.VITE_DEVBOX_DEFAULT_SANDBOXES ? Number(import.meta.env.VITE_DEVBOX_DEFAULT_SANDBOXES) : null  // F8: null=禁用
+if (!import.meta.env.VITE_DEVBOX_MAX_SANDBOXES) {
+  console.info('[RuntimesView] DBX_MAX_SANDBOXES not set (env VITE_DEVBOX_MAX_SANDBOXES); devbox sandbox limit disabled until backend constraint is confirmed')
+}
+const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeys: [], primaryRepoKey: '', maxConcurrent: 0 })
+// Issue #6713：无可用仓库时 repo scope 置灰，只保留个人 scope（不允许保存空集合）。
+// null=未知（未加载/加载失败，保持可用，后端仍以 400 兜底）。
+const repoAvailable = ref(null)
+function loadRepoAvailability() {
+  try {
+    // 候选口径与 RepoPicker 一致：不传 org_id/project_id（仓库可跨项目/跨组织绑定，
+    // 两者只作选择器内的视图过滤）。带当前组织收窄会把「当前团队项目下未加入任何
+    // 仓库、但可见其它项目仓库」的用户误置灰，阻断合法绑定。
+    API()
+      .get('/settings/runtime-credentials/repo-options?org_id=&project_id=')
+      .then(function (d) {
+        const projects = (d && d.projects) || []
+        repoAvailable.value = projects.some(function (p) {
+          return (p.repos || []).length > 0
+        })
+      })
+      .catch(function () {
+        repoAvailable.value = null
+      })
+  } catch (e) {
+    repoAvailable.value = null
+  }
+}
 const credResult = ref(null)
 // AI Devspace
 const devspaces = ref([])
@@ -2143,7 +2238,7 @@ function scopeBadgeLabel(rt) {
 function rtTagLabel(tg) {
   return tg === 'all'
     ? t('tag.all')
-    : { vod: 'VOD', issue: 'Issue', coding: 'Coding', qa: 'QA', sre: 'SRE', chat: 'Chat' }[tg] || tg
+    : { vod: 'Aligner', issue: 'Planner', coding: 'Generator', qa: 'Validator', sre: 'Releaser', chat: 'Chat' }[tg] || tg
 }
 function sceneDisplayName(name) {
   if (!sceneTagsCache.value) return name
@@ -2306,6 +2401,7 @@ function loadRuntimesData() {
     .then(function (d) {
       if (G.window._currentView !== 'runtimes') return
       rtTotal.value = d.total || 0
+      needsReissue.value = d.needs_reissue || []
       rtHealthStats.value = d.health_stats || null
       rtFacets.value = d.facets || null
       runtimes.value = (d && d.runtimes) || []
@@ -2667,6 +2763,7 @@ function refreshRuntimes() {
             if (G.window._currentView !== 'runtimes') return
             runtimes.value = d.runtimes || []
             rtTotal.value = d.total || 0
+            needsReissue.value = d.needs_reissue || []
             rebuildEngineIndex()
           })
           .catch(function () {})
@@ -2679,6 +2776,41 @@ function refreshRuntimes() {
 }
 
 // ═══ 引擎详情 ═══
+function _runtimeEffective(rt) {
+  if (!rt) return false
+  if (typeof rt.effective === 'boolean') return rt.effective
+  return rt.health === 'online'
+}
+
+function hostedOnlineEngines(d) {
+  const list = (d && d.runtimes) || []
+  return list.filter(_runtimeEffective)
+}
+
+function hostedOfflineEngines(d) {
+  const list = (d && d.runtimes) || []
+  return list.filter((rt) => !_runtimeEffective(rt))
+}
+function deviceSourceRows(d) {
+  const out = []
+  const seen = new Set()
+  ;((d && d.runtimes) || []).forEach((rt) => {
+    ;(rt.sources || []).forEach((s) => {
+      if (s.id === undefined || seen.has(s.id)) return
+      seen.add(s.id)
+      out.push(s)
+    })
+  })
+  return out
+}
+function sourceItemText(s) {
+  const parts = []
+  if (s.credential_name) parts.push(s.credential_name)
+  if (s.device_name && s.device_name !== s.credential_name) parts.push(s.device_name)
+  if (s.health || s.status) parts.push(healthLabel(s.health || s.status))
+  return parts.join(' · ') || ('#' + (s.id || ''))
+}
+
 function openEngineDetail(runtimeId) {
   let rt = runtimes.value.find((r) => r.id === runtimeId)
   if (!rt) rt = engineIndex[runtimeId]
@@ -2728,7 +2860,7 @@ function renderEngineDetail(rt) {
 
 // ═══ Issue #3169 / #5490：插件面板（installed 启停 + desired 可编辑 + 缺件排队）═══
 // 契约：
-//   - GET /api/plugins/agent/installed?runtime_id={id} → 能力注入链（已剔除 disabled），
+//   - GET /api/plugins/agent/installed?runtime_id={id}&refresh=true → 能力注入链（已剔除 disabled），
 //     条目含 name/version/capabilities/hooks/status/health/fingerprint
 //   - GET /api/plugins/installed → 安装注册表全量（含 disabled，用于启停开关/可逆）
 //   - GET /api/plugins/install-requests → 缺件安装队列（排队态）
@@ -2813,7 +2945,8 @@ function loadRtPlugins(rt) {
   const qs =
     '?runtime_id=' +
     encodeURIComponent(rid) +
-    (rk ? '&repo_key=' + encodeURIComponent(rk) : '')
+    (rk ? '&repo_key=' + encodeURIComponent(rk) : '') +
+    '&refresh=true'
   let loadErr = ''
   const installedP = API()
     .get('/plugins/agent/installed' + qs)
@@ -3281,40 +3414,92 @@ function pollSkillScan(runtimeId, attempt, isFirst) {
 }
 
 // ═══ scope 切换 ═══
-// Issue #5237：仓库作用域凭证可绑定多个仓库（逗号/换行分隔，首个为主仓库）
-function parseRepoKeys(text) {
-  const out = []
-  String(text || '')
-    .split(/[\n,;]+/)
-    .forEach(function (s) {
-      const k = s.trim()
-      if (k && out.indexOf(k) < 0) out.push(k)
-    })
-  return out
+// Issue #6713：仓库绑定改由 RepoPicker 提供（项目→仓库多选 + 显式默认仓库）。
+const repoEditOpen = reactive({})
+const repoEditSel = reactive({})
+const repoEditPrimary = reactive({})
+function bareRepo(k) {
+  const s = String(k || '')
+  return s.indexOf(':') >= 0 ? s.slice(s.indexOf(':') + 1) : s
+}
+// 绑定集合标识带平台前缀（同名仓跨平台可区分），展示回到裸名；
+// 只有同一凭据绑定集合里裸名重复时才把前缀露出来。
+function repoLabel(d, key) {
+  const keys = repoKeysOf(d)
+  const b = bareRepo(key)
+  return keys.filter((k) => bareRepo(k) === b).length > 1 ? key : b
 }
 function repoKeysOf(d) {
   const keys = (d && d.repo_keys) || []
   if (keys.length) return keys
   return d && d.repo_key ? [d.repo_key] : []
 }
+function bindRepos(d, keys, primary) {
+  return API().put('/settings/runtime-credentials/' + d.credential_id + '/repos', {
+    repo_keys: keys,
+    primary_repo_key: primary || '',
+  })
+}
 function refreshRepos() {
   loadRuntimesData()
   if (tab.value === 'workers') loadRuntimeDevices()
+}
+function toggleRepoPicker(d) {
+  const cid = d.credential_id
+  repoEditOpen[cid] = !repoEditOpen[cid]
+  if (repoEditOpen[cid]) {
+    repoEditSel[cid] = repoKeysOf(d).slice()
+    repoEditPrimary[cid] = d.repo_key || repoKeysOf(d)[0] || ''
+  }
+}
+function saveRepos(d) {
+  const cid = d.credential_id
+  const keys = (repoEditSel[cid] || []).slice()
+  if (!keys.length) {
+    app().showToast(t('toast.repo_bindings_need_one'))
+    return
+  }
+  const primary = (repoEditPrimary[cid] && keys.indexOf(repoEditPrimary[cid]) >= 0)
+    ? repoEditPrimary[cid]
+    : keys[0]
+  bindRepos(d, keys, primary)
+    .then(function () {
+      repoEditOpen[cid] = false
+      app().showToast(t('toast.repo_bindings_updated'))
+      refreshRepos()
+    })
+    .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
+}
+function unbindRepo(d, repoKey) {
+  const keys = repoKeysOf(d).filter((k) => k !== repoKey)
+  if (!keys.length) {
+    app().showToast(t('toast.repo_bindings_need_one'))
+    return
+  }
+  bindRepos(d, keys, d.repo_key !== repoKey ? d.repo_key : '')
+    .then(function () {
+      app().showToast(t('toast.repo_bindings_updated'))
+      refreshRepos()
+    })
+    .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
 function openScopeSwitcher(d) {
   scopeSwitcher.open = true
   scopeSwitcher.cid = d.credential_id
   scopeSwitcher.scope = d.scope || 'global'
   const keys = repoKeysOf(d)
-  const fallback = (currentRepo() || {}).fullName || ''
+  const fallback = repoKeyValue()
   scopeSwitcher.repoKey = keys[0] || fallback
-  scopeSwitcher.repoKeysText = (keys.length ? keys : fallback ? [fallback] : []).join(', ')
+  scopeSwitcher.repoKeys = keys.length ? keys.slice() : fallback ? [fallback] : []
+  scopeSwitcher.primaryRepoKey = scopeSwitcher.repoKey
 }
 function confirmScopeSwitch() {
   const scope = scopeSwitcher.scope
   let repoKeys = []
+  let primary = ''
   if (scope === 'repo') {
-    repoKeys = parseRepoKeys(scopeSwitcher.repoKeysText)
+    repoKeys = (scopeSwitcher.repoKeys || []).slice()
+    primary = scopeSwitcher.primaryRepoKey || ''
     if (!repoKeys.length) {
       app().showToast(t('toast.scope_repo_required'))
       return
@@ -3324,8 +3509,9 @@ function confirmScopeSwitch() {
   API()
     .put('/settings/runtime-credentials/' + scopeSwitcher.cid + '/scope', {
       scope: scope,
-      repo_key: repoKeys[0] || '',
+      repo_key: primary || repoKeys[0] || '',
       repo_keys: repoKeys,
+      primary_repo_key: primary,
     })
     .then(function (d) {
       app().showToast(t('toast.scope_changed', { scope: scopeShort(d.scope) }))
@@ -3460,7 +3646,7 @@ function toggleDevSection() {
 }
 // ═══ 生成沙箱凭据（选项二，B1 移植自 legacy runtimes.js toggleAddDeviceSandbox 族）═══
 const sbExpanded = ref(false)
-const sbCredForm = reactive({ name: '', scope: 'user', repoKey: '', platform: '', endpoint: '', apiKey: '', extra: {} })
+const sbCredForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeys: [], primaryRepoKey: '', platform: '', endpoint: '', apiKey: '', extra: {} })
 const sbPlatforms = ref([])
 const sbPlatformsLoaded = ref(false)
 const sbCredResult = ref(null)
@@ -3500,9 +3686,11 @@ function loadSbPlatforms() {
 watch(
   () => sbCredForm.scope,
   function (v) {
-    // [F12 同款修复] 切到 repo 时实时回填当前仓库（仅空值时，不覆盖用户手输）
-    if (v === 'repo' && !sbCredForm.repoKey.trim()) {
-      sbCredForm.repoKey = (currentRepo() || {}).fullName || ''
+    // 切到 repo 时用当前仓库预选（仅空值时，不覆盖用户已选）
+    if (v === 'repo' && !(sbCredForm.repoKeys || []).length) {
+      const f = repoKeyValue()
+      sbCredForm.repoKeys = f ? [f] : []
+      sbCredForm.primaryRepoKey = f
     }
   }
 )
@@ -3558,7 +3746,8 @@ function doCreateSandboxCredential() {
       }
     }
   }
-  const repoKey = scope === 'repo' ? (sbCredForm.repoKey || '').trim() : ''
+  const repoKeys = scope === 'repo' ? (sbCredForm.repoKeys || []).slice() : []
+  const repoKey = scope === 'repo' ? (sbCredForm.primaryRepoKey || repoKeys[0] || '') : ''
   if (scope === 'repo' && !repoKey) {
     app().showToast(t('credential.toast_repo_required'))
     return
@@ -3572,6 +3761,8 @@ function doCreateSandboxCredential() {
       name: name,
       scope: scope,
       repo_key: repoKey,
+      repo_keys: repoKeys,
+      primary_repo_key: repoKey,
       cred_type: 'sandbox',
       platform: platform,
       platform_endpoint: endpoint,
@@ -3586,6 +3777,7 @@ function doCreateSandboxCredential() {
       let cachedOk = false
       try {
         const cached = JSON.parse(localStorage.getItem('grape_server_base') || 'null')
+        // 五源注释：同上 grape_server_base 5min 缓存 TTL（RuntimesView line 2150）
         if (cached && cached.url && Date.now() - (cached.ts || 0) < 300000) {
           serverUrl = cached.url
           cachedOk = true
@@ -3633,11 +3825,13 @@ function openAddDevicePanel() {
   dbxExpanded.value = false
   dbxResult.value = null
   dbxForm.name = ''
-  dbxForm.maxSandbox = 10
+  dbxForm.maxSandbox = DBX_DEFAULT_SANDBOXES
   credResult.value = null
   credForm.name = ''
   credForm.scope = 'user'
-  credForm.repoKey = (currentRepo() || {}).fullName || ''
+  credForm.repoKey = repoKeyValue()
+  credForm.repoKeys = credForm.repoKey ? [credForm.repoKey] : []
+  credForm.primaryRepoKey = credForm.repoKey
   credForm.maxConcurrent = 0
   sbCredResult.value = null
   sbCredForm.name = ''
@@ -3646,7 +3840,9 @@ function openAddDevicePanel() {
   sbCredForm.endpoint = ''
   sbCredForm.apiKey = ''
   sbCredForm.extra = {}
-  sbCredForm.repoKey = (currentRepo() || {}).fullName || ''
+  sbCredForm.repoKey = repoKeyValue()
+  sbCredForm.repoKeys = sbCredForm.repoKey ? [sbCredForm.repoKey] : []
+  sbCredForm.primaryRepoKey = sbCredForm.repoKey
 }
 function closeAddDevicePanel() {
   stopDevspaceAuto()
@@ -3659,21 +3855,22 @@ function doCreateCredential() {
     return
   }
   const scope = credForm.scope
-  const repoKeys = scope === 'repo' ? parseRepoKeys(credForm.repoKeysText) : []
-  const repoKey = repoKeys[0] || ''
+  const repoKeys = scope === 'repo' ? (credForm.repoKeys || []).slice() : []
+  const repoKey = credForm.primaryRepoKey || repoKeys[0] || ''
   if (scope === 'repo' && !repoKey) {
     app().showToast(t('credential.toast_repo_required'))
     return
   }
-  const userRepoKey = scope === 'user' ? parseRepoKeys(credForm.repoKeysText)[0] || '' : ''
   credResult.value = { loading: true }
   API()
     .post('/settings/runtime-credentials', {
       name: name,
       scope: scope,
-      repo_key: scope === 'repo' ? repoKey : userRepoKey,
+      // 个人凭据不写仓库列：仓库绑定只属于 repo scope（Spec v3「user scope 仅 owner」）。
+      repo_key: scope === 'repo' ? repoKey : '',
       repo_keys: repoKeys,
       max_concurrent: parseInt(credForm.maxConcurrent, 10) || 0,
+      primary_repo_key: scope === 'repo' ? repoKey : '',
     })
     .then((d) => {
       const token = d.token || ''
@@ -3803,7 +4000,9 @@ function doCreateEnvWithRetry(baseName, attempt) {
   }
   const repo = currentRepo()
   const repoKey = repo ? repo.fullName : ''
-  const credName = envName.slice(0, 20)
+  // 五源注释：1.来源=credential name 字符上限 2.约束=后端 runtime_credentials.name 列长度 3.影响=环境名截断显示 4.回退=无env覆盖 5.定案=<undecided: 需确认后端列定义>
+  const _credNameLimit = Number(import.meta.env.VITE_CREDENTIAL_NAME_DISPLAY_LIMIT) || null  // null=不截断
+  const credName = _credNameLimit ? envName.slice(0, _credNameLimit) : envName  // <undecided: pending-values>
   // 服务端权威地址（5min localStorage 缓存）回退 origin
   let grapeServer = G.window.location.origin
   try {
@@ -3979,6 +4178,8 @@ onMounted(function () {
   }
   // Engines 端 avail_scopes 从返回数据取
   loadRuntimesData()
+  // Issue #6713：探测可用仓库，决定 repo scope 是否可选。
+  loadRepoAvailability()
   // 异步拉一次 scene-tags（与老代码一致：先渲染骨架再补 display_name）
   ensureSceneTags()
 })
@@ -4608,6 +4809,38 @@ onBeforeUnmount(function () {
   border-radius: 50%;
   display: inline-block;
 }
+.rtv-reissue {
+  border: 1px solid var(--r, #e5484d);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.rtv-reissue-title {
+  font-weight: 600;
+  color: var(--r, #e5484d);
+}
+.rtv-reissue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  font-size: 13px;
+}
+.rtv-reissue-dot {
+  color: #fff;
+  background: var(--r, #e5484d);
+  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+}
+.rtv-reissue-name {
+  font-weight: 600;
+}
 /* 卡片网格 */
 .rtv-grid {
   display: grid;
@@ -4967,6 +5200,25 @@ onBeforeUnmount(function () {
 .rtv-cli:hover {
   background: color-mix(in srgb, var(--a) 14%, transparent);
   border-color: color-mix(in srgb, var(--a) 30%, transparent);
+}
+.rtv-cli-offline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+}
+.rtv-cli-offline > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.rtv-cli-offline > summary::-webkit-details-marker {
+  display: none;
+}
+.rtv-cli-off {
+  border-color: color-mix(in srgb, var(--t3) 22%, transparent);
+  background: color-mix(in srgb, var(--t3) 8%, transparent);
+  color: var(--t3);
 }
 
 /* 图例 */
@@ -5678,6 +5930,24 @@ onBeforeUnmount(function () {
 .rtv-repo-chip.primary {
   border-color: var(--a);
   color: var(--a);
+}
+.rtv-repo-chip-x {
+  cursor: pointer;
+  color: var(--r);
+  font-weight: 600;
+}
+.rtv-repo-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rtv-repo-picker {
+  flex-basis: 100%;
+  margin-top: 6px;
+}
+.rtv-repo-add-btn {
+  font-size: 11px;
+  padding: 3px 8px;
 }
 .rtv-sm-btns {
   display: flex;

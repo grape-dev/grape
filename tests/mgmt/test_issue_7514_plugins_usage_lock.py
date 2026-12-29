@@ -99,6 +99,8 @@ class _DbProbe:
 
 @pytest.fixture(autouse=True)
 def _reset_7514_scenes():
+    from src.domains.mgmt.plugins.read_cache import PLUGIN_USAGE_CACHE
+    PLUGIN_USAGE_CACHE.invalidate()
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id LIKE 'scene-7514-%'")

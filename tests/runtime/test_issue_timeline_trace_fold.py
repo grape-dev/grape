@@ -369,11 +369,11 @@ def test_latest_event_consumers_also_exclude_trace_rows():
 
     body = center[center.index("def _issue_latest_event_status_by_agent("):]
     body = body[:body.index("\ndef ", 10)]
-    assert "SYSTEM_TRACE_EVENT_TYPES" in body, "末节点全绿检测未排除留痕"
-    assert body.count("_event_scope_sql(_num_s, \"e") == 2, "内外层只排除了一个"
+    assert body.count("_event_scope_sql(") == 2, "内外层未共用留痕/审计事件排除口径"
     scope = center[center.index("def _event_scope_sql("):]
     scope = scope[:scope.index("\ndef ", 10)]
-    assert "SYSTEM_TRACE_EVENT_TYPES" in scope and "event_type NOT IN" in scope
+    assert "_PIPELINE_SIGNAL_IGNORED_EVENT_TYPES" in scope, "范围谓词未排除非流水线审计与留痕"
+    assert "event_type NOT IN ({_ph})" in scope, "范围谓词缺少事件类型排除"
 
     brief = pub[pub.index("def latest_event_brief("):]
     brief = brief[:brief.index("\ndef ", 10)]

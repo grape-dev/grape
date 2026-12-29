@@ -6,8 +6,6 @@ import threading
 import time
 import weakref
 
-import pymysql
-
 from src.kernel.config import log
 
 _DB_PING_IDLE_SECONDS = float(os.environ.get("DB_PING_IDLE_SECONDS", "5"))
@@ -53,6 +51,7 @@ _ISSUE_ROW_WRITE_RE = re.compile(
 _ISSUE_UPDATE_RE = re.compile(
     r"^UPDATE\s+" + _WRITE_TARGET_RE, re.IGNORECASE)
 _ISSUE_STATUS_SET_RE = re.compile(r"\bstatus\s*=", re.IGNORECASE)
+_ISSUE_STAGE_SET_RE = re.compile(r"\bstage\s*=", re.IGNORECASE)
 _SCHEMA_TABLE_PREFIXES = ("rt_", "mgmt_", "ins_")
 
 
@@ -78,7 +77,7 @@ def _is_issue_status_write(sql: str) -> bool:
         return True
     m = _ISSUE_UPDATE_RE.match(head)
     if m and _logical_table_name(m.group("table")) == "issue":
-        return bool(_ISSUE_STATUS_SET_RE.search(head))
+        return bool(_ISSUE_STATUS_SET_RE.search(head) or _ISSUE_STAGE_SET_RE.search(head))
     return False
 
 
@@ -120,9 +119,31 @@ def _enable_tcp_keepalive(conn) -> None:
         log.debug(f"mysql_compat: enable tcp keepalive failed: {e}")
 
 
+def _require_pymysql():
+    """按需导入 PyMySQL；缺失时给出明确安装提示。"""
+    try:
+        import pymysql
+    except ImportError as exc:
+        raise ImportError(
+            "PyMySQL is required for the MySQL backend but is not installed. "
+            'Install it with: pip install "pymysql>=1.1" or pip install -e ".[mysql]"'
+        ) from exc
+    return pymysql
+
+
+def __getattr__(name):
+    if name == "pymysql":
+        return _require_pymysql()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _pymysql_connect(**kwargs):
-    conn = pymysql.connect(**kwargs)
+    conn = _require_pymysql().connect(**kwargs)
     _enable_tcp_keepalive(conn)
+    try:
+        set_server_version(conn.get_server_info())
+    except Exception as e:
+        log.debug(f"mysql_compat: read server version failed: {e}")
     return conn
 
 
@@ -195,6 +216,15 @@ def mysql_config() -> dict:
 
 
 
+_INSERT_VALUES_RE = re.compile(
+    r"^(.*?\bINTO\s+[^\s(]+\s*\([^)]*\)\s*VALUES\s*)(.*?)(\s*(?:ON\s+DUPLICATE\s+KEY\s+UPDATE\b.*)?)$",
+    re.IGNORECASE | re.DOTALL)
+_PLACEHOLDER_ROW_RE = re.compile(
+    r"^\(\s*(?:\?|%s)(?:\s*,\s*(?:\?|%s))*\s*\)$")
+
+
+def _is_placeholder_row(value: str) -> bool:
+    return bool(_PLACEHOLDER_ROW_RE.match(str(value or "").strip()))
 _PRAGMA_TABLE_INFO_RE = re.compile(r"^\s*PRAGMA\s+table_info\(\s*([`\"']?)(\w+)\1\s*\)\s*$", re.I)
 _SQLITE_MASTER_NAME_RE = re.compile(
     r"^\s*SELECT\s+name\s+FROM\s+sqlite_master\s+WHERE\s+type\s*=\s*'table'\s*$", re.I
@@ -234,6 +264,60 @@ _PRAGMA_INDEX_INFO_RE = re.compile(r"^\s*PRAGMA\s+index_info\(\s*([`\"'\w]+)\s*\
 _CONCAT_RE = re.compile(r"'gitcode:'\s*\|\|\s*([A-Za-z_][A-Za-z0-9_.]*)")
 
 _LIT_CONCAT_RE = re.compile(r"'((?:[^'\\]|\\.)*)'\s*\|\|\s*([A-Za-z_][A-Za-z0-9_.]*)")
+
+_TEXT_DEFAULT_EXPRESSION = "expression"
+_TEXT_DEFAULT_LITERAL = "literal"
+_TEXT_DEFAULT_STRIP = "strip"
+_TEXT_DEFAULT_MARIADB_SINCE = (10, 2, 1)
+_TEXT_DEFAULT_MYSQL_SINCE = (8, 0, 13)
+_TEXT_DEFAULT_MODE = _TEXT_DEFAULT_EXPRESSION
+_VERSION_HEAD_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+_MARIADB_COMPAT_PREFIX = "5.5.5-"
+
+
+def text_default_mode_for(server_info: str) -> str:
+    info = (server_info or "").strip()
+    is_mariadb = "mariadb" in info.lower()
+    if is_mariadb and info.startswith(_MARIADB_COMPAT_PREFIX):
+        info = info[len(_MARIADB_COMPAT_PREFIX):]
+    match = _VERSION_HEAD_RE.match(info)
+    if not match:
+        return _TEXT_DEFAULT_EXPRESSION
+    ver = tuple(int(p) for p in match.groups())
+    if is_mariadb:
+        return _TEXT_DEFAULT_LITERAL if ver >= _TEXT_DEFAULT_MARIADB_SINCE else _TEXT_DEFAULT_STRIP
+    return _TEXT_DEFAULT_EXPRESSION if ver >= _TEXT_DEFAULT_MYSQL_SINCE else _TEXT_DEFAULT_STRIP
+
+
+def text_default_mode() -> str:
+    return _TEXT_DEFAULT_MODE
+
+
+def text_default_supported() -> bool:
+    return _TEXT_DEFAULT_MODE != _TEXT_DEFAULT_STRIP
+
+
+def set_server_version(server_info: str) -> None:
+    global _TEXT_DEFAULT_MODE
+    mode = text_default_mode_for(server_info)
+    if mode == _TEXT_DEFAULT_MODE:
+        return
+    _TEXT_DEFAULT_MODE = mode
+    if mode == _TEXT_DEFAULT_LITERAL:
+        log.warning(f"mysql_compat: server '{server_info}' → TEXT 默认值形态={mode}"
+                    "（MariaDB 用字面量 DEFAULT 'x'，不产出表达式语法）")
+    elif mode == _TEXT_DEFAULT_STRIP:
+        log.warning(f"mysql_compat: server '{server_info}' → TEXT 默认值形态={mode}"
+                    "（该版本两种默认值形态皆拒；NOT NULL 列由 INSERT 显式补列兜底）")
+
+
+def _text_default_clause(literal: "str | None", number: "str | None") -> str:
+    mode = text_default_mode()
+    if mode == _TEXT_DEFAULT_STRIP:
+        return ""
+    value = f"'{literal}'" if literal is not None else f"'{number}'"
+    return f" DEFAULT ({value})" if mode == _TEXT_DEFAULT_EXPRESSION else f" DEFAULT {value}"
+
 
 _COL_TEXT_PK_RE = re.compile(r"^(\s*)([`\"\w]+)\s+TEXT(\s+NOT\s+NULL)?\s+PRIMARY\s+KEY\b", re.I)
 _COL_TEXT_DEFAULT_RE = re.compile(
@@ -486,7 +570,13 @@ def _translate_create_table(sql: str) -> str:
             c = f"{_m.group(1)}{_m.group(2)} {_m.group(3).split('DEFAULT')[0].rstrip()}"
         c = _COL_DATETIME_DEFAULT_RE.sub("CAST(NOW() AS CHAR)", c)
         out.append(c)
-    return head + ", ".join(out) + ")" + trailing
+    body = head + ", ".join(out) + ")"
+    # 建表显式钉住 utf8mb4：SQLite 的 TEXT 恒为 UTF-8，MySQL 却按**库默认字符集**建列。
+    # 连接是 utf8mb4、表是 latin1 时，服端把 CJK 转码为 0x3F 再落库（#7518：反馈 title/body
+    # 整段中文变 '?'，非文本列不受影响）——不能把 UTF-8 的正确性押在运维建库参数上。
+    if not re.search(r"\b(?:CHARSET|CHARACTER\s+SET)\s*=", sql, re.I):
+        body += " ENGINE=InnoDB CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    return body + trailing
 
 
 _CONFLICT_UPSERT_RE = re.compile(
@@ -535,6 +625,9 @@ def translate_sql(sql: str) -> str:
     if re.match(r"^\s*(CREATE\s+TABLE|ALTER\s+TABLE)", sql, re.I):
         sql = re.sub(r"(?<![`\w])binary(?![`\w])", "`binary`", sql, flags=re.I)
     if re.match(r"^\s*ALTER\s+TABLE", sql, re.I):
+        def _alter_text_default(mm):
+            return f"{mm.group(1)}{_text_default_clause(mm.group(2), None)}"
+
         sql = re.sub(
             r"(\bADD\s+COLUMN\s+[`\"\w]+\s+TEXT(?:\s+NOT\s+NULL)?\s+DEFAULT\s+)'((?:[^'\\]|\\.)*)'",
             lambda mm: f"{mm.group(1)}('{mm.group(2)}')", sql, flags=re.I)
@@ -810,7 +903,43 @@ class MySQLCompatCursor:
         return self
 
     def executemany(self, sql: str, seq_of_params):
-        for params in seq_of_params:
+        rows = list(seq_of_params)
+        if not rows:
+            return self
+        min_rows = int(os.environ.get("MYSQL_COMPAT_MULTIROW_MIN_ROWS", "8") or 8)
+        stripped_sql = sql.strip()
+        values_match = _INSERT_VALUES_RE.match(stripped_sql)
+        if values_match and len(rows) >= min_rows and _is_placeholder_row(values_match.group(2)):
+            tuple_width = None
+            valid = True
+            for params in rows:
+                if isinstance(params, dict):
+                    valid = False
+                    break
+                if not isinstance(params, (tuple, list)):
+                    params = (params,)
+                if tuple_width is None:
+                    tuple_width = len(params)
+                elif len(params) != tuple_width:
+                    valid = False
+                    break
+            if valid and tuple_width:
+                prefix = stripped_sql[:values_match.start(2)]
+                suffix = stripped_sql[values_match.end(2):]
+                row_sql = "(" + ",".join("?" for _ in range(tuple_width)) + ")"
+                max_params = int(os.environ.get("MYSQL_COMPAT_MAX_PARAMS", "1000") or 1000)
+                batch_rows = max(1, max_params // tuple_width)
+                for i in range(0, len(rows), batch_rows):
+                    chunk = rows[i:i + batch_rows]
+                    placeholders = ",".join(row_sql for _ in chunk)
+                    params: list = []
+                    for row in chunk:
+                        if not isinstance(row, (tuple, list)):
+                            row = (row,)
+                        params.extend(row)
+                    self.execute(prefix + placeholders + suffix, tuple(params))
+                return self
+        for params in rows:
             self.execute(sql, params)
         return self
 
@@ -1109,7 +1238,7 @@ class MySQLCompatDB:
                 self.execute(stmt)
 
     def dedicated_connection(self):
-        return DedicatedConnection(pymysql.connect(**_dedicated_connect_params(self._cfg)))
+        return DedicatedConnection(_require_pymysql().connect(**_dedicated_connect_params(self._cfg)))
 
 
 def _dedicated_connect_params(cfg: dict) -> dict:

@@ -267,6 +267,29 @@ except Exception:
 _schema_bootstrapped = False
 
 
+def _ensure_distributed_locks_schema() -> None:
+    """启动自检兜底：守卫依赖的 distributed_locks / branch_guard_state 在 worker 本地库也必须存在。
+
+    Issue #7196 / #8022：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这些表 ——
+    守卫抢锁/读写状态时 `no such table` 后只能 fail-closed。这里复用 runtime 域的唯一
+    ensure/verify（DDL 单一来源），DDL 落在调用方本地库；失败只记 ERROR + 修复指引，
+    由 worker 启动自检主体阻断启动。
+    """
+    try:
+        state = _im.ensure_distributed_locks_schema(db)
+        log.info(f"schema self-check: distributed_locks {state}")
+    except Exception as e:
+        hint = ""
+        try:
+            hint = _im.distributed_locks_repair_hint()
+        except Exception:
+            hint = "请重装/升级 worker 发行包后重试"
+        log.error(
+            "schema self-check: distributed_locks / branch_guard_state 未就位"
+            f"（{e.__class__.__name__}: {e}）；分支守卫的租约/漂移校验将 fail-closed 阻断推送，"
+            f"{hint}")
+
+
 def _bootstrap_domain_schema(*_hook_args) -> None:
     global _schema_bootstrapped
     if _schema_bootstrapped:
@@ -276,6 +299,7 @@ def _bootstrap_domain_schema(*_hook_args) -> None:
     if _proc_dom in (None, "", "runtime"):
         _im.ensure_chat_session_schema(db)
         _im.ensure_repo_im_binding_schema(db)
+        _ensure_distributed_locks_schema()
     if _proc_dom in (None, "", "mgmt"):
         _accounts.ensure_user_mapping_schema(db)
     db.commit()
@@ -490,15 +514,23 @@ def _is_constraint_error(exc: Exception) -> bool:
 
 
 
+def _is_unique_key_violation(exc: Exception) -> bool:
+    msg = str(exc)
+    return "1062" in msg or "Duplicate" in msg or "UNIQUE" in msg
+
+
 class ConversationDuplicateUnresolved(RuntimeError):
 
+    code = "conversation_create_conflict"
+
     def __init__(self, message: str = "", *, user_id: int = 0, repo_key: str = "",
-                 issue_number=0, conv_type: str = ""):
+                 issue_number=0, conv_type: str = "", retryable: bool = True):
         super().__init__(message or "conversation duplicate unresolved")
         self.user_id = user_id
         self.repo_key = repo_key
         self.issue_number = issue_number
         self.conv_type = conv_type
+        self.retryable = retryable
 
 
 def _conv_row_to_dict(r) -> dict:
@@ -526,27 +558,63 @@ def get_conversation_by_repo_issue_type(user_id: int, repo_key: str = "",
     return _conv_row_to_dict(row) if row else None
 
 
+def _create_general_after_duplicate(exc: Exception, insert, *, user_id: int,
+                                    repo_key: str, issue_number, conv_type: str) -> str:
+    """Issue #6660：general 会话撞唯一键 → 结构化事件 + 新 cid 有界重试 → 可恢复错误。
+
+    重试换的是 cid，也就是唯一可能变的那个键：能过说明冲突与业务键无关（主键/瞬时
+    并发），过不去说明库上仍是旧的四列全列唯一索引（迁移 010 未执行），general 会话
+    必然撞键——此时显式失败，绝不复用旧会话（#5444：general 每次新建都是新窗口）。
+    """
+    import uuid
+    from src.kernel import chat_conv_index_metrics as _dup_metrics
+
+    log.error(
+        f"[chat_conversation_duplicate] general conversation hit unique key "
+        f"(user_id={user_id}, repo_key={repo_key}, issue_number={issue_number}, "
+        f"retry=1): {str(exc)[:200]}")
+    try:
+        new_cid = str(uuid.uuid4())
+        insert(new_cid)
+    except Exception as again:
+        if not _is_unique_key_violation(again):
+            raise
+        _dup_metrics.observe_duplicate(conv_type, "unresolved")
+        raise ConversationDuplicateUnresolved(
+            f"general conversation must not be deduplicated "
+            f"(user_id={user_id}, repo_key={repo_key}, "
+            f"issue_number={issue_number}, conv_type={conv_type})",
+            user_id=user_id, repo_key=repo_key,
+            issue_number=issue_number, conv_type=conv_type) from again
+    _dup_metrics.observe_duplicate(conv_type, "recovered")
+    return new_cid
+
+
 def create_conversation(user_id: int, repo_key: str = "", im_channel_id: str = "", title: str = "",
                         user_gitcode_token: str = "", agent_session_id: str = "",
                         conv_type: str = "general", issue_number: int = 0) -> str:
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
     import uuid
-    cid = str(uuid.uuid4())
+
     _conv_type = conv_type or "general"
     _issue_no = issue_number or 0
     try:
         _is_task_conv = _conv_type == "task" and int(_issue_no) > 0
     except (TypeError, ValueError):
         _is_task_conv = False
-    try:
+
+    def _insert(_cid: str) -> None:
         _im.exec_any("conversation_insert",
-                     (cid, user_id, agent_session_id, "", repo_key, im_channel_id, title,
+                     (_cid, user_id, agent_session_id, "", repo_key, im_channel_id, title,
                       user_gitcode_token, _conv_type, _issue_no))
+
+    cid = str(uuid.uuid4())
+    try:
+        _insert(cid)
         return cid
     except Exception as exc:
-        msg = str(exc)
-        if not ("1062" in msg or "Duplicate" in msg or "UNIQUE" in msg):
+        if not _is_unique_key_violation(exc):
             raise
         _want = native_issue_number(_issue_no)
         if not _is_task_conv:

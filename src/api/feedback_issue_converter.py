@@ -59,18 +59,94 @@ def _repo_bot_token(repo_key: str):
     except Exception:
         return ""
 
+class FeedbackIssueContentCorrupted(RuntimeError):
+    """建单已落地上游，但回读的 title/body 与提交内容不是逐字符一致。
+
+    携带已落地的单号/链接：调用方据此回写（避免下一轮重复建单）并把该行标成
+    可见的完整性失败，而不是当作建单失败释放占位重试。
+    """
+
+    def __init__(self, message: str, number=0, url: str = ""):
+        super().__init__(message)
+        self.number = number
+        self.url = url
+
+
+def _has_non_ascii(text) -> bool:
+    return any(ord(ch) > 127 for ch in str(text or ""))
+
+
+def _content_is_lossless(sent, got) -> bool:
+    """提交内容与回读内容是否逐字符一致（忽略首尾空白）。
+
+    上游可能对正文做尾部规范化（换行/空白），但不得替换任何字符。原文含非 ASCII
+    而回读多了 0x3F，就是服端/上游发生了字符集降级（#7518 的落库形态）。
+    """
+    return str(sent or "").strip() == str(got or "").strip()
+
+
+def _readback_issue(provider: str, owner: str, repo: str, token: str, number) -> dict:
+    """回读刚创建的 Issue（不可读/形态不符时返回空 dict，不阻断主流程）。"""
+    import urllib.parse
+    if not number:
+        return {}
+    mod = _provider_module(provider)
+    url = (f"{mod.API_BASE}/repos/{urllib.parse.quote(owner, safe='')}/"
+           f"{urllib.parse.quote(repo, safe='')}/issues/{number}")
+    try:
+        data = mod.request("GET", url, token, None)
+    except Exception as e:  # noqa: BLE001 - 回读是校验，网络/权限失败不否定已建单
+        log.warning(f"feedback→issue: readback failed {provider}:{owner}/{repo}#{number}: "
+                    f"{redact_text(e)}")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _create_provider_issue(provider: str, owner: str, repo: str, token: str,
                            title: str, body: str) -> dict:
+    """调用 git provider 创建 Issue，返回 {number, url}。
+
+    provider 调用方式与 git_repo_api 一致（provider 中性翻译 + 原生 URL + bot token），
+    但走服务端身份（bot token），不走 session_only 透传端点。
+
+    Issue #3731：平台标题上限 200 字符（超限直接 400 `out of max length`，
+    该反馈随之每轮必败永久卡死），投递前统一按 `_clip_title()` 截断。
+
+    Issue #7518：建单后回读 title/body，逐字符比对。上游/服端若把 CJK 降级成 `?`
+    （字符集转码、代理清洗），这里必须可见地失败：抛出携带单号的
+    `FeedbackIssueContentCorrupted`，调用方回写单号并标记完整性失败，绝不把损坏的
+    内容当成功静默回写。
+    """
     import urllib.parse
     from src.domains.runtime.vcs.providers import translate_inbound
     mod = _provider_module(provider)
     url = f"{mod.API_BASE}/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}/issues"
-    neutral = {"title": _clip_title(title), "body": body, "assignee": ""}
+    neutral = {"title": _safe_title(title), "body": body, "assignee": ""}
     payload = translate_inbound(provider, "issues", "create", neutral,
                                 {"owner_repo": f"{owner}/{repo}"})
+    # 中性载荷 → 原生载荷只换字段名，值必须逐字符不变。翻译层若做了字符集降级
+    # （如 encode('ascii','replace')），在出网前就失败，绝不把损坏内容发出去。
+    for _k in ("title", "body"):
+        if _k in payload and payload[_k] != neutral[_k]:
+            raise ValueError(
+                f"feedback→issue: payload {_k} changed in provider translation "
+                f"({provider}); refusing to send lossy content")
     resp = mod.request("POST", url, token, payload)
     number = resp.get("number") or resp.get("iid") or 0
     issue_url = _issue_url(provider, owner, repo, number)
+    sent_title = neutral["title"]
+    got = _readback_issue(provider, owner, repo, token, number)
+    got_title, got_body = got.get("title"), got.get("body")
+    if isinstance(got_title, str) and isinstance(got_body, str):
+        if not (_content_is_lossless(sent_title, got_title)
+                and _content_is_lossless(body, got_body)):
+            _q = str(got_body).count("?")
+            raise FeedbackIssueContentCorrupted(
+                f"create readback mismatch #{number}: "
+                f"title_lossless={_content_is_lossless(sent_title, got_title)} "
+                f"body_lossless={_content_is_lossless(body, got_body)} "
+                f"returned_question_marks={_q}",
+                number=number, url=issue_url)
     return {"number": number, "url": issue_url}
 
 def _issue_url(provider: str, owner: str, repo: str, number) -> str:
@@ -78,6 +154,14 @@ def _issue_url(provider: str, owner: str, repo: str, number) -> str:
         return ""
     from src.kernel.repo_key import issue_web_url
     return issue_web_url(f"{provider}:{owner}/{repo}", number)
+
+
+def _issue_link_consistent(url: str, number) -> bool:
+    """回写的 issue_url 必须与 issue_number 同源：URL 尾号与单号相等。"""
+    if not number:
+        return False
+    from src.api.feedback_status import _issue_number_from_issue_url
+    return _issue_number_from_issue_url(url) == str(number)
 
 _CLAIM_PREFIX = "pending:"
 _CLAIM_TTL = 600
@@ -172,6 +256,11 @@ def _clip_title(title) -> str:
     return t[: _MAX_TITLE_LEN - len(_TITLE_ELLIPSIS)] + _TITLE_ELLIPSIS
 
 
+def _safe_title(title) -> str:
+    from src.domains.insight.observability.redact_issue_body import redact_issue_text
+    return _clip_title(redact_issue_text(title, None))
+
+
 def _norm_title(t):
     return "".join((t or "").split()).replace("（", "(").replace("）", ")").lower()
 
@@ -249,7 +338,7 @@ def _find_existing_open_issue(provider, owner, repo, token, title):
     import urllib.parse
     from src.domains.runtime.vcs.providers import translate_query_state
     mod = _provider_module(provider)
-    want = _norm_title(_clip_title(title))
+    want = _norm_title(_safe_title(title))
     _state = translate_query_state(provider, "open")
     for page in range(1, 11):
         url = (f"{mod.API_BASE}/repos/{urllib.parse.quote(owner, safe='')}/"
@@ -285,13 +374,14 @@ def _fetch_pending(limit: int):
         "feedback_kind": r[12] or '',
         "source": r[13] or 'agent', "username": r[14] or '',
         "convert_fail_count": int(r[15] or 0),
+        "app_id": r[16] or '', "origin": r[17] or '',
     } for r in rows]
 
 def _feedback_routeable(row, provider: str, owner: str, repo: str) -> bool:
     scope = (row.get("skill_scope") or "").lower()
     kind = (row.get("feedback_kind") or "").lower()
     to_repo = not _mgmt_public.feedback_routes_to_official(
-        row.get("source"), scope, kind)
+        row.get("source"), scope, kind, row.get("origin"))
     if to_repo:
         if not (row.get("repo_key") or "").strip():
             log.info(f"feedback→issue: fid={row.get('id')} unroutable "
@@ -304,6 +394,10 @@ def _feedback_routeable(row, provider: str, owner: str, repo: str) -> bool:
 def convert_pending_feedback(limit: int = 20) -> dict:
     result = {"converted": 0, "skipped": 0, "failed": 0, "throttled": 0,
               "deferred": 0}
+    try:
+        cleanup_expired_voice_data()
+    except Exception as e:
+        log.warning(f"feedback→issue: voice ttl cleanup failed: {e}", exc_info=True)
     if not _mgmt_public.feedback_issue_quota_ready():
         _schema_alert("quota ledger / user_feedback.conversion_state not ready")
         result["schema_not_ready"] = 1
@@ -406,6 +500,11 @@ def convert_pending_feedback(limit: int = 20) -> dict:
         body = _build_issue_body(first)
         try:
             issue = _create_provider_issue(provider, owner, repo, token, first["title"], body)
+            _number = issue.get("number")
+            _url = issue.get("url") or _issue_url(provider, owner, repo, _number)
+            if not _issue_link_consistent(_url, _number):
+                raise ValueError(
+                    f"create returned inconsistent issue link: number={_number!r} url={_url!r}")
         except Exception as e:
             for key_ in reserved:
                 _best_effort("quota release",
@@ -429,7 +528,8 @@ def convert_pending_feedback(limit: int = 20) -> dict:
 def _resolve_target(row):
     scope = (row.get("skill_scope") or "").lower()
     kind = (row.get("feedback_kind") or "").lower()
-    if not _mgmt_public.feedback_routes_to_official(row.get("source"), scope, kind):
+    if not _mgmt_public.feedback_routes_to_official(
+            row.get("source"), scope, kind, row.get("origin")):
         provider, owner, repo = _repo_target(row.get("repo_key") or "")
         token = _repo_bot_token(row.get("repo_key") or "")
         return (provider, owner, repo, token)
@@ -444,7 +544,31 @@ def _resolve_target(row):
 
 def _build_issue_body(row: dict) -> str:
     from src.domains.insight.observability.redact_issue_body import redact_issue_text
-    if (row.get("source") or "agent") == "user":
+    is_voice = _mgmt_public.feedback_is_voice(row.get("origin"))
+    source = row.get("source") or "agent"
+    if is_voice:
+        lines = [
+            "> 来源：用户声音（voice）",
+            f"- 反馈ID：{row['id']}",
+            f"- app_id：{row.get('app_id') or '-'}",
+            f"- origin：{row.get('origin') or '-'}",
+            f"- 标题：{redact_issue_text(row.get('title') or '-', 500)}",
+            f"- 提交人：{row.get('username') or '-'}",
+            f"- 仓库：{row['repo_key'] or '-'}",
+            "",
+            "## 声音内容",
+        ]
+        if source == "agent":
+            lines[1:1] = [
+                f"- 任务：{row.get('task_id') or '-'}",
+                f"- Agent：{row.get('agent_type') or '-'}",
+                f"- 技能：{row.get('skill_name') or '-'}（scope={row.get('skill_scope') or '-'}）",
+            ]
+        desc = (row.get("description") or "").strip()
+        if desc:
+            lines.append(redact_issue_text(desc, 2000))
+        return "\n".join(lines)
+    if source == "user":
         lines = [
             "> 来源：用户反馈（source=user）",
             f"- 反馈ID：{row['id']}",
@@ -459,7 +583,7 @@ def _build_issue_body(row: dict) -> str:
             lines.append(redact_issue_text(desc, 2000))
         return "\n".join(lines)
     lines = [
-        f"> 来源：Agent 自动反馈（source=agent）",
+        "> 来源：Agent 自动反馈（source=agent）",
         f"- 反馈ID：{row['id']}",
         f"- 仓库：{row['repo_key'] or '-'}",
         f"- 任务：{row['task_id'] or '-'}",
@@ -476,6 +600,26 @@ def _build_issue_body(row: dict) -> str:
     if summary:
         lines += ["", "## 失败摘要", "```", redact_issue_text(summary, 2000), "```"]
     return "\n".join(lines)
+
+VOICE_TTL_DAYS = 30
+
+
+def cleanup_expired_voice_data(days: int = VOICE_TTL_DAYS) -> dict:
+    from datetime import datetime, timedelta, timezone
+    keep_days = max(int(days), 1)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    purged = _mgmt_public.feedback_purge_voice_rows(cutoff)
+    result = {"user_feedback": purged}
+    if purged:
+        _mgmt_public.log_audit(
+            "feedback_voice_ttl_cleanup",
+            detail={"cutoff": cutoff, "days": keep_days,
+                    "table": "user_feedback", "domain": "mgmt",
+                    "user_feedback_rows": purged})
+        log.info(f"voice ttl cleanup: {result} cutoff={cutoff}")
+    return result
+
 
 def _sync_statuses():
     try:
