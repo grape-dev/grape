@@ -886,6 +886,8 @@
     "WEBHOOK_REBUILD_FAILED": "Webhook 重建失败，请检查 Bot Token 权限后重试，或使用 repair_host 恢复。",
     "WEBHOOK_PERMISSION_DENIED": "需要仓库 admin 权限创建 webhook，请联系管理员托管或获取 admin 权限。",
     "NOT_REPO_OWNER": "只有仓库托管人或管理员可配置 Bot Token。",
+    "REPO_CLAIM_PROBE_RATE_LIMITED": "上游接口正在限流，暂时无法确认该仓库的权限，请稍后重试",
+    "REPO_CLAIM_PROBE_UNAVAILABLE": "暂时无法确认该仓库的权限，请稍后重试",
     "UNKNOWN": "操作失败，请稍后重试。",
     "NOT_LOGGED_IN": "请先登录",
     "reauth_expired": "{{label}} 授权已过期，请到 账号设置 → 第三方绑定 重新授权",

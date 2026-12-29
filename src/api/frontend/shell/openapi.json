@@ -45331,7 +45331,7 @@
           "host_after_create": {
             "type": "boolean",
             "title": "Host After Create",
-            "default": false
+            "default": true
           },
           "provider": {
             "type": "string",
