@@ -409,9 +409,10 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
                 "key_env_names": []}
 
     key_env_names = _collect_key_env_names(cfg)
-    for _k, _v in _read_hermes_dotenv(home, key_env_names).items():
-        if not str(env.get(_k) or "").strip():
-            env[_k] = _v
+    if sys.platform == "win32":
+        for _k, _v in _read_hermes_dotenv(home, key_env_names).items():
+            if not str(env.get(_k) or "").strip():
+                env[_k] = _v
 
     model_cfg = cfg.get("model")
     if isinstance(model_cfg, str):

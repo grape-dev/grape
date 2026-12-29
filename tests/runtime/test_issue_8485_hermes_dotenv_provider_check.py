@@ -1,4 +1,7 @@
 import json
+import sys
+
+import pytest
 
 from src.domains.runtime.engine import engine_model
 from src.domains.runtime.engine.provider_check import validate_engine_llm_provider
@@ -7,6 +10,11 @@ from src.domains.runtime.engine.provider_check import validate_engine_llm_provid
 SECRET = "sk-issue-8485-secret"
 OTHER_SECRET = "sk-unrelated-secret"
 KEY_ENV = "HERMES_CUSTOM_TEST_API_KEY"
+
+
+@pytest.fixture(autouse=True)
+def _windows_for_dotenv_tests(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
 
 
 def _write_config(home, body):
@@ -121,6 +129,26 @@ providers:
   opengw:
     key_env: {KEY_ENV}
 """)
+
+    cfg = engine_model.read_hermes_model_config(str(tmp_path), env={})
+
+    assert cfg["targets"] == []
+    assert any("has no resolvable api_key" in w for w in cfg["warnings"])
+    assert SECRET not in json.dumps(cfg)
+
+
+def test_linux_does_not_load_dotenv_for_now(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    _write_config(tmp_path, f"""
+model:
+  default: deepseek-test-model
+  provider: opengw
+  base_url: https://gateway.example.test/v1
+providers:
+  opengw:
+    key_env: {KEY_ENV}
+""")
+    _write_dotenv(tmp_path, f"{KEY_ENV}={SECRET}\n")
 
     cfg = engine_model.read_hermes_model_config(str(tmp_path), env={})
 
