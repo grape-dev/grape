@@ -44,7 +44,7 @@ def _strip_comment(line: str) -> str:
         elif ch in "\"'":
             quote = ch
             out.append(ch)
-        elif ch == "#":
+        elif ch == "#" and (not out or out[-1].isspace()):
             break
         else:
             out.append(ch)
@@ -241,10 +241,17 @@ def _resolve_env_value(raw, env) -> str:
 
 def _resolve_entry_key(entry: dict, env, key_env_first: bool = True) -> str:
     key_env = entry.get("key_env")
+    api_key_env = str(entry.get("api_key_env") or "").strip()
     if key_env_first and key_env:
         return _resolve_env_value("${%s}" % key_env, env)
-    return (_resolve_env_value(entry.get("api_key"), env)
-            or _resolve_env_value("${%s}" % key_env if key_env else None, env))
+    value = _resolve_env_value(entry.get("api_key"), env)
+    if value:
+        return value
+    if key_env:
+        value = _resolve_env_value("${%s}" % key_env, env)
+    if value:
+        return value
+    return _resolve_env_value("${%s}" % api_key_env if api_key_env else None, env)
 
 
 def _resolve_gateway(model_cfg: dict, cfg: dict, env) -> tuple[str, str]:
@@ -310,10 +317,6 @@ def _resolve_fallback_gateway(entry: dict, cfg: dict, env, default_url: str,
     raw = entry.get("raw") or {}
     base_url = entry.get("base_url") or ""
     api_key = _resolve_entry_key(raw, env, key_env_first=False)
-    if not api_key:
-        api_key_env = str(raw.get("api_key_env") or "").strip()
-        if api_key_env:
-            api_key = env.get(api_key_env, "")
     if base_url:
         if not api_key and default_url and base_url.rstrip("/") == default_url.rstrip("/"):
             api_key = default_key
@@ -362,16 +365,14 @@ def _collect_key_env_names(cfg: dict) -> list[str]:
     return names
 
 
-def _read_hermes_dotenv(home: str, names: list[str]) -> dict[str, str]:
+def _read_hermes_dotenv(home: str, names: list[str], warnings: list | None = None) -> dict[str, str]:
     wanted = {str(n).strip() for n in names if str(n or "").strip()}
     if not wanted:
         return {}
     path = os.path.join(home, ".env")
-    if not os.path.isfile(path):
-        return {}
     values: dict[str, str] = {}
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
             for raw in f:
                 line = raw.strip()
                 if not line or line.startswith("#"):
@@ -387,7 +388,11 @@ def _read_hermes_dotenv(home: str, names: list[str]) -> dict[str, str]:
                 value = _unquote(_strip_comment(value.strip()))
                 if value:
                     values[key] = value
-    except OSError:
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        if warnings is not None:
+            warnings.append(f"cannot read .env ({e}); provider validation continues without it")
         return {}
     return values
 
@@ -410,7 +415,7 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
 
     key_env_names = _collect_key_env_names(cfg)
     if sys.platform == "win32":
-        for _k, _v in _read_hermes_dotenv(home, key_env_names).items():
+        for _k, _v in _read_hermes_dotenv(home, key_env_names, parse_warnings).items():
             if not str(env.get(_k) or "").strip():
                 env[_k] = _v
 
