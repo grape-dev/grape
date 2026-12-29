@@ -12,7 +12,7 @@
  *   T2 WHITELIST:<provider> 仍走白名单引导，不弹 toast
  *   T3 auth_failed 等通用错误码仍走 toast，不建 DOM
  *   T4 回调参数解码失败仍走 invalid_param toast
- *   T6 zh/en 语言包：signup_closed 收敛为短文案，保留注册页使用的 signup_closed_title/hint，中英文案语义一致
+ *   T6 zh/en 语言包：signup_closed 收敛为带内测申请引导的短文案，废弃 signup_closed_title/hint 已删除
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -138,10 +138,10 @@ function params(obj) {
     const data = JSON.parse(raw)['login'];
     packs[lang] = data;
     ok(!!data['oauth_error_signup_closed'], 'T6 ' + lang + ' 缺少 oauth_error_signup_closed');
-    ok(!!data['signup_closed_title'], 'T6 ' + lang + ' 缺少注册页仍需的 signup_closed_title');
-    ok(!!data['signup_closed_hint'], 'T6 ' + lang + ' 缺少注册页仍需的 signup_closed_hint');
+    ok(!data['signup_closed_title'], 'T6 ' + lang + ' 废弃 key signup_closed_title 未删除');
+    ok(!data['signup_closed_hint'], 'T6 ' + lang + ' 废弃 key signup_closed_hint 未删除');
     const copy = String(data['oauth_error_signup_closed'] || '');
-    ok(copy.length > 0 && copy.length <= 80, 'T6 ' + lang + ' 文案应收敛为短句: ' + copy);
+    ok(copy.length > 0 && copy.length <= 100, 'T6 ' + lang + ' 文案应收敛为短句: ' + copy);
     ok(copy.indexOf('暂未开放自助注册') < 0 && copy.indexOf('Self-service sign-up') < 0,
        'T6 ' + lang + ' 仍保留整屏弹窗文案: ' + copy);
     ok(copy.indexOf('白名单') < 0 && copy.toLowerCase().indexOf('allowlist') < 0,
@@ -153,8 +153,12 @@ function params(obj) {
      'T6 en 文案缺少联系管理员指引: ' + packs.en['oauth_error_signup_closed']);
   ok(packs.zh['oauth_error_signup_closed'].indexOf('尚未开通') >= 0,
      'T6 zh 文案未收敛为「尚未开通」: ' + packs.zh['oauth_error_signup_closed']);
-  ok(packs.en['oauth_error_signup_closed'].toLowerCase().indexOf('not been activated') >= 0,
+  ok(packs.zh['oauth_error_signup_closed'].indexOf('内测申请') >= 0,
+     'T6 zh 文案缺少提交内测申请引导: ' + packs.zh['oauth_error_signup_closed']);
+  ok(packs.en['oauth_error_signup_closed'].toLowerCase().indexOf('not activated') >= 0,
      'T6 en 文案语义未对齐 zh: ' + packs.en['oauth_error_signup_closed']);
+  ok(packs.en['oauth_error_signup_closed'].toLowerCase().indexOf('beta access') >= 0,
+     'T6 en 文案缺少 beta access 引导: ' + packs.en['oauth_error_signup_closed']);
 }
 
 console.log('PASS ' + pass + ' assertions (tests/js/test_issue4468_signup_closed_prompt.js)');

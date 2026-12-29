@@ -9,10 +9,6 @@
       <span data-i18n="app.login.signup_whitelist_hint">{{ t('app.login.signup_whitelist_hint') }}</span>
     </div>
 
-    <div id="signupClosedPanel" class="auth-signup-mode-notice" v-if="signupClosed" role="status">
-      <b data-i18n="app.login.signup_closed_title">{{ t('app.login.signup_closed_title') }}</b>
-      <span data-i18n="app.login.signup_closed_hint">{{ t('app.login.signup_closed_hint') }}</span>
-    </div>
 
     <!-- 步骤指示器（有邮箱配置时显示） -->
     <div class="step-items" id="stepIndicator" v-show="showSteps && !signupClosed">

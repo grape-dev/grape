@@ -22,8 +22,8 @@ async function run() {
   applySignupModeAttribute('open', root)
   assert.strictEqual(root.attrs['data-signup-mode'], 'open')
 
-  assert.deepStrictEqual(signupNoticeKeys('closed'), { titleKey: 'app.login.signup_closed_title', key: 'app.login.signup_closed_hint' })
-  assert.deepStrictEqual(signupNoticeKeys('unknown'), { titleKey: 'app.login.signup_closed_title', key: 'app.login.signup_closed_hint' })
+  assert.deepStrictEqual(signupNoticeKeys('closed'), { titleKey: '', key: '' })
+  assert.deepStrictEqual(signupNoticeKeys('unknown'), { titleKey: '', key: '' })
   assert.deepStrictEqual(signupNoticeKeys('whitelist'), { titleKey: 'app.login.signup_whitelist_title', key: 'app.login.signup_whitelist_hint' })
   assert.deepStrictEqual(signupNoticeKeys('open'), { titleKey: '', key: '' })
   assert.deepStrictEqual(signupNoticeKeys('whitelist', false), { titleKey: '', key: '' })

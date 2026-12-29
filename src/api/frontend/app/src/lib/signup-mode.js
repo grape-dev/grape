@@ -25,8 +25,9 @@ export function reconcileSignupMode(api, applySignupMode, onProviders) {
 export function signupNoticeKeys(mode, enabled = true) {
   if (!enabled) return { titleKey: '', key: '' }
   const normalized = normalizeSignupMode(mode)
+  // closed/unknown 不再在登录/忘记密码页展示注册关闭提示（#8503）
   if (normalized === 'closed' || normalized === 'unknown') {
-    return { titleKey: 'app.login.signup_closed_title', key: 'app.login.signup_closed_hint' }
+    return { titleKey: '', key: '' }
   }
   if (normalized === 'whitelist') {
     return { titleKey: 'app.login.signup_whitelist_title', key: 'app.login.signup_whitelist_hint' }

@@ -6112,8 +6112,8 @@ function submitBetaApply() {
     if (decoded === 'signup_closed') {
       showToast(_lt('app.login.oauth_error_signup_closed', null,
         _langSafe() === 'en'
-          ? 'This account has not been activated yet, please contact the administrator'
-          : '该账号尚未开通，请联系管理员'), 6000);
+          ? 'Account not activated yet; contact the administrator or apply for beta access.'
+          : '该账号尚未开通，请联系管理员或提交内测申请'), 6000);
       return;
     }
     var errorKey = 'app.login.oauth_error_' + decoded;
