@@ -15,10 +15,10 @@
     <a href="#五快速开始">快速开始</a> ·
     <a href="docs/README.md">文档导航</a> ·
     <a href="https://github.com/grape-dev/grape/issues">Issues</a> ·
-    <a href="https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.zh.md">参与贡献</a>
+    <a href="CONTRIBUTING.zh.md">参与贡献</a>
   </p>
   <p>
-    <a href="https://github.com/grape-dev/grape/%62lob/main/LICENSE"><img src="https://img.shields.io/github/license/grape-dev/grape?color=blue&style=flat-square" alt="License: MIT"></a>
+    <a href="LICENSE"><img src="assets/badges/license-mit.svg" alt="License: MIT"></a>
     <a href="https://github.com/grape-dev/grape/tags"><img src="https://img.shields.io/github/v/tag/grape-dev/grape?label=latest%20tag&labelColor=black&style=flat-square" alt="latest tag"></a>
     <a href="https://github.com/grape-dev/grape/issues"><img src="https://img.shields.io/github/issues/grape-dev/grape?style=flat-square" alt="Issues"></a>
     <a href="https://github.com/grape-dev/grape/commits/main"><img src="https://img.shields.io/github/last-commit/grape-dev/grape?style=flat-square" alt="Last commit"></a>
@@ -202,11 +202,11 @@ cd grape
 - **官网**：[grapedev.cn](https://www.grapedev.cn/)
 - **问题反馈**：[Issues](https://github.com/grape-dev/grape/issues)
 - **交流**：<a href="https://www.grapedev.cn/community.html?cat=join" title="加入社区群"><img src="assets/community/feishu.svg" width="18" height="18" alt="飞书">&nbsp;飞书</a> · <a href="https://www.grapedev.cn/community.html?cat=join" title="加入社区群"><img src="assets/community/wechat.svg" width="18" height="18" alt="微信">&nbsp;微信</a>
-- **贡献**：修 bug、加需求、写 Skill 都欢迎 —— 见 [CONTRIBUTING.zh.md](https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.zh.md)
+- **贡献**：修 bug、加需求、写 Skill 都欢迎 —— 见 [CONTRIBUTING.zh.md](CONTRIBUTING.zh.md)
 
 ## 安全与隐私
 
-漏洞上报与 Agent 执行安全模型见 [SECURITY.md](https://github.com/grape-dev/grape/%62lob/main/SECURITY.md)。
+漏洞上报与 Agent 执行安全模型见 [SECURITY.md](SECURITY.md)。
 
 ## 许可证
 
