@@ -461,24 +461,6 @@
       </div>
     </Teleport>
 
-    <!-- API key 明文弹窗 -->
-    <Teleport to="body">
-      <div v-if="apiKeyModal.open" class="ac__modal-mask" @click.self="apiKeyModal.open = false">
-        <div class="ac__modal">
-          <h3>{{ t('api_key_created_modal') }}</h3>
-          <p class="tx ac__keywarn">{{ t('api_key_copy_warning') }}</p>
-          <div class="ac__keybox">
-            <code>{{ apiKeyModal.key }}</code>
-          </div>
-          <p class="tx t2 ac__keyperm-hint">{{ t('api_key_permission_hint') }}</p>
-          <div class="ac__modal-btns">
-            <button class="bt bt-p" @click="copyApiKey(apiKeyModal.key)">{{ t('copy') }}</button>
-            <button class="bt bt-o" @click="apiKeyModal.open = false">{{ t('close') }}</button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
-
     <!-- Issue #474：查看明文凭据（重新输入密码二次确认；明文只留在本次页面，不落缓存） -->
     <Teleport to="body">
       <div v-if="revealModal.open" class="ac__modal-mask" @click.self="revealModal.open = false">
@@ -2098,87 +2080,6 @@ function selectLang(l) {
     })
 }
 
-function capName(c) {
-  const en = G.I18N.getLang && G.I18N.getLang() === 'en'
-  return en ? (c.name_en || c.code) : (c.name_zh || c.code)
-}
-// ── apikeys ──
-const apiKeys = ref([])
-// 业务要求（2026-12-21 确认）：API Key 有效期默认 90 天。
-const newKeyValidity = ref('90')
-const apiKeyModal = reactive({ open: false, key: '', id: '', name: '', subject_ref: '' })
-function apiKeyValidUntil() {
-  const value = newKeyValidity.value
-  if (value === 'forever') return ''
-  const now = new Date()
-  if (value === 'today') {
-    const end = new Date(now)
-    end.setHours(23, 59, 59, 999)
-    return end.toISOString()
-  }
-  const days = Number(value)
-  if (!Number.isFinite(days) || days <= 0) return ''
-  return new Date(now.getTime() + days * 86400000).toISOString()
-}
-function showCreateApiKey() {
-  G.app.showPrompt({
-    title: t('enter_key_name_prompt'),
-    placeholder: t('enter_key_name_prompt'),
-    confirmText: t('confirm_create') || '确认',
-    validate: function (val) {
-      return !!val
-    },
-    onConfirm: function (name) {
-      G.API.post('/settings/api-keys', { name: name, valid_until: apiKeyValidUntil() })
-        .then(function (d) {
-          apiKeyModal.key = d.plaintext || d.key || ''
-          apiKeyModal.id = d.id || ''
-          apiKeyModal.name = d.name || name
-          apiKeyModal.subject_ref = d.subject_ref || (d.id ? 'key:' + d.id : '')
-          apiKeyModal.open = true
-          loadApiKeys()
-        })
-        .catch(function (e) {
-          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
-        })
-    },
-  })
-}
-function copyApiKey(key) {
-  if (G.window.navigator.clipboard) {
-    G.window.navigator.clipboard.writeText(key).then(function () {
-      G.app.showToast(t('copied'))
-    })
-  } else {
-    const ta = document.createElement('textarea')
-    ta.value = key
-    document.body.appendChild(ta)
-    ta.select()
-    try {
-      document.execCommand('copy')
-      G.app.showToast(t('copied'))
-    } catch (e) {
-      G.app.showToast(G.I18N.t('common.copy_failed'))
-    }
-    ta.remove()
-  }
-}
-function revokeApiKey(k) {
-  G.app.showConfirm(
-    t('revoke_key_confirm', { name: k.name }),
-    function () {
-      G.API.del('/settings/api-keys/' + k.id)
-        .then(function () {
-          G.app.showToast(t('revoked'))
-          loadApiKeys()
-        })
-        .catch(function (e) {
-          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
-        })
-    },
-    { danger: true }
-  )
-}
 
 // ── 通用 modal（等价老 _accountShowModal：innerHTML + 绑定回调）──
 const modal = reactive({ open: false, html: '', locked: false })
@@ -2330,115 +2231,11 @@ function loadTab() {
       ? G.app.getThemeMode()
       : G.window.localStorage.getItem('grapeThemeMode') || 'light'
     lang.value = G.I18N ? G.I18N.getLang() : G.window.localStorage.getItem('grapeLang') || 'zh'
-  } else if (tab.value === 'apikeys') {
-    loadApiKeys()
-} else if (tab.value === 'im') {
+  } else if (tab.value === 'im') {
     // IM 配置由 ImChannel 自行请求 /chat/config，外层不拉账号接口
     tabLoading.value = false
   }
 }
-function orgNameOf(orgId) {
-  const id = String(orgId || '')
-  return id === 'platform' ? t('platform_scope') : id
-}
-const personalOwnerState = ref(null)
-const restoringOwner = ref(false)
-const myPermissions = ref([])
-const myPermissionGroups = computed(function () {
-  const groups = {}
-  const seen = {}
-  myPermissions.value.forEach(function (b) {
-    const scope = String(b.scope_ref || '')
-    const code = String(b.bundle_code || '')
-    const key = scope + '\u0000' + code
-    if (seen[key]) return
-    seen[key] = true
-    const orgName = String(b.scope_org || '').trim()
-      || (scope === 'platform' ? t('platform_scope') : orgNameOf(scope.startsWith('org:') ? scope.slice(4).split('/repo:')[0] : scope))
-    if (!groups[orgName]) groups[orgName] = { roles: [], repos: {} }
-    if (scope.indexOf('/repo:') >= 0) {
-      const repo = String(b.scope_repo || scope.split('/repo:')[1] || scope)
-      ;(groups[orgName].repos[repo] = groups[orgName].repos[repo] || []).push(b)
-    } else {
-      groups[orgName].roles.push(b)
-    }
-  })
-  return groups
-})
-function bindingSource(grantedBy) {
-  const g = String(grantedBy || '')
-  if (g === 'vcs-role-sync') return t('source_vcs')
-  if (g === 'link-org') return t('source_link_org')
-  if (g === 'personal-default') return t('source_personal')
-  if (g === 'system' || !g) return t('source_system')
-  return t('source_manual')
-}
-function currentPersonalOrgId() {
-  try {
-    return G.window.localStorage.getItem('current_org_id') || ''
-  } catch (e) {
-    return ''
-  }
-}
-function loadPersonalOwnerState() {
-  const orgId = currentPersonalOrgId()
-  if (!orgId) {
-    personalOwnerState.value = null
-    return Promise.resolve()
-  }
-  return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/personal-owner')
-    .then(function (d) {
-      personalOwnerState.value = d || null
-    })
-    .catch(function () {
-      personalOwnerState.value = null
-    })
-}
-function restorePersonalOwner() {
-  const orgId = currentPersonalOrgId()
-  if (!orgId || restoringOwner.value) return
-  restoringOwner.value = true
-  G.API.post('/orgs/' + encodeURIComponent(orgId) + '/personal-owner/restore', {})
-    .then(function () {
-      G.app.showToast(t('personal_owner_restored'))
-      return loadPersonalOwnerState().then(loadMyPermissions)
-    })
-    .catch(function (e) {
-      G.app.showToast((e && (e.message || e.error_code)) || t('load_failed'))
-    })
-    .finally(function () {
-      restoringOwner.value = false
-    })
-}
-function loadMyPermissions() {
-  tabLoading.value = true
-  tabError.value = ''
-  loadPersonalOwnerState()
-  G.API.get('/authz/my-bindings')
-    .then(function (d) {
-      myPermissions.value = (d && d.items) || []
-      tabLoading.value = false
-    })
-    .catch(function (e) {
-      tabError.value = e.message || t('load_failed')
-      tabLoading.value = false
-    })
-}
-function loadApiKeys() {
-  tabLoading.value = true
-  G.API.get('/settings/api-keys')
-    .then(function (data) {
-      let keys = (data && data.keys) || data || []
-      if (!Array.isArray(keys)) keys = []
-      apiKeys.value = keys
-      tabLoading.value = false
-    })
-    .catch(function (e) {
-      tabError.value = e.message || t('load_failed')
-      tabLoading.value = false
-    })
-}
-
 // app.js 契约：OAuth 回调页 (need_transfer) 延迟调 _accountShowTransferConfirm
 G.window._accountShowTransferConfirm = showTransferConfirm
 // app.js 契约：回调页 need_transfer 但 URL 不带票据 → 由本函数调接口取票（失败可见）

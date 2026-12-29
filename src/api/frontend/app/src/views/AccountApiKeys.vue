@@ -248,7 +248,6 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'v
 import {
   PERMISSION_CATALOGS,
   CATALOG_LEVELS,
-  capabilityDomainOf,
   applyCatalogLevel,
   catalogLabel,
   catalogDesc,
@@ -260,6 +259,14 @@ import {
   catalogsForDomain,
 } from './permissions/permissionCatalog.js'
 import { createTranslator } from './permissions/helpers.js'
+import {
+  keyBuilderIssue,
+  keyBuilderCanSubmit,
+  buildKeyGrants,
+  submitKeyBuilder,
+  revokeKeyFlow,
+  loadKeyBuilderScopes,
+} from './permissions/keyAdminOps.js'
 
 const G = globalThis
 const t = createTranslator(G, { accountFirst: true })
@@ -393,16 +400,7 @@ async function load() {
 }
 
 function revokeKey(key) {
-  G.app.showConfirm(
-    t('revoke_key_confirm', { name: key.name }),
-    function () {
-      G.API.del('/settings/api-keys/' + key.id).then(function () {
-        G.app.showToast(t('revoked'))
-        load()
-      }).catch(function (e) { G.app.showToast((e && e.message) || t('operation_failed')) })
-    },
-    { danger: true }
-  )
+  revokeKeyFlow(key, { API: G.API, app: G.app, t: t, reload: load })
 }
 
 const builder = reactive({ open: false, name: '', validity: '90', orgId: '', repoRef: '', orgs: [], repos: [], loading: false, busy: false, error: '', partial: false, caps: [], levels: {}, expanded: {} })
@@ -469,41 +467,9 @@ function scopeNote() {
 }
 
 async function loadBuilderScopes() {
-  builder.loading = true
-  builder.error = ''
-  builder.partial = false
-  try {
-    const od = await G.API.get('/orgs')
-    const orgs = Array.isArray(od) ? od : (od && (od.orgs || od.items)) || []
-    const repos = []
-    let failed = 0
-    await Promise.all(orgs.map(async function (org) {
-      const orgKey = String(org.id)
-      try {
-        let items = reposByOrg.get(orgKey)
-        if (!items) {
-          const rd = await G.API.get('/authz/repos?org_id=' + encodeURIComponent(org.id))
-          items = (rd && (rd.items || rd.repos)) || []
-          reposByOrg.set(orgKey, items)
-        }
-        items.forEach(function (r) {
-          const name = r.name || r.repo_name || r.full_name || ''
-          if (name) repos.push({ orgId: orgKey, name: name })
-        })
-      } catch (e) {
-        failed += 1
-        console.warn('[api-keys] load repos failed for org', orgKey, e)
-      }
-    }))
-    builder.orgs = orgs.map(function (o) { return { id: String(o.id), name: o.name || o.slug || String(o.id) } })
-    builder.repos = repos
-    if (failed) {
-      builder.partial = true
-      builder.error = t('load_failed')
-    }
-  } catch (e) {
-    builder.error = (e && e.message) || t('operation_failed')
-  } finally { builder.loading = false }
+  return loadKeyBuilderScopes({
+    builder: builder, API: G.API, t: t, reposByOrg: reposByOrg, warn: console.warn,
+  })
 }
 
 function openCreate() {
@@ -542,13 +508,8 @@ function onRepoChange() {
   builder.orgId = builder.repoRef.split('|')[0]
 }
 
-const builderIssue = computed(function () {
-  if (builder.partial) return true
-  if (!builder.name) return true
-  if (!applicableCatalogs.value.some(function (c) { return catalogState(builder.caps, c) !== 'none' })) return true
-  return false
-})
-const canSubmit = computed(function () { return !builder.loading && !builderIssue.value })
+const builderIssue = computed(function () { return keyBuilderIssue(builder, applicableCatalogs.value) })
+const canSubmit = computed(function () { return keyBuilderCanSubmit(builder, applicableCatalogs.value) })
 const footerSummary = computed(function () {
   if (!builder.name) return t('ux_fill_name')
   const active = applicableCatalogs.value.filter(function (c) { return catalogState(builder.caps, c) !== 'none' })
@@ -560,56 +521,23 @@ const footerSummary = computed(function () {
 const builderExpiresAt = computed(function () { return new Date(Date.now() + Number(builder.validity) * DAY).toISOString() })
 
 function buildGrants() {
-  const applicable = applicableCatalogs.value
-  const orgCaps = []
-  const repoCaps = []
-  applicable.forEach(function (c) {
-    c.read.concat(c.write).forEach(function (code) {
-      const domain = capabilityDomainOf(code)
-      if (domain === 'org') orgCaps.push(code)
-      else if (domain === 'repo') repoCaps.push(code)
-    })
-  })
-  const allowedOrg = orgCaps.filter(function (c) { return builder.caps.includes(c) })
-  const allowedRepo = repoCaps.filter(function (c) { return builder.caps.includes(c) })
-  const grants = []
-  const repo = currentRepo()
-  let orgs = []
-  let repos = []
-  if (repo) {
-    repos = [repo]
-  } else if (builder.orgId) {
-    orgs = builder.orgs.filter(function (o) { return o.id === builder.orgId })
-    repos = builder.repos.filter(function (r) { return r.orgId === builder.orgId })
-  } else {
-    orgs = builder.orgs
-    repos = builder.repos
-  }
-  if (allowedOrg.length) orgs.forEach(function (o) { grants.push({ org_id: o.id, scope: 'org:' + o.id, capabilities: [...new Set(allowedOrg)] }) })
-  if (allowedRepo.length) repos.forEach(function (r) { grants.push({ org_id: r.orgId, scope: 'org:' + r.orgId + '/repo:' + r.name, capabilities: [...new Set(allowedRepo)] }) })
-  return grants
+  return buildKeyGrants(builder, applicableCatalogs.value)
 }
 
 function submitBuilder() {
-  if (!canSubmit.value || builder.busy) return
-  builder.busy = true
-  builder.error = ''
-  const name = builder.name.trim()
-  const payload = { name: name, valid_until: builderExpiresAt.value, grants: buildGrants() }
-  G.API.post('/settings/api-keys', payload).then(function (d) {
-    builder.busy = false
-    builder.open = false
-    document.body.style.overflow = originalBodyOverflow
-    secret.plaintext = d.plaintext || d.key || ''
-    secret.name = d.name || name
-    secret.granted = t('permission_key_granted', { count: d.grant_count || 0 })
-    secret.open = true
-    load()
-  }).catch(function (e) {
-    builder.busy = false
-    builder.error = (e && e.message) || t('operation_failed')
+  return submitKeyBuilder({
+    builder: builder,
+    applicableCatalogs: applicableCatalogs.value,
+    expiresAt: builderExpiresAt.value,
+    secret: secret,
+    API: G.API,
+    document: document,
+    originalOverflow: originalBodyOverflow,
+    t: t,
+    reload: load,
   })
 }
+
 function copySecret() {
   const value = secret.plaintext
   if (G.window && G.window.navigator && G.window.navigator.clipboard) {
