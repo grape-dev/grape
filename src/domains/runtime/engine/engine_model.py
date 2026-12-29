@@ -385,7 +385,7 @@ def _read_hermes_dotenv(home: str, names: list[str], warnings: list | None = Non
                 key = key.strip()
                 if key not in wanted:
                     continue
-                value = _unquote(_strip_comment(value.strip()))
+                value = _unquote(_strip_comment(value.strip())).strip()
                 if value:
                     values[key] = value
     except FileNotFoundError:

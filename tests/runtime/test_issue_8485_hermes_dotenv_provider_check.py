@@ -2,8 +2,6 @@ import json
 import os
 import sys
 
-import pytest
-
 from src.domains.runtime.engine import engine_model
 from src.domains.runtime.engine.provider_check import validate_engine_llm_provider
 
@@ -11,11 +9,6 @@ from src.domains.runtime.engine.provider_check import validate_engine_llm_provid
 SECRET = "sk-issue-8485-secret"
 OTHER_SECRET = "sk-unrelated-secret"
 KEY_ENV = "HERMES_CUSTOM_TEST_API_KEY"
-
-
-@pytest.fixture(autouse=True)
-def _windows_for_dotenv_tests(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
 
 
 def _write_config(home, body):
@@ -157,3 +150,17 @@ def test_linux_also_loads_dotenv_key_for_key_env(tmp_path, monkeypatch):
          "models": ["deepseek-test-model"]},
     ]
     assert cfg["warnings"] == []
+
+
+def test_dotenv_whitespace_value_is_not_treated_as_configured(tmp_path):
+    _write_provider_config(tmp_path, f"    key_env: {KEY_ENV}\n")
+    _write_dotenv(tmp_path, f'{KEY_ENV}=" "\n')
+
+    cfg = engine_model.read_hermes_model_config(str(tmp_path), env={})
+
+    assert cfg["targets"] == []
+    assert any("has no resolvable api_key" in w for w in cfg["warnings"])
+    state = validate_engine_llm_provider(
+        "hermes", env={"HERMES_HOME": str(tmp_path)}, runtime_type="local")
+    assert state["ok"] is False
+    assert "not usable" in state["reason"]
