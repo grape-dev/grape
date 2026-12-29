@@ -525,8 +525,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
         if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
             return True
         if not row.failure_category:
-            return _is_platform_environment_failure(
-                errors=row.errors, result_text=row.result_text)
+            return _is_platform_environment_failure(errors=row.errors)
         return False
 
     def _is_failed(row):

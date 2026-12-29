@@ -584,6 +584,43 @@ def _normalize_service_base_env_to_winner(env: dict, winner: str) -> dict:
     return env
 
 
+# B2 numeric value-source ledger (issue-7391):
+# - CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS: 未配置/非法=1（单次探测，不重试）；来源=五源登记：<undecided: 缺沙箱到业务 API 瞬态 5xx/429 恢复时延分布测量>；待决策占位，非最终策略值；env 配置正整数时生效，登记见 docs/issue-7391/pending-values.md。
+# - CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS: 未配置/非法=0（不 sleep 退避）；来源=五源登记：<undecided: 缺沙箱到业务 API 瞬态失败恢复时延与重试收益测量>；待决策占位，非最终策略值；env 配置非负整数时生效，登记见 docs/issue-7391/pending-values.md。
+def _sandbox_probe_attempts() -> int:
+    raw = (os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS") or "").strip()
+    if not raw:
+        return 1
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS=%r invalid; "
+                    "single attempt, retries disabled (pending measurement)", raw)
+        return 1
+    if value < 1:
+        log.warning("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS=%s must be >= 1; "
+                    "single attempt, retries disabled (pending measurement)", value)
+        return 1
+    return value
+
+
+def _sandbox_probe_backoff_ms() -> int:
+    raw = (os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS") or "").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS=%r invalid; "
+                    "no backoff sleep (pending measurement)", raw)
+        return 0
+    if value < 0:
+        log.warning("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS=%s must be >= 0; "
+                    "no backoff sleep (pending measurement)", value)
+        return 0
+    return value
+
+
 async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str, str]":
     """建箱后出网探针，返回 (可达, 说明, URL, 分类)。
 
@@ -600,16 +637,8 @@ async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str
         _pt = max(3, int(os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", "60") or 60))
     except Exception:
         _pt = 60
-    try:
-        _attempts = max(1, min(10, int(
-            os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", "3") or 3)))
-    except Exception:  # noqa: BLE001 - 脏值回落默认
-        _attempts = 3
-    try:
-        _backoff_ms = max(0, int(
-            os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", "500") or 500))
-    except Exception:  # noqa: BLE001 - 脏值回落默认
-        _backoff_ms = 500
+    _attempts = _sandbox_probe_attempts()
+    _backoff_ms = _sandbox_probe_backoff_ms()
     import shlex as _shlex_probe
     try:
         _ct = max(1, min(_pt, int(os.environ.get(

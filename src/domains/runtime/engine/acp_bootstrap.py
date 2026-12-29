@@ -47,17 +47,16 @@ SESSION_TOKEN_INVALID = "invalid"
 SESSION_TOKEN_MISSING_ERROR_CODE = "SESSION_TOKEN_MISSING"
 SESSION_TOKEN_INVALID_ERROR_CODE = "SESSION_TOKEN_INVALID"
 
-# Numeric basis: docs/issue-7772/numeric-basis.md and pending-values.md.
-# 1. source: new preflight budget, env-overridable
-# 2. upstream: task token refresh latency and ACP start budget
-# 3. impact: too low fails transient recovery; too high reintroduces blocking
-# 4. fallback: RUNTIME_SESSION_TOKEN_PREFLIGHT_RETRIES /
-#    RUNTIME_SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS
-# 5. validation: pending recovery latency measurement
+# Numeric basis (B2 pending): docs/issue-7772/numeric-basis.md and pending-values.md.
+# 取得实测前不写最终数值默认值：未配置/非法时重试次数=0（单次预检，不刷新重试）、退避=0.0s（不 sleep）。
+# source: new preflight budget, env-overridable, unset disables retry; upstream: task token refresh latency and ACP start budget.
+# impact: too low fails transient recovery; too high reintroduces blocking.
+# fallback: RUNTIME_SESSION_TOKEN_PREFLIGHT_RETRIES / RUNTIME_SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS; validation: pending recovery latency measurement.
+# 来源=五源登记：<undecided: 缺任务令牌同步恢复时延分布与 ACP 启动可接受时延预算测量>；待决策占位，非最终策略值。
 SESSION_TOKEN_PREFLIGHT_RETRIES = env_int(
-    "RUNTIME_SESSION_TOKEN_PREFLIGHT_RETRIES", 2, minimum=0, maximum=10,
-    why="ACP session token preflight refresh retries")
-SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS = 0.5
+    "RUNTIME_SESSION_TOKEN_PREFLIGHT_RETRIES", 0, minimum=0, maximum=10,
+    why="ACP session token preflight refresh retries (unset=no retry, pending measurement)")
+SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS = 0.0
 _raw_backoff = (os.environ.get("RUNTIME_SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS") or "").strip()
 if _raw_backoff:
     try:

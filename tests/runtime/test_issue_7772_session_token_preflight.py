@@ -286,6 +286,7 @@ def test_runtime_task_env_syncs_token_and_clears_stale_snapshot(monkeypatch):
 
 def test_worker_session_preflight_retries_env_refresh(monkeypatch):
     from src.domains.runtime.engine import agent as ra
+    monkeypatch.setattr(ra, "SESSION_TOKEN_PREFLIGHT_RETRIES", 2)
     monkeypatch.setattr(ra, "SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS", 0)
 
     class _Client:
@@ -347,7 +348,10 @@ def test_worker_session_preflight_retries_env_refresh(monkeypatch):
 
 
 def test_direct_session_token_injection_retries_and_clears(monkeypatch):
+    from src.domains.runtime.engine import acp_bootstrap as ab
     from src.domains.runtime.engine import direct_executor as de
+    monkeypatch.setattr(ab, "SESSION_TOKEN_PREFLIGHT_RETRIES", 2)
+    monkeypatch.setattr(ab, "SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(de.time, "sleep", lambda *_a: None)
 
     calls = {"n": 0}

@@ -21,7 +21,8 @@
 * ``session_created_at`` = 该任务首条 ``task_messages.created_at``（会话建立的可观测近似）；
 * ``task_started_at``   = ``agent_tasks.started_at``；历史行缺失且事件带 duration 时，用
   ``completed_at - duration`` 回推并置 ``estimated=True``；
-* ``queue_wait_seconds`` = ``(task_started_at or completed_at or now) - queue_baseline_at``；
+* ``queue_wait_seconds`` = ``(task_started_at or completed_at) - queue_baseline_at``；
+  仅未终态且未开始的任务回退 ``now``，终态缺完成时刻时派生值为 ``None``；
 * ``exec_seconds``       = ``completed_at - task_started_at``。
 """
 from __future__ import annotations
@@ -99,8 +100,9 @@ def build_timeline(*, created_at: Any = "", serial_wait_since: Any = "",
                    task_started_at: Any = "", completed_at: Any = "",
                    first_message_at: Any = "", event_started_at: Any = "",
                    event_completed_at: Any = "", duration: Any = None,
-                   now: Optional[float] = None) -> dict:
+                   status: str = "", now: Optional[float] = None) -> dict:
     _now = time.time() if now is None else float(now)
+    _terminal = (status or "").strip().lower() in TERMINAL_TASK_STATUSES
     estimated = False
 
     enqueued_epoch = parse_epoch(created_at)
@@ -133,12 +135,16 @@ def build_timeline(*, created_at: Any = "", serial_wait_since: Any = "",
 
     wait_end_epoch = started_epoch
     if wait_end_epoch is None:
-        wait_end_epoch = completed_epoch if completed_epoch is not None else _now
+        if completed_epoch is not None:
+            wait_end_epoch = completed_epoch
+        elif not _terminal:
+            wait_end_epoch = _now
 
     queue_wait = _seconds(wait_end_epoch, baseline_epoch)
     exec_seconds = _seconds(completed_epoch, started_epoch)
-    total_seconds = _seconds(completed_epoch if completed_epoch is not None else _now,
-                             enqueued_epoch)
+    total_end_epoch = (completed_epoch if completed_epoch is not None
+                       else (None if _terminal else _now))
+    total_seconds = _seconds(total_end_epoch, enqueued_epoch)
     enqueued_to_session = _seconds(session_epoch, enqueued_epoch)
 
     return {

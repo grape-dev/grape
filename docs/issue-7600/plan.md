@@ -31,8 +31,10 @@
 
 ## 待决策数值
 
-`_PNPM_CLI_TIMEOUT` 登记于 `docs/issue-7600/pending-values.md`（`<undecided>`，需 worker 上
-`pnpm store path` 冷/热启动耗时分布实测后收敛）。
+pnpm CLI 探活超时已登记于 `docs/issue-7600/pending-values.md`（PR #5257 第2轮 B2 整改后：
+无固定默认值，改由 `GRAPE_PNPM_CLI_TIMEOUT_SECONDS` 配置正数秒超时；未配置/非法时不执行
+`pnpm store path` CLI 探活，fail-closed 跳过；`<undecided>` 待 worker 上冷/热启动耗时分布
+实测后收敛）。
 
 ## 实测证据
 

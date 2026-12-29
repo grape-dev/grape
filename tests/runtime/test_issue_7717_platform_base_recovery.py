@@ -95,13 +95,16 @@ class TestPlatformFailureHealthExclusion:
             _row(category="", hours_ago=2),
         ]
         agg = health_scorer._aggregate_task_rows(rows, "2020-01-01T00:00:00")
-        assert agg["failed_platform"] == 3
-        assert agg["failed"] == 1
-        assert agg["consecutive_failures"] == 1
+        assert agg["failed_platform"] == 2
+        assert agg["failed"] == 2
+        assert agg["consecutive_failures"] == 2
 
-    def test_classifier_matches_structured_and_legacy_text(self):
+    def test_classifier_matches_structured_code_only(self):
         assert fa.is_platform_environment_failure(error_code="server_url_degraded")
         assert fa.is_platform_environment_failure(
             errors='[{"error_code": "server_url_missing"}]')
-        assert fa.is_platform_environment_failure(error="[server_url_degraded] 路由不可达")
-        assert not fa.is_platform_environment_failure(error="普通业务失败", errors=None)
+        assert not fa.is_platform_environment_failure(
+            errors='[{"message": "server_url_degraded"}]')
+        assert not fa.is_platform_environment_failure(
+            error_code="", errors='["[server_url_degraded] 路由不可达"]')
+        assert not fa.is_platform_environment_failure(errors=None)

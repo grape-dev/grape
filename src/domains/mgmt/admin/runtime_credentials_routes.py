@@ -78,7 +78,7 @@ def admin_reset_runtime_credential_state(credential_ref: str,
         log_audit("runtime_credential_state_reset",
                   operator_id=admin.get("id") or 0,
                   user_id=str(admin.get("id") or ""),
-                  detail={"cred_id": str(out.get("credential_id") or cid),
+                  detail={"credential_uid": str(out.get("credential_uid") or ""),
                           "credential_state_reset_at": out.get("credential_state_reset_at", "")})
     except Exception as _ae:
         log.warning("runtime credential state reset audit failed: %s", _ae)

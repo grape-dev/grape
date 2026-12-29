@@ -33,6 +33,9 @@ PLATFORM_403 = (
 @pytest.fixture(autouse=True)
 def _knobs(monkeypatch, tmp_path):
     monkeypatch.setenv("GRAPE_CONFIG_DIR", str(tmp_path / "grape-home"))
+    # B2 pending values: retry/poll limits default to disabled (fail-closed);
+    # tests exercising configured retry/poll behaviour set the env explicitly.
+    monkeypatch.setenv("RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS", "5")
     agent_mod._credential_revoked.clear()
     yield
     agent_mod._credential_revoked.clear()
@@ -192,6 +195,20 @@ class TestStartupRegisterRetry:
         assert sleeps[:2] == [60.0, 300.0]
         assert not _state_file().exists()
 
+    def test_gateway_403_unconfigured_retry_limit_fails_closed(self, monkeypatch):
+        monkeypatch.delenv("RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS", raising=False)
+        sleeps = []
+
+        async def _sleep(delay):
+            sleeps.append(delay)
+
+        err = {"status": 403, "text": GATEWAY_HTML}
+        client = self._RegisterClient([([], err)])
+        ids, _probe = asyncio.run(agent_mod._register_with_credential_retry(
+            client, [_mk_engine("opencode")], device_name="dev-8051",
+            sleep=_sleep))
+        assert ids == [] and sleeps == [] and client.calls == 1
+
     def test_gateway_403_stops_after_limit(self, monkeypatch):
         monkeypatch.setenv("RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS", "2")
         sleeps = []
@@ -318,6 +335,35 @@ class TestLegacyMarkerAndReset:
             asyncio.run(agent_mod._wait_for_credential_reset(
                 RevokedClient(), {"marked_at": "2026-12-19T13:54:18+00:00"},
                 sleep=_sleep))
+
+    def test_wait_for_reset_unconfigured_poll_fails_closed_after_one_check(self, monkeypatch):
+        monkeypatch.delenv("RUNTIME_CREDENTIAL_RESET_POLL_SECONDS", raising=False)
+
+        async def _sleep(_delay):
+            raise AssertionError("unconfigured poll interval must not sleep/poll endlessly")
+
+        class BlockedClient:
+            def __init__(self):
+                self.calls = 0
+
+            async def whoami(self):
+                self.calls += 1
+                return {"credential_rejected_at": "2026-12-19T13:54:18+00:00",
+                        "credential_state_reset_at": ""}
+
+        blocked = BlockedClient()
+        with pytest.raises(CredentialRevokedError):
+            asyncio.run(agent_mod._wait_for_credential_reset(
+                blocked, {"marked_at": "2026-12-19T13:54:18+00:00"}, sleep=_sleep))
+        assert blocked.calls == 1
+
+        class ResetClient:
+            async def whoami(self):
+                return {"credential_rejected_at": "2026-12-19T13:54:18+00:00",
+                        "credential_state_reset_at": "2026-12-25T10:00:00+00:00"}
+
+        asyncio.run(agent_mod._wait_for_credential_reset(
+            ResetClient(), {"marked_at": "2026-12-19T13:54:18+00:00"}, sleep=_sleep))
 
 
 class TestCloudWorker403Handling:

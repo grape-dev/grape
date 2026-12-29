@@ -83,6 +83,7 @@ class TestCliParse:
 
     def _patch_which(self, monkeypatch):
         monkeypatch.setattr(wce.shutil, "which", lambda *a, **k: "/usr/bin/pnpm")
+        monkeypatch.setenv("GRAPE_PNPM_CLI_TIMEOUT_SECONDS", "5")
 
     def test_takes_last_absolute_path_from_multiline(self, monkeypatch):
         self._patch_which(monkeypatch)
@@ -107,9 +108,22 @@ class TestCliParse:
         self._patch_which(monkeypatch)
 
         def _boom(*a, **k):
+            assert k.get("timeout") == 5.0
             raise wce.subprocess.TimeoutExpired(cmd=["pnpm"], timeout=5.0)
 
         monkeypatch.setattr(wce.subprocess, "run", _boom)
+        assert wce._pnpm_from_cli({"PATH": "/usr/bin"}) == ""
+
+    def test_unconfigured_timeout_skips_cli_probe(self, monkeypatch):
+        self._patch_which(monkeypatch)
+        monkeypatch.delenv("GRAPE_PNPM_CLI_TIMEOUT_SECONDS", raising=False)
+        monkeypatch.setattr(
+            wce.subprocess, "run",
+            lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("probe must not run without configured timeout")))
+        assert wce._pnpm_from_cli({"PATH": "/usr/bin"}) == ""
+
+        monkeypatch.setenv("GRAPE_PNPM_CLI_TIMEOUT_SECONDS", "0")
         assert wce._pnpm_from_cli({"PATH": "/usr/bin"}) == ""
 
     def test_no_pnpm_on_path_skips_cli(self, monkeypatch):

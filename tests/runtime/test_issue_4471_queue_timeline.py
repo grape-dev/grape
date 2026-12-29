@@ -175,6 +175,16 @@ def test_queued_wait_keeps_growing_with_clock():
     assert second["exec_seconds"] is None
 
 
+def test_terminal_task_without_completion_does_not_grow_with_clock():
+    first = qt.build_timeline(created_at=BASE, status="failed", now=CLOCK_EARLY)
+    second = qt.build_timeline(created_at=BASE, status="failed", now=CLOCK_LATE)
+    for tl in (first, second):
+        assert tl["queue_wait_seconds"] is None
+        assert tl["total_seconds"] is None
+        assert tl["completed_at"] == ""
+    assert first == second
+
+
 def test_claimed_wait_uses_started_at_and_exec_seconds():
     first, second = _two_reads(created_at=BASE, task_started_at=STARTED_120,
                                completed_at=COMPLETED_195)

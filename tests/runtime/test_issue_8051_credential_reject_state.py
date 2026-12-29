@@ -125,6 +125,29 @@ class TestRejectStateRecording:
         assert reason == ""
 
 
+def test_reject_reason_cap_unset_keeps_full_and_env_truncates(monkeypatch):
+    from src.domains.runtime import public as rt_public
+
+    token = "rta_8051_reason_cap_" + uuid.uuid4().hex[:8]
+    cid, _rid, _name = _mk_credential_raw(token, status="revoked")
+    long_reason = "x" * 120
+    monkeypatch.delenv("GRAPE_CREDENTIAL_REJECT_REASON_MAX_CHARS", raising=False)
+    assert rt_public.record_credential_reject_state(cid, long_reason) is True
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT credential_reject_reason FROM runtime_credentials "
+                  "WHERE id=?", (cid,))
+        assert c.fetchone()[0] == long_reason
+
+    monkeypatch.setenv("GRAPE_CREDENTIAL_REJECT_REASON_MAX_CHARS", "16")
+    assert rt_public.record_credential_reject_state(cid, "y" * 80) is True
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT credential_reject_reason FROM runtime_credentials "
+                  "WHERE id=?", (cid,))
+        assert c.fetchone()[0] == "y" * 16
+
+
 class TestRejectStateVisibility:
 
     def test_runtime_devices_and_engine_detail_expose_reject_fields(self):
@@ -232,6 +255,7 @@ class TestAdminResetEndpoint:
             cred_uid, admin={"id": 9, "username": "console-admin"})
         assert out["ok"] is True
         assert out["credential_id"] == cid
+        assert out["credential_uid"] == cred_uid
         assert out["credential_state_reset_at"]
 
     def test_reset_route_requires_admin_auth(self):

@@ -1,7 +1,7 @@
 """Runtime 域公共出口。
 
 数值来源（B2 台账）：
-- CREDENTIAL_REJECT_REASON_MAX_CHARS 默认 64：来源=五源登记：<undecided: 缺 credential_reject_reason 字段消费方展示长度约束>；待决策占位，非最终策略值。
+- CREDENTIAL_REJECT_REASON_MAX_CHARS（GRAPE_CREDENTIAL_REJECT_REASON_MAX_CHARS）：未配置/非法=不截断；来源=五源登记：<undecided: 缺 credential_reject_reason 字段消费方展示长度约束>；待决策占位，非最终策略值；env 配置正整数时按该长度截断；登记见 docs/issue-8051/pending-values.md。
 """
 from __future__ import annotations
 from src.kernel.config import log
@@ -36,7 +36,30 @@ from src.domains.runtime.search_sql import (
     global_event_query,
 )
 
-CREDENTIAL_REJECT_REASON_MAX_CHARS = 64
+ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS = "GRAPE_CREDENTIAL_REJECT_REASON_MAX_CHARS"
+
+
+def _credential_reject_reason_max_chars() -> int | None:
+    """Optional positive cap for stored reject reason; unset means no truncation.
+
+    B2 pending value (docs/issue-8051/pending-values.md): no unsourced numeric
+    default enters runtime behaviour. Configure the env var explicitly to bound
+    the stored text.
+    """
+    raw = (os.environ.get(ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning(f"{ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS}={raw!r} not integer; "
+                    "keeping full reject reason (pending measurement)")
+        return None
+    if value <= 0:
+        log.warning(f"{ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS}={value} must be positive; "
+                    "keeping full reject reason (pending measurement)")
+        return None
+    return value
 
 
 def restore_device_state_by_id_cursor(c, credential_id: int, now: str) -> int:
@@ -971,7 +994,10 @@ def record_credential_reject_state(credential_id: int, reason: str,
     from datetime import datetime, timezone
 
     now = str(now_iso or "").strip() or datetime.now(timezone.utc).isoformat()
-    why = str(reason or "rejected")[:CREDENTIAL_REJECT_REASON_MAX_CHARS]
+    why = str(reason or "rejected")
+    _max_chars = _credential_reject_reason_max_chars()
+    if _max_chars is not None:
+        why = why[:_max_chars]
     try:
         with _any_cursor(write=True) as c:
             c.execute(
@@ -1009,12 +1035,14 @@ def reset_credential_reject_state(credential_id: int,
             "FROM runtime_credentials WHERE id=?", (cid,)).fetchone()
         if not row:
             return None
+        credential_uid = ensure_credential_uid(cid, c)
         c.execute(
             "UPDATE runtime_credentials SET credential_rejected_at='', "
             "credential_reject_reason='', credential_state_reset_at=? WHERE id=?",
             (now, cid))
     return {
         "credential_id": cid,
+        "credential_uid": credential_uid,
         "name": row[1] or "",
         "status": row[2] or "",
         "device_name": row[3] or "",
@@ -7892,7 +7920,7 @@ def _triage_build_waiting(c, rows, *, now: float, wait_threshold_seconds: int,
             phase = None
         timeline = build_timeline(
             created_at=created_at, serial_wait_since=serial_wait_since,
-            task_started_at=started_at,
+            task_started_at=started_at, status=status,
             first_message_at=first_msgs.get(str(tid), ""),
             now=now)
         waiting.append({
@@ -8135,7 +8163,7 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
                 phase = None
             timeline = build_timeline(
                 created_at=created_at, serial_wait_since=serial_wait_since,
-                task_started_at=started_at,
+                task_started_at=started_at, status=status,
                 first_message_at=_first_message_at(c, tid),
                 now=_now)
             out["waiting"].append({

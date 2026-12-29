@@ -317,6 +317,7 @@ def test_worker_keeps_valid_format_token_without_inspect(
 
 def test_worker_refreshes_invalid_task_token(monkeypatch):
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(ag, "SESSION_TOKEN_PREFLIGHT_RETRIES", 1)
     client = _FakeClient("tk_valid_new")
     task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "event_seq": 8048,
             "env_extra": {}}
@@ -419,6 +420,8 @@ class _SeqEnvClient:
 
 def test_worker_execute_path_refreshes_token_before_execution(monkeypatch, tmp_path):
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(ag, "SESSION_TOKEN_PREFLIGHT_RETRIES", 2)
+    monkeypatch.setattr(ag, "SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS", 0)
     import src.domains.runtime.engine.dependency_check as dependency_check
     import src.domains.runtime.engine.usage_collect as usage_collect
     import src.domains.runtime.engine.repogit as repogit

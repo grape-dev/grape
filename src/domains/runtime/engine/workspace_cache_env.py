@@ -37,6 +37,7 @@ ENV_PNPM_STORE_DIR_KEYS = (ENV_PNPM_STORE_DIR, ENV_PNPM_STORE_DIR_NATIVE)
 ENV_PNPM_STORE_PATH = "GRAPE_PNPM_STORE_PATH"
 ENV_PNPM_STORE_READONLY = "GRAPE_PNPM_STORE_READONLY"
 ENV_PNPM_STORE_READONLY_REASON = "GRAPE_PNPM_STORE_READONLY_REASON"
+ENV_PNPM_CLI_TIMEOUT = "GRAPE_PNPM_CLI_TIMEOUT_SECONDS"
 
 MAVEN_DIRNAME = ".m2"
 MAVEN_REPO_DIRNAME = "repository"
@@ -45,14 +46,32 @@ PNPM_HOME_DIRNAME = "pnpm-home"
 PNPM_STORE_DIRNAME = "pnpm-store"
 # pnpm 未设 PNPM_HOME 时的默认存储根：``~/.local/share/pnpm/store``（worker 上该挂载只读）。
 PNPM_DEFAULT_STORE_REL = os.path.join(".local", "share", "pnpm", "store")
-# pnpm CLI 探活超时：当前为临时工作值，定案需实测收敛。
+# pnpm CLI 探活超时：当前为待决策占位，未配置/非法时不执行外部探活（fail-closed
+# 跳过探测，避免无界等待），由调用方回退默认 store 口径。
 # 五源登记见 docs/issue-7600/pending-values.md：
 #   1. 来源：本单新增 `pnpm store path` 探活超时，非既有配置迁移
 #   2. 上游约束：pnpm 未规定 store path 探测耗时上限
 #   3. 影响面：过短→慢盘/冷启动误判超时并静默跳过探活；过长→拉长会话启动装配
-#   4. 回退路径：无 env 覆盖，改值须发版
-#   5. 定案证据：<undecided: 需要 worker 上 pnpm store path 冷/热启动耗时分布实测来收敛>
-_PNPM_CLI_TIMEOUT = 5.0  # <undecided: pending-values>
+#   4. 回退路径：env GRAPE_PNPM_CLI_TIMEOUT_SECONDS 可配置（正数秒）；未配置不探活
+#   5. 定案证据：需 worker 上 pnpm store path 冷/热启动耗时分布实测来收敛（见下条五源登记）
+# 来源=五源登记：<undecided: 需要 worker 上 pnpm store path 冷/热启动耗时分布实测来收敛>；待决策占位，非最终策略值。
+
+
+def _pnpm_cli_timeout() -> float | None:
+    raw = (os.environ.get(ENV_PNPM_CLI_TIMEOUT) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning(f"{ENV_PNPM_CLI_TIMEOUT}={raw!r} not numeric; "
+                    "pnpm store path probe skipped (pending measurement)")
+        return None
+    if val <= 0:
+        log.warning(f"{ENV_PNPM_CLI_TIMEOUT}={raw!r} non-positive; "
+                    "pnpm store path probe skipped (pending measurement)")
+        return None
+    return val
 
 # 预热依赖锚点：``repository`` = ``<MAVEN_USER_HOME>/repository``（本地仓库），
 # ``home`` = ``<MAVEN_USER_HOME>``（wrapper 发行版缓存所在）。
@@ -850,10 +869,16 @@ def _pnpm_from_cli(env: dict) -> str:
     exe = shutil.which("pnpm", path=str((env or {}).get("PATH") or "") or None)
     if not exe:
         return ""
+    timeout = _pnpm_cli_timeout()
+    if timeout is None:
+        log.debug("pnpm store path probe skipped: %s unset/invalid "
+                  "(pending measurement, docs/issue-7600/pending-values.md)",
+                  ENV_PNPM_CLI_TIMEOUT)
+        return ""
     try:
         r = subprocess.run([exe, "store", "path"], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
-                           timeout=_PNPM_CLI_TIMEOUT)
+                           timeout=timeout)
     except Exception as e:  # noqa: BLE001 - 探活失败不阻断任务
         log.debug("pnpm store path probe failed: %s", e)
         return ""

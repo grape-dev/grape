@@ -1886,13 +1886,16 @@ install_pkg() {
 # ===== 5.5 安装 bwrap（agent 文件系统隔离锁；三态探测，仅缺失时安装）=====
 _BWRAP_STATE="missing"
 _bwrap_probe_diag=""
+_BWRAP_BIN=""
 _bwrap_detect() {
   _BWRAP_STATE="missing"
   _bwrap_probe_diag=""
-  if ! command -v bwrap >/dev/null 2>&1; then
+  _BWRAP_BIN=""
+  if ! _BWRAP_BIN="$(command -v bwrap 2>/dev/null)"; then
+    _BWRAP_BIN=""
     return 0
   fi
-  if _bwrap_probe_diag="$(bwrap --ro-bind / / --proc /proc --dev /dev sh -c 'exit 0' 2>&1)"; then
+  if _bwrap_probe_diag="$("$_BWRAP_BIN" --ro-bind / / --proc /proc --dev /dev sh -c 'exit 0' 2>&1)"; then
     _BWRAP_STATE="usable"
   else
     _BWRAP_STATE="present-but-limited"
@@ -1910,11 +1913,17 @@ _bwrap_install_package() {
     log "Warning: neither apt, dnf nor yum found, cannot auto-install bwrap"
     return 0
   fi
-  if command -v bwrap >/dev/null 2>&1; then
-    chmod u+s /usr/bin/bwrap || log "Warning: failed to set bwrap setuid bit"
+  _bwrap_target="$(command -v bwrap 2>/dev/null || true)"
+  if [ -z "$_bwrap_target" ] && [ -e /usr/bin/bwrap ]; then
+    _bwrap_target="/usr/bin/bwrap"
+  fi
+  if [ -n "$_bwrap_target" ] && [ -e "$_bwrap_target" ]; then
+    chmod u+s "$_bwrap_target" || log "Warning: failed to set bwrap setuid bit on $_bwrap_target"
     if command -v dpkg-statoverride >/dev/null 2>&1; then
-      dpkg-statoverride --add root root 4755 /usr/bin/bwrap >/dev/null 2>&1 || true
+      dpkg-statoverride --add root root 4755 "$_bwrap_target" >/dev/null 2>&1 || true
     fi
+  else
+    log "Warning: bwrap binary not found after package install; skipping setuid setup"
   fi
 }
 install_bwrap() {
@@ -1942,7 +1951,7 @@ install_bwrap() {
     fi
   else
     log "Hint: no usable bwrap detected (needed by agent filesystem isolation). To enable, re-run this script as root (add --root), or manually run:"
-    log "  sudo apt-get install -y bubblewrap && sudo dpkg-statoverride --add root root 4755 /usr/bin/bwrap"
+    log "  sudo apt-get install -y bubblewrap && sudo dpkg-statoverride --add root root 4755 ${_BWRAP_BIN:-/usr/bin/bwrap}"
     log "  (without bwrap the worker still runs, only the filesystem isolation lock is off)"
   fi
 }

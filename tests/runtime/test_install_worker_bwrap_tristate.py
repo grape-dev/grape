@@ -207,6 +207,12 @@ def test_missing_root_installs_then_repeat_upgrade_reuses_without_reinstall(tmp_
         assert not any(line.startswith(other + " ") for line in lines)
     assert _commands(lines).count("chmod") == 1
     assert _commands(lines).count("dpkg-statoverride") == 1
+    chmod_calls = [line for line in lines if line.startswith("chmod ")]
+    assert str(tmp_path / "bin" / "bwrap") in chmod_calls[0]
+    assert "/usr/bin/bwrap" not in chmod_calls[0]
+    dpkg_calls = [line for line in lines if line.startswith("dpkg-statoverride ")]
+    assert str(tmp_path / "bin" / "bwrap") in dpkg_calls[0]
+    assert "/usr/bin/bwrap" not in dpkg_calls[0]
 
 
 def test_missing_root_without_package_manager_has_no_attribute_change(tmp_path):

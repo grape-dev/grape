@@ -11576,9 +11576,7 @@ def _fail_task_errors_and_status_update(state):
             is_platform_environment_failure as _is_plat_env_failure,
         )
         if _is_plat_env_failure(error_code=str(state.error_code or ""),
-                                error=str(state.error or ""),
-                                errors=_fail_errors,
-                                result_text=_result_text_write):
+                                errors=_fail_errors):
             _category_kw["failure_category"] = _plat_env_cat
     except Exception as _cate:  # noqa: BLE001 - 归因失败不阻断失败落库
         log.warning(f"_fail_task_errors_and_status_update: failure category skipped: {_cate}")

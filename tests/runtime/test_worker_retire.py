@@ -82,15 +82,36 @@ def test_retire_without_unit_name_is_reported(monkeypatch):
     assert worker_retire.retire_unit("test") is False
 
 
+def test_pull_worker_retire_helper_disables_unit_and_reports_manual(monkeypatch):
+    from src.domains.runtime.engine import agent
+
+    calls = []
+    monkeypatch.setattr(worker_retire, "resolve_unit_name",
+                        lambda: "grape-pull-worker-35372428")
+    monkeypatch.setattr(worker_retire.shutil, "which", lambda _n: "/usr/bin/systemctl")
+
+    class _Proc:
+        returncode = 0
+
+    monkeypatch.setattr(worker_retire.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or _Proc())
+    assert agent._retire_revoked_credential("401") is True
+    assert calls == [["systemctl", "disable", "--now", "grape-pull-worker-35372428"]]
+
+    monkeypatch.setattr(worker_retire.shutil, "which", lambda _n: None)
+    assert agent._retire_revoked_credential("401") is False
+
+
 
 
 def test_both_suicide_paths_call_retire():
     src = open(pull_worker.__file__, encoding="utf-8").read()
     assert "worker_retire import retire_unit" in src, "retire_unit not wired in"
-    assert src.count("retire_unit(") == 2, (
-        "expected one retire_unit() call in the heartbeat loop and one in the claim loop, "
-        f"got {src.count('retire_unit(')} (a path that exits without retiring leaves a "
-        "worker that retries until the controller bans the whole address)")
+    assert src.count("retire_unit(") == 1, "shared retire helper must call retire_unit once"
+    assert "retire_unit(reason)" in src
+    assert src.count("_retire_and_stop(") >= 4, (
+        "expected heartbeat and claim revoked paths to go through _retire_and_stop "
+        f"got {src.count('_retire_and_stop(')}")
 
 
 def test_claim_loop_retires_on_revoked_streak(monkeypatch):
@@ -172,16 +193,19 @@ def test_cloud_worker_suicide_paths_retire():
     src = open(cloud_worker.__file__, encoding="utf-8").read()
     assert "_retire_revoked_credential(" in src, "cloud worker does not import the retire path"
     assert src.count("credential revoked") >= 2
+    helper_start = src.find("def _retire_and_exit(")
+    assert helper_start > 0
+    helper = src[helper_start:helper_start + 800]
+    assert "_note_credential_invalid(" in helper, (
+        "whoami/refresh retirement helper must persist the terminal state before exit")
+    assert "_retire_revoked_credential(" in helper, (
+        "whoami/refresh retirement helper must disable+stop the worker unit")
     for marker in ("whoami 401/403 x5", "refresh 401 x5"):
         i = src.find(marker)
         assert i > 0, f"suicide marker {marker!r} disappeared"
-        window = src[i:i + 1200]
-        assert "_note_credential_invalid(" in window, (
-            f"{marker}: exits without persisting the terminal state -- a restart replays "
-            "the same 401 instead of exiting at the startup gate")
-        assert "_retire_revoked_credential(" in window, (
-            f"{marker}: exits without retiring -- the unit keeps its boot-time wants link, "
-            "so a controller reboot relaunches a revoked credential (zombie unit)")
+        call_window = src[max(0, i - 300):i + 120]
+        assert "_retire_and_exit(" in call_window, (
+            f"{marker}: exits without going through the retire helper")
 
 
 def test_cloud_run_loop_retires_when_revocation_escapes(monkeypatch, tmp_path):
@@ -213,7 +237,7 @@ def test_cloud_worker_startup_revocation_retires():
 
     src = open(cloud_worker.__file__, encoding="utf-8").read()
     for marker in ("templates = await client.get_templates()",
-                   "ids, probe_url = await client.register("):
+                   "ids, probe_url = await _register_with_credential_retry("):
         i = src.rfind(marker)
         assert i > 0, f"startup call {marker!r} disappeared"
         window = src[i:i + 800]

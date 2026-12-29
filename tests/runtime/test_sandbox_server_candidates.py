@@ -127,9 +127,29 @@ def test_probe_failure_is_reported_not_raised():
     assert not ok2 and kind2 == "unavailable" and "unavailable" in msg2
 
 
-def test_probe_retries_transient_502_then_succeeds(monkeypatch):
-    """瞬态 5xx 是业务 API 抖动：同候选内重试，恢复 200 即视为可达。"""
+def test_probe_unconfigured_disables_retry_and_backoff(monkeypatch):
+    """B2 pending value: unset env means single attempt, no backoff."""
     monkeypatch.delenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", raising=False)
+    monkeypatch.delenv("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", raising=False)
+    sb = _SeqSandbox(["502", "200"])
+    ok, msg, _, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb, {"GRAPE_SERVER_URL": "http://x:8080"}))
+    assert not ok and kind == "transient" and len(sb.calls) == 1
+    assert "attempts=1" in msg and "backoff_total_ms=0" in msg
+
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", "dirty")
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", "-5")
+    sb2 = _SeqSandbox(["502", "200"])
+    ok2, msg2, _, kind2 = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb2, {"GRAPE_SERVER_URL": "http://x:8080"}))
+    assert not ok2 and kind2 == "transient" and len(sb2.calls) == 1
+    assert "attempts=1" in msg2 and "backoff_total_ms=0" in msg2
+
+
+def test_probe_retries_transient_502_then_succeeds(monkeypatch):
+    """瞬态 5xx 是业务 API 抖动：配置重试后同候选内重试，恢复 200 即视为可达。"""
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", "3")
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", "500")
     sb = _SeqSandbox(["502", "502", "200"])
     ok, msg, _, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
         sb, {"GRAPE_SERVER_URL": "http://x:8080"}))
@@ -138,7 +158,8 @@ def test_probe_retries_transient_502_then_succeeds(monkeypatch):
 
 
 def test_probe_persistent_5xx_exhausts_bounded_retries(monkeypatch):
-    monkeypatch.delenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", raising=False)
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", "3")
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", "500")
     sb = _SeqSandbox(["502"])
     ok, msg, _, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
         sb, {"GRAPE_SERVER_URL": "http://x:8080"}))

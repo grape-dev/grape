@@ -4,8 +4,8 @@
 数值来源（Issue #4921 B2 台账）：
 - _SWEEP_BG_INTERVAL 默认 2s：来源=五源登记：<undecided: 缺孤儿 sweep 合并批频率与 /proc 扫描耗时实测>；待决策占位，非最终策略值；env GRAPE_SWEEP_BG_INTERVAL_SEC 可覆盖。
 - _CREDENTIAL_RETRY_SCHEDULE_DEFAULT 退避表 60/300/900/1800s：来源=Issue #8051 需求举例（1/5/15/30 分钟）；env RUNTIME_CREDENTIAL_RETRY_SCHEDULE 可覆盖。
-- _CREDENTIAL_RETRY_MAX_ATTEMPTS_DEFAULT 默认 5：来源=五源登记：<undecided: 缺网关 403 持续时长分布与恢复容忍度业务要求>；待决策占位，非最终策略值；env RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS 可覆盖。
-- _CREDENTIAL_RESET_POLL_DEFAULT 默认 60s：来源=五源登记：<undecided: 缺管理端重置到 worker 恢复的时延容忍度测量/要求>；待决策占位，非最终策略值；env RUNTIME_CREDENTIAL_RESET_POLL_SECONDS 可覆盖。
+- RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS：未配置/非法=不重试（单次尝试，fail-closed）；来源=五源登记：<undecided: 缺网关 403 持续时长分布与恢复容忍度业务要求>；待决策占位，非最终策略值；env 配置正整数时生效，登记见 docs/issue-8051/pending-values.md。
+- RUNTIME_CREDENTIAL_RESET_POLL_SECONDS：未配置/非法=单次 whoami 检查后不轮询（仍被阻断则退出，fail-closed）；来源=五源登记：<undecided: 缺管理端重置到 worker 恢复的时延容忍度测量/要求>；待决策占位，非最终策略值；env 配置正数时轮询，登记见 docs/issue-8051/pending-values.md。
 """
 
 from src.kernel.user_ids import has_user_id
@@ -86,16 +86,16 @@ CREDENTIAL_STATE_FILENAME = "worker-credential-state.json"
 CREDENTIAL_STATE_VERSION = 2
 
 _CREDENTIAL_RETRY_SCHEDULE_DEFAULT = (60.0, 300.0, 900.0, 1800.0)
-_CREDENTIAL_RETRY_MAX_ATTEMPTS_DEFAULT = 5
-_CREDENTIAL_RESET_POLL_DEFAULT = 60.0
 
 
 def _credential_retry_limit() -> int:
+    # B2 pending value: unset/invalid env disables retries (single attempt)
+    # instead of imposing an unmeasured cap. See docs/issue-8051/pending-values.md.
     return env_int(
         "RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS",
-        _CREDENTIAL_RETRY_MAX_ATTEMPTS_DEFAULT,
-        minimum=1, maximum=20,
-        why="worker credential gateway 403 retry attempt cap")
+        0,
+        minimum=0, maximum=20,
+        why="worker credential gateway 403 retry attempt cap (unset=no retry, pending measurement)")
 
 
 def _credential_retry_schedule() -> tuple:
@@ -126,20 +126,22 @@ def _credential_retry_delay(attempt: int) -> float:
     return float(sched[idx])
 
 
-def _credential_reset_poll_interval() -> float:
+def _credential_reset_poll_interval() -> float | None:
+    # B2 pending value: unset/invalid env disables unbounded polling; callers
+    # fail closed after one whoami check. See docs/issue-8051/pending-values.md.
     raw = (os.environ.get("RUNTIME_CREDENTIAL_RESET_POLL_SECONDS") or "").strip()
     if not raw:
-        return _CREDENTIAL_RESET_POLL_DEFAULT
+        return None
     try:
         val = float(raw)
     except (TypeError, ValueError):
-        log.warning(f"RUNTIME_CREDENTIAL_RESET_POLL_SECONDS={raw!r} not numeric, "
-                    f"using default {_CREDENTIAL_RESET_POLL_DEFAULT}s")
-        return _CREDENTIAL_RESET_POLL_DEFAULT
+        log.warning(f"RUNTIME_CREDENTIAL_RESET_POLL_SECONDS={raw!r} not numeric; "
+                    "polling disabled (pending measurement)")
+        return None
     if val <= 0:
-        log.warning(f"RUNTIME_CREDENTIAL_RESET_POLL_SECONDS={raw!r} non-positive, "
-                    f"using default {_CREDENTIAL_RESET_POLL_DEFAULT}s")
-        return _CREDENTIAL_RESET_POLL_DEFAULT
+        log.warning(f"RUNTIME_CREDENTIAL_RESET_POLL_SECONDS={raw!r} non-positive; "
+                    "polling disabled (pending measurement)")
+        return None
     return val
 
 
@@ -312,6 +314,15 @@ def _clear_credential_terminal() -> None:
         log.debug(f"credential terminal state clear failed: {_ce}")
 
 
+def _retire_revoked_credential(reason: str) -> bool:
+    from src.domains.runtime.engine.worker_retire import retire_unit
+    retired = retire_unit(f"credential revoked ({reason})")
+    if not retired:
+        log.error(f"credential revoked ({reason}): worker unit was not retired; "
+                  f"manual stop required")
+    return retired
+
+
 def _startup_credential_guard(token: str) -> dict | None:
     _st = _credential_terminal_state_for(token)
     if _st:
@@ -349,6 +360,14 @@ async def _wait_for_credential_reset(client, marker: dict, *, sleep=None) -> Non
             log.info("credential reject state was reset by administrator; "
                      "clearing local marker and resuming registration")
             return
+        if interval is None:
+            log.warning(
+                f"{RUNTIME_CREDENTIAL_INVALID} startup still blocked by local marker "
+                f"(marked_at={marker.get('marked_at')}); "
+                "RUNTIME_CREDENTIAL_RESET_POLL_SECONDS unset/invalid "
+                "(pending measurement), polling disabled; exiting fail-closed")
+            raise CredentialRevokedError(
+                "credential reset poll interval unconfigured; startup blocked")
         log.warning(
             f"{RUNTIME_CREDENTIAL_INVALID} startup still blocked by local marker "
             f"(marked_at={marker.get('marked_at')}); waiting {interval:.0f}s for "
@@ -7570,6 +7589,7 @@ def main():
             try:
                 await _wait_for_credential_reset(client, _credential_block_marker)
             except CredentialRevokedError:
+                _retire_revoked_credential("whoami 401 while waiting for credential reset")
                 print("RUNTIME_TOKEN revoked (whoami 401), worker exiting. "
                       "Reinstall with a new credential to rejoin.", file=sys.stderr)
                 log.error("credential revoked while waiting for reset, exiting (code 42)")
@@ -7624,6 +7644,7 @@ def main():
                                else "401 credential revoked (startup register)")
             _note_credential_invalid(client, device, installed,
                                      reason=_startup_reason)
+            _retire_revoked_credential(_startup_reason)
             print("RUNTIME_TOKEN rejected (revoked or invalid), worker exiting. "
                   "Reinstall with a new credential to rejoin.", file=sys.stderr)
             log.error("register 401: credential revoked/invalid, exiting (code 42)")
@@ -7684,6 +7705,7 @@ def main():
         except CredentialRevokedError:
             _note_credential_invalid(client, device, installed,
                                      reason="credential revoked by server (run loop)")
+            _retire_revoked_credential("credential revoked by server (run loop)")
             print("RUNTIME_TOKEN revoked by server, worker exiting. "
                   "Reinstall with a new credential to rejoin.", file=sys.stderr)
             log.error("credential revoked by server, worker exiting (code 42)")
