@@ -1803,14 +1803,15 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
     except Exception as _e_bound:
         log.debug(f"settings: credential_repo_map failed, fallback to primary only: {_e_bound}")
         _bound_map = {}
+    from src.kernel.repo_key import to_repo_key as _to_repo_key
     for _cid_k, _rec in cred_map.items():
-        _keys = list(_bound_map.get(int(_cid_k), []))
+        _keys = [_to_repo_key(str(k or "").strip()) for k in (_bound_map.get(int(_cid_k), []) or []) if str(k or "").strip()]
         if (_rec.get("scope") or "") == "repo":
             for _raw_k in (_rec.get("repo_key"), _rec.get("owner_id")):
-                _k = str(_raw_k or "").strip()
+                _k = _to_repo_key(str(_raw_k or "").strip())
                 if _k and _k not in _keys:
                     _keys.append(_k)
-        _rec["repo_keys"] = _keys
+        _rec["repo_keys"] = [k for i, k in enumerate(_keys) if k and k not in _keys[:i]]
 
     try:
         from src.kernel.bulk_read import reader

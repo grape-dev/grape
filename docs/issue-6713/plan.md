@@ -6,13 +6,15 @@
   共用的兼容归属 resolver。repo scope 取默认仓所属组织（个人空间/未归属为 `''` 哨兵），
   user scope 保留当前组织语义；该值只作展示，不参与授权。
 - `settings._assert_caller_owns_repos(user, repo_keys)`：
-  可见集合复用 `user_repo_keys_by_username`，逐仓校验「调用方已加入」且「在 managed_repos」；
-  仓库可跨项目/跨组织，403 只保留无权限与未托管两条。三入口共用。
+  可见集合取 `user_db.get_user_repos`（与「可打开仓库」同口径，含 is_join=0 行）；托管判定
+  一次批量查询 `managed_repo_keys_lookup`（失败仅告警放行，可见性 403 仍在）。仓库可跨项目/
+  跨组织，403 只保留无权限与未托管两条。三入口共用。
 - `settings._make_visible_credential_fn`：`repo_filter` 非空时先要求仓库在绑定集合内，
   再要求「本人」或「仓库在 `user_repos`」。
 - `runtime.public._cred_visibility_where`：`repo_key`/`owner_id` 分支加 `scope='repo'`。
 - `settings._order_repo_keys_by_primary`：显式主仓 → 原主仓（仍在集合）→ 排序首个。
-  三个写入口按此重排集合首位后落绑定表。
+  三个写入口按此重排集合首位后落绑定表。org 归一统一走 `settings._org_key`
+  （`kernel.org_scope.normalize_org_id` 单一来源）。
 - `runtime.public.set_credential_repos`：主仓变化时同步 `runtime_credentials` 与
   `agent_runtimes` 的 `repo_key/owner_id`，避免引擎指向已解绑仓库。
 - `GET /runtime-credentials/repo-options`：取用户全部已加入托管仓库，按各仓 org 跨项目分组
