@@ -12437,8 +12437,6 @@ def _global_bot_identity_required(repo_key: str) -> bool:
         if any(_raw.startswith(p + ":") for p in _providers):
             from src.kernel.token_resolver import global_bot_identity_required
             return bool(global_bot_identity_required(_raw))
-        # 裸仓库名（无 provider 前缀）无法判断平台；任一平台配置了全局 bot 即按
-        # 硬阻断处理，避免默认按 gitcode 误判后回落 caller/owner token。
         from src.kernel.token_resolver import global_bot_configured
         return any(global_bot_configured(p) for p in _providers)
     except Exception:

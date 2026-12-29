@@ -119,8 +119,6 @@ def _env_nonneg_int(name: str) -> int:
         return 0
 
 
-# Issue #8312 架构守护 B2：分页默认/上限由外部配置决定；未配置时 0 表示不默认截断、
-# 不设上限（不再在代码里写死无五源依据的 200/500）。
 BLOCKED_LIST_DEFAULT_LIMIT = _env_nonneg_int("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT")
 BLOCKED_LIST_MAX_LIMIT = _env_nonneg_int("GRAPE_BLOCKED_LIST_MAX_LIMIT")
 
@@ -4505,21 +4503,16 @@ def list_agent_identity_inventory(provider: str = "gitcode",
              summary="Repair path B repos bot identity",
              description="Batch repair existing path B repos; failures go to blocked list.")
 def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
-    from src.domains.mgmt.user.repo_manager import repair_owner_fallback_repos
+    from src.domains.mgmt.user.repo_manager import (
+        repair_owner_fallback_repos, start_repair_owner_fallback_repos)
     provider = str((body or {}).get("provider") or "gitcode")
     dry_run = bool((body or {}).get("dry_run", True))
     if dry_run:
         return repair_owner_fallback_repos(provider, dry_run=True)
-    # Issue #8312 A4：执行态批量修复需逐个调用上游，不能在同步 HTTP 请求里跑完整批；
-    # 这里只返回已受理，实际修复放到后台线程执行（业务层自带 span/profile/指标）。
-    import threading
-    threading.Thread(
-        target=repair_owner_fallback_repos,
-        kwargs={"provider": provider, "dry_run": False},
-        daemon=True,
-        name=f"agent-identity-repair-{provider}",
-    ).start()
-    return {"mode": "execute", "provider": provider, "accepted": True}
+    _state = start_repair_owner_fallback_repos(provider)
+    return {"mode": "execute", "provider": provider, "accepted": True,
+            "started": bool(_state.get("started")),
+            "batch_id": _state.get("batch_id", "")}
 
 
 @router.get("/agent-identity/blocked", operation_id="repos_blocked_identities",

@@ -1981,8 +1981,9 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "",
         try:
             from src.kernel.token_resolver import global_bot_identity_required
             _require_bot = bool(global_bot_identity_required(rk))
-        except Exception:
+        except Exception as e:
             _require_bot = True
+            log.warning(f"git_repo_api: global bot identity probe failed repo={rk}: {type(e).__name__}: {e}")
     _resolve_errors = []
 
     def _bot():

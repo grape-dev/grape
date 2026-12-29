@@ -1,5 +1,5 @@
 
-import gzip, http.client, json, math, random, re, time, urllib.request, urllib.error, urllib.parse, os, posixpath, shutil, tarfile, tempfile
+import gzip, http.client, json, math, random, re, threading, time, urllib.request, urllib.error, urllib.parse, os, posixpath, shutil, tarfile, tempfile
 
 import requests as _requests
 
@@ -4212,6 +4212,53 @@ def _inventory_owner_fallback_repos_impl(provider: str = "gitcode") -> list[dict
             "agent_identity": "blocked" if _rk in blocked else "owner",
         })
     return out
+
+
+_REPAIR_STATE_LOCK = threading.Lock()
+_REPAIR_RUNNING: set[str] = set()
+_REPAIR_BATCHES: dict[str, dict] = {}
+
+
+def start_repair_owner_fallback_repos(provider: str = "gitcode") -> dict:
+    with _REPAIR_STATE_LOCK:
+        if provider in _REPAIR_RUNNING:
+            _cur = _REPAIR_BATCHES.get(provider) or {}
+            return {"accepted": True, "started": False, "provider": provider,
+                    "batch_id": _cur.get("batch_id", "")}
+        _batch_id = f"repair-{provider}-{int(time.time() * 1000)}"
+        _REPAIR_RUNNING.add(provider)
+        _REPAIR_BATCHES[provider] = {
+            "batch_id": _batch_id, "provider": provider, "status": "running",
+            "result": None, "error": "",
+        }
+
+    def _run():
+        _result = None
+        _error = ""
+        _status = "completed"
+        try:
+            _result = repair_owner_fallback_repos(provider, dry_run=False)
+        except Exception as e:
+            _status = "failed"
+            _error = f"{type(e).__name__}: {e}"
+            log.warning(f"repair_owner_fallback_repos batch failed provider={provider} "
+                        f"batch={_batch_id}: {_error}")
+        with _REPAIR_STATE_LOCK:
+            _REPAIR_BATCHES[provider] = {
+                "batch_id": _batch_id, "provider": provider, "status": _status,
+                "result": _result, "error": _error,
+            }
+            _REPAIR_RUNNING.discard(provider)
+
+    threading.Thread(target=_run, daemon=True,
+                     name=f"agent-identity-repair-{provider}").start()
+    return {"accepted": True, "started": True, "provider": provider,
+            "batch_id": _batch_id}
+
+
+def get_repair_batch_state(provider: str = "gitcode") -> dict:
+    with _REPAIR_STATE_LOCK:
+        return dict(_REPAIR_BATCHES.get(provider) or {})
 
 
 def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = True,

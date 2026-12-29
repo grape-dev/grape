@@ -3388,7 +3388,7 @@ def get_task_token(task: dict) -> str:
             if _res.token and getattr(_res, "agent_identity", "") == "bot":
                 return _res.token
         except Exception as e:  # noqa: BLE001
-            log.debug(f"get_task_token: bot identity resolve skipped: {e}")
+            log.warning(f"get_task_token: bot identity resolve failed repo={repo_key}: {type(e).__name__}: {e}")
         if _required:
             return ""
     tok = task.get("repo_gitcode_token") or ""

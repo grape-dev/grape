@@ -159,9 +159,6 @@ def _env_positive_int(name: str, fallback: int) -> int:
         return fallback
 
 
-# Issue #8312 架构守护 B2：运行期数值统一由外部配置提供；未配置时沿用
-# `_REPO_BOT_CACHE_DEFAULT_TTL` / `_REPO_BOT_CACHE_MAX_ENTRIES` 这两个已有基线常量，
-# 不再在本次新增代码里引入第二套无来源数字。
 def _global_bot_config_cache_ttl(configured: bool) -> float:
     _name = ("GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL" if configured
              else "GRAPE_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL")

@@ -1,11 +1,5 @@
-"""Regression tests for Issue #8312 review follow-ups.
-
-Covers: owner fallback blocked under global bot identity, fail-closed token
-lookups, cache invalidation on config writes, comment author audit facts, and
-asynchronous execute-mode repair.
-"""
-
 import threading
+import time
 
 
 def test_repo_token_requires_bot_when_global_bot_configured(monkeypatch):
@@ -184,16 +178,32 @@ def test_execute_repair_returns_accepted_and_runs_in_background(monkeypatch):
     from src.domains.mgmt.user import repo_manager as rm
 
     started = threading.Event()
+    release = threading.Event()
     seen = []
 
     def _fake(provider, *, dry_run=True, host_token_getter=None):
         seen.append((provider, dry_run))
         started.set()
+        release.wait(2.0)
         return {"mode": "execute", "provider": provider, "repaired": [], "fallback": []}
 
     monkeypatch.setattr(rm, "repair_owner_fallback_repos", _fake)
     out = R.run_agent_identity_repair(
         {"provider": "gitcode", "dry_run": False}, user={"id": "admin"})
-    assert out == {"mode": "execute", "provider": "gitcode", "accepted": True}
+    assert out["mode"] == "execute" and out["provider"] == "gitcode"
+    assert out["accepted"] is True and out["started"] is True
+    assert out["batch_id"].startswith("repair-gitcode-")
     assert started.wait(2.0)
+    out2 = R.run_agent_identity_repair(
+        {"provider": "gitcode", "dry_run": False}, user={"id": "admin"})
+    assert out2["started"] is False and out2["batch_id"] == out["batch_id"]
     assert seen == [("gitcode", False)]
+    release.set()
+    state = {}
+    for _ in range(100):
+        state = rm.get_repair_batch_state("gitcode")
+        if state.get("status") == "completed":
+            break
+        time.sleep(0.05)
+    assert state["status"] == "completed"
+    assert state["result"]["mode"] == "execute"

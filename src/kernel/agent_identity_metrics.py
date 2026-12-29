@@ -54,16 +54,22 @@ def _norm_operation(value: Any) -> str:
     return raw if raw in _OPERATIONS else "other"
 
 
+_OUTCOME_LABEL_MAX_CHARS_DEFAULT = 40
+
+
 def _norm_outcome(value: Any) -> str:
     raw = str(value or "").strip().lower()
     if not raw:
         return "ok"
     try:
         import os
-        max_chars = int(str(os.environ.get("GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS", "") or "0").strip())
+        max_chars = int(str(os.environ.get(
+            "GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS", "") or "").strip() or 0)
     except (TypeError, ValueError):
         max_chars = 0
-    return raw[:max_chars] if max_chars > 0 else raw
+    if max_chars <= 0:
+        max_chars = _OUTCOME_LABEL_MAX_CHARS_DEFAULT
+    return raw[:max_chars]
 
 
 def observe(operation: Any, outcome: Any = "ok", provider: Any = "",
