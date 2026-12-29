@@ -3,6 +3,7 @@ from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, HTTPException
 
+from src.domains.runtime.search_policy import SearchTimeoutError, search_timeout_detail
 from src.kernel.gsb.provider import get_local_service as _get_local
 
 router = APIRouter(prefix="/internal", tags=["internal-runtime"])
@@ -33,17 +34,27 @@ async def get_event_status_counts(body: dict) -> dict:
 @router.post("/events/search", operation_id="runtime_events_search_internal", include_in_schema=False)
 @audited
 async def search_events(body: dict) -> dict:
-    return _get_local("runtime").search_events(
-        body.get("repo_keys") or [], body.get("agent_type") or "",
-        body.get("keyword") or "", int(body.get("page") or 1), int(body.get("page_size") or 10))
+    """供 RuntimeServiceRemote.search_events() 调用。"""
+    try:
+        return _get_local("runtime").search_events(
+            body.get("repo_keys") or [], body.get("agent_type") or "",
+            body.get("keyword") or "", int(body.get("page") or 1), int(body.get("page_size") or 10))
+    except SearchTimeoutError as exc:
+        raise HTTPException(
+            status_code=504, detail=search_timeout_detail(exc, "events")) from exc
 
 
 @router.post("/events/seq-page", operation_id="runtime_events_seq_page_internal", include_in_schema=False)
 @audited
 async def event_seq_page(body: dict) -> dict:
-    page = _get_local("runtime").event_seq_page(
-        body.get("repo_keys") or [], body.get("agent_type") or "", int(body.get("seq") or 0),
-        keyword=body.get("keyword") or "", page_size=int(body.get("page_size") or 10))
+    """供 RuntimeServiceRemote.event_seq_page() 调用（Issue #5394）。"""
+    try:
+        page = _get_local("runtime").event_seq_page(
+            body.get("repo_keys") or [], body.get("agent_type") or "", int(body.get("seq") or 0),
+            keyword=body.get("keyword") or "", page_size=int(body.get("page_size") or 10))
+    except SearchTimeoutError as exc:
+        raise HTTPException(
+            status_code=504, detail=search_timeout_detail(exc, "events")) from exc
     return {"page": page}
 
 

@@ -54190,8 +54190,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "712f196e54",
-  "x-generated-at": "2026-12-29T09:18:26.122707+00:00",
-  "change_reason": "context scope discovery endpoint (context_scopes)",
-  "updated_at": "2026-12-29T09:18:49.845703+00:00"
+  "x-source-commit": "ff75a3db67",
+  "x-generated-at": "2026-12-29T13:34:06.470383+00:00",
+  "change_reason": "context scope discovery endpoint (context_scopes); Issue #7789 add optional fields query parameter to issues_list; Issue #7793 search index and server-side timeout; Issue #7776 structured cross_channel_active response",
+  "updated_at": "2026-12-29T13:34:41.040508+00:00"
 }

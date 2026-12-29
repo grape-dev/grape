@@ -48,7 +48,7 @@ def _patch_storage(monkeypatch, keys: list[str]):
 def test_repo_batch_dedupes_provider_aliases(monkeypatch, count):
     import src.domains.runtime.routes.issues as ri
     _patch_storage(monkeypatch, _keys(count))
-    batch = ri._issue_attachments_batch_uncached(REPO_ALIASES)
+    batch, _ = ri._issue_attachments_batch_uncached(REPO_ALIASES)
     assert len(batch.get(ISSUE, [])) == count
 
 

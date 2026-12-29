@@ -12,7 +12,7 @@ from src.kernel.config import log
 from src.api.auth_caps import is_worker_session
 
 _ANCHOR_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_/.])issues?\s+(?:#\s*)?(\d+)(?![A-Za-z0-9_])"
+    r"(?i)(?<![A-Za-z0-9_/.-])issues?\s+(?:#\s*)?(\d+)(?![A-Za-z0-9_])(?!\.\d)"
 )
 _CHAIN_REF_RE = re.compile(r"\w+#\d+")
 _HEADING_RE = re.compile(r"^\s*#+(?:\s|$)")
@@ -116,6 +116,8 @@ def _issue_number_from_ref_token(token: str, prefix: str = "",
         return None
     m = re.fullmatch(r"(\d+)(?:-(.*))?", token)
     if not m:
+        return None
+    if re.match(r"\.\d", suffix or ""):
         return None
     digits, rest = m.group(1), m.group(2)
     length = len(digits)

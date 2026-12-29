@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312); context scope discovery endpoint (context_scopes)",
-  "source_commit": "712f196e54"
+  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312); context scope discovery endpoint (context_scopes); Issue #7789 add optional fields query parameter to issues_list; Issue #7793 search index and server-side timeout; Issue #7776 structured cross_channel_active response",
+  "source_commit": "ff75a3db67"
 }
