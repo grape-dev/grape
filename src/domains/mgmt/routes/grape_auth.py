@@ -397,7 +397,7 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
         except Exception as _e:
             log.warning(f"Failed to send already-registered notification to {email}: {_e}")
 
-    return {"message": "验证码已发送"}
+    return {"message": "如果该邮箱可注册，验证码已发送；如已注册，请直接登录或找回密码"}
 
 @router.post("/register/verify")
 @audited
@@ -563,7 +563,7 @@ def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request
             raise HTTPException(status_code=429, detail=_rate_limit_detail(rl_result))
 
     
-    return {"message": "验证码已发送"}
+    return {"message": "如果该邮箱已注册，验证码已发送；未收到请检查邮箱或确认是否已注册"}
 
 @router.post("/forgot-password/reset")
 @audited

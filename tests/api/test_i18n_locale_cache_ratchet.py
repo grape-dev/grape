@@ -40,7 +40,7 @@ LOCALES = SHELL / "locales"
 # 语言包指纹变化；四页 cacheVer 同步抬档（index 306→307 / admin 20261228-8→20261229-1 / register,forgot 259→260）。
 # 2026-12-29（#8358 注册策略文案）：app/admin 词条拆分关闭与白名单提示并补错误码词条，
 # 四页 cacheVer 同步抬档（index 307→308 / admin 20261229-1→-2 / register,forgot 260→261）。
-LOCALE_FINGERPRINT = 'e633c408e944775f'
+LOCALE_FINGERPRINT = 'afb73ad8041610cc'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -98,10 +98,10 @@ LOCALE_FINGERPRINT = 'e633c408e944775f'
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-    'index.html': ('309', '53'),
-    'admin.html': ('20261229-3', '20261114-23'),
-    'register.html': ('262', '45'),
-    'forgot.html': ('262', '45'),
+    'index.html': ('310', '53'),
+    'admin.html': ('20261229-4', '20261114-23'),
+    'register.html': ('263', '45'),
+    'forgot.html': ('263', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

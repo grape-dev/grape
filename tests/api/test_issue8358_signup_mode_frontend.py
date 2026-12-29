@@ -20,6 +20,7 @@ def test_signup_mode_locale_keys_and_split_copy():
             "signup_whitelist_title", "signup_whitelist_hint",
             "oauth_error_signup_closed", "oauth_error_email_not_allowed",
             "oauth_error_policy_unavailable", "toast_code_sent_hint",
+            "forgot_code_sent_hint", "oauth_associate_closed_hint",
         ):
             assert app["login"].get(key), f"{lang} missing login.{key}"
         for code in ("SIGNUP_CLOSED", "SIGNUP_POLICY_UNAVAILABLE"):
@@ -53,6 +54,10 @@ def test_views_use_shared_signup_mode_and_map_error_codes():
     assert "forgotSignupModeNotice" in forgot
     assert "signup_closed_title" in forgot
     assert "signup_whitelist_title" in forgot
+    assert "forgot_code_sent_hint" in forgot
+    assert "toast_code_sent" not in forgot
+    assert 'id="signupClosedPanel" class="auth-signup-mode-notice" v-if="signupClosed"' in register
+    assert "oauth_associate_closed_hint" in register
 
 
 def test_inline_i18n_pack_carries_signup_notice_copy():
@@ -61,10 +66,9 @@ def test_inline_i18n_pack_carries_signup_notice_copy():
         assert key in js, f"inline i18n pack missing {key}"
     for lang in ("zh", "en"):
         app = _load(lang, "app.json")
-        hint = app["login"]["toast_code_sent_hint"]
-        assert hint in js, f"inline toast_code_sent_hint out of sync for {lang}"
-        assert app["login"]["signup_closed_title"] in js
-        assert app["login"]["signup_whitelist_title"] in js
+        for key in ("toast_code_sent_hint", "forgot_code_sent_hint", "oauth_associate_closed_hint",
+                    "signup_closed_title", "signup_whitelist_title"):
+            assert app["login"][key] in js, f"inline {key} out of sync for {lang}"
 
 
 def test_admin_exposes_and_renders_effective_signup_mode():

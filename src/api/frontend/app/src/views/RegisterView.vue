@@ -2,14 +2,14 @@
   <div class="auth-card" id="registerCard">
     <img class="logo" :src="logoUrl" alt="Grape" />
     <h1 id="pageTitle">{{ pageTitle }}</h1>
-    <p class="subtitle" id="pageSub">{{ pageSub }}</p>
+    <p class="subtitle" id="pageSub" v-if="pageSub">{{ pageSub }}</p>
 
     <div id="signupWhitelistHint" class="auth-signup-mode-notice" v-if="signupMode === 'whitelist' && !signupClosed && !oauthMode" role="status">
       <b data-i18n="app.login.signup_whitelist_title">{{ t('app.login.signup_whitelist_title') }}</b>
       <span data-i18n="app.login.signup_whitelist_hint">{{ t('app.login.signup_whitelist_hint') }}</span>
     </div>
 
-    <div id="signupClosedPanel" class="auth-signup-mode-notice" v-if="signupClosed && !oauthMode" role="status">
+    <div id="signupClosedPanel" class="auth-signup-mode-notice" v-if="signupClosed" role="status">
       <b data-i18n="app.login.signup_closed_title">{{ t('app.login.signup_closed_title') }}</b>
       <span data-i18n="app.login.signup_closed_hint">{{ t('app.login.signup_closed_hint') }}</span>
     </div>
@@ -271,14 +271,16 @@ const pageTitle = computed(() =>
     ? String(t('app.login.associate_title', '关联 {provider} 账号')).replace('{provider}', providerLabel.value)
     : t('app.login.register_title', '注册 Grape 账号')
 )
-const pageSub = computed(() => (oauthMode.value ? t('app.login.select_tab_hint', '选择注册新账号或关联已有账号') : t('app.login.register_sub', 'AI Native DevOps')))
-const oauthInfoHtml = computed(() =>
-  oauthMode.value
-    ? String(t('app.login.oauth_not_associated', '你正在使用 {name}（{login}）授权，请选择注册新账号或关联已有账号'))
-        .replace('{name}', '<b>' + Auth.escHtml(externalName) + '</b>')
-        .replace('{login}', Auth.escHtml(oauthExternalLogin))
-    : ''
-)
+const pageSub = computed(() => (signupClosed.value ? '' : oauthMode.value ? t('app.login.select_tab_hint', '选择注册新账号或关联已有账号') : t('app.login.register_sub', 'AI Native DevOps')))
+const oauthInfoHtml = computed(() => {
+  if (!oauthMode.value) return ''
+  const tpl = signupClosed.value
+    ? t('app.login.oauth_associate_closed_hint', '当前环境已关闭自助注册，请关联已有账号或联系管理员开通')
+    : t('app.login.oauth_not_associated', '你正在使用 {name}（{login}）授权，请选择注册新账号或关联已有账号')
+  return String(tpl)
+    .replace('{name}', '<b>' + Auth.escHtml(externalName) + '</b>')
+    .replace('{login}', Auth.escHtml(oauthExternalLogin))
+})
 const showSteps = computed(() => !oauthMode.value && emailConfigured.value)
 const submitLabelKey = computed(() => (emailConfigured.value && !oauthMode.value ? 'app.login.send_code' : 'app.login.register_btn'))
 const submitLabelText = computed(() => t(submitLabelKey.value, emailConfigured.value ? '发送验证码' : '注册'))

@@ -350,6 +350,8 @@
     "too_many_attempts": "Too many attempts. Please try again in {{minutes}} minutes.",
     "account_locked_no_email": "For security reasons, this account has been temporarily locked. Please try again in {{minutes}} minutes.",
     "toast_code_sent_hint": "If this email is available, a verification code has been sent; if already registered, please sign in or reset your password",
+    "forgot_code_sent_hint": "If this email is registered, a verification code has been sent; if you do not receive it, check your inbox or confirm that the email is registered",
+    "oauth_associate_closed_hint": "Self-registration is closed in this environment. Link an existing account or contact the administrator.",
     "code_not_received_hint": "Didn't receive the code? If you're already registered, please",
     "or": "or",
     "ob_engine_title": "Connect an Agent engine",

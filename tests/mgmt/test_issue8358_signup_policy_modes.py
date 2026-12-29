@@ -110,6 +110,9 @@ def test_whitelist_send_code_allow_and_deny():
             allow = client.post("/api/auth/register/send-code", json={
                 "username": "i8358_allow", "email": "i8358_wl@example.com", "password": "TestPass123!"})
         assert allow.status_code == 200
+        message = allow.json()["message"]
+        assert "已注册" in message and "直接登录" in message
+        assert "验证码已发送" != message
 
 
 def test_policy_unavailable_route_returns_503(monkeypatch):

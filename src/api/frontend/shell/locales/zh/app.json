@@ -350,6 +350,8 @@
     "too_many_attempts": "操作过于频繁，请 {{minutes}} 分钟后再试",
     "account_locked_no_email": "出于安全保护，账号已临时锁定。请 {{minutes}} 分钟后重试。",
     "toast_code_sent_hint": "如果该邮箱可注册，验证码已发送；如已注册，请直接登录或找回密码",
+    "forgot_code_sent_hint": "如果该邮箱已注册，验证码已发送；未收到请检查邮箱或确认是否已注册",
+    "oauth_associate_closed_hint": "当前环境已关闭自助注册，请关联已有账号或联系管理员开通",
     "code_not_received_hint": "没收到验证码？如果你已注册，请",
     "or": "或",
     "ob_engine_title": "接入 Agent 引擎",
