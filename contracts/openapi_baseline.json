@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #8312: align metric label truncation with documented no-truncation default",
-  "source_commit": "4636acb3ae"
+  "change_reason": "Issue #8312: lock identity caches and audit repair success",
+  "source_commit": "de2eee120f"
 }
