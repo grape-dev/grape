@@ -3341,8 +3341,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                           "agent_identity": "owner",
                                           "credential_level": "user",
                                           "reason": "global_bot_not_configured"})
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.warning(f"host_repo: owner fallback audit failed repo={repo_key}: {e}")
             _audit_agent_identity_event(
                 repo_key, provider, _gh_agent_identity, _gh_credential_level,
                 user_id=user.get("id") or "",
@@ -3390,7 +3390,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                                 _hcfg["db_bot_token_field"]: ("" if _gh_use_path_b else _gh_bot_token)},
                                              bot_username=(_gh_bot_username if not _gh_use_path_b else ""), org_id=_org_id,
                                              host_user_id=(user["id"] if _gh_use_path_b else 0), webhook_secret=_gh_webhook_secret,
-                                             agent_identity=_gh_agent_identity,
                                              webhook_url=webhook_url)
                     if _gh_owner_webhook:
                         
@@ -3423,7 +3422,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                         _hcfg["db_bot_token_field"]: ("" if _gh_use_path_b else _gh_bot_token)},
                                      bot_username=(_gh_bot_username if not _gh_use_path_b else ""), org_id=_org_id,
                                      host_user_id=(user["id"] if _gh_use_path_b else 0), webhook_secret=_gh_webhook_secret,
-                                     agent_identity=_gh_agent_identity,
                                      webhook_url=webhook_url)
             if _gh_owner_webhook:
                 
@@ -3649,8 +3647,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                    "agent_identity": "owner",
                                    "credential_level": "user",
                                    "reason": "global_bot_not_configured"})
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning(f"create_new_repo: owner fallback audit failed repo={repo_key}: {e}")
         _audit_agent_identity_event(
             repo_key, provider, _agent_identity, _credential_level,
             user_id=user.get("id") or "",
@@ -4127,8 +4125,8 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                 try:
                     from src.domains.mgmt.user.db import get_host_vcs_username
                     _repair_login = get_host_vcs_username(repo_key) or "另一位用户"
-                except Exception:  
-                    pass
+                except Exception as e:
+                    log.debug(f"repair_host: host login lookup failed repo={repo_key}: {e}")
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_HOSTED_BY_OTHER",
                 "message": f"该仓库已由 {_repair_login} 托管，修复托管会变更归属；"
@@ -4294,8 +4292,8 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                                       "agent_identity": "owner",
                                       "credential_level": "user",
                                       "reason": "global_bot_not_configured"})
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"repair_host: owner fallback audit failed repo={repo_key}: {e}")
 
     
     

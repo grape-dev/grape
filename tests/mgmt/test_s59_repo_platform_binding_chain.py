@@ -214,9 +214,9 @@ def test_s59_auto_upgrade_gitee_provider_ports(gitee_card):
             patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
                   return_value={"id": 123, "username": "host_user"}), \
             patch("src.api.deps.get_user_token_for", return_value="host_tok") as m_tok, \
-            patch.object(rm, "add_collaborator",
-                         side_effect=lambda *a: invites.append(a) or (True, "")), \
-            patch.object(rm, "accept_invite_for_repo", return_value=True), \
+            patch.object(rm, "add_gitee_collaborator",
+                         side_effect=lambda *a: invites.append(a) or True), \
+            patch.object(rm, "accept_gitee_invite", return_value=True), \
             patch.object(rm, "vcs_user_permission",
                          side_effect=lambda *a, **k: {"is_maintainer": bool(invites),
                                                       "access_level": 40 if invites else 30}), \

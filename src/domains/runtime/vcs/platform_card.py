@@ -46,6 +46,7 @@ class PlatformCard:
     webhook_dialect: str = ""
     webhook_path_b: bool = False
     webhook_secret_mode: str = "token_compare"
+    webhook_owner_required: bool = False
     # Issue #5993 能力位（唯一定义源，provider 中立门禁）：gitee_v5 家族
     # （gitcode/gitee）的 v5 hooks 查询 401/404 上报可操作 502 详情，且支持
     # 随机密钥轮换重建（hooks 列表回显 password 才有对账/轮换面）。调用方
@@ -667,6 +668,7 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     else:
         _webhook_secret_mode = "random_secret" if _legacy_path_b else "token_compare"
     webhook_path_b = (_webhook_secret_mode == "random_secret")
+    webhook_owner_required = (webhook_dialect == "github_web")
     # Issue #5993 能力位：gitee_v5 家族（gitcode/gitee）派生两项 webhook 能力——
     # 查询 401/404 可操作 502 详情 + 支持随机密钥轮换重建（v5 hooks 回显
     # password）。卡 raw 可显式覆盖（新平台复用 v5 家族时自动获得，非 v5 平台
@@ -724,6 +726,7 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         webhook_dialect=webhook_dialect,
         webhook_path_b=webhook_path_b,
         webhook_secret_mode=_webhook_secret_mode,
+        webhook_owner_required=webhook_owner_required,
         webhook_query_40x_detail=webhook_query_40x_detail,
         webhook_secret_rotation=webhook_secret_rotation,
         webhook_password_echo=webhook_password_echo,

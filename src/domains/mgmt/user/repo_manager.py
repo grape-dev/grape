@@ -1693,6 +1693,7 @@ def get_hosting_provider_config(provider: str) -> dict:
         "bot_token": get_global_bot_token_for(provider),
         "webhook_path_b": bool(getattr(_pc, "webhook_path_b", False)),
         "webhook_secret_mode": str(getattr(_pc, "webhook_secret_mode", "") or ""),
+        "webhook_owner_required": bool(getattr(_pc, "webhook_owner_required", False)),
         # Issue #5993 能力位透传：gitee_v5 家族（gitcode/gitee）v5 hooks 查询
         # 401/404 需上报可操作 502 详情（卡派生，调用方不写方言分支）。
         "webhook_query_40x_detail": bool(getattr(_pc, "webhook_query_40x_detail", False)),
@@ -1738,7 +1739,13 @@ def get_hosting_provider_config(provider: str) -> dict:
 
 
 def resolve_use_path_b(hcfg: dict, bot_token: str) -> bool:
-    return bool((hcfg or {}).get("webhook_path_b")) or not (bot_token or "")
+    cfg = hcfg or {}
+    mode = str(cfg.get("webhook_secret_mode") or "").strip()
+    if mode == "random_secret":
+        return True
+    if mode == "token_compare":
+        return not (bot_token or "")
+    return bool(cfg.get("webhook_path_b")) or not (bot_token or "")
 
 
 def _hook_missing_error(err: Exception) -> bool:
@@ -1917,6 +1924,12 @@ def _provider_of(repo_key: str) -> str:
 
 
 def owner_webhook_mode(hcfg: dict | None, use_path_b: bool) -> bool:
+    cfg = hcfg or {}
+    mode = str(cfg.get("webhook_secret_mode") or "").strip()
+    if mode == "random_secret":
+        return True
+    if mode == "token_compare" and not bool(cfg.get("webhook_owner_required")):
+        return bool(use_path_b)
     return bool(use_path_b) or ((hcfg or {}).get("webhook_dialect") == "github_web")
 
 
@@ -3302,6 +3315,18 @@ def repo_token_getters(provider: str) -> dict:
 
 def bot_is_maintainer(provider: str, bot_token: str, owner: str, repo: str,
                       bot_username: str = "") -> bool:
+    if _collab_family(provider) == "gitee_generic":
+        perm = vcs_user_permission(provider, bot_token, owner, repo, bot_username)
+        if not isinstance(perm, dict):
+            return False
+        try:
+            level = int(perm.get("access_level") or 0)
+        except (TypeError, ValueError):
+            level = 0
+        role = str(perm.get("role") or "").lower()
+        return bool(perm.get("is_maintainer")) \
+            or level >= _BOT_MAINTAINER_ACCESS_LEVEL \
+            or role in ("admin", "maintain", "maintainer")
     _wd = _dialect_of(provider)
     _name = _BOT_MAINTAINER_NAMES.get(_wd)
     if _name is None:
@@ -3914,8 +3939,9 @@ def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = Tr
             from src.domains.mgmt.user.db import set_meta_value as _set_meta
             _set_meta(f"path_b_blocked_repos_{provider}",
                       _json.dumps(result["fallback"], ensure_ascii=False))
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"repair_owner_fallback_repos: persist blocked meta failed "
+                        f"provider={provider}: {e}")
         if result["fallback"]:
             try:
                 from src.domains.mgmt.auth.audit import log_audit as _log_audit
@@ -3923,8 +3949,9 @@ def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = Tr
                     "provider": provider, "blocked": len(result["fallback"]),
                     "reason": "repair_owner_fallback",
                 })
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning(f"repair_owner_fallback_repos: audit failed "
+                            f"provider={provider}: {e}")
     return result
 
 

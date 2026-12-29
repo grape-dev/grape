@@ -289,8 +289,8 @@ def _audit_identity_event(repo_key: str, provider_name: str,
             "agent_identity": str(agent_identity or ""),
             "operation": "token_resolve",
         })
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning(f"identity audit emit failed repo={repo_key}: {e}")
 
 
 def _agent_identity_for_level(level: str) -> str:
@@ -898,8 +898,8 @@ class TokenResolver:
                 try:
                     _audit_identity_event(repo_key, getattr(self.provider, "provider_name", ""),
                                           EXPLICIT_REPO_BOT_LEVEL, AGENT_IDENTITY_BOT)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.warning(f"explicit repo bot identity audit failed repo={repo_key}: {e}")
                 return TokenResult(token=explicit_token, level=EXPLICIT_REPO_BOT_LEVEL,
                                    credential_level=EXPLICIT_REPO_BOT_LEVEL,
                                    agent_identity=AGENT_IDENTITY_BOT,
@@ -995,8 +995,8 @@ class TokenResolver:
                 try:
                     _audit_identity_event(repo_key, getattr(self.provider, "provider_name", ""),
                                           EXPLICIT_REPO_BOT_LEVEL, AGENT_IDENTITY_BOT)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.warning(f"explicit repo bot identity audit failed repo={repo_key}: {e}")
                 return TokenResult(token=explicit_token, level=EXPLICIT_REPO_BOT_LEVEL,
                                    credential_level=EXPLICIT_REPO_BOT_LEVEL,
                                    agent_identity=AGENT_IDENTITY_BOT,

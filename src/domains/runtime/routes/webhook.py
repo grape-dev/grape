@@ -2640,8 +2640,8 @@ async def _notify_skipped_nodes(repo_key: str, repository: str, issue_number,
             from src.domains.runtime.pipeline.event_pipeline import _audit_comment_identity_block
             _audit_comment_identity_block(repo_key, issue_number, target_agent,
                                           "bot_identity_missing")
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"A2A skipped_nodes identity audit failed repo={repo_key}: {e}")
         log.warning(f"A2A #2792: skipped_nodes notice skipped (no bot identity) "
                     f"issue=#{issue_number} target={target_agent} skipped={skipped_nodes}")
         return False

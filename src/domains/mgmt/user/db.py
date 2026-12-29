@@ -1849,15 +1849,21 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str,
                         (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
                          _bot_username_final, _final_org, _final_host, _final_secret,
                          *_extra_vals, repo_key))
-                except Exception:
-                    # 列不存在时降级（兼容未迁移的库）——此时 webhook_secret 未写入，
-                    # 审计按「没变」处理，不留下假的「密钥已写」行。
-                    _final_secret = _secret_before
-                    c.execute(
-                        "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
-                        "bot_username=?, org_id=? WHERE repo_key=?",
-                        (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
-                         _bot_username_final, _final_org, repo_key))
+                except Exception as _upe:
+                    log.warning(f"add_managed_repo: UPDATE extra columns failed ({repo_key}): {_upe}")
+                    try:
+                        c.execute(
+                            "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
+                            "bot_username=?, org_id=?, host_user_id=?, webhook_secret=? WHERE repo_key=?",
+                            (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
+                             _bot_username_final, _final_org, _final_host, _final_secret, repo_key))
+                    except Exception:
+                        _final_secret = _secret_before
+                        c.execute(
+                            "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
+                            "bot_username=?, org_id=? WHERE repo_key=?",
+                            (repo_owner, repo_name, full_name, _hook_id_final, _dev_scene_final,
+                             _bot_username_final, _final_org, repo_key))
             else:
                 # 无记录——INSERT（S82：凭据列冻结，写 ''，凭据唯一权威=grape_t_repo_credentials）
                 # Issue #7632：INSERT 没有「保留已有值」语义，None 哨兵按默认空值落库。
@@ -1870,12 +1876,17 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str,
                         f"{', ' + ', '.join(_extra.keys()) if _extra else ''}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                         f"{', ' + ', '.join(['?'] * len(_extra)) if _extra else ''})",
                         (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id, host_user_id, _enc_secret_param, *(_extra.values())))
-                except Exception:
-                    # 列不存在时降级——同上，webhook_secret 未写入
-                    _final_secret = _secret_before
-                    c.execute(
-                        "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id))
+                except Exception as _inse:
+                    log.warning(f"add_managed_repo: INSERT extra columns failed ({repo_key}): {_inse}")
+                    try:
+                        c.execute(
+                            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id, host_user_id, webhook_secret) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id, host_user_id, _enc_secret_param))
+                    except Exception:
+                        _final_secret = _secret_before
+                        c.execute(
+                            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (repo_key, repo_owner, repo_name, full_name, _hook_id_insert, _dev_scene_insert, "", "", _bot_username_insert, "", "", org_id))
             # Issue #4241：记录本次实际注册的 hook 地址（漂移判定基线）。独立
             # UPDATE + 列缺失静默跳过——不改变主写语义，也不影响未迁移库。
             if webhook_url:
@@ -3377,8 +3388,8 @@ def get_task_token(task: dict) -> str:
                     "agent_identity": "owner", "reason": "task_row_fallback",
                     "operation": "get_task_token",
                 })
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning(f"get_task_token: owner fallback audit failed repo={repo_key}: {e}")
         return tok
     # ① 显式配置的仓库 bot 行优先（D101 后任务行不再存 bot token，
     #    "任务自带的仓库 bot 令牌"的现行形态就是 rc 行）。用链首这一级精确读一次：
@@ -4420,8 +4431,8 @@ def get_github_token(repo_key: str = "") -> str:
                                 "reason": "github_owner_identity_fallback",
                                 "operation": "get_github_token",
                             })
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            log.warning(f"get_github_token: owner fallback audit failed repo={repo_key}: {e}")
                         return i["access_token"]
     except Exception as e:
         log.warning(f"get_github_token: D32-patch fallback failed "
@@ -4639,8 +4650,8 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
         log.info(f"auto_upgrade_path_b_repos: no path B repos to upgrade for {provider}")
         try:
             set_meta_value(f"path_b_blocked_repos_{provider}", "[]")
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"auto_upgrade_path_b_repos: clear blocked meta failed provider={provider}: {e}")
         return {"upgraded": [], "blocked": []}
     log.info(f"auto_upgrade_path_b_repos: {len(repos)} path B repos to upgrade for {provider}")
     upgraded = 0
@@ -4689,8 +4700,8 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
             upgraded += 1
             try:
                 update_managed_repo_bot_username(_rk, bot_username)
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning(f"auto_upgrade_path_b_repos: update bot username failed repo={_rk}: {e}")
             time.sleep(1)
         except Exception as e:
             _block(_rk, f"upgrade_failed:{type(e).__name__}")
@@ -4704,8 +4715,8 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
         import json as _json
         set_meta_value(f"path_b_blocked_repos_{provider}",
                        _json.dumps(blocked, ensure_ascii=False))
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning(f"auto_upgrade_path_b_repos: persist blocked meta failed provider={provider}: {e}")
     return {"upgraded": upgraded, "blocked": blocked}
 
 

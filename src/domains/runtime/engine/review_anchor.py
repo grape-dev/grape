@@ -309,8 +309,8 @@ def post_fallback_pr_comment(repo_key: str, repository: str, pr_number,
                 "agent_type": agent_type or "",
                 "reason": "bot_identity_missing",
                 "agent_identity": "blocked"})
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"review anchor: blocked identity audit failed repo={repo_key}: {e}")
         return False
     body = compose_fallback_comment(expected_sha, actual_sha,
                                     pr_number=pr_number, reason=reason,

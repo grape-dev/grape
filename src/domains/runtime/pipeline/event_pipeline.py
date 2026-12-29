@@ -12407,8 +12407,8 @@ def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
             "agent_identity": "owner" if reason == "owner_allowed" else "blocked",
             "author_equals_issue_author": reason == "owner_allowed",
             "lookback_24h": _lookback})
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning(f"comment identity audit failed repo={repo_key}: {e}")
 
 
 def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_token: str,
@@ -13626,11 +13626,6 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
         _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
                                _rk, repository, _ident, comment, _resp,
                                origin_task=origin_task)
-        if on_posted is not None:
-            try:
-                on_posted(_resp)
-            except Exception as _op_e:  # noqa: BLE001 - 回调失败不改变已成功回帖
-                log.warning(f"post comment on_posted callback failed: {_op_e}")
         return True
     raise RuntimeError(f"post issue comment failed: {_resp}")
 

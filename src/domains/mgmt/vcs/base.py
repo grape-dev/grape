@@ -38,8 +38,10 @@ def _audit_owner_identity_fallback(repo_key: str, provider_name: str, owner: str
             "repo_key": repo_key, "provider": provider_name, "owner": owner,
             "credential_level": "user", "agent_identity": "owner",
             "reason": "owner_identity_token_fallback"})
-    except Exception:
-        pass
+    except Exception as e:
+        _logging.getLogger("base").warning(
+            "owner identity fallback audit failed repo=%s provider=%s: %s",
+            repo_key, provider_name, e)
 
 
 class TokenCapability(ABC):

@@ -57,6 +57,14 @@ def test_platform_card_secret_mode_single_source_and_no_identity_switch():
     split = build_platform_card("gitcode", raw)
     assert split.webhook_secret_mode == "token_compare"
     assert split.webhook_path_b is False
+    from src.domains.mgmt.user.repo_manager import owner_webhook_mode, resolve_use_path_b
+    assert resolve_use_path_b({"webhook_secret_mode": "random_secret"}, "bot") is True
+    assert resolve_use_path_b({"webhook_secret_mode": "token_compare"}, "bot") is False
+    assert owner_webhook_mode({"webhook_secret_mode": "token_compare",
+                               "webhook_owner_required": False}, False) is False
+    assert owner_webhook_mode({"webhook_secret_mode": "random_secret"}, False) is True
+    gh = build_platform_card("github", _card_raw("github"))
+    assert gh.webhook_owner_required is True
 
 
 def _install(monkeypatch, world):
@@ -457,6 +465,9 @@ def test_management_threshold_helpers(monkeypatch):
         monkeypatch.setattr(rm, "get_member_permission",
                             lambda *a, l=level, **k: {"access_level": l})
         assert rm.bot_is_maintainer("gitcode", "T", "o", "r", "bot") is expected
+        monkeypatch.setattr(rm, "vcs_user_permission",
+                            lambda *a, l=level, e=expected, **k: {"is_maintainer": e,
+                                                                  "access_level": l})
         assert rm.bot_is_maintainer("gitee", "T", "o", "r", "bot") is expected
 
         class _GL:
