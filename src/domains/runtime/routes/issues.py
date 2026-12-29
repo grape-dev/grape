@@ -35,8 +35,8 @@ from src.kernel.profiling import feature_profile
 from src.kernel.db_errors import DB_ERRORS
 from src.kernel.id_gen import uuid7_str
 from src.kernel.issue_ident import (
-    native_issue_number, normalize_issue_ident, is_actionable_issue_number,
-    is_synthetic_card_ident, synthetic_card_kind,
+    SYNTHETIC_CARD_STAGE, native_issue_number, normalize_issue_ident,
+    is_actionable_issue_number, is_synthetic_card_ident, synthetic_card_kind,
 )  # Issue #3055
 from src.domains.runtime.text_integrity import assert_text_integrity
 
@@ -653,11 +653,11 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-_PR_SUB_CACHE_TTL = _env_float("GRAPE_PR_SUB_CACHE_TTL", 5.0)
+_PR_SUB_CACHE_TTL = _env_float("GRAPE_PR_SUB_CACHE_TTL", 30.0)
 _PR_SUMMARY_REVIEW_QUERY_MAX_PRS = 100
 _PR_SUMMARY_DETAIL_QUERY_MAX_PRS = 200
 _PR_SUMMARY_SINGLE_FLIGHT_WAIT_SECONDS = _env_float(
-    "GRAPE_PR_SUMMARY_FLIGHT_TIMEOUT", _PR_SUB_CACHE_TTL)
+    "GRAPE_PR_SUMMARY_FLIGHT_TIMEOUT", 5.0)
 _PR_SUB_CACHE_MAX_KEYS = 64
 _PR_SUB_CACHE: dict = {}
 _PR_SUB_CACHE_LOCK = _th_cache.Lock()
@@ -2255,7 +2255,7 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
 _ATTACH_FLIGHT_WAIT_SECONDS = _env_float("GRAPE_ISSUE_ATTACH_FLIGHT_TIMEOUT", 5.0)
 _ATTACH_CACHE: dict[tuple, tuple[float, dict]] = {}
 _ATTACH_LOCK = __import__("threading").Lock()
-_ATTACH_TTL = 15.0
+_ATTACH_TTL = 30.0
 
 
 def _attach_cache_clear() -> None:
@@ -5946,7 +5946,25 @@ def _runtime_status_write_gen():
     return getattr(_main, "total_changes", None)
 
 
-def _issue_status_by_ids(ids: list[int]) -> dict:
+def _normalized_issue_stage(issue_number, stage) -> str:
+    if is_synthetic_card_ident(str(issue_number or "")):
+        return SYNTHETIC_CARD_STAGE
+    return (stage or "").strip() or "vod"
+
+
+def _snapshot_status(value):
+    if isinstance(value, tuple):
+        return value[0] if value else None
+    return value
+
+
+def _snapshot_stage(value):
+    if isinstance(value, tuple) and len(value) > 1:
+        return value[1]
+    return None
+
+
+def _issue_state_by_ids(ids: list[int]) -> dict:
     _ids = sorted({int(i) for i in ids})
     if not _ids:
         return {}
@@ -5964,25 +5982,28 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
             return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
     _queried = _missing if _reuse else _ids
 
-    def _read_status_rows(subset):
+    def _read_state_rows(subset):
         rows: list = []
         with runtime_read(_rt_db) as c:
             for _start in range(0, len(subset), _ISSUE_STATUS_REFRESH_CHUNK):
                 _part = subset[_start:_start + _ISSUE_STATUS_REFRESH_CHUNK]
                 c.execute(
-                    f"SELECT id, status FROM issue WHERE id IN ({','.join('?' * len(_part))})",
+                    f"SELECT id, status, stage, issue_number FROM issue WHERE id IN ({','.join('?' * len(_part))})",
                     _part)
                 rows.extend(c.fetchall())
         return rows
 
-    _rows = _read_status_rows(_queried)
+    _rows = _read_state_rows(_queried)
     _total_after = _runtime_status_write_gen()
     if _reuse and _total_after != _total and _queried != _ids:
-        _rows = _read_status_rows(_ids)
+        _rows = _read_state_rows(_ids)
         _total_after = _runtime_status_write_gen()
     _fresh = {i: None for i in _ids}
     for _r in _rows:
-        _fresh[int(_r[0])] = issue_status_text(_r[1])
+        _fresh[int(_r[0])] = (
+            issue_status_text(_r[1]),
+            _normalized_issue_stage(_r[3] if len(_r) > 3 else "", _r[2] if len(_r) > 2 else ""),
+        )
     with _issue_status_snapshot_lock:
         _stable = _total_after == _total
         if not _reuse:
@@ -5995,7 +6016,10 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
             return _fresh
         if _stable:
             for _r in _rows:
-                _issue_status_snapshot["data"][int(_r[0])] = issue_status_text(_r[1])
+                _issue_status_snapshot["data"][int(_r[0])] = (
+                    issue_status_text(_r[1]),
+                    _normalized_issue_stage(_r[3] if len(_r) > 3 else "", _r[2] if len(_r) > 2 else ""),
+                )
             for i in _queried:
                 if i not in _issue_status_snapshot["data"]:
                     _issue_status_snapshot["data"][i] = None
@@ -6004,9 +6028,22 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
         return _fresh
 
 
+def _issue_status_by_ids(ids: list[int]) -> dict:
+    return {i: _snapshot_status(v) for i, v in _issue_state_by_ids(ids).items()}
+
+
+def _issue_stage_by_ids(ids: list[int]) -> dict:
+    return {i: _snapshot_stage(v) for i, v in _issue_state_by_ids(ids).items()}
+
+
 def _cached_list_is_current(payload) -> bool:
+    """Verify cached card status/stage still match authoritative issue rows."""
     try:
         _items = payload.get("issues") if isinstance(payload, dict) else None
+        if not isinstance(_items, list):
+            _cols = payload.get("columns") if isinstance(payload, dict) else None
+            _items = ([_it for _lst in _cols.values() if isinstance(_lst, list) for _it in _lst]
+                      if isinstance(_cols, dict) else None)
         if not isinstance(_items, list) or not _items:
             return True
         _pairs = []
@@ -6016,18 +6053,22 @@ def _cached_list_is_current(payload) -> bool:
             _id = _it.get("id")
             if _id is None or not str(_id).isdigit():
                 continue
-            _pairs.append((int(_id), issue_status_text(_it.get("status"))))
+            _pairs.append((int(_id), issue_status_text(_it.get("status")),
+                           _it.get("stage") if "stage" in _it else None))
         if not _pairs:
             return True
         _live = _issue_status_by_ids([p[0] for p in _pairs])
-        for _id, _cached in _pairs:
+        _live_stage = _issue_stage_by_ids([p[0] for p in _pairs]) if any(
+            p[2] is not None for p in _pairs) else {}
+        for _id, _cached, _cached_stage in _pairs:
             if _live.get(_id) is None or _live.get(_id) != _cached:
+                return False
+            if _cached_stage is not None and _live_stage.get(_id) != str(_cached_stage or ""):
                 return False
         return True
     except Exception as _e:
         log.warning(f"issues: cached list freshness check failed, recompute: {_e}")
         return False
-
 
 def _repo_live_keys(repo_keys: list[str]) -> list[str]:
     _keys = list(dict.fromkeys(str(k) for k in (repo_keys or []) if k))
@@ -6055,7 +6096,7 @@ def _list_cache_predicate(predicate):
     return deco
 
 
-def _cached_repo_list(ttl: float = 5.0):
+def _cached_repo_list(ttl: float = 30.0):
     def deco(fn):
         _cache: dict = {}
         _inflight: dict = {}
@@ -6258,7 +6299,7 @@ def list_production_releases(issue_id: int, user: dict = Depends(require_no_sess
             "releases": releases, "total": len(releases)}
 
 @router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`. Issue #4923: `status` is an exact match on issue.status with no terminal bucket (completed/failed/cancelled are not merged), and the same single-status filter applies to PR pseudo-cards; `statuses` takes precedence when both `status` and `statuses` are given, so `status=<x>` and `statuses=<x>` return the same set. Issue #6550: synthetic subscription cards (`is_synthetic=true`, empty/zero issue_number) are excluded by default; pass `include_synthetic=1` to return them with `is_synthetic`/`synthetic_kind` marked; PR subscription pseudo-cards (`is_pr_event`) are unaffected.")
-@_cached_repo_list(5.0)
+@_cached_repo_list(30.0)
 @_list_cache_predicate(lambda *a, **k: k.get("fields", "full") != "basic")
 def list_repo_issues(owner: str, repo: str,
                      status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|disposed|)$"),
