@@ -178,8 +178,15 @@ class TestTaskWriteAuthz:
 
 
 class TestAdminEndpointsAuthz:
+    def _override_admin_user(self, monkeypatch):
+        from src.api.main import app
+        from src.api.deps import get_current_user_or_api_key_or_admin
+        monkeypatch.setitem(app.dependency_overrides,
+                            get_current_user_or_api_key_or_admin, _fake_user)
+
     def test_ordinary_user_forbidden(self, client, monkeypatch):
         from src.domains.runtime.engine import service as _svc
+        self._override_admin_user(monkeypatch)
         monkeypatch.setattr(_svc, "batch_recover_stale_tasks", lambda: {"recovered": 0})
         _current["user"] = BOB
         for method, path in (
@@ -192,6 +199,7 @@ class TestAdminEndpointsAuthz:
 
     def test_platform_admin_allowed(self, client, monkeypatch):
         from src.domains.runtime.engine import service as _svc
+        self._override_admin_user(monkeypatch)
         monkeypatch.setattr(_svc, "batch_recover_stale_tasks", lambda: {"recovered": 0})
         _current["user"] = ADMIN
         for method, path in (
@@ -226,6 +234,13 @@ class TestAdminEndpointsAuthz:
 
 
 class TestRuntimeMetadataAuthz:
+    def test_batch_repo_visibility_subset(self):
+        from src.domains.mgmt.repo_visibility import readable_repo_key_subset
+        _seed_repo()
+        got = readable_repo_key_subset(
+            ALICE["id"], {ALICE_REPO, "gitcode:i8111bob/repo2", ""})
+        assert got == {ALICE_REPO}
+
     def test_private_worker_cross_user_forbidden(self, client):
         _, rid, _ = _mk_runtime()
         _current["user"] = BOB

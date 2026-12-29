@@ -3793,12 +3793,10 @@ def _authorize_task_write(task: dict, user: dict, capability: str = "repo.task.c
         return
     repo_key = str((task or {}).get("repo_key") or "").strip()
     if repo_key:
-        from src.api.deps import check_repo_write_access
-        check_repo_write_access(user, repo_key, capability)
-        from src.api import authz_pep
+        from src.domains.mgmt import public as _mgmt_pub
+        _mgmt_pub.check_repo_write_access(user, repo_key, capability)
         if (str(user.get("auth_type") or "") != "session_token"
-                and authz_pep.mode() != "enforce"):
-            from src.domains.mgmt import public as _mgmt_pub
+                and _mgmt_pub.authz_mode() != "enforce"):
             uid = str(user.get("id") or "")
             if not _mgmt_pub.has_user_repo_relation(uid, repo_key):
                 raise HTTPException(status_code=403, detail={
@@ -4013,13 +4011,19 @@ def list_runtime_sessions(runtime_id: int, user: dict = Depends(require_runtime_
             params
         )
         sessions = []
-        for r in c.fetchall():
+        session_rows = c.fetchall()
+        _visible_repos: set[str] = set()
+        if not _is_admin and _uid:
+            _session_repo_keys = {str(r[2] or "") for r in session_rows if r[2]}
+            if _session_repo_keys:
+                _visible_repos = _mgmt_pub.readable_repo_key_subset(
+                    _uid, _session_repo_keys)
+        for r in session_rows:
             sid = r[0]
             agent_type = r[1] or ""
             repo_key_raw = r[2] or ""
             if not _is_admin and repo_key_raw and _uid:
-                if (not _mgmt_pub.has_user_repo_relation(_uid, repo_key_raw)
-                        and not _mgmt_pub.repo_readable_by_membership(_uid, repo_key_raw)):
+                if repo_key_raw not in _visible_repos:
                     continue
             c.execute(
                 "SELECT id, issue_id, event_seq, agent_type, status, exit_code, created_at, started_at "
@@ -4523,8 +4527,8 @@ def _scan_engine_skills_detail(engine_name: str) -> list[dict]:
 @audited
 def runtime_refresh_skills(runtime_id: int, force: bool = False,
                            user: dict = Depends(require_no_session_token)):
-    from src.api.deps import check_runtime_owner_or_admin
-    check_runtime_owner_or_admin(runtime_id, user)
+    from src.domains.mgmt import public as _mgmt_pub
+    _mgmt_pub.check_runtime_owner_or_admin(runtime_id, user)
     with _runtime_cursor() as c:
         c.execute("SELECT name, credential_id, pending_skill_scan, skill_scan_result FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()

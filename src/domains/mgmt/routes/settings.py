@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 from src.kernel.host_identity import engine_host
 from src.domains.mgmt.user import db as user_db
+from src.domains.mgmt.ownership import user_owns_identity
 
 from src.api.deps import (get_user_or_none, require_admin as _deps_require_admin,
                           require_no_session_token, require_org_member,
@@ -2167,17 +2168,15 @@ def _normalize_desired_plugin_names(names) -> list[str]:
 
 
 def _caller_owns_runtime(user: dict, rt: dict) -> bool:
-    uname = str(user.get("username") or "").strip().lower()
+    uname = str(user.get("username") or "").strip()
     uid = str(user.get("id") or "").strip()
     owner = str(rt.get("owner") or "").strip()
     if owner:
-        return bool(uname) and owner.lower() == uname
+        return user_owns_identity(uname, "", owner_name=owner)
     local_owner = str(rt.get("owner_id") or "").strip()
     if not local_owner:
         return False
-    if uname and local_owner.lower() == uname:
-        return True
-    return bool(uid) and local_owner == uid
+    return user_owns_identity(uname, uid, owner_name=local_owner, owner_id=local_owner)
 
 
 def _runtime_repo_key_for_authz(rt: dict) -> str:

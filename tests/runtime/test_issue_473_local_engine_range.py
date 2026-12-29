@@ -104,9 +104,13 @@ class TestRangeInvalidValue:
     def client(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
-        from src.api.deps import get_current_user, get_current_user_or_api_key
-        app.dependency_overrides[get_current_user] = lambda: _user()
-        app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
+        from src.api.deps import (get_current_user, get_current_user_or_api_key,
+                                  require_org_member_or_platform_admin)
+        user = _user()
+        app.dependency_overrides[get_current_user] = lambda: user
+        app.dependency_overrides[get_current_user_or_api_key] = lambda: user
+        app.dependency_overrides[require_org_member_or_platform_admin] = lambda: {
+            **user, "org_role": "owner"}
         yield TestClient(app)
         app.dependency_overrides.clear()
 

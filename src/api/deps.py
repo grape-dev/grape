@@ -3,6 +3,8 @@ import time
 
 import threading
 
+from typing import NamedTuple
+
 from fastapi import Header, HTTPException, Request, Depends
 
 from src.domains.mgmt import public as _mgmt_pub
@@ -310,14 +312,7 @@ def get_current_user_or_api_key_or_admin(request: Request) -> dict:
             _payload = verify_access_token(token)
             if _payload and _payload.get("role") == TOKEN_TYPE_ADMIN:
                 return require_admin(request=request, authorization=auth)
-    try:
-        return get_current_user_or_api_key(request)
-    except HTTPException:
-        overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
-        override = overrides.get(get_current_user_or_api_key)
-        if override is None:
-            raise
-        return override()
+    return get_current_user_or_api_key(request)
 
 def require_user_or_takeover(user: dict = Depends(get_current_user_or_api_key)) -> dict:
     if is_takeover_session(user):
@@ -402,14 +397,7 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
                 return {"id": uid, "username": payload.get("username", ""), "token": token,
                         "token_type": TOKEN_TYPE_ADMIN, "auth_type": "jwt",
                         "is_platform_admin": True}
-    try:
-        user = get_current_user_or_api_key(request)
-    except HTTPException:
-        overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
-        override = overrides.get(get_current_user_or_api_key)
-        if override is None:
-            raise
-        return override()
+    user = get_current_user_or_api_key(request)
     return {**user, "is_platform_admin": False}
 
 
@@ -492,9 +480,34 @@ def require_runtime_owner_or_admin(runtime_id: int,
     return _check_runtime_owner_or_admin(runtime_id, user)
 
 
-def _runtime_visibility_allows(user: dict, row) -> bool:
-    if not isinstance(user, dict) or not row:
-        return False
+class _RuntimeVisibilityRow(NamedTuple):
+    credential_id: int
+    ar_scope: str
+    ar_owner_id: str
+    ar_repo_key: str
+    rc_scope: str
+    rc_owner_id: str
+    rc_owner_name: str
+    rc_repo_key: str
+
+
+def _unpack_runtime_visibility_row(row) -> _RuntimeVisibilityRow | None:
+    try:
+        return _RuntimeVisibilityRow(
+            credential_id=int(row[0] or 0),
+            ar_scope=str(row[1] or ""),
+            ar_owner_id=str(row[2] or ""),
+            ar_repo_key=str(row[3] or ""),
+            rc_scope=str(row[4] or ""),
+            rc_owner_id=str(row[5] or ""),
+            rc_owner_name=str(row[6] or ""),
+            rc_repo_key=str(row[7] or ""),
+        )
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _visibility_admin_allows(user: dict) -> bool:
     try:
         if _mgmt_pub.is_platform_admin_user(user):
             return True
@@ -502,49 +515,54 @@ def _runtime_visibility_allows(user: dict, row) -> bool:
         log.warning(f"runtime visibility admin check failed: {exc}")
         if user.get("is_platform_admin") or str(user.get("token_type") or "") == "admin":
             return True
+    return False
+
+
+def _visibility_repo_keys_allow(uid: str, row: _RuntimeVisibilityRow) -> bool:
+    keys = [row.rc_repo_key.strip(), row.ar_repo_key.strip()]
     try:
-        cid = int(row[0] or 0)
-    except (TypeError, ValueError):
-        cid = 0
-    if cid <= 0:
-        return True
-    ar_scope = str(row[1] or "")
-    ar_owner_id = str(row[2] or "")
-    ar_repo_key = str(row[3] or "")
-    rc_scope = str(row[4] or "")
-    rc_owner_id = str(row[5] or "")
-    rc_owner_name = str(row[6] or "")
-    rc_repo_key = str(row[7] or "")
-    scope = (rc_scope or ar_scope or "global").strip().lower()
+        from src.domains.runtime.public import credential_repo_keys as _crk
+        keys.extend(_crk(row.credential_id))
+    except Exception as exc:
+        log.debug(f"runtime visibility credential repo keys failed cid={row.credential_id}: {exc}")
+    for rk in keys:
+        if not rk:
+            continue
+        if _mgmt_pub.has_user_repo_relation(uid, rk):
+            return True
+        if _mgmt_pub.repo_readable_by_membership(uid, rk):
+            return True
+    return False
+
+
+def _visibility_scope_allows(user: dict, row: _RuntimeVisibilityRow, scope: str) -> bool:
     if scope == "global":
         return True
+    if scope not in ("user", "repo"):
+        return False
     uname = str(user.get("username") or "").strip()
     uid = str(user.get("id") or "").strip()
-    owner_name = rc_owner_name.strip()
-    owner_id = (rc_owner_id or ar_owner_id).strip()
+    owner_name = row.rc_owner_name.strip()
+    owner_id = (row.rc_owner_id or row.ar_owner_id).strip()
+    if _mgmt_pub.user_owns_identity(uname, uid, owner_name, owner_id):
+        return True
     if scope == "user":
-        return bool((uname and owner_name and owner_name.lower() == uname.lower())
-                    or (uid and owner_id and owner_id == uid))
-    if scope == "repo":
-        if uname and owner_name and owner_name.lower() == uname.lower():
-            return True
-        if uid and owner_id and owner_id == uid:
-            return True
-        keys = [rc_repo_key.strip(), ar_repo_key.strip()]
-        try:
-            from src.domains.runtime.public import credential_repo_keys as _crk
-            keys.extend(_crk(cid))
-        except Exception as exc:
-            log.debug(f"runtime visibility credential repo keys failed cid={cid}: {exc}")
-        for rk in keys:
-            if not rk:
-                continue
-            if _mgmt_pub.has_user_repo_relation(uid, rk):
-                return True
-            if _mgmt_pub.repo_readable_by_membership(uid, rk):
-                return True
         return False
-    return False
+    return _visibility_repo_keys_allow(uid, row)
+
+
+def _runtime_visibility_allows(user: dict, row) -> bool:
+    if not isinstance(user, dict) or not row:
+        return False
+    if _visibility_admin_allows(user):
+        return True
+    unpacked = _unpack_runtime_visibility_row(row)
+    if unpacked is None:
+        return False
+    if unpacked.credential_id <= 0:
+        return True
+    scope = (unpacked.rc_scope or unpacked.ar_scope or "global").strip().lower()
+    return _visibility_scope_allows(user, unpacked, scope)
 
 
 def runtime_visible_to_user(user: dict, runtime_id: int) -> bool:

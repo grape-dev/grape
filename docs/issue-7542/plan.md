@@ -11,7 +11,7 @@
 
 1. 不是 JSON 容器形态起手（`{` 起手，或 `[` 后紧跟 `{`/`[`/`"`/数字/`-`/`true`/`false`/`null`/`]`/空白）→ 原值返回。普通说明文字与 `[code]` 前缀的失败结果文本不是凭据载体，整段打码会让读侧不可读。
 2. 解析为 dict/list → 按 `is_sensitive_env_key` 键名口径递归，`json.dumps` 回填（保持 JSON 字符串类型，契约不变）。
-3. 解析失败（截断/畸形）、深链触顶（`MAX_ENV_REDACT_JSON_DEPTH`）或序列化异常 → `[REDACTED]`。fail-closed：已判为 JSON 形态的串里可能就夹着明文凭据，不因异常把原值回吐。
+3. 解析失败（截断/畸形）或序列化异常 → `[REDACTED]`。fail-closed：已判为 JSON 形态的串里可能就夹着明文凭据，不因异常把原值回吐。嵌套深度上界来自显式环境变量 `GRAPE_ENV_REDACT_JSON_DEPTH`（正整数）：配置后 `depth >= 上限` 收口为 `[REDACTED]`；未配置或非法值时不拍固定数字，嵌套 JSON 容器（`depth > 0`）整串收口为 `[REDACTED]`，待实测分布登记在 `docs/issue-7542/pending-values.md`。
 
 ## 值袋 `GRAPE_CUSTOM_ENV_ALLOW`
 
@@ -27,4 +27,4 @@
 
 ## 回归
 
-`tests/runtime/test_issue_7542_nested_env_redaction.py` 走真实端点：task detail（值袋、多级嵌套、list 内 JSON 字符串、普通文本原样、截断串与触顶链按占位收口）、takeover-context 同口径、events detail（payload/agent_logs/result 脱敏且顶层契约键不被误伤）。
+`tests/runtime/test_issue_7542_nested_env_redaction.py` 走真实端点：task detail（值袋、多级嵌套、list 内 JSON 字符串、普通文本原样、截断串、默认保守收口、非法深度配置、显式配置深度上限）、takeover-context 同口径、events detail（payload/agent_logs/result 脱敏且顶层契约键不被误伤）。

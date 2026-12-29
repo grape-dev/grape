@@ -123,6 +123,49 @@ def has_user_repo_relation(user_id, repo_key: str) -> bool:
         return False
 
 
+def readable_repo_key_subset(user_id, repo_keys) -> set[str]:
+    """Batch variant of has_user_repo_relation / repo_readable_by_membership.
+
+    Fetches the caller's related repo keys (user_repos + org managed repos)
+    once and returns the subset of ``repo_keys`` readable by the caller.
+    Query failures fail closed (rate the affected source as empty).
+    """
+    uid = str(user_id or "").strip()
+    keys = [str(k) for k in (repo_keys or []) if str(k or "").strip()]
+    if not uid or not keys:
+        return set()
+    from src.kernel.repo_key import repo_key_candidates, repo_key_casefold, to_repo_key
+
+    related: set[str] = set()
+    try:
+        with _mgmt_cursor() as c:
+            c.execute("SELECT repo_key FROM user_repos WHERE user_id=?", (uid,))
+            related |= {repo_key_casefold(str(r[0] or ""))
+                        for r in c.fetchall() if r and r[0]}
+    except Exception as exc:
+        log.warning(f"repo_visibility: batch user_repos lookup failed for user {uid}: {exc}")
+    try:
+        with _mgmt_cursor() as c:
+            c.execute(
+                "SELECT m.repo_key FROM managed_repos m "
+                "JOIN org_member om ON om.org_id=m.org_id AND om.user_id=? "
+                "WHERE COALESCE(m.org_id,'') NOT IN ('','0')",
+                (uid,))
+            related |= {repo_key_casefold(str(r[0] or ""))
+                        for r in c.fetchall() if r and r[0]}
+    except Exception as exc:
+        log.warning(f"repo_visibility: batch membership lookup failed for user {uid}: {exc}")
+    if not related:
+        return set()
+    out: set[str] = set()
+    for key in keys:
+        folded = {repo_key_casefold(c)
+                  for c in repo_key_candidates(to_repo_key(key)) if c}
+        if folded & related:
+            out.add(key)
+    return out
+
+
 def visible_repo_keys(user_id, org_id: str = "") -> list[str]:
     uid = str(user_id or "").strip()
     if not uid:

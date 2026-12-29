@@ -161,8 +161,8 @@ class TestH4AdminEndpoints:
 
     def test_admin_200(self):
         from src.api.main import app
-        from src.api.deps import get_current_user_or_api_key
-        app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+        from src.api.deps import require_platform_admin
+        app.dependency_overrides[require_platform_admin] = lambda: {
             "id": 1, "username": "admin", "auth_type": "jwt", "is_platform_admin": True}
         try:
             with TestClient(app) as cli:
@@ -171,7 +171,7 @@ class TestH4AdminEndpoints:
                 r2 = cli.get("/api/runtime/admin/event-bus")
                 assert r2.status_code == 200, r2.text
         finally:
-            app.dependency_overrides.pop(get_current_user_or_api_key, None)
+            app.dependency_overrides.pop(require_platform_admin, None)
 
 
 

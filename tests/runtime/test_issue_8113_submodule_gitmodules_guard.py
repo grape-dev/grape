@@ -5,6 +5,7 @@ import subprocess
 import pytest
 
 from src.domains.runtime.engine import repogit
+from src.domains.runtime.engine import submodule_guard
 
 PUBLIC_URL = "https://93.184.216.34/sub.git"
 
@@ -156,7 +157,7 @@ def test_rejects_gitmodules_nesting_beyond_depth_limit(tmp_path, monkeypatch):
     def _deliver(args):
         rel = os.path.relpath(args[1], root_real)
         depth = 0 if rel == "." else len(rel.split(os.sep))
-        if depth > repogit._SUBMODULE_MAX_DEPTH:
+        if depth > submodule_guard._SUBMODULE_MAX_DEPTH:
             return
         nxt = depth + 1
         _write_gitmodules(os.path.join(args[1], f"d{nxt}"), [
@@ -166,7 +167,7 @@ def test_rejects_gitmodules_nesting_beyond_depth_limit(tmp_path, monkeypatch):
     out, updates = _guard_update_calls(monkeypatch, wt, on_update=_deliver)
     assert out["ok"] is False
     assert "nesting too deep" in out["reason"]
-    assert len(updates) == repogit._SUBMODULE_MAX_DEPTH + 1
+    assert len(updates) == submodule_guard._SUBMODULE_MAX_DEPTH + 1
 
 
 def test_rejects_host_resolving_to_private_address(tmp_path, monkeypatch):
@@ -178,7 +179,7 @@ def test_rejects_host_resolving_to_private_address(tmp_path, monkeypatch):
     def _fake_getaddrinfo(host, port, *args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.7", port))]
 
-    monkeypatch.setattr(repogit.socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(submodule_guard.socket, "getaddrinfo", _fake_getaddrinfo)
     out, updates = _guard_update_calls(monkeypatch, wt)
     assert out["ok"] is False
     assert "non-public" in out["reason"]

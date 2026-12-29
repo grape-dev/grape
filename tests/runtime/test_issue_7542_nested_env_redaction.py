@@ -22,7 +22,7 @@ if ROOT not in sys.path:
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.runtime.engine.env_extra_security import (  # noqa: E402
-    MAX_ENV_REDACT_JSON_DEPTH,
+    ENV_REDACT_JSON_DEPTH_ENV,
 )
 
 _RK = "gitcode:7542/demo"
@@ -113,6 +113,20 @@ class TestTaskDetailNestedRedaction:
         assert "leak-" + _SECRET not in r.text
         got = _env_extra(r.json())
         assert got["NOTE"] == "ordinary text without structure"
+        # Default (env unset): nested JSON containers fail closed to a whole-string placeholder
+        assert json.loads(got["WRAP"])["INNER"] == "[REDACTED]"
+
+    def test_multi_level_nested_json_string_with_configured_depth(self, client, monkeypatch):
+        monkeypatch.setenv(ENV_REDACT_JSON_DEPTH_ENV, "3")
+        _insert_task("t7542-multi-cfg", {
+            "WRAP": json.dumps(
+                {"INNER": json.dumps({"GRAPEKEY": "leak-" + _SECRET})},
+                ensure_ascii=False),
+        })
+        r = client.get("/api/runtime/tasks/t7542-multi-cfg/detail")
+        assert r.status_code == 200, r.text
+        assert "leak-" + _SECRET not in r.text
+        got = _env_extra(r.json())
         inner = json.loads(json.loads(got["WRAP"])["INNER"])
         assert inner["GRAPEKEY"] == "[REDACTED]"
 
@@ -142,10 +156,11 @@ class TestTaskDetailNestedRedaction:
         assert got["TRUNCATED"] == "[REDACTED]"
         assert got["NOTE"] == "ordinary text without structure"
 
-    def test_json_string_beyond_depth_cap_fails_closed(self, client):
-        # `A` 不是敏感键名：只有递归触顶收口才不会把内层值原样回显
+    def test_json_string_beyond_default_nesting_fails_closed(self, client, monkeypatch):
+        # `A` 不是敏感键名：未配置深度上限时嵌套 JSON 容器整串占位，不回显内层值
+        monkeypatch.delenv(ENV_REDACT_JSON_DEPTH_ENV, raising=False)
         deep = json.dumps({"A": "leak-" + _SECRET}, ensure_ascii=False)
-        for _ in range(MAX_ENV_REDACT_JSON_DEPTH):
+        for _ in range(2):
             deep = json.dumps({"LEVEL": deep}, ensure_ascii=False)
         _insert_task("t7542-depth", {"DEEP": deep})
         r = client.get("/api/runtime/tasks/t7542-depth/detail")
@@ -153,6 +168,28 @@ class TestTaskDetailNestedRedaction:
         assert _SECRET not in r.text
         got = _env_extra(r.json())
         assert "[REDACTED]" in got["DEEP"]
+
+    def test_invalid_depth_env_falls_back_to_conservative_placeholder(self, client, monkeypatch):
+        monkeypatch.setenv(ENV_REDACT_JSON_DEPTH_ENV, "not-a-number")
+        _insert_task("t7542-depth-bad", {
+            "WRAP": json.dumps({"INNER": json.dumps({"A": _SECRET})}),
+        })
+        r = client.get("/api/runtime/tasks/t7542-depth-bad/detail")
+        assert r.status_code == 200, r.text
+        assert _SECRET not in r.text
+        got = _env_extra(r.json())
+        assert json.loads(got["WRAP"])["INNER"] == "[REDACTED]"
+
+    def test_configured_depth_cap_fails_closed(self, client, monkeypatch):
+        monkeypatch.setenv(ENV_REDACT_JSON_DEPTH_ENV, "1")
+        deep = json.dumps({"A": "leak-" + _SECRET}, ensure_ascii=False)
+        for _ in range(2):
+            deep = json.dumps({"LEVEL": deep}, ensure_ascii=False)
+        _insert_task("t7542-depth-cap", {"DEEP": deep})
+        r = client.get("/api/runtime/tasks/t7542-depth-cap/detail")
+        assert r.status_code == 200, r.text
+        assert _SECRET not in r.text
+        assert "[REDACTED]" in _env_extra(r.json())["DEEP"]
 
     def test_takeover_context_same_scope(self, client):
         _insert_task("t7542-takeover", {

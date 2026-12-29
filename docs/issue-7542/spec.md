@@ -25,7 +25,7 @@
 3. **值袋只回键名**：`GRAPE_CUSTOM_ENV_ALLOW` 的值为注入用取值、对排查无意义，读侧保留键名、值统一占位——按键名判定覆盖不到袋内单字母键（如 `A`）。
 4. **占位符唯一**：内层同样使用 `REDACTED_PLACEHOLDER`（`[REDACTED]`）。
 5. **事件详情同口径**：`get_event_detail` 的 `payload`/`agent_logs`/`result` 复用同一 helper 处理嵌套 JSON 字符串；顶层键是事件契约字段（如 `dispatch_receipt.idempotency_key`）不按键名打码。
-6. **失败不回退明文**：解析/序列化异常、超深嵌套按占位返回；事件详情脱敏异常按空回显。
+6. **失败不回退明文**：解析/序列化异常按占位返回；嵌套 JSON 字符串的深度上界由显式环境变量 `GRAPE_ENV_REDACT_JSON_DEPTH`（正整数）配置，未配置或非法时不拍固定深度值，按保守语义对嵌套 JSON 容器整串占位 `[REDACTED]`（事件详情脱敏异常按空回显）；待测量分布见 `docs/issue-7542/pending-values.md`。
 
 ## 验收
 

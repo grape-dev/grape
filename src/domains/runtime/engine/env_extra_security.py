@@ -42,7 +42,26 @@ _SENSITIVE_ENV_SUBSTRINGS = (
 
 ENV_BAG_KEYS = ("GRAPE_CUSTOM_ENV_ALLOW",)
 
-MAX_ENV_REDACT_JSON_DEPTH = 6
+ENV_REDACT_JSON_DEPTH_ENV = "GRAPE_ENV_REDACT_JSON_DEPTH"
+
+
+def _env_redact_json_depth() -> int | None:
+    raw = (os.environ.get(ENV_REDACT_JSON_DEPTH_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        depth = int(raw)
+    except ValueError:
+        log.warning(
+            f"{ENV_REDACT_JSON_DEPTH_ENV} invalid value {raw!r}; "
+            "keeping conservative nested-JSON placeholder behavior")
+        return None
+    if depth <= 0:
+        log.warning(
+            f"{ENV_REDACT_JSON_DEPTH_ENV} non-positive value {raw!r}; "
+            "keeping conservative nested-JSON placeholder behavior")
+        return None
+    return depth
 
 
 def is_sensitive_env_key(name: str) -> bool:
@@ -87,7 +106,13 @@ def _redact_env_json_string(value: str, depth: int) -> str:
     """
     if not _is_json_container_prefix(value):
         return value
-    if depth >= MAX_ENV_REDACT_JSON_DEPTH:
+    max_depth = _env_redact_json_depth()
+    if max_depth is not None:
+        if depth >= max_depth:
+            return REDACTED_PLACEHOLDER
+    elif depth > 0:
+        # No configured nesting bound: nested JSON containers fail closed to a
+        # whole-string placeholder rather than guessing an unsourced depth cap.
         return REDACTED_PLACEHOLDER
     try:
         parsed = json.loads(value)
