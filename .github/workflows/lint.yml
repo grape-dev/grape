@@ -92,6 +92,10 @@ jobs:
       - name: "Issue #8113 workspace submodule .gitmodules guard (pytest)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8113_submodule_gitmodules_guard.py
+      - name: "Security rollup regression suites (issues #8095 #8111)"
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8111_idor_authz.py \
+            tests/runtime/test_issue_8095_sandbox_isolation.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。

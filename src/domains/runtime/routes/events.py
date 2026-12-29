@@ -899,8 +899,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         from src.domains.runtime.a2a_event_identity import read_a2a_identity
         _a2a_source_agent, _a2a_target_agent = read_a2a_identity(payload, row[5])
 
-    # Issue #7542：与 task detail 同口径收口嵌套 JSON 字符串——env 快照常以 JSON
-    # 字符串内嵌在 payload/agent_logs/result 里，只脱顶层键会把内层凭据原样回显。
+    # 与 task detail 同口径收口嵌套 JSON 字符串——env 快照常以 JSON 字符串内嵌在
+    # payload/agent_logs/result 里，只脱顶层键会把内层凭据原样回显。
     # 顶层键不动（事件契约字段），仅递归可结构化的字符串值；脱敏异常不得回吐明文。
     from src.domains.runtime.engine.env_extra_security import redact_nested_secrets
     try:

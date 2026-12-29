@@ -104,22 +104,28 @@ def _visibility_of_user_b() -> dict:
     }
 
 
-def test_cross_account_cancel_and_converge_keep_legacy_200_semantics(monkeypatch):
+def test_cross_account_cancel_and_converge_denied_for_non_owner(monkeypatch):
+    from src.domains.runtime import task_access as ta
+
     from src.domains.runtime.routes import runtime as rr
 
     task = {"id": "task-of-a", "event_type": "", "event_seq": ""}
     monkeypatch.setattr(rr.service, "get_task", lambda tid: task)
-    called: list = []
+    monkeypatch.setattr(ta, "_load_task_read_anchors", lambda task_id: _task_of_user_a())
+    monkeypatch.setattr(ta, "load_user_visibility",
+                        lambda user: _visibility_of_user_b())
+    touched: list = []
     monkeypatch.setattr(rr.service, "cancel_task",
-                        lambda tid: called.append(("cancel", tid)))
+                        lambda tid: touched.append(("cancel", tid)))
     monkeypatch.setattr(rr.service, "converge_event_to_task",
-                        lambda tid: (called.append(("converge", tid)), {"status": "ok"})[1])
+                        lambda tid: touched.append(("converge", tid)))
 
-    cancel_out = rr.cancel_task("task-of-a", {"id": "2002", "username": "user-b"})
-    converge_out = rr.converge_event("task-of-a", {"id": "2002", "username": "user-b"})
-    assert cancel_out["status"] == "cancelled"
-    assert converge_out["status"] == "ok"
-    assert called == [("cancel", "task-of-a"), ("converge", "task-of-a")]
+    for fn in (rr.cancel_task, rr.converge_event):
+        with pytest.raises(HTTPException) as ei:
+            fn("task-of-a", {"id": "2002", "username": "user-b"})
+        assert ei.value.status_code == 404
+        assert ei.value.detail == "not found"
+    assert touched == [], "非属主不得触碰任务"
 
 
 def test_user_a_can_still_cancel_and_converge_own_task(monkeypatch):

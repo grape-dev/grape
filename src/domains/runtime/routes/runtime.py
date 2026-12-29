@@ -3791,7 +3791,8 @@ def runtime_task_state(task_id: str, credential_id: int = Depends(_require_crede
 def _authorize_task_write(task: dict, user: dict, capability: str = "repo.task.cancel") -> None:
     if _is_platform_admin_user(user):
         return
-    repo_key = str((task or {}).get("repo_key") or "").strip()
+    task = task or {}
+    repo_key = str(task.get("repo_key") or "").strip()
     if repo_key:
         from src.domains.mgmt import public as _mgmt_pub
         _mgmt_pub.check_repo_write_access(user, repo_key, capability)
@@ -3803,11 +3804,13 @@ def _authorize_task_write(task: dict, user: dict, capability: str = "repo.task.c
                     "code": 403, "error_code": "PERMISSION_DENIED",
                     "message": "无权操作该仓库的任务"})
         return
-    if task_visible(task, load_user_visibility(user)):
-        return
-    raise HTTPException(status_code=403, detail={"code": 403,
-                                                 "error_code": "PERMISSION_DENIED",
-                                                 "message": "无权操作该任务"})
+    from src.domains.runtime import task_access as _task_access
+    task_id = str(task.get("id") or task.get("task_id") or "").strip()
+    if not task_id:
+        raise HTTPException(status_code=403, detail={"code": 403,
+                                                     "error_code": "PERMISSION_DENIED",
+                                                     "message": "无权操作该任务"})
+    _task_access.ensure_task_user_access(task_id, user)
 
 
 @router.post("/tasks/{task_id}/cancel", operation_id="runtime_task_cancel", summary="Cancel task", description="Cancels a task (status=cancelled); the worker exits on the next heartbeat.")

@@ -565,12 +565,6 @@ def _runtime_visibility_allows(user: dict, row) -> bool:
     return _visibility_scope_allows(user, unpacked, scope)
 
 
-def runtime_visible_to_user(user: dict, runtime_id: int) -> bool:
-    from src.domains.runtime.public import read_one_any as _runtime_read_one
-    row = _runtime_read_one("runtime_visibility_any", (runtime_id,))
-    return bool(row) and _runtime_visibility_allows(user, row)
-
-
 def assert_runtime_visible(runtime_id: int, user: dict) -> dict:
     from src.domains.runtime.public import read_one_any as _runtime_read_one
     row = _runtime_read_one("runtime_visibility_any", (runtime_id,))
