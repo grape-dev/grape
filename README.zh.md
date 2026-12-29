@@ -41,7 +41,7 @@
 
 ## 一、Grape 是什么
 
-Grape 把任意 Git 项目变成一支 AI 自主开发团队。工作以 **Loop** 组织：一条 Loop 就是「理解 → 执行 → 验证 → 反馈」的一次完整闭环，由若干可复用的环节组成 —— 可以从 Loop 市场挑现成模板，也可以自己搭。默认 Loop 依次跑五个 Agent：VOD（收集需求）→ Issue（分诊指派）→ Coding（编码提 PR）→ QA（审查与安全扫描）→ SRE（构建部署运维），并在合入闸门前停下等你确认。人写需求、做 Review，其余由 Agent 交付。
+Grape 把任意 Git 项目变成一支 AI 自主开发团队。工作以 **Loop** 组织：一条 Loop 就是「理解 → 执行 → 验证 → 反馈」的一次完整闭环，由若干可复用的环节组成 —— 可以从 Loop 市场挑现成模板，也可以自己搭。默认 Loop 依次跑五个 Agent：Aligner（对齐需求）→ Planner（规划指派）→ Generator（编码提 PR）→ Validator（审查与安全扫描）→ Releaser（构建部署运维），并在合入闸门前停下等你确认。人写需求、做 Review，其余由 Agent 交付。
 
 **一句话：把你的 Git 项目变成一组会自己交付的 AI Loop。**
 
@@ -61,7 +61,7 @@ Grape 把任意 Git 项目变成一支 AI 自主开发团队。工作以 **Loop*
 | 能力 | 具体结果 |
 | --- | --- |
 | **以 Loop 为工作单元** | 一条 Loop 就是「理解 → 执行 → 验证 → 反馈」的一次闭环：从 Loop 市场挑模板（云原生、IaC、Agent 开发等），或点「新建 Loop」自己搭；每个环节各自绑定 Agent、技能与引擎，一个项目里可以并存几十条 Loop。 |
-| **默认五段 Loop** | 默认 Loop 依次跑 VOD（收集声音、建单）→ Issue（分类指派）→ Coding（编码、提 PR）→ QA（审查、安全扫描）→ SRE（构建、部署、运维），到合入闸门停下等你确认；Chat Agent 随时问答。事件进来，整条 Loop 自动跑完。 |
+| **默认五段 Loop** | 默认 Loop 依次跑 Aligner（对齐需求、建单）→ Planner（规划指派）→ Generator（编码、提 PR）→ Validator（审查、安全扫描）→ Releaser（构建、部署、运维），到合入闸门停下等你确认；Chat Agent 随时问答。事件进来，整条 Loop 自动跑完。 |
 | **一键托管任意 Git 项目** | 选模板或喂现有仓库 → 把一条 Loop 套到它上面，各环节绑好 Agent、技能与引擎 → 异步首次引导（分析项目、建体验部署与探索 Issue）→ 此后每个 Issue / PR 都由这条 Loop 自动处理。 |
 | **Skills 技能库** | 产品预置 VOD / Issue / Coding / QA / SRE / Chat 六类官方技能槽位与 1 个模板，由技能注册表从独立技能仓同步；其余技能按官方 / 仓库级 / 个人级分发。 |
 | **多租户与可审计** | GitHub / GitCode OAuth 动态建号、登录白名单、凭据按用户隔离；每次 Agent 执行留痕（日志 / 耗时 / 结论），在 Loop 内可追踪。 |
@@ -76,11 +76,11 @@ Grape 的目标是将这些环节**全部 AI 化**，让开发者从执行者变
 
 | Loop 环节 | 传统做法 | Loop 内怎么做 |
 |------|-----------|----------------------|
-| Issue 处理 | 人工分诊、标签、指派 | VOD / Issue Agent 自动分类、分派 |
-| 代码实现 | 开发者手动编码 | Coding Agent 自动实现 + 提交 PR |
-| 代码审查 | 人工 Review | QA Agent 自动审查 + 安全扫描 |
-| 构建部署 | 手动 / CI 触发 | SRE Agent 自动构建、部署、运维 |
-| 需求收集 | 人工汇总反馈 | VOD Agent 收集开发者声音、聚类提炼 |
+| Issue 处理 | 人工分诊、标签、指派 | Aligner / Planner Agent 自动分类、分派 |
+| 代码实现 | 开发者手动编码 | Generator Agent 自动实现 + 提交 PR |
+| 代码审查 | 人工 Review | Validator Agent 自动审查 + 安全扫描 |
+| 构建部署 | 手动 / CI 触发 | Releaser Agent 自动构建、部署、运维 |
+| 需求收集 | 人工汇总反馈 | Aligner Agent 收集开发者声音、聚类提炼 |
 
 ## 四、提效实测
 
@@ -102,12 +102,12 @@ Grape 的目标是将这些环节**全部 AI 化**，让开发者从执行者变
   <img src="assets/metrics/zh/speedup.svg" alt="月度日均 Agent 任务 171 → 200 → 901 → 3,072；同期任务失败率 9.1% → 8.0%">
 </p>
 
-### 3. 效能来源 —— VOD 澄清与 QA 验证
+### 3. 效能来源 —— Aligner 澄清与 Validator 验证
 
-Agent 任务的 59% 集中在默认 Loop 的两端：VOD 将模糊需求收敛为可执行任务（≤3 轮）后经 A2A 交办；QA 验证通过方可合入 PR（8,386 条测试用例，任务完成率 90.3%）。编码环节仅占 12%，表明瓶颈不在代码生产，而在于两端工作是否交由 Agent 承接。
+Agent 任务的 59% 集中在默认 Loop 的两端：Aligner 将模糊需求收敛为可执行任务（≤3 轮）后经 A2A 交办；Validator 验证通过方可合入 PR（8,386 条测试用例，任务完成率 90.3%）。Generator 环节仅占 12%，表明瓶颈不在代码生产，而在于两端工作是否交由 Agent 承接。
 
 <p align="center">
-  <img src="assets/metrics/zh/gate.svg" alt="Agent 任务构成：qa 验证 16,545（33%）、vod 需求澄清 13,019（26%）、issue 11,073、coding 编码 6,217（12%）、sre 2,918；VOD 与 QA 合计 59%">
+  <img src="assets/metrics/zh/gate.svg" alt="Agent 任务构成：validator 验证 16,545（33%）、aligner 需求澄清 13,019（26%）、planner 11,073、generator 编码 6,217（12%）、releaser 2,918；aligner 与 validator 合计 59%">
 </p>
 
 ## 五、快速开始
@@ -174,7 +174,7 @@ cd grape
 
 1. 在 **探索Loop**（Loop 市场）里挑一个模板 —— 云原生、IaC、Agent 开发等 —— 或者点 **新建 Loop** 自己搭。
 2. 把这条 Loop 指到一个仓库，逐个确认环节绑定 —— 界面上每个环节都会显示它用哪个 Agent、哪个技能、哪个引擎。
-3. 提一条需求。Loop 会按 VOD → Issue → Coding → QA → SRE 跑完，最后停在合入闸门等你确认。
+3. 提一条需求。Loop 会按 Aligner → Planner → Generator → Validator → Releaser 跑完，最后停在合入闸门等你确认。
 
 ### 装完必做两步（自建部署）
 
