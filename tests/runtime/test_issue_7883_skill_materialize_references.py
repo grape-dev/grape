@@ -101,6 +101,9 @@ class _FailingRefSink:
             raise OSError("write refused")
         self.written[f"{dest_dir}/{rel}"] = content
 
+    def read_file(self, path):
+        return self.written.get(path)
+
 
 def test_degrade_keeps_readable_skill_md_and_notice_skill_id(tmp_path):
     sink = _FailingRefSink(str(tmp_path / ".skills"))

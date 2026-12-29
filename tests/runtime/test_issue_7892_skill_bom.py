@@ -37,9 +37,14 @@ class _Sink:
         self.repo_dir = ""
         self.skill_dir = ""
         self.writes = []
+        self._files = {}
 
     def write_file(self, dest_dir, rel, content):
         self.writes.append((dest_dir, rel, content))
+        self._files[f"{dest_dir}/{rel}"] = content
+
+    def read_file(self, path):
+        return self._files.get(path)
 
     def upload_skill(self, obs_url):  # pragma: no cover - 本组走 skill_files
         raise AssertionError("upload_skill should not be called")
@@ -102,11 +107,14 @@ def test_materializer_sink_writes_skill_without_bom(tmp_path):
         }}),
     }
 
-    asyncio.run(mat.materialize(task, "dir={{SKILL_DIR}}"))
+    out = asyncio.run(mat.materialize(task, "dir={{SKILL_DIR}}"))
 
     written = {rel: content for _dest, rel, content in sink.writes}
     assert written["demo-skill/SKILL.md"] == SKILL_MD
     assert written["demo-skill/references/guide.md"] == GUIDE_MD
+    assert "FALLBACK.md" not in " ".join(written)
+    assert task.get("_skill_materialize") is None
+    assert "degraded" not in out
 
 
 def test_read_channel_normalizes_bom_to_same_content(tmp_path):

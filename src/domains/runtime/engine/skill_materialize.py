@@ -42,6 +42,18 @@ _CROSS_SKILL_LOGGED: set = set()
 
 _UTF8_BOM = b"\xef\xbb\xbf"
 
+# Binary extensions that must never be treated as text even if their bytes
+# happen to decode as UTF-8 (e.g. a BOM followed by control bytes).
+_BINARY_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff",
+    ".pdf", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".tar",
+    ".bin", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".pyc", ".pyo",
+    ".class", ".jar", ".wasm", ".whl",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".mp4", ".mov", ".avi", ".mkv", ".webm", ".wav", ".flac", ".ogg",
+    ".db", ".sqlite", ".sqlite3",
+})
+
 
 class SkillWriteMismatch(RuntimeError):
     pass
@@ -62,13 +74,20 @@ def normalize_skill_text(text: str) -> str:
 def is_skill_text_file(name: str, data: bytes | None = None) -> bool:
     """Unified text predicate shared by every materialization path.
 
-    There is no extension whitelist: any file whose bytes decode as UTF-8 is text.
-    A file that fails UTF-8 decoding is binary and must be left byte-for-byte
-    untouched. When ``data`` is omitted the name is only a candidate; callers
-    that touch bytes pass them in to decide.
+    A file is text only when all of these hold: its extension is not a known
+    binary type, its bytes decode as UTF-8, and its bytes contain no NUL
+    (NUL bytes indicate binary payloads such as a BOM-prefixed ``asset.bin``).
+    Anything else is binary and must be left byte-for-byte untouched. When
+    ``data`` is omitted the name is only a candidate; callers that touch bytes
+    pass them in to decide.
     """
+    ext = os.path.splitext(str(name or "").lower())[1]
+    if ext in _BINARY_EXTS:
+        return False
     if data is None:
         return True
+    if b"\x00" in data:
+        return False
     try:
         data.decode("utf-8")
     except UnicodeDecodeError:
