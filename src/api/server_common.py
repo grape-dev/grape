@@ -551,6 +551,7 @@ def attach_frontend(app: FastAPI) -> None:
     app.mount("/static/community_uploads", StaticFiles(directory=_COMMUNITY_UPLOAD_DIR), name="community_uploads")
 
     _api_dir = os.path.dirname(os.path.abspath(__file__))
+    from src.api.admin_page import serve_admin_page
     from src.api.frontend_assets import (
         resolve_frontend_static_dirs,
         vue_dist_dir,
@@ -804,24 +805,6 @@ document.documentElement.classList.remove('i18n-loading');})();
         async def serve_forgot(request: Request):
             return _serve_auth_page("forgot.html", request.url.hostname or "")
 
-        def _serve_admin_page():
-            _admin_html = os.path.join(STATIC_DIR, "admin.html")
-            if not os.path.isfile(_admin_html):
-                return None
-            with open(_admin_html, "r", encoding="utf-8") as f:
-                html = f.read()
-            try:
-                from src.domains.mgmt.auth.signup_policy import get_signup_mode
-                signup_mode = get_signup_mode()
-            except Exception as e:
-                log.warning(f"signup mode injection failed: {type(e).__name__}: {e}")
-                signup_mode = "unknown"
-            inject = (
-                f'<script>window.__SIGNUP_MODE__={_json_mod.dumps(signup_mode)};</script>'
-            )
-            html = html.replace("</head>", inject + "</head>", 1)
-            return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-
         @app.get("/en")
         @app.get("/en/{path:path}")
         async def serve_spa_en(request: Request, path: str = ""):
@@ -837,7 +820,7 @@ document.documentElement.classList.remove('i18n-loading');})();
             if path == "forgot":
                 return _serve_auth_page("forgot.html", request.url.hostname or "")
             if path == "admin" or path.startswith("admin/"):
-                _admin_page = _serve_admin_page()
+                _admin_page = serve_admin_page(STATIC_DIR)
                 if _admin_page is not None:
                     return _admin_page
             return _spa_response(request.url.hostname or "")
@@ -850,7 +833,7 @@ document.documentElement.classList.remove('i18n-loading');})();
     async def serve_admin(path: str = ""):
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
-        _admin_page = _serve_admin_page()
+        _admin_page = serve_admin_page(STATIC_DIR)
         if _admin_page is not None:
             return _admin_page
         raise HTTPException(status_code=404, detail="admin.html not found")

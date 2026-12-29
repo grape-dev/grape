@@ -6,13 +6,21 @@ const ROOT = path.resolve(__dirname, '..', '..')
 const MOD = path.join(ROOT, 'src/api/frontend/app/src/lib/signup-mode.js')
 
 async function run() {
-  const { normalizeSignupMode, signupNoticeKeys, reconcileSignupMode } = await import(pathToFileURL(MOD).href)
+  const { normalizeSignupMode, signupNoticeKeys, reconcileSignupMode, applySignupModeAttribute } = await import(pathToFileURL(MOD).href)
   assert.strictEqual(normalizeSignupMode('open'), 'open')
   assert.strictEqual(normalizeSignupMode('whitelist'), 'whitelist')
   assert.strictEqual(normalizeSignupMode('closed'), 'closed')
   assert.strictEqual(normalizeSignupMode('unknown'), 'unknown')
   assert.strictEqual(normalizeSignupMode(undefined), 'unknown')
   assert.strictEqual(normalizeSignupMode('legacy'), 'unknown')
+
+  const root = { attrs: {}, setAttribute(k, v) { this.attrs[k] = v } }
+  applySignupModeAttribute('closed', root)
+  assert.strictEqual(root.attrs['data-signup-mode'], 'closed')
+  applySignupModeAttribute('legacy', root)
+  assert.strictEqual(root.attrs['data-signup-mode'], 'unknown')
+  applySignupModeAttribute('open', root)
+  assert.strictEqual(root.attrs['data-signup-mode'], 'open')
 
   assert.deepStrictEqual(signupNoticeKeys('closed'), { titleKey: 'app.login.signup_closed_title', key: 'app.login.signup_closed_hint' })
   assert.deepStrictEqual(signupNoticeKeys('unknown'), { titleKey: 'app.login.signup_closed_title', key: 'app.login.signup_closed_hint' })

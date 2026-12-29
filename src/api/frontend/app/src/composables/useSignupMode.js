@@ -1,8 +1,8 @@
 import { computed, ref } from 'vue'
-import { normalizeSignupMode, signupNoticeKeys, reconcileSignupMode } from '../lib/signup-mode.js'
+import { signupNoticeKeys, reconcileSignupMode, applySignupModeAttribute } from '../lib/signup-mode.js'
 
 export function useSignupMode() {
-  const signupMode = ref(normalizeSignupMode(window.__SIGNUP_MODE__))
+  const signupMode = ref(applySignupModeAttribute(window.__SIGNUP_MODE__))
   const signupClosed = computed(
     () => signupMode.value === 'closed' || signupMode.value === 'unknown'
   )
@@ -10,7 +10,7 @@ export function useSignupMode() {
   const signupNoticeTitleKey = computed(() => noticeKeys.value.titleKey)
   const signupNoticeKey = computed(() => noticeKeys.value.key)
   function applySignupMode(mode) {
-    signupMode.value = normalizeSignupMode(mode)
+    signupMode.value = applySignupModeAttribute(mode)
   }
   function reconcile(api, onProviders) {
     reconcileSignupMode(api, applySignupMode, onProviders)

@@ -1091,6 +1091,7 @@ import AdminSystemLlm from './AdminSystemLlm.vue'
 import AdminAuthz from './AdminAuthz.vue'
 // 单一 refresh 入口：与 useAdminApi.js 的 401 兜底共用同一份实现（PR #4478 复审）。
 import { refreshAdminToken } from '../composables/useAdminApi.js'
+import { normalizeSignupMode } from '../lib/signup-mode.js'
 // Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
 
 const G = globalThis
@@ -1225,7 +1226,7 @@ const pagerInfo = computed(() => {
 const wl = reactive({ type: 'email', value: '', remark: '' })
 const allowSignup = ref('0')
 const signupWl = ref([])
-const signupEffectiveMode = ref(['open', 'whitelist', 'closed', 'unknown'].includes(G.__SIGNUP_MODE__) ? G.__SIGNUP_MODE__ : 'unknown')
+const signupEffectiveMode = ref(normalizeSignupMode(G.__SIGNUP_MODE__))
 const loginWlEnabled = ref('0')
 const lw = reactive({ provider: '', username: '', remark: '' })
 const loginWl = ref([])

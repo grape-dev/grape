@@ -4,6 +4,14 @@ export function normalizeSignupMode(value) {
   return SIGNUP_MODES.includes(value) ? value : 'unknown'
 }
 
+export function applySignupModeAttribute(mode, root) {
+  const normalized = normalizeSignupMode(mode)
+  const target = root || (typeof document !== 'undefined' ? document.documentElement : null)
+  if (!target || typeof target.setAttribute !== 'function') return normalized
+  target.setAttribute('data-signup-mode', normalized)
+  return normalized
+}
+
 export function reconcileSignupMode(api, applySignupMode, onProviders) {
   if (!api || typeof api.get !== 'function') return
   api.get('/auth/providers')

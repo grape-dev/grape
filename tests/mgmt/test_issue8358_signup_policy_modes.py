@@ -187,6 +187,20 @@ def test_auth_page_injects_signup_mode_from_same_source(monkeypatch):
     assert 'window.__SIGNUP_MODE__="whitelist"' in r.text
 
 
+def test_admin_page_helper_returns_none_without_static_file(tmp_path):
+    from src.api.admin_page import serve_admin_page
+    assert serve_admin_page(str(tmp_path)) is None
+
+
+def test_admin_page_helper_injects_signup_mode(tmp_path, monkeypatch):
+    from src.api.admin_page import serve_admin_page
+    monkeypatch.setattr(sp, "get_signup_mode", lambda: sp.SIGNUP_MODE_CLOSED)
+    (tmp_path / "admin.html").write_text("<html><head></head><body></body></html>", encoding="utf-8")
+    response = serve_admin_page(str(tmp_path))
+    assert response is not None
+    assert 'window.__SIGNUP_MODE__="closed"' in response.body.decode("utf-8")
+
+
 def test_oauth_auto_create_decision_reasons_and_whitelist_approval(monkeypatch):
     import src.kernel.config as kc
     from src.domains.mgmt.routes.grape_auth import _oauth_auto_create_decision
