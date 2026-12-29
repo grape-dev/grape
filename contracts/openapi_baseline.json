@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "8142 voice feedback baseline; Issue #8177: pulls get branch and sha normalization",
-  "source_commit": "21c7aa7c5c"
+  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312)",
+  "source_commit": "41b04a7528"
 }

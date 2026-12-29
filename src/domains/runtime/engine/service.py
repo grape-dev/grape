@@ -9290,7 +9290,8 @@ def _complete_task_post_hooks(state):
                     elif _token:
                         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
                         _post_result_to_issue(_repo, _issue_num, _post_text, _token, _agent_type,
-                                              agent_result=True, task_id=state.task_id,
+                                              repo_key=_repo_key, agent_result=True,
+                                              task_id=state.task_id,
                                               seq=state.task.get("event_seq"))
 
                 except Exception as _pe:
@@ -9298,7 +9299,8 @@ def _complete_task_post_hooks(state):
                     if _token:
                         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
                         _post_result_to_issue(_repo, _issue_num, _post_text, _token, _agent_type,
-                                              agent_result=True, task_id=state.task_id,
+                                              repo_key=_repo_key, agent_result=True,
+                                              task_id=state.task_id,
                                               seq=state.task.get("event_seq"))
 
             if _agent_type == "sre" and _issue_num and _token and not state.asb_reason:
@@ -9309,11 +9311,15 @@ def _complete_task_post_hooks(state):
                         _parent_num = _issue_num_from(_parent)
                         _sub_num = _issue_num
                         if _parent_num and _sub_num and _repo:
-                            _post_subtask_completion_to_parent(_repo, _sub_num, _parent_num, _result_text, _token)
+                            _post_subtask_completion_to_parent(
+                                _repo, _sub_num, _parent_num, _result_text, _token,
+                                repo_key=_repo_key)
                             _subs = get_subtask_issues(_repo_key, _parent)
                             _all_done = all(s.get("stage") == "done" or s.get("issue_id") == _issue_id for s in _subs)
                             if _all_done and len(_subs) > 0:
-                                _post_all_subtasks_done(_repo, _parent_num, _subs, _token)
+                                _post_all_subtasks_done(
+                                    _repo, _parent_num, _subs, _token,
+                                    repo_key=_repo_key)
                 except Exception as _se:
                     log.warning(f"complete_task subtask post failed: {_se}")
             if _issue_num and _result_text:

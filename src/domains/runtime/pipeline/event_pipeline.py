@@ -12199,8 +12199,33 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
     阻止引擎/上游报错文本外泄）与「系统通知」（False，行为不变——D29/S49
     卡驱动语义，缺省 False 保持 weekly-08 原线调用形态兼容）。
     """
-    if not repository or not issue_number or not bot_token:
+    if not repository or not issue_number:
         return
+    # 回帖身份一律优先 bot（仓库 bot → 全局 bot）。调用方传入的 token
+    # 可能是 task 行/执行链里的 owner 个人 token，不能让结论以 owner 发出。
+    _rk_early = repo_key or repository
+    _bot_tok_issue = ""
+    try:
+        from src.kernel.token_service import get_bot_identity_token
+        _bot_tok_issue = get_bot_identity_token(_rk_early) or ""
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"Issue 回帖 bot 身份解析失败 ({_rk_early}): {_e}")
+    if _bot_tok_issue:
+        bot_token = _bot_tok_issue
+    elif _global_bot_identity_required(_rk_early):
+        _record_post_suppressed(task_id, seq, repo_key, issue_number, agent_type,
+                                "bot_identity_missing", result_text)
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type,
+                                      "bot_identity_missing")
+        return
+    if not bot_token:
+        _record_post_suppressed(task_id, seq, repo_key, issue_number, agent_type,
+                                "bot_identity_missing", result_text)
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type,
+                                      "bot_identity_missing")
+        return
+    if not _bot_tok_issue:
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type, "owner_allowed")
     # 跳过场景推荐结果（借 VOD 身份做的推荐，非真正工作产出，不应发到 Issue）
     try:
         import json as _json
@@ -12355,7 +12380,25 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
     PR 订阅的伪 issue_id（#pr_123_scene_id）不是真实 Issue，跳过 Issue 回帖。
     """
     _issue_num = _issue_num_from(issue_id)
-    if not (_issue_num and repo_gitcode_token):
+    if not _issue_num:
+        return
+    if not repo_gitcode_token:
+        _rk_early = repo_key or repository
+        try:
+            from src.kernel.token_service import get_bot_identity_token
+            repo_gitcode_token = get_bot_identity_token(_rk_early) or ""
+        except Exception:
+            repo_gitcode_token = ""
+    if not repo_gitcode_token:
+        _rk_early = repo_key or repository
+        if _global_bot_identity_required(_rk_early):
+            _record_post_suppressed(task_id, seq, repo_key, _issue_num, agent_type,
+                                    "bot_identity_missing", result_text)
+            _audit_comment_identity_block(_rk_early, _issue_num, agent_type,
+                                          "bot_identity_missing")
+        else:
+            _record_post_suppressed(task_id, seq, repo_key, _issue_num, agent_type,
+                                    "token_missing", result_text)
         return
     try:
         # 直连执行路径无结构化 agent_result：#1545 策略按无结论处理
@@ -12390,6 +12433,72 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
         # R20.3.3: 回帖失败不影响 task 状态（task 仍标记 completed）
 
 
+def _global_bot_identity_required(repo_key: str) -> bool:
+    try:
+        _raw = str(repo_key or "").strip()
+        from src.domains.platform.public import known_providers
+        _providers = tuple(known_providers() or ())
+        if any(_raw.startswith(p + ":") for p in _providers):
+            from src.kernel.token_resolver import global_bot_identity_required
+            return bool(global_bot_identity_required(_raw))
+        from src.kernel.token_resolver import global_bot_configured
+        return any(global_bot_configured(p) for p in _providers)
+    except Exception:
+        return True
+
+
+def _comment_audit_lookback_seconds() -> int:
+    try:
+        import os
+        return max(0, int(str(os.environ.get(
+            "GRAPE_COMMENT_AUDIT_LOOKBACK_SECONDS", "") or "").strip() or 86400))
+    except (TypeError, ValueError):
+        return 86400
+
+
+def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
+                                  reason: str = "bot_identity_missing") -> None:
+    _lookback = 0
+    _author_equals = False
+    if reason == "owner_allowed":
+        _issue_author = ""
+        _comment_author = ""
+        try:
+            _issue_author = str(_get_issue_creator(repo_key, str(ident)) or "").strip()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"comment identity audit: issue author lookup failed repo={repo_key}: {e}")
+        try:
+            from src.domains.mgmt.public import get_host_vcs_username
+            _comment_author = str(get_host_vcs_username(repo_key) or "").strip()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"comment identity audit: host author lookup failed repo={repo_key}: {e}")
+        _author_equals = bool(_issue_author and _comment_author
+                              and _issue_author.casefold() == _comment_author.casefold())
+        if _author_equals:
+            try:
+                from src.domains.mgmt.public import count_recent_events
+                _lookback = count_recent_events(
+                    "repo_comment_owner_fallback",
+                    since_seconds=_comment_audit_lookback_seconds(), repo_key=repo_key)
+            except Exception:
+                _lookback = 0
+            log.warning(
+                f"comment author equals issue author under owner identity "
+                f"repo={repo_key} number={ident} agent={agent_type or '-'} "
+                f"lookback_24h={_lookback}")
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("repo_comment_owner_fallback", detail={
+            "repo_key": repo_key, "number": str(ident or ""),
+            "agent_type": agent_type or "", "reason": reason,
+            "credential_level": "user" if reason == "owner_allowed" else "",
+            "agent_identity": "owner" if reason == "owner_allowed" else "blocked",
+            "author_equals_issue_author": _author_equals,
+            "lookback_24h": _lookback})
+    except Exception as e:
+        log.warning(f"comment identity audit failed repo={repo_key}: {e}")
+
+
 def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_token: str,
                         agent_type: str, repo_key: str = "", *, agent_result: bool = False,
                         task_id: str = "", seq=None):
@@ -12402,21 +12511,28 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
     （缺省 False = D29/S49 卡驱动旧行为，兼容 weekly-08 原线调用形态）。
     """
     if not repository or not pr_number:
-        return
+        return False
     _rk = repo_key or repository
     # 回帖身份：PR 评论同样必须来自 bot（路径 B 仓库的执行链 token 可能是用户 token）。
     # Issue #5981：先解析 bot 身份 token 再判空——direct 路径没有执行链 token（传 ""），
     # 旧顺序会在解析前就 return，导致兜底回帖 no-op 却被误报成功。
+    _bot_tok_pr = ""
     try:
         from src.kernel.token_service import get_bot_identity_token
         _bot_tok_pr = get_bot_identity_token(_rk) or ""
-        if _bot_tok_pr:
-            bot_token = _bot_tok_pr
     except Exception as _e:  # noqa: BLE001
         log.debug(f"PR 回帖 bot 身份解析失败 ({_rk}): {_e}")
+    if _bot_tok_pr:
+        bot_token = _bot_tok_pr
+    elif _global_bot_identity_required(_rk):
+        _record_post_suppressed(task_id, seq, repo_key, pr_number, agent_type,
+                                "bot_identity_missing", result_text)
+        _audit_comment_identity_block(_rk, pr_number, agent_type, "bot_identity_missing")
+        return False
     if not bot_token:
-        return
-    # 提取 conclusion
+        return False
+    if not _bot_tok_pr:
+        _audit_comment_identity_block(_rk, pr_number, agent_type, "owner_allowed")
     _conclusion = ""
     _parsed_out = None
     try:
@@ -13569,55 +13685,37 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
     if not _ident:
         _record_result_comment_skipped("non_numeric_ident", _rk, issue_num, "", "", None)
         return False
+    _bot_tok = ""
     try:
         from src.kernel.token_service import get_bot_identity_token
         _bot_tok = get_bot_identity_token(_rk) or ""
     except Exception as _e:  # noqa: BLE001
         _bot_tok = ""
         log.debug(f"bot identity token resolve failed for {_rk}: {_e}")
-    _caller_token = bot_token or ""
-    if _bot_tok:
+    if not _bot_tok:
+        if _global_bot_identity_required(_rk):
+            _record_result_comment_skipped("bot_identity_missing", _rk, issue_num, "", "", None)
+            _audit_comment_identity_block(_rk, issue_num, "", "bot_identity_missing")
+            return False
+        bot_token = bot_token or ""
+        if bot_token:
+            _audit_comment_identity_block(_rk, issue_num, "", "owner_allowed")
+    else:
         bot_token = _bot_tok
-    elif bot_token:
-        log.warning(
-            f"回帖未用 bot 身份（{_rk}）：未取到 bot token，回退调用方 token，"
-            f"该评论会以该 token 所属账号发出——请配置仓库 bot 凭据或 "
-            f"global_bot_<provider>_token")
-    # Issue #6026：降级发布链——优先机器人身份；机器人身份被账号安全策略拦截时，
-    # 再尝试调用方身份（若不同），仍失败由上层落平台内记录 + 事件链接。
-    _candidates = []
-    if _bot_tok:
-        _candidates.append(("bot", _bot_tok))
-    if _caller_token and _caller_token != _bot_tok:
-        _candidates.append(("caller", _caller_token))
-    if not _candidates:
-        _candidates.append(("auto", ""))
-    _last_resp = None
-    for _src, _tok in _candidates:
-        _c = create_client(_rk, _tok)
-        _resp = _c._request("POST", _c._generic_path(
-            f"/repos/{_c.owner}/{_c.repo}/issues/{_ident}/comments",
-            f"/issues/{_ident}/notes"), {"body": comment})
-        if isinstance(_resp, dict) and "error" not in _resp:
-            _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
-                                   _rk, repository, _ident, comment, _resp,
-                                   origin_task=origin_task)
-            return True
-        _last_resp = _resp
-        _is_security = False
-        try:
-            from src.kernel.account_security import is_account_security_blocked
-            _is_security = is_account_security_blocked(
-                (_resp or {}).get("status_code"), str((_resp or {}).get("detail") or _resp))
-        except Exception:
-            _is_security = False
-        if _is_security and (_src != _candidates[-1][0]):
-            log.warning(f"结果回帖被账号安全策略拦截（{_rk}，身份={_src}），"
-                        f"尝试降级身份继续发布")
-            continue
-        raise RuntimeError(f"post issue comment failed: {_resp}")
-    # 循环内要么 return 成功，要么 raise；此行为防御性兜底（不可达）。
-    raise RuntimeError(f"post issue comment failed: {_last_resp}")
+    if not bot_token:
+        _record_result_comment_skipped("bot_identity_missing", _rk, issue_num, "", "", None)
+        _audit_comment_identity_block(_rk, issue_num, "", "bot_identity_missing")
+        return False
+    _c = create_client(_rk, bot_token)
+    _resp = _c._request("POST", _c._generic_path(
+        f"/repos/{_c.owner}/{_c.repo}/issues/{_ident}/comments",
+        f"/issues/{_ident}/notes"), {"body": comment})
+    if isinstance(_resp, dict) and "error" not in _resp:
+        _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
+                               _rk, repository, _ident, comment, _resp,
+                               origin_task=origin_task)
+        return True
+    raise RuntimeError(f"post issue comment failed: {_resp}")
 
 
 def post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_token: str,

@@ -20,7 +20,7 @@ TEST_PYTHON ?= $(PYTHON)
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
 GATE_ARGS ?=
 
-.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline test-incremental install-worker
+.PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline test-incremental install-worker agent-identity-inventory agent-identity-repair agent-identity-blocked
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -138,3 +138,12 @@ clean: ## Remove build artifacts and caches
 
 docker: ## Build and run via docker-compose (from deploy/)
 	docker compose -f deploy/docker-compose.yml up --build
+
+agent-identity-inventory: ## Inventory path B repos needing bot identity (PROVIDER=gitcode)
+	$(PYTHON) scripts/agent_identity_repair.py inventory --provider $(or $(PROVIDER),gitcode)
+
+agent-identity-repair: ## Repair path B repo bot identity; dry-run by default (EXECUTE=1 ACTOR=<user_id>)
+	$(PYTHON) scripts/agent_identity_repair.py repair --provider $(or $(PROVIDER),gitcode) $(if $(filter 1,$(EXECUTE)),--execute --actor-user-id $(ACTOR))
+
+agent-identity-blocked: ## List blocked path B repos (PROVIDER=gitcode)
+	$(PYTHON) scripts/agent_identity_repair.py blocked --provider $(or $(PROVIDER),gitcode)

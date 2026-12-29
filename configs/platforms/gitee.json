@@ -26,6 +26,7 @@
   "api_auth": "query_token",
   "webhook_verify": "token_compare",
   "webhook_dialect": "gitee_v5",
+  "webhook_secret_mode": "token_compare",
   "pr_head_filter": "bare_ref",
   "clone_auth": "basic_password",
   "issue_write_form": "owner_param",

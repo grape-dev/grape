@@ -18,6 +18,32 @@ _MAX_LIST_PAGES_WARN = (
     "vcs list pagination hit the {pages}-page cap ({rows} rows): result truncated, "
     "raise the cap or add search-based paging if this account really has more")
 
+def _owner_fallback_allowed(provider_name: str) -> bool:
+    try:
+        from src.kernel.token_resolver import agent_credential_requires_bot
+        return not agent_credential_requires_bot(provider_name)
+    except Exception:
+        return False
+
+
+def _audit_owner_identity_fallback(repo_key: str, provider_name: str, owner: str) -> None:
+    import logging as _logging
+    _logging.getLogger("base").warning(
+        "owner_identity_fallback repo=%s provider=%s owner=%s "
+        "credential_level=user agent_identity=owner",
+        repo_key, provider_name, owner)
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("repo_agent_identity_fallback", detail={
+            "repo_key": repo_key, "provider": provider_name, "owner": owner,
+            "credential_level": "user", "agent_identity": "owner",
+            "reason": "owner_identity_token_fallback"})
+    except Exception as e:
+        _logging.getLogger("base").warning(
+            "owner identity fallback audit failed repo=%s provider=%s: %s",
+            repo_key, provider_name, e)
+
+
 class TokenCapability(ABC):
 
     @property
@@ -152,6 +178,8 @@ class VCSProvider(TokenCapability, RepoCapability, WebhookCapability, NamespaceC
 
 class GenericVcsProvider(VCSProvider):
 
+    collaborator_family = ""
+
     def __init__(self, card):
         self._card = card
 
@@ -235,13 +263,18 @@ class GenericVcsProvider(VCSProvider):
             return token
         if not getattr(self._card, "owner_identity_token_fallback", False):
             return ""
+        if not _owner_fallback_allowed(self.provider_name):
+            return ""
         try:
             from src.kernel.repo_key import to_repo_key, parse_repo_key
             _rk = to_repo_key(repo_key, provider=self.provider_name)
             if not _rk:
                 return ""
             _p, owner, _name = parse_repo_key(_rk)
-            return self.fetch_owner_identity_token(owner)
+            _tok = self.fetch_owner_identity_token(owner)
+            if _tok:
+                _audit_owner_identity_fallback(repo_key, self.provider_name, owner)
+            return _tok
         except Exception as e:
             log.warning(f"resolve_repo_token fallback failed (provider={self.provider_name}, "
                         f"repo_key={repo_key}): {e}")

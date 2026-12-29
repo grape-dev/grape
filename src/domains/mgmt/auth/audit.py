@@ -253,6 +253,11 @@ EVENT_TYPES = frozenset({
     "repos_connection_clear",       # 平台 PAT 解绑（repos.py::delete_connection）
     "repos_unmanage",               # 解除托管 + 仓库级凭据清理（Issue #5464 审计补齐）
     "repos_bot_token_bind",         # 仓库级 bot token 显式绑定（Issue #3427：PUT /{owner}/{repo}/bot-token）
+    "repo_agent_identity_resolved",
+    "repo_agent_identity_fallback",
+    "repo_comment_owner_fallback",
+    "bot_permission_required",
+    "path_b_blocked",
     "repo_workflows_capability_set",  # 能力落键（Issue #4301：/repos/bot-token 与 /settings/gitcode-repo 两入口）
     "admin_repo_platform_bot_bind",   # 平台级 bot 置位/轮换（Issue #4301 审计补齐；仓库级已有 repos_bot_token_bind）
     "repos_vcs_health_reset",       # 运维清除仓库级 VCS 熔断台账（repos.py::reset_repo_vcs_health，detail 只含状态与计数，不含 token）
@@ -398,8 +403,37 @@ def log_audit(
         log.warning(f"Audit log failed: {e}")
 
 
-
-
+def count_recent_events(event_type: str, since_seconds: float | None = None,
+                        repo_key: str = "") -> int:
+    try:
+        import time
+        with db_lock:
+            c = db.cursor()
+            if since_seconds:
+                cutoff = time.strftime(
+                    "%Y-%m-%d %H:%M:%S",
+                    time.localtime(time.time() - float(since_seconds)))
+                c.execute(
+                    "SELECT detail FROM audit_logs WHERE event_type=? AND created_at>=?",
+                    (event_type, cutoff))
+            else:
+                c.execute(
+                    "SELECT detail FROM audit_logs WHERE event_type=?",
+                    (event_type,))
+            rows = c.fetchall()
+        total = 0
+        for (raw,) in rows:
+            try:
+                detail = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                detail = {}
+            if repo_key and str((detail or {}).get("repo_key") or "") != str(repo_key):
+                continue
+            total += 1
+        return total
+    except Exception as e:
+        log.warning(f"count_recent_events failed: {e}")
+        return 0
 
 
 def mask_email(email: str) -> str:

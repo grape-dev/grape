@@ -312,11 +312,11 @@ class TestDegradedPublish:
         monkeypatch.setattr(api_client, "create_client",
                             lambda rk, tok: _FakeClient(tok))
         monkeypatch.setattr(ep, "_ledger_record_comment", lambda *a, **k: None)
-        ok = ep._post_issue_comment_ledgered(
-            "acme/demo", "1", "结论正文", "caller-token",
-            repo_key="gitcode:acme/demo")
-        assert ok is True
-        assert tried == ["bot-token", "caller-token"]
+        with pytest.raises(RuntimeError):
+            ep._post_issue_comment_ledgered(
+                "acme/demo", "1", "结论正文", "caller-token",
+                repo_key="gitcode:acme/demo")
+        assert tried == ["bot-token"]
 
     def test_both_identities_fail_raises(self, monkeypatch):
         from src.domains.runtime.pipeline import event_pipeline as ep
@@ -349,7 +349,7 @@ class TestDegradedPublish:
             ep._post_issue_comment_ledgered(
                 "acme/demo", "1", "结论正文", "caller-token",
                 repo_key="gitcode:acme/demo")
-        assert tried == ["bot-token", "caller-token"]
+        assert tried == ["bot-token"]
 
     def test_fallback_record_has_event_deeplink(self, monkeypatch):
         from src.domains.runtime.pipeline import event_pipeline as ep

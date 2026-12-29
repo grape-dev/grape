@@ -54116,8 +54116,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "21c7aa7c5c",
-  "x-generated-at": "2026-12-29T03:28:48.489618+00:00",
-  "change_reason": "8142 voice feedback baseline; Issue #8177: pulls get branch and sha normalization",
-  "updated_at": "2026-12-29T03:29:27.908683+00:00"
+  "x-source-commit": "41b04a7528",
+  "x-generated-at": "2026-12-29T07:24:22.009083+00:00",
+  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312)",
+  "updated_at": "2026-12-29T07:24:48.286473+00:00"
 }

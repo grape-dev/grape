@@ -3144,7 +3144,8 @@ def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
 
 _PLATFORM_CARD_COLUMNS = (
     "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
-    "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
+    "event_header", "webhook_verify", "webhook_dialect",
+    "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
     "pr_comment_endpoint", "pr_labels_via_issues", "workflows_write", "legacy_token_symbol",
@@ -7679,6 +7680,13 @@ def log_audit(event_type: str, user_id: 'str | int' = 0, operator_id: 'str | int
     from src.domains.mgmt.auth.audit import log_audit as _impl
 
     return _impl(event_type, user_id=user_id, operator_id=operator_id, ip=ip, detail=detail)
+
+
+def count_recent_events(event_type: str, since_seconds: 'float | None' = None,
+                        repo_key: str = "") -> int:
+    from src.domains.mgmt.auth.audit import count_recent_events as _impl
+
+    return _impl(event_type, since_seconds=since_seconds, repo_key=repo_key)
 
 
 def encrypt(plaintext: str) -> str:

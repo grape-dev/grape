@@ -144,13 +144,13 @@ def test_source_probe_failure_does_not_break_resolution(clock, caplog, fake_toke
     assert "结论=unknown(RuntimeError)" in alert, alert
 
 
-def test_path_b_repo_skips_alert_and_window(clock, caplog, fake_tokens):
+def test_path_b_repo_uses_global_bot_and_alerts_when_missing(clock, caplog, fake_tokens):
+    """Issue #8312：路径 B 也参与全局 bot 策略链，缺失时照常归因告警。"""
     fake_tokens.host_user_id = 42
     strat = TR.GlobalBotToken(_Provider())
     with caplog.at_level(logging.WARNING):
         assert strat.get_token(REPO) == ""
-    assert _alerts(caplog) == []
-    assert TR.global_bot_missing_deduper().folded_total("gitee:grape-dev/grape-dsh") == 0
+    assert len(_alerts(caplog)) == 1
 
 
 def test_reset_hook_clears_singleton_window():
