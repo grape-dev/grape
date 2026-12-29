@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '531',
+        'all-views.css': '534',
         'api.js': '47',
         'app.css': '33',
         'app.js': '406',
@@ -44,7 +44,7 @@ FROZEN = {
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '19',
         'workbench-views.css': '185',
-        'workbench.css': '51',
+        'workbench.css': '52',
         'worker-name.js': '2',
     },
     'admin.html': {
@@ -170,7 +170,7 @@ def test_register_and_forgot_agree():
 # 2026-12-29（补回 Loop 卡片 wb-loop-card class）：527→528，重算指纹。
 # 2026-12-29（移除 Loop 卡片重复描述 descrow）：528→529，重算指纹。
 # 2026-12-29（恢复 dev-cdd-protal 的 Loop 紧凑卡片头）：529→530，重算指纹。
-ALL_VIEWS = ('531', '1c5a3207a241a4a0')
+ALL_VIEWS = ('534', 'a9f51365009bfddf')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

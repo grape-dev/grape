@@ -222,6 +222,12 @@
             :style="cardAlertStyle(rt)"
             @click="openEngineDetail(rt.id)"
           >
+            <img
+              v-if="watermark(rt.page_type)"
+              :src="watermark(rt.page_type)"
+              class="rtv-watermark"
+              alt=""
+            />
             <div class="rtv-ecard-head">
               <span class="rtv-ename">
                 <span class="rtv-ename-b">{{ rt.alias || engineDisplayName(rt) || '—' }}</span>
@@ -295,13 +301,13 @@
                 <span class="rtv-k">{{ t('label.worker') }}</span>
                 {{ rt.worker_name || (rt.is_local ? t('label.local') : '—') }}
               </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.scene') }}</span
-                ><span v-html="sceneTagSummary(rt.scene_tags)"></span>
+              <div class="rtv-kv rtv-kv-pills">
+                <span class="rtv-k">{{ t('label.scene') }}</span>
+                <span class="rtv-pills" v-html="sceneTagSummary(rt.scene_tags)"></span>
               </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.tags') }}</span
-                ><span v-html="engineTagSummary(rt.agent_tags)"></span>
+              <div class="rtv-kv rtv-kv-pills">
+                <span class="rtv-k">{{ t('label.tags') }}</span>
+                <span class="rtv-pills" v-html="engineTagSummary(rt.agent_tags)"></span>
               </div>
               <!-- Issue #5326：网格卡片仅展示「参与广播」状态文本（只读），修改入口在详情弹窗 -->
               <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
@@ -1877,7 +1883,7 @@ import {
 } from './runtime-plugin-scope.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { pluginsEnabled, isFeatureEnabled, uiConfig } from '@/lib/features'
-import { loadEngineMeta } from '@/lib/engineMeta.js'
+import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
@@ -2262,6 +2268,9 @@ function copyText(txt) {
     app().showToast(t('credential.toast_copied'))
   }
 }
+function watermark(pageType) {
+  return engineWatermark(pageType)
+}
 function healthScoreHtml(rt) {
   const s = rt.health_score
   if (s === null || s === undefined) return '—'
@@ -2287,7 +2296,7 @@ function engineTagSummary(tags) {
   return shown
     .map((x) => {
       const color = RT_TAG_COLORS[x] || 'var(--rtv-tg-all)'
-      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(rtTagLabel(x)) || esc(x)}</span>`
+      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent)">${esc(rtTagLabel(x)) || esc(x)}</span>`
     })
     .join('')
 }
@@ -2298,7 +2307,7 @@ function sceneTagSummary(tags) {
     .map((x) => {
       const dn = sceneDisplayName(x)
       const color = SCENE_TAG_COLORS[x] || 'var(--rtv-scn-default)'
-      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(dn)}</span>`
+      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent)">${esc(dn)}</span>`
     })
     .join('')
 }
@@ -4758,6 +4767,16 @@ onBeforeUnmount(function () {
 .rtv-ecard:hover {
   border-color: var(--wb-field-line, var(--b));
 }
+.rtv-watermark {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  width: 56px;
+  height: 56px;
+  object-fit: contain;
+  opacity: 0.25;
+  pointer-events: none;
+}
 .rtv-ecard-head {
   display: flex;
   align-items: center;
@@ -4868,6 +4887,25 @@ onBeforeUnmount(function () {
 .rtv-ecard-grid .rtv-kv {
   min-width: 0;
 }
+.rtv-ecard-grid .rtv-kv-pills {
+  align-items: flex-start;
+  white-space: normal;
+  overflow: visible;
+}
+.rtv-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 2px;
+  min-width: 0;
+  flex: 1;
+}
+.rtv-pills > span {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .rtv-ecard-grid .rtv-kv-wide {
   grid-column: 1 / -1;
 }
@@ -4922,11 +4960,21 @@ onBeforeUnmount(function () {
   min-width: 0;
 }
 .rtv-ecard-grid .rtv-kv-full {
+  position: relative;
   padding-top: 8px;
+  padding-right: 72px;
   margin-top: 2px;
-  border-top: 1px solid var(--wb-line, var(--b));
   color: var(--wb-ink, var(--t));
   font-weight: 500;
+}
+.rtv-ecard-grid .rtv-kv-full::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 72px;
+  height: 1px;
+  background: var(--wb-line, var(--b));
 }
 .rtv-vellipsis {
   overflow: hidden;
