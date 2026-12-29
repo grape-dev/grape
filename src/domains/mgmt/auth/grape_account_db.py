@@ -1573,7 +1573,8 @@ def resolve_user_id_by_pat_login(provider: str, platform_login: str) -> int | st
             continue
         try:
             cfg = _json.loads(decrypt(raw))
-        except Exception:
+        except (ValueError, RuntimeError) as e:
+            log.warning(f"resolve_user_id_by_pat_login skip unreadable credential ({provider}): {type(e).__name__}")
             continue
         if not isinstance(cfg, dict):
             continue

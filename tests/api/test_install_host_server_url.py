@@ -162,7 +162,7 @@ def test_zero_config_derives_from_existing_keys(monkeypatch):
         "server_base_url": "http://93.184.216.34:8080",
         "browser_callback_url": "http://192.0.2.85:8080",
     }, raising=False)
-    monkeypatch.setattr(install, "_local_private_ipv4", lambda: [])
+    monkeypatch.setattr(install, "_local_private_ipv4", list)
     monkeypatch.setattr(install, "_PROBE_LOCAL_PORTS", False)
     assert install._install_base_urls() == ["http://192.0.2.85:8080",
                                            "http://93.184.216.34:8080"]

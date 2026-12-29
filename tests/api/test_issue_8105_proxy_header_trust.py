@@ -13,7 +13,8 @@ from starlette.datastructures import Headers
 
 from src.api.server_common import attach_health, is_direct_loopback, is_loopback
 from src.domains.authz import routes as authz_routes
-from src.domains.authz.routes import require_service, router as authz_router
+from src.domains.authz.routes import require_service
+from src.domains.authz.routes import router as authz_router
 from src.domains.mgmt.auth.client_ip import get_client_ip
 from src.kernel.auth_sdk import service_token
 from src.kernel.auth_sdk.internal_middleware import InternalAuthMiddleware

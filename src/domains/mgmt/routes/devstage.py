@@ -1,13 +1,14 @@
-from src.kernel.audit.decorators import audited
-from fastapi import APIRouter, HTTPException, Depends
-import os
 import re
 import shlex
 from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+
 from src.api.deps import require_no_session_token
 from src.domains.mgmt.user import db as user_db
 from src.domains.runtime import public as _rt_devstage
+from src.kernel.audit.decorators import audited
 
 DevStageError = _rt_devstage.DevStageError
 _resolve_base_url = _rt_devstage.devstage_base_url
@@ -38,9 +39,10 @@ def _get_ak_sk(user: dict) -> tuple:
 def _annotate_worker_online(envs: list) -> None:
     if not envs:
         return
+    from datetime import datetime, timezone
+
     from src.domains.runtime import public as runtime_public
     from src.domains.runtime.public import derive_runtime_health
-    from datetime import datetime, timezone
     now_ts = datetime.now(timezone.utc).timestamp()
     cred_map: dict[str, str] = {}
     try:
@@ -105,7 +107,7 @@ def _validate_grape_server(value: str) -> str:
         })
     try:
         parts = urlsplit(raw)
-        parts.port
+        _ = parts.port  # 触发端口校验：非法端口会在此抛 ValueError
     except ValueError:
         raise HTTPException(status_code=400, detail={
             "code": 400,
@@ -154,7 +156,6 @@ def update_devstage_config(body: dict = {}, user: dict = Depends(require_no_sess
 @router.get("/templates", operation_id="devstage_templates", summary="List available templates", description="Lists available templates.")
 def list_templates(user: dict = Depends(require_no_session_token)):
     ak, sk = _get_ak_sk(user)
-    import json
     try:
         r = _request("GET", "/open-api-public/v1/templates", ak, sk)
         content = (r if isinstance(r, dict) else {}).get("content", [])
@@ -345,7 +346,8 @@ def delete_environment(devstage_id: str, user: dict = Depends(require_no_session
             _purged = runtime_public.purge_env_credential_any(env_name, _owner_name)
             rids = [int(x) for x in (_purged.get("rids") or [])]
             if rids:
-                from src.kernel.session_manager import db as sm_db, db_lock as sm_lock
+                from src.kernel.session_manager import db as sm_db
+                from src.kernel.session_manager import db_lock as sm_lock
                 with sm_lock:
                     c = sm_db.cursor()
                     for _start in range(0, len(rids), 400):
