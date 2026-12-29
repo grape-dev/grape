@@ -15,6 +15,7 @@ from src.domains.runtime.pr_subscription_summary import (
     mark_pr_subscription_dirty,
     mark_pr_subscription_dirty_by_seq,
 )
+from src.kernel.keyed_lock import KeyedAsyncLockRegistry
 from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
 from src.kernel.config import log
 from src.kernel.issue_ident import (  # Issue #3055 / Issue #6409
@@ -136,15 +137,11 @@ def _events_columns(c) -> set:
 # ====== Per-repo 锁（从旧 event_processor 迁移）======
 # 2026-08-16 事故修复：由 threading.Lock 改为 asyncio.Lock。
 # 旧实现在异步事件循环里同步 acquire，同仓库并发消息会死锁整机（feishu-chat-event-loop-deadlock-fix.md）。
-_repo_locks = {}
-_repo_locks_lock = threading.Lock()
+_repo_locks = KeyedAsyncLockRegistry()
 
 
 def acquire_repo_lock(repo_key: str) -> asyncio.Lock:
-    with _repo_locks_lock:
-        if repo_key not in _repo_locks:
-            _repo_locks[repo_key] = asyncio.Lock()
-        return _repo_locks[repo_key]
+    return _repo_locks.lock_for(repo_key)
 
 
 def _extract_issue_id_from_text(text: str) -> str:
@@ -3914,7 +3911,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                    or failure_info.get("pending_recheck")
                                    or _is_completion_write_error_category(
                                        failure_info.get("finish_reason")))):
-                            if _has_failure_info:
+                            if _has_failure_info_col:
                                 _failure_sql = ", failure_info=?"
                                 _failure_param = (failure_info_json(failure_info),)
                         # Issue #2432：失败终态落库失败节点名（执行失败/超时/重试耗尽统一在终态收口）
@@ -5675,7 +5672,7 @@ def _merge_agent_logs(legacy_items: list, sub_items: list,
 
 
 def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
-                   max_rows: int = AGENT_LOGS_MAX_ROWS) -> tuple[list, bool]:
+                   max_rows: int = AGENT_LOGS_MAX_ROWS, reader=None) -> tuple[list, bool]:
     """读事件处理记录（Issue #4366）：子表 + 旧列**合并**后按上限投影。
 
     返回 (logs, truncated)。单次读 <= max_rows 条且 <= max_bytes 字节（先到为准）。
@@ -5684,15 +5681,23 @@ def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
     """
     if not event_seq:
         return [], False
+
+    def _read_logs(c):
+        rows = c.execute(
+            f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
+            "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
+            (event_seq, max_rows + 1)).fetchall()
+        row = c.execute(
+            "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
+        return rows, row
+
     try:
-        with db_lock:
-            c = db.cursor()
-            rows = c.execute(
-                f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
-                "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
-                (event_seq, max_rows + 1)).fetchall()
-            row = c.execute(
-                "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
+        if reader is not None:
+            with reader() as c:
+                rows, row = _read_logs(c)
+        else:
+            with db_lock:
+                rows, row = _read_logs(db.cursor())
         sub_items = [_agent_log_row_item(r) for r in reversed(rows)]
         legacy_items = _agent_logs_from_legacy_items(row[0] if row else None)
         return _merge_agent_logs(legacy_items, sub_items, max_bytes, max_rows)

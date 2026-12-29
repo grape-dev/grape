@@ -99,8 +99,7 @@ def split_topology(monkeypatch):
 
     from contextlib import contextmanager
 
-    from src.kernel import bulk_read
-    from src.kernel import db_registry, session_manager
+    from src.kernel import bulk_read, db_registry, session_manager
 
     opened = {"mgmt": 0}
     real_reader = bulk_read.reader

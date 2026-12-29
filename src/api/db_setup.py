@@ -10706,8 +10706,7 @@ from src.domains.runtime.migrations.session_tmpdir_metrics_columns import (
     verify_session_tmpdir_metrics_columns as _post_session_tmpdir_metrics_columns,
 )
 register_migration(
-    # 取号 202612210004：202612210003 已被 issue7074 review-pass 快照列合入占用（同号异名台账会永久跳过）。
-    version="202612210004",
+    version="202612290001",
     name="issue7146-session-tmpdir-metrics-columns",
     kind="safe",
     fn=_fn_session_tmpdir_metrics_columns,

@@ -11,6 +11,7 @@ from src.kernel.git_limits import (
     resolve_clone_timeout,
     resolve_watchdog_margin,
 )
+from src.kernel.keyed_lock import KeyedLockRegistry
 from src.kernel.baseline_naming import (
     expected_baseline_source,
     is_local_baseline_sentinel,
@@ -2099,18 +2100,13 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                                token=token, tip_info=tip_info,
                                baseline_source=baseline_source)
 
-_lock_guard = threading.Lock()
+_repo_locks = KeyedLockRegistry()
 
-_repo_locks = {}
-
-def _lock_for(repo_key: str) -> threading.Lock:
-    with _lock_guard:
-        if repo_key not in _repo_locks:
-            _repo_locks[repo_key] = threading.Lock()
-        return _repo_locks[repo_key]
+def _lock_for(repo_key: str):
+    return _repo_locks.handle(repo_key)
 
 
-def _repo_lock(base: str) -> threading.Lock:
+def _repo_lock(base: str):
     return _lock_for(os.path.realpath(base))
 
 class _RepoLockStateChanged(RuntimeError):
@@ -2119,12 +2115,8 @@ class _RepoLockStateChanged(RuntimeError):
 
 @contextlib.contextmanager
 def _repo_lock_released(base: str):
-    lock = _repo_lock(base)
-    lock.release()
-    try:
+    with _repo_locks.released(os.path.realpath(base)):
         yield
-    finally:
-        lock.acquire()
 
 
 def _repo_lock_released_retry(base: str, operation, revalidate):
@@ -2683,7 +2675,22 @@ _GIT_TIMEOUT_RETURN_CODE = 124
 
 def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
              provider: str = "", username: str = "", repo_key: str = "",
-             ca_bundle: str = "", binary: bool = False):
+             ca_bundle: str = "", binary: bool = False, input_text: str = ""):
+    """执行 git；凭据/TLS 经环境（GIT_CONFIG_COUNT）注入，不进 argv、不进日志。
+
+    ``input_text`` 作为 stdin 送入（`update-ref --stdin` 这类批量写入用），默认空串
+    表示不写 stdin。
+
+    鉴权来源沿用 arch-weekly-11 的派生链（clone_params / clone_identity），
+    注入机制承接 Issue #3580/R9：token 不落进程参数（`ps`/错误输出均不可见）；
+    R4：自建实例 CA 以 `http.sslCAInfo` 注入，`http.followRedirects=false`
+    防止凭据随重定向外泄。
+
+    scheme 由平台卡 clone_auth 决定（gitcode/github=x-access-token 现状，
+    gitlab=oauth2，gitee=basic_password）；传 repo_key 时自动按卡解析 scheme 与 CA。
+    ``binary=True`` 时以字节返回 stdout/stderr（凭据扫描需原始字节，避免文本解码
+    漏掉 UTF-16/二进制内容）；默认仍为文本，保持既有调用方语义不变。
+    """
     from src.domains.runtime.vcs.clone_endpoint import (
         CloneEndpointError as _CloneEndpointError,
     )
@@ -2733,8 +2740,16 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
         env[f"GIT_CONFIG_VALUE_{_i}"] = _v
     env["GIT_CONFIG_COUNT"] = str(_offset + len(_pairs))
     try:
-        return subprocess.run(cmd, env=env, capture_output=True, text=not binary,
-                              timeout=timeout)
+        _stdin = None
+        _text_kwargs = {"text": not binary}
+        if input_text:
+            # refname 必须是 UTF-8；文本模式默认按 locale（Windows zh-CN 为 cp936）
+            # 编码 stdin，与 git 期望的编码不一致，故显式固定。
+            _stdin = input_text.encode("utf-8") if binary else input_text
+            if not binary:
+                _text_kwargs["encoding"] = "utf-8"
+        return subprocess.run(cmd, env=env, capture_output=True,
+                              input=_stdin, timeout=timeout, **_text_kwargs)
     except subprocess.TimeoutExpired as e:
         def _timeout_text(v) -> str:
             if not v:
@@ -5379,7 +5394,10 @@ def _write_session_alternates(session: str, source_common: str) -> str:
     try:
         os.makedirs(os.path.dirname(alt_path), exist_ok=True)
         tmp = alt_path + ".grape-tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        # 行尾必须只有 LF：Windows 文本模式会把换行写成 CRLF，而 git 解析
+        # alternates 时只按 LF 断行、不裁尾随的 CR，路径多带一个 CR 会让整个
+        # 对象库被判为不存在（对象查询全失败）。
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(target + "\n")
         os.replace(tmp, alt_path)
     except OSError as e:
@@ -5390,7 +5408,7 @@ def _write_session_alternates(session: str, source_common: str) -> str:
 def _copy_base_tracking_refs(session: str, source_common: str,
                              token: str = "") -> None:
     r = _run_git(["-C", source_common, "for-each-ref",
-                  "--format=%(objectname) %(refname)",
+                  "--format=%(objectname) %(refname) %(symref)",
                   "refs/remotes", "refs/tags", "refs/grape-preserved"],
                  token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
     if r is None or r.returncode != 0:
@@ -5398,18 +5416,55 @@ def _copy_base_tracking_refs(session: str, source_common: str,
                     f"{source_common}: "
                     f"{((r.stderr if r is not None else 'git exec failed') or '')[:200]}")
         return
+    # 逐条 update-ref 会在单个会话上拉起上千个 git 进程（Windows 下密集进程创建
+    # 偶发 DLL 初始化失败，弹硬错误框并卡住），改为 `--stdin` 批量写入。命令用
+    # `-z` 的 NUL 分隔形式，因为文本模式的 stdin 会把换行写成 CRLF、git 不认。
+    updates = []
+    symrefs = []
     for line in (r.stdout or "").splitlines():
         parts = line.split()
-        if len(parts) != 2:
+        if len(parts) < 2:
             continue
-        sha, ref = parts
+        sha, ref = parts[0], parts[1]
         if not ref.startswith(("refs/remotes/", "refs/tags/", "refs/grape-preserved/")):
             continue
-        upd = _run_git(["-C", session, "update-ref", ref, sha],
-                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        # 符号引用（clone 形态的 refs/remotes/origin/HEAD）不能直接 update：同一
+        # 事务里经 symref 解引用更新同一目标会被 git 整批拒绝，故先把目标 ref
+        # 写入，再用 symbolic-ref 重建指针。见下方 symrefs。
+        if len(parts) >= 3 and parts[2]:
+            symrefs.append((ref, parts[2]))
+            continue
+        updates.append((ref, sha))
+    if not updates and not symrefs:
+        return
+    # `-z` 下 update 需给出 oldvalue，空值表示不校验当前指向。
+    cmds = [f"update {ref}\0{sha}\0\0" for ref, sha in updates]
+    if cmds:
+        upd = _run_git(["-C", session, "update-ref", "--stdin", "-z"],
+                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT,
+                       input_text="".join(cmds))
         if upd is None or upd.returncode != 0:
-            _err = ((upd.stderr if upd is not None else "git exec failed") or "").strip()
-            log.warning(f"repogit relocate: copy base tracking ref failed {ref} "
+            # --stdin 是单事务：任一条失败整批都不落盘。回退到逐条写入，让一个坏
+            # ref（对象缺失/名字非法）只丢自身，而不是把可用 ref 一起丢掉。
+            _batch_err = ((upd.stderr if upd is not None else "git exec failed") or "")[:200]
+            failed = []
+            for ref, sha in updates:
+                u = _run_git(["-C", session, "update-ref", ref, sha],
+                             token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+                if u is None or u.returncode != 0:
+                    failed.append(ref)
+            if failed:
+                log.warning(f"repogit relocate: copy base tracking refs failed "
+                            f"session={session}: {len(failed)} refs: "
+                            f"batch={_batch_err} first={failed[0]}")
+    # 目标 ref 已写入后再重建符号引用，避免 clone 形态下 origin/HEAD 连同目标
+    # 一起被整批拒绝。
+    for ref, target in symrefs:
+        sr = _run_git(["-C", session, "symbolic-ref", ref, target],
+                      token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if sr is None or sr.returncode != 0:
+            _err = ((sr.stderr if sr is not None else "git exec failed") or "").strip()
+            log.warning(f"repogit relocate: recreate symbolic ref failed {ref} "
                         f"session={session}: {_err[:200]}")
 
 
@@ -5425,16 +5480,18 @@ def _alternates_missing_targets(gitdir: str, common_dir: str = "") -> list:
             continue
         objects_dir = os.path.join(d, "objects")
         try:
-            with open(alt_path, "r", encoding="utf-8") as f:
-                lines = f.read().splitlines()
+            # newline="" 保留 CR：git 只按 LF 断行、不裁尾随 CR，文本模式的通用换行
+            # 会在判定前吃掉 CR，使仅由 CRLF 造成的脏行逃过闸门。尾随 CR 视为需
+            # 修复，交给 _repair_session_alternates 以 LF 重写。
+            with open(alt_path, "r", encoding="utf-8", newline="") as f:
+                raw = f.read()
         except OSError:
             continue
-        for line in lines:
-            line = (line or "").strip()
+        for line in raw.split("\n"):
             if not line or line.startswith("#"):
                 continue
             target = line if os.path.isabs(line) else os.path.join(objects_dir, line)
-            if not os.path.isdir(target):
+            if line.endswith("\r") or not os.path.isdir(target):
                 missing.append(target)
     return missing
 
@@ -5769,7 +5826,9 @@ def _ensure_object_reachable(session: str, wt_dir: str, sha: str, token: str = "
         try:
             info = os.path.join(session, "objects", "info")
             os.makedirs(info, exist_ok=True)
-            with open(os.path.join(info, "alternates"), "a", encoding="utf-8") as f:
+            # 追加行同样只能带 LF：CRLF 会让 git 把整行当成不存在的对象库路径。
+            with open(os.path.join(info, "alternates"), "a", encoding="utf-8",
+                      newline="\n") as f:
                 f.write(os.path.join(old_common, "objects") + "\n")
         except OSError:
             return False

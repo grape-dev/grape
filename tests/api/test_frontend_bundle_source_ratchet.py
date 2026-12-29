@@ -7,12 +7,12 @@ sys.path.insert(0, str(REPO / "scripts"))
 from frontend_bundle_source import ENTRIES, NO_PAGE, bundles, entries
 
 FROZEN = {
-    "account-view.js": ("0442ad53", None, "f9cb25916d15d928", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
+    "account-view.js": ("218f52eb", None, "64225b1ffc5fd0d6", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
     "admin-view.js": ("d4d77515", None, "c8e34cecc37f1735", ["components/GwIconSprite.vue", "components/ui/AGButton.vue", "components/ui/AGHelp.vue", "components/ui/AGModal.vue", "components/ui/AGPill.vue", "composables/useAdminApi.js", "composables/useGlobalWorkersActions.js", "composables/useGlobalWorkersApi.js", "composables/useGlobalWorkersData.js", "composables/useGlobalWorkersState.js", "composables/useI18n.js", "lib/bot-summary.js", "views/AdminAuthz.vue", "views/AdminChannels.vue", "views/AdminGlobalWorkersTabs.vue", "views/AdminPlatforms.vue", "views/AdminSystemLlm.vue", "views/AdminView.vue", "views/components/AdminGlobalWorkers/CommandModal.vue", "views/components/AdminGlobalWorkers/OverviewLanding.vue", "views/components/AdminGlobalWorkers/ProviderDetail.vue", "views/components/AdminGlobalWorkers/ProviderForm.vue", "views/components/AdminGlobalWorkers/ProviderList.vue", "views/components/AdminGlobalWorkers/ProviderOverview.vue", "views/components/AdminGlobalWorkers/RiskPopover.vue", "views/components/AdminGlobalWorkers/RowMenu.vue", "views/components/AdminGlobalWorkers/SandboxPanel.vue", "views/components/AdminGlobalWorkers/TemplatePanel.vue", "views/components/AdminGlobalWorkers/WorkerForm.vue", "views/components/AdminGlobalWorkers/WorkerList.vue", "views/components/AdminGlobalWorkers/display.js", "views/components/AdminGlobalWorkers/global-workers.css", "views/components/ProviderTable.vue", "views/components/ValidationBadge.vue", "views/components/WorkerTable.vue", "views/entries/admin-view.js"]),
     "agent-view.js": ("e21ee0e7", None, "6c9e366c6d7e5e54", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/event-receipt-status.js", "lib/roles.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
     "autopilot-view.js": ("21b742e0", '6f0fd5e0', "30d3c7ae79079378", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/features.js", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
     "chat-view.js": ("2c07a34f", None, "12d9e369cd96fd98", ["components/ui/TinyLoadingTip.vue", "lib/constants.js", "lib/features.js", "lib/onboard.js", "views/ChatView.vue", "views/entries/chat-view.js"]),
-    "dashboard-view.js": ("48793794", '772c5a7b', "be6c5a550e7c4be3", ["components/AGSearchSelect.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/branchFilter.js", "lib/credential-health.js", "lib/features.js", "lib/linked-repo.js", "lib/naming-presets.js", "lib/repo-key.js", "lib/repo-provider.js", "lib/repos-bind-handoff.js", "lib/repos-managed.js", "lib/ringArc.js", "lib/roles.js", "lib/skillPicker.js", "styles/bridge.css", "views/DashboardView.vue", "views/entries/dashboard-view.js"]),
+    "dashboard-view.js": ("897cba8a", '8cc54db5', "75228e4f46ae2ff0", ["components/AGSearchSelect.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/branchFilter.js", "lib/credential-health.js", "lib/features.js", "lib/linked-repo.js", "lib/naming-presets.js", "lib/repo-key.js", "lib/repo-provider.js", "lib/repos-bind-handoff.js", "lib/repos-managed.js", "lib/ringArc.js", "lib/roles.js", "lib/skillPicker.js", "styles/bridge.css", "views/DashboardView.vue", "views/entries/dashboard-view.js"]),
     "event-view.js": ("ed91ea44", '8c322f1a', "85dace298b6d0bb7", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/constants.js", "lib/event-issue-nav.js", "lib/event-receipt-status.js", "lib/pollGuard.js", "lib/roles.js", "lib/stage-meta.js", "styles/bridge.css", "views/EventView.vue", "views/entries/event-view.js"]),
     "feedback-dialog.js": ("889fca0c", None, "d2d480bd74279349", ["views/FeedbackDialog.vue", "views/entries/feedback-dialog.js"]),
     "forgot-view.js": ("9a7dc5b3", None, "127d7af7aacb43f7", ["views/ForgotView.vue", "views/entries/forgot-view.js"]),
@@ -22,8 +22,8 @@ FROZEN = {
     "login-view.js": ("d2bee52d", '1737f541', "a7357f40989710c1", ["views/LoginView.vue", "views/entries/login-view.js"]),
     "my-feedback-detail.js": ("f2bc0e2a", None, "e7efc2dbf769f8ca", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "views/MyFeedbackDetail.vue", "views/entries/my-feedback-detail.js"]),
     "my-feedback.js": ("ab1be5a4", None, "6b92cc4fc6dd3328", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "views/MyFeedback.vue", "views/entries/my-feedback.js"]),
-    "observability-view.js": ("2412268d", None, "5d0c5cad51631554", ["components/UserDashboards.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "views/ObservabilityView.vue", "views/entries/observability-view.js"]),
-    "onboarding-view.js": ("fee2b301", '1074d2a6', "bb020e5ca969d836", ["components/BindDialog.vue", "styles/bridge.css", "views/OnboardingView.vue", "views/entries/onboarding-view.js"]),
+    "observability-view.js": ("6d55f273", None, "5eac905f936f4edd", ["components/UserDashboards.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "views/ObservabilityView.vue", "views/entries/observability-view.js"]),
+    "onboarding-view.js": ("ef3d877d", 'c8825c4a', "80b3b48377e39ce3", ["components/BindDialog.vue", "styles/bridge.css", "views/OnboardingView.vue", "views/entries/onboarding-view.js"]),
     "organizations.js": ("295a3f1b", None, "be6c00e158846281", ["components/BindDialog.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/authzProjection.js", "views/Organizations.vue", "views/entries/organizations.js"]),
     "permissions-view.js": ("780f18de", None, "a7ceef5102dd45a2", ["lib/authzProjection.js", "views/PermissionsView.vue", "views/entries/permissions-view.js", "views/permissions/helpers.js", "views/permissions/useKeyAdmin.js", "views/permissions/useRoleAdmin.js"]),
     "pipeline.js": ("f741a74b", None, "7e22b3e5132519d4", ["lib/repo-key.js", "lib/roles.js", "lib/stage-meta.js", "views/Pipeline.vue", "views/entries/pipeline.js"]),
@@ -37,12 +37,12 @@ FROZEN = {
 }
 
 SHIPPED = {
-    "account-view.js": ("0442ad53", None, "f9cb25916d15d928", None),
+    "account-view.js": ("218f52eb", None, "64225b1ffc5fd0d6", None),
     "admin-view.js": ("d4d77515", None, "c8e34cecc37f1735", None),
     "agent-view.js": ("e21ee0e7", None, "6c9e366c6d7e5e54", None),
     "autopilot-view.js": ("21b742e0", '6f0fd5e0', "30d3c7ae79079378", 'fd648839314c82d6'),
     "chat-view.js": ("2c07a34f", None, "12d9e369cd96fd98", None),
-    "dashboard-view.js": ("48793794", '772c5a7b', "be6c5a550e7c4be3", '1a45f319db4cfa6a'),
+    "dashboard-view.js": ("897cba8a", '8cc54db5', "75228e4f46ae2ff0", 'b5fc843df95d4895'),
     "event-view.js": ("ed91ea44", '8c322f1a', "85dace298b6d0bb7", '473347ecbb36687f'),
     "feedback-dialog.js": ("889fca0c", None, "d2d480bd74279349", None),
     "forgot-view.js": ("9a7dc5b3", None, "127d7af7aacb43f7", None),
@@ -52,8 +52,8 @@ SHIPPED = {
     "login-view.js": ("d2bee52d", '1737f541', "a7357f40989710c1", '9e38c73d758a8d02'),
     "my-feedback-detail.js": ("f2bc0e2a", None, "e7efc2dbf769f8ca", None),
     "my-feedback.js": ("ab1be5a4", None, "6b92cc4fc6dd3328", None),
-    "observability-view.js": ("2412268d", None, "5d0c5cad51631554", None),
-    "onboarding-view.js": ("fee2b301", '1074d2a6', "bb020e5ca969d836", 'a0045c615bb772d5'),
+    "observability-view.js": ("6d55f273", None, "5eac905f936f4edd", None),
+    "onboarding-view.js": ("ef3d877d", 'c8825c4a', "80b3b48377e39ce3", '760799611c06d751'),
     "organizations.js": ("295a3f1b", None, "be6c00e158846281", None),
     "permissions-view.js": ("780f18de", None, "a7ceef5102dd45a2", None),
     "pipeline.js": ("f741a74b", None, "7e22b3e5132519d4", None),

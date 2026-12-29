@@ -48,7 +48,7 @@
       <!-- ═══ 页内大 Tab（三视图） ═══ -->
       <div class="obv-bigtabs">
         <a
-          v-for="v in ['overview', 'devices', 'inspect', 'plugins', 'mine']"
+          v-for="v in ['overview', 'devices', 'inspect', 'plugins']"
           :key="v"
           :class="{ on: section === v }"
           @click="switchSection(v)"
@@ -5305,7 +5305,7 @@ onMounted(function () {
   }
   const sec = deepSbx
     ? 'devices'
-    : props.initialSection && ['overview', 'devices', 'inspect', 'plugins', 'mine'].includes(props.initialSection)
+    : props.initialSection && ['overview', 'devices', 'inspect', 'plugins'].includes(props.initialSection)
       ? props.initialSection
       : 'overview'
   section.value = sec

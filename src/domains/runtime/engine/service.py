@@ -9016,6 +9016,7 @@ def _complete_task_event_complete(state):
         _failure_info = completion_failure_info(state.completion_verdict)
     if state.status == "failed":
         _fail_error_class = ""
+        _retry_rec = {}
         try:
             from src.domains.runtime.engine.transient_retry import (
                 resolve_failure_retry_record)
@@ -9038,6 +9039,11 @@ def _complete_task_event_complete(state):
             cause=state.sig_cause, error_frames=state.task_errors,
             error_class=_fail_error_class,
             sandbox_id=state.sig_sandbox_id or None)
+        try:
+            from src.domains.runtime.engine.transient_retry import attach_retry_context
+            attach_retry_context(_failure_info, _retry_rec)
+        except Exception as _rce:
+            log.warning(f"complete_task: attach retry context failed for {state.task_id}: {_rce}")
         if state.dv_failed and isinstance(_failure_info, dict):
             from src.domains.runtime.agents.failure_info import (
                 merge_delivery_unverified_failure_info)
@@ -11129,6 +11135,7 @@ def _fail_task_archive_and_summary(state):
         try:
             from src.domains.runtime.event_store import update_event_complete
             from src.api.event_archive import finalize_event_archive
+            _retry_rec = {}
             try:
                 from src.domains.runtime.engine.transient_retry import (
                     format_stream_failure_result, resolve_failure_retry_record)
@@ -11202,6 +11209,11 @@ def _fail_task_archive_and_summary(state):
                                                _fail_full, state.exit_code,
                                                error_class=state.fail_error_class,
                                                error_frames=state.task_errors)
+            try:
+                from src.domains.runtime.engine.transient_retry import attach_retry_context
+                attach_retry_context(_fail_info, _retry_rec)
+            except Exception as _rce:
+                log.warning(f"fail_task: attach retry context failed for {state.task_id}: {_rce}")
             if isinstance(state.term_rd, dict) and state.term_rd.get("attribution"):
                 from src.domains.runtime.agents.failure_info import apply_termination_attribution
                 _fail_info = apply_termination_attribution(
@@ -13664,14 +13676,8 @@ def sync_task_session_token(task_id: str, force: bool = False,
 
                 snapshot_token = str(env.get("GRAPE_SESSION_TOKEN") or "")
                 info = verify_session_token(snapshot_token) if snapshot_token else None
-                from src.kernel.repo_key import same_repo_key as _same_rk_sync
-                token_ok = bool(
-                    info
-                    and info.get("session_key") == task_id
-                    and info.get("repo_key")
-                    and _same_rk_sync(info.get("repo_key"), repo_key)
-                    and info.get("agent_type") == agent_type
-                )
+                from src.kernel.auth_sdk.auth_token import session_token_matches_task as _token_matches_task
+                token_ok = _token_matches_task(info, task_id, repo_key, agent_type)
                 if token_ok and not force:
                     if renew_window and renew_window > 0:
                         _remain = _session_token_remaining(snapshot_token)
@@ -13766,16 +13772,10 @@ def _read_task_env_extra_for_clear(c, task_id: str, is_mysql: bool):
     return row[0], row[1] or "", row[2] or ""
 def _snapshot_token_is_valid_new(snapshot_token: str, task_id: str,
                                   task_repo_key: str, task_agent_type: str) -> bool:
-    from src.kernel.auth_sdk.auth_token import verify_session_token
-    from src.kernel.repo_key import same_repo_key as _same_rk_clear
-    info = verify_session_token(snapshot_token)
-    return bool(
-        info
-        and info.get("session_key") == task_id
-        and info.get("repo_key") and task_repo_key
-        and _same_rk_clear(info.get("repo_key"), task_repo_key)
-        and info.get("agent_type") == task_agent_type
-    )
+    from src.kernel.auth_sdk.auth_token import (
+        session_token_matches_task, verify_session_token)
+    return session_token_matches_task(
+        verify_session_token(snapshot_token), task_id, task_repo_key, task_agent_type)
 def _cas_clear_snapshot_token(c, task_id: str, env: dict, raw) -> str:
     env.pop("GRAPE_SESSION_TOKEN", None)
     sealed = _encrypt_env_extra_for_write(env)

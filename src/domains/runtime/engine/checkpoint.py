@@ -7,10 +7,12 @@ import re
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from src.domains.runtime.engine.liveness import EFFECTIVE_PROGRESS_EVENT_TYPES
+from src.kernel.keyed_lock import KeyedLockRegistry
 
 log = logging.getLogger("devops-bot")
 
@@ -173,54 +175,34 @@ def checkpoint_path(task_id: str, base_dir: Optional[str] = None) -> str:
     return os.path.join(_checkpoint_dir(base_dir), f"{tid}.json")
 
 
-_PATH_LOCKS: Dict[str, threading.Lock] = {}
-_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS = KeyedLockRegistry()
 
 
-def _path_thread_lock(path: str) -> threading.Lock:
-    with _PATH_LOCKS_GUARD:
-        lk = _PATH_LOCKS.get(path)
-        if lk is None:
-            lk = threading.Lock()
-            _PATH_LOCKS[path] = lk
-        return lk
-
-
-class _PathWriteLock:
-
-    def __init__(self, path: str):
-        self.path = path
-        self._tl = _path_thread_lock(path)
-        self._fd: Optional[int] = None
-
-    def __enter__(self) -> "_PathWriteLock":
-        self._tl.acquire()
+@contextmanager
+def _path_write_lock(path: str):
+    with _PATH_LOCKS.hold(path):
+        fd: Optional[int] = None
         try:
-            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-            self._fd = os.open(self.path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 import fcntl
-                fcntl.flock(self._fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX)
             except Exception as e:
                 log.debug(f"checkpoint: flock(LOCK_EX) degraded to lockless: {e}")
         except Exception as e:
             log.debug(f"checkpoint: write lock setup degraded: {e}")
-            self._fd = None
-        return self
-
-    def __exit__(self, *exc) -> bool:
+            fd = None
         try:
-            if self._fd is not None:
+            yield
+        finally:
+            if fd is not None:
                 try:
                     import fcntl
-                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
                 except Exception:
                     pass
-                os.close(self._fd)
-                self._fd = None
-        finally:
-            self._tl.release()
-        return False
+                os.close(fd)
 
 
 def _read_json_locked(path: str) -> Optional[Dict[str, Any]]:
@@ -249,7 +231,7 @@ def _write_json_locked(path: str, payload: Dict[str, Any]) -> None:
 
 
 def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
-    with _PathWriteLock(path):
+    with _path_write_lock(path):
         _write_json_locked(path, payload)
 
 
@@ -269,7 +251,7 @@ def record_handoff(task_id: str, *, source_task_id: str = "", source_session_id:
         "snapshot_path": path,
     }
     try:
-        with _PathWriteLock(path):
+        with _path_write_lock(path):
             payload: Dict[str, Any] = _read_json_locked(path) or {}
             payload.setdefault("task_id", str(task_id or ""))
             payload.setdefault("events", [])
@@ -398,7 +380,7 @@ class TaskCheckpoint:
             _snap = self._collect_snapshot()
             if _snap:
                 payload["progress_snapshot"] = _snap
-            with _PathWriteLock(self.path):
+            with _path_write_lock(self.path):
                 _handoff = self._handoff
                 if not _handoff:
                     _existing = _read_json_locked(self.path)
@@ -416,7 +398,7 @@ class TaskCheckpoint:
 
     def clear(self) -> None:
         clear_activity(self.task_id)
-        with _PathWriteLock(self.path):
+        with _path_write_lock(self.path):
             _snap = _read_json_locked(self.path)
             if isinstance(_snap, dict):
                 _cand = _snap.get("handoff")

@@ -487,7 +487,7 @@ def _sandbox_server_cache_path() -> str:
 def _read_sandbox_server_cache() -> dict:
     try:
         import json as _json
-        with open(_sandbox_server_cache_path(), "r") as f:
+        with open(_sandbox_server_cache_path(), "r", encoding="utf-8") as f:
             _d = _json.load(f)
         return _d if isinstance(_d, dict) else {}
     except Exception:
@@ -507,7 +507,7 @@ def _write_sandbox_server_cache(provider_id: "int | str", url: str) -> None:
             return
         _d[_key] = url
         os.makedirs(os.path.dirname(_sandbox_server_cache_path()), exist_ok=True)
-        with open(_sandbox_server_cache_path(), "w") as f:
+        with open(_sandbox_server_cache_path(), "w", encoding="utf-8") as f:
             _json.dump(_d, f)
         os.chmod(_sandbox_server_cache_path(), 0o600)
     except Exception as _e:
@@ -654,7 +654,7 @@ def _probe_cache_write_version(cur_version: str) -> str:
     if cur_version:
         return cur_version
     try:
-        with open(_probe_state_json_path(), "r") as f:
+        with open(_probe_state_json_path(), "r", encoding="utf-8") as f:
             _old = json.load(f) or {}
         if isinstance(_old, dict):
             return str(_old.get("worker_version") or "").strip()
@@ -667,7 +667,7 @@ def _load_probe_cache(cur_version: str) -> tuple[dict, str, int]:
     import datetime as _dt
 
     try:
-        with open(_probe_state_json_path(), "r") as f:
+        with open(_probe_state_json_path(), "r", encoding="utf-8") as f:
             _raw = json.load(f) or {}
     except FileNotFoundError:
         return {}, "", 0
@@ -746,7 +746,7 @@ def _write_provider_configs_cache(configs: dict) -> None:
         os.makedirs(os.path.dirname(_provider_configs_cache_path()), exist_ok=True)
         old_umask = os.umask(0o077)
         try:
-            with open(_provider_configs_cache_path(), "w") as f:
+            with open(_provider_configs_cache_path(), "w", encoding="utf-8") as f:
                 _json.dump(_safe, f)
             os.chmod(_provider_configs_cache_path(), 0o600)
         finally:
@@ -758,7 +758,7 @@ def _write_provider_configs_cache(configs: dict) -> None:
 def _read_whoami_cache() -> dict:
     try:
         import json as _json
-        with open(_whoami_json_path(), "r") as f:
+        with open(_whoami_json_path(), "r", encoding="utf-8") as f:
             return _json.load(f) or {}
     except Exception:
         return {}
@@ -772,7 +772,7 @@ def _write_whoami_cache(data: dict) -> None:
         _os.makedirs(_os.path.dirname(_p), exist_ok=True)
         _safe = {k: data.get(k, "") for k in
                  ("credential_id", "name", "cred_type", "platform", "scope", "credential_uid")}
-        with open(_p, "w") as f:
+        with open(_p, "w", encoding="utf-8") as f:
             _json.dump(_safe, f, ensure_ascii=False, indent=1)
         _os.chmod(_p, 0o600)
     except Exception as e:
@@ -798,7 +798,7 @@ def _read_provider_configs_cache() -> dict:
     try:
         import json as _json
         from src.kernel.crypto import decrypt as _decrypt
-        with open(_provider_configs_cache_path(), "r") as f:
+        with open(_provider_configs_cache_path(), "r", encoding="utf-8") as f:
             _raw = _json.load(f)
         _result = {}
         for _prov, _cfg in _raw.items():
@@ -3068,7 +3068,7 @@ def main():
                     "probed_at": _probed_at,
                     "ok": True,
                 }
-            with open(_probe_state_json_path(), "w") as f:
+            with open(_probe_state_json_path(), "w", encoding="utf-8") as f:
                 _write_ver = _probe_cache_write_version(_cur_ver)
                 json.dump({"worker_version": _write_ver, "templates": _new}, f,
                           ensure_ascii=False, indent=1)

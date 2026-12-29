@@ -15,7 +15,7 @@ import threading
 
 import time
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from typing import Literal
 
@@ -318,7 +318,7 @@ _REVEAL_MAX_PER_WINDOW = 10
 def _count_reveals_in_window(user_id: str) -> int:
     try:
         from src.kernel.session_manager import db as _sdb, db_lock as _sdl
-        since = (datetime.utcnow() - timedelta(seconds=_REVEAL_WINDOW_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+        since = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=_REVEAL_WINDOW_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
         with _sdl:
             c = _sdb.cursor()
             c.execute(
@@ -837,12 +837,17 @@ def list_api_keys(user: dict = Depends(require_no_session_token)):
         active = by_ref.get(f"key:{t['id']}", [])
         grant_count = len(active)
         granted_scopes = sorted({str(b.get("scope_ref") or "") for b in active if b.get("scope_ref")})
+        raw_last_used = t.get("last_used_at")
+        if raw_last_used is not None:
+            raw_last_used_str = str(raw_last_used).strip()
+            if re.fullmatch(r"-?[0-9]+", raw_last_used_str) and int(raw_last_used_str) <= 0:
+                raw_last_used = None
         items.append({
             "id": t["id"],
             "name": t["name"],
             "prefix": API_KEY_PREFIX + "••••",
             "created_at": normalize_event_time(t.get("created_at")),
-            "last_used_at": normalize_event_time(t.get("last_used_at")) if t.get("last_used_at") else None,
+            "last_used_at": normalize_event_time(raw_last_used) if raw_last_used else None,
             "valid_until": normalize_event_time(valid_until) if valid_until else None,
             "status": status,
             "grant_count": grant_count,

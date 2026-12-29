@@ -1,4 +1,4 @@
-"""runtime_credentials 的会话临时根空间预检指标列（迁移 202612210004）。
+"""runtime_credentials 的会话临时根空间预检指标列（迁移 202612290001）。
 
 Issue #7146：会话临时根注入前按剩余空间/占用率预检，回退、高占用与启动前阻断的累计量
 只在进程内可见——远端 worker 没有 ``/metrics`` 端点，多节点拓扑下这些计数不可达。
@@ -66,14 +66,14 @@ def verify_session_tmpdir_metrics_columns(conn=None) -> None:
     missing = [col for col, _ in COLUMNS if col not in present]
     if missing:
         raise RuntimeError(
-            f"202612210004 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202612290001 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202612210004 post_check 通过：{TABLE} 会话临时根指标列齐全"
+    log.info(f"202612290001 post_check 通过：{TABLE} 会话临时根指标列齐全"
              f"（{len(COLUMNS)} 列）")
 
 
 MIGRATION = {
-    "version": "202612210004",
+    "version": "202612290001",
     "name": "issue7146-session-tmpdir-metrics-columns",
     "kind": "safe",
     "fn": add_session_tmpdir_metrics_columns,

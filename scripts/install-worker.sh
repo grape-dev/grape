@@ -1235,7 +1235,7 @@ fi
 # 缺 SDK 时模板扫描静默跳过（"platform 'devbox' SDK not installed"）→ 引擎
 # 永远注册不上（离线包装了 wheel 但这份 bash 清单漏了它，实测 venv 仍缺——
 # 两份清单须同步改）。wheel 已在离线包 wheels/（py3-none-any 全平台通用）。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client psutil ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
@@ -2627,6 +2627,33 @@ MAX_RESTARTS=10
 RESTART_WINDOW=3600
 RESTART_DELAY=5
 
+# Issue #4758：只注入 GRAPE_AUTH_FILE 时，启动阶段归一导出 GRAPE_SESSION_TOKEN，
+# 使 grape CLI 与技能 Prerequisites 口径一致。显式 token 优先；文件不可读/为空 → 明确
+# 报错并非零退出。不回显 token。
+# 口径（D14）：仅 ASCII 空白（space/tab/CR/LF/VT/FF）视为空白，经 LC_ALL=C tr 处理
+# （locale 无关）；Unicode 空白（如 NBSP）保留为显式 token，与 repo 版/Python/ps1/shim 一致。
+if [ -f "$ENV_FILE" ]; then
+  set -a; . "$ENV_FILE"; set +a
+fi
+_grape_explicit_tok="\$(printf %s "\${GRAPE_SESSION_TOKEN:-}" | LC_ALL=C tr -d '[:space:]')"
+if [ -z "\$_grape_explicit_tok" ]; then
+  unset GRAPE_SESSION_TOKEN
+fi
+if [ -z "\$_grape_explicit_tok" ] && [ -n "\${GRAPE_AUTH_FILE:-}" ]; then
+  if [ ! -f "\$GRAPE_AUTH_FILE" ]; then
+    echo "[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: \$GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
+    exit 1
+  fi
+  _grape_auth_tok="\$(cat "\$GRAPE_AUTH_FILE" 2>/dev/null | LC_ALL=C tr -d '[:space:]')"
+  if [ -z "\$_grape_auth_tok" ]; then
+    echo "[start-worker] ERROR: GRAPE_AUTH_FILE is empty: \$GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
+    exit 1
+  fi
+  export GRAPE_SESSION_TOKEN="\$_grape_auth_tok"
+  unset _grape_auth_tok
+fi
+unset _grape_explicit_tok
+
 if [ "\$1" != "--no-daemon" ]; then
   echo \$\$ > "$INSTALL_DIR/data/worker.pid"
   RESTART_COUNT=0
@@ -2666,7 +2693,8 @@ if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 # 配置目录事实键：start-worker.sh 路径同样注入（读侧只消费不推导；仅自定义
 # 目录实例——模板脚本本就位于安装目录内，读侧脚本位置派生口径同效，双保险）。
 ${_FACT_EXPORT_LINE}
-set -a; . "$ENV_FILE"; set +a
+# Issue #4758：runtime.env 已在脚本头部（凭据归一之前）加载，此处不再二次 source，
+# 避免空 GRAPE_SESSION_TOKEN= 行覆盖归一导出的 token（与 repo 版 start-worker.sh 同序）。
 unset JWT_SECRET
 if [ -d "\${PWSH_HOME:-/opt/pwsh}" ]; then
   export PATH="\$PATH:\${PWSH_HOME:-/opt/pwsh}"

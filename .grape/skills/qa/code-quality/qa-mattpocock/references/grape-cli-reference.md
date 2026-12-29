@@ -17,7 +17,7 @@
 | 命令总数 | `grape commands --all` 实列 533 条（会话可见 222 + `[user_only]` 311）+ 5 内置 |
 | 能力边界 | 查询类只读 / 创建更新类变更；变更类写请求带 `--json-out` 回读 |
 | 认证三通道 | Bearer（默认）/ PRIVATE-TOKEN / access_token（query） |
-| Token 优先级 | `--token` > `GRAPE_SESSION_TOKEN`（tk_）> `GRAPE_API_TOKEN`（grape_）> config.json |
+| Token 优先级 | `--token` > `GRAPE_AUTH_FILE`（CLI 文件回退，实测优先级高于环境变量）> `DSH_GRAPE_SESSION_TOKEN` > `GRAPE_SESSION_TOKEN`（tk_）> `GRAPE_API_TOKEN`（grape_）> config.json |
 | base_url 优先级 | `--base-url` > `GRAPE_BASE_URL` > `GRAPE_SERVER_URL` > config.json > localhost:8000 |
 
 > 口径：命令存在性以 **`grape commands --all` 实列 + 5 内置白名单** 为唯一判据；`[user_only]` 标记表示会话级 `tk_` 不可用（需 `grape_` API Key 或 Web JWT），属权限差异，不得记作不存在。

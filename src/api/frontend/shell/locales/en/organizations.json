@@ -189,7 +189,9 @@
     "success": "Organization switched",
     "current": "Current",
     "already_current": "Already in this space",
-    "no_repos": "No hosted repositories in this organization. Please host a repository first."
+    "no_repos": "No hosted repositories in this organization. Please host a repository first.",
+    "org_repo_missing_title": "This organization has no organization repository yet; {n} linked repositories are available",
+    "org_repo_missing_hint": "Choose a linked repository to enter the workspace"
   },
   "my_orgs": "My Organizations",
   "manage_orgs": "Manage →",
