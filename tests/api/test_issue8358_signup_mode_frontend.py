@@ -14,7 +14,7 @@ def test_signup_mode_locale_keys_and_split_copy():
         app = _load(lang, "app.json")
         for key in (
             "signup_whitelist_title", "signup_whitelist_hint",
-            "oauth_error_signup_closed", "oauth_error_email_not_allowed",
+            "oauth_error_signup_closed", "signup_unavailable_hint", "oauth_error_email_not_allowed",
             "oauth_error_policy_unavailable", "toast_code_sent_hint",
             "forgot_code_sent_hint", "oauth_associate_closed_hint",
         ):
@@ -43,7 +43,7 @@ def test_inline_i18n_pack_carries_signup_notice_copy():
     for lang in ("zh", "en"):
         app = _load(lang, "app.json")
         for key in ("toast_code_sent_hint", "forgot_code_sent_hint", "oauth_associate_closed_hint",
-                    "signup_whitelist_title",
+                    "signup_unavailable_hint", "signup_whitelist_title",
                     "signup_whitelist_hint", "oauth_error_email_not_allowed",
                     "oauth_error_policy_unavailable"):
             assert app["login"][key] in js, f"inline {key} out of sync for {lang}"

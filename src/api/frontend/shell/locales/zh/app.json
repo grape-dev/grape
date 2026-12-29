@@ -95,6 +95,7 @@
     "oauth_error_account_deactivating": "该账号正在注销中（冷静期），暂时无法登录",
     "oauth_error_account_deleted": "该账号已注销，无法登录",
     "oauth_error_signup_closed": "该账号尚未开通，请联系管理员或提交内测申请",
+    "signup_unavailable_hint": "当前仅支持已有账号登录，如需开通账号请联系管理员或提交内测申请",
     "oauth_error_email_not_allowed": "当前邮箱不在允许注册范围内，无法自动创建账号",
     "oauth_error_policy_unavailable": "注册策略暂时不可用，请稍后重试或联系管理员",
     "signup_whitelist_title": "仅限白名单邮箱注册",

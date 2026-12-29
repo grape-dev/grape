@@ -10,6 +10,10 @@
     </div>
 
 
+    <div id="signupClosedNotice" class="auth-signup-mode-notice" v-if="signupClosed && !oauthMode" role="status">
+      <span data-i18n="app.login.signup_unavailable_hint">{{ t('app.login.signup_unavailable_hint') }}</span>
+    </div>
+
     <!-- 步骤指示器（有邮箱配置时显示） -->
     <div class="step-items" id="stepIndicator" v-show="showSteps && !signupClosed">
       <div :class="stepClass(1)" id="dot1">
