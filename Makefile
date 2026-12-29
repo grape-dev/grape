@@ -111,6 +111,7 @@ lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + du
 	"$$LINT_PYTHON" scripts/check_change_size.py --warn; \
 	"$$LINT_PYTHON" scripts/check_metric_collectable.py --warn; \
 	"$$LINT_PYTHON" scripts/check-secrets.py; \
+	"$$LINT_PYTHON" scripts/check_root_doc_links.py; \
 	"$$LINT_PYTHON" scripts/check_comment_hygiene.py; \
 	"$$LINT_PYTHON" -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
 		tests/mgmt/test_provider_neutral_callsites.py \

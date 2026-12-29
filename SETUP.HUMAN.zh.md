@@ -287,7 +287,7 @@ python scripts/rotate_security_keys.py --prune jwt [--dry-run]          # 清理
 ②短暂保留 env 至旧票过期，再从所有进程撤掉；③接受至多一个 TTL 的旧票验签失败（任务侧按失败/重试处理）。
 **首次上线**（无在途旧票）直接用池即可、env 可省略；只配 env 的部署无法平滑轮换（单密钥），建议迁到池。
 
-细节见 [docs/security/key-rotation.md](docs/security/key-rotation.md)（自动/手动轮换、`mode`/leader/两阶段、热加载、CLI、多机注意）、[docs/security/credential-key-separation.md](docs/security/credential-key-separation.md)（凭据迁移/未登记扫描/派生读开关/回滚与 broker 失败路径）、[docs/security/admin-auth-and-xff-hardening.md](docs/security/admin-auth-and-xff-hardening.md)（管理端/用户 JWT 池严格校验与 step-up）与 [docs/llm-broker-dataplane-contract-v1.md](docs/llm-broker-dataplane-contract-v1.md)（`tkh1`/轮换契约）。
+细节见 [docs/security/key-rotation.md](docs/security/key-rotation.md)（自动/手动轮换、`mode`/leader/两阶段、热加载、CLI、多机注意）、[docs/security/credential-key-separation.md](docs/security/credential-key-separation.md)（凭据迁移/未登记扫描/派生读开关/回滚与 broker 失败路径）、[docs/security/admin-auth-and-xff-hardening.md](docs/security/admin-auth-and-xff-hardening.md)（管理端/用户 JWT 池严格校验与 step-up）与 [docs/design/llm-broker-random-token-spec.md](docs/design/llm-broker-random-token-spec.md)（`tkh1`/轮换契约）。
 
 ## 首次登录与零配置体验
 
@@ -304,7 +304,7 @@ python scripts/rotate_security_keys.py --prune jwt [--dry-run]          # 清理
 | 执行引擎与模型配置（运行前提） | [docs/CONFIGURATION.zh.md](docs/CONFIGURATION.zh.md) |
 | 平台对外配置（对外基址 / OAuth / 机器人凭据） | [docs/CONFIGURATION.zh.md](docs/CONFIGURATION.zh.md) |
 | 上线部署（启动方式 / 数据库 / 配置清单） | [docs/DEPLOYMENT.zh.md](docs/DEPLOYMENT.zh.md) |
-| 生产与安全配置（密钥 / 轮换 / 热加载 / 迁移 011 / 派生读开关 / 启动门禁 / 回滚） | 本文件「生产与安全配置」 · [docs/security/key-rotation.md](docs/security/key-rotation.md) · [docs/security/credential-key-separation.md](docs/security/credential-key-separation.md) · [docs/security/admin-auth-and-xff-hardening.md](docs/security/admin-auth-and-xff-hardening.md) · [docs/llm-broker-dataplane-contract-v1.md](docs/llm-broker-dataplane-contract-v1.md) |
+| 生产与安全配置（密钥 / 轮换 / 热加载 / 迁移 011 / 派生读开关 / 启动门禁 / 回滚） | 本文件「生产与安全配置」 · [docs/security/key-rotation.md](docs/security/key-rotation.md) · [docs/security/credential-key-separation.md](docs/security/credential-key-separation.md) · [docs/security/admin-auth-and-xff-hardening.md](docs/security/admin-auth-and-xff-hardening.md) · [docs/design/llm-broker-random-token-spec.md](docs/design/llm-broker-random-token-spec.md) |
 
 ## 更新与维护
 
