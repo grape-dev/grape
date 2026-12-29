@@ -1,6 +1,7 @@
 import ast
 import inspect
 import re
+import sqlite3
 
 import src.domains.runtime.event_store as event_store
 from src.domains.runtime.engine import direct_executor
@@ -73,6 +74,29 @@ def test_persist_event_a2a_baseline_payload_narrows_exceptions(monkeypatch):
         pass
     else:
         raise AssertionError("unexpected exception type must not be swallowed")
+
+
+def test_persist_event_a2a_baseline_payload_swallows_db_backend_errors(monkeypatch):
+    """Both sqlite3 and MySQL (pymysql) backend errors are expected and swallowed."""
+    db_errors = [sqlite3.OperationalError("db down")]
+    try:
+        from pymysql import err as pymysql_err
+    except ImportError:
+        pymysql_err = None
+    else:
+        db_errors.append(pymysql_err.MySQLError("mysql gone away"))
+    for exc in db_errors:
+        calls = []
+
+        def boom(seq, updates, _exc=exc):
+            calls.append(seq)
+            raise _exc
+
+        monkeypatch.setattr(event_store, "merge_event_payload", boom)
+        evt = {"type": "a2a_event", "payload": {"event_kind": "handoff"}}
+        event_pipeline._persist_event_a2a_baseline_payload(
+            {"GRAPE_SCENE_ID": "scene-1"}, evt, 45, "repo")
+        assert calls == [45], "expected %s to be swallowed" % type(exc).__name__
 
 
 def test_direct_task_and_enqueue_paths_call_persist_event_a2a_baseline_payload():

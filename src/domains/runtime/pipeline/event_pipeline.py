@@ -3832,6 +3832,12 @@ def _mark_scene_recommend_work_branch_env(env: dict, evt, flag: bool = False) ->
 
 
 _A2A_BASELINE_EVENT_TYPES = ("a2a_event", "cross_scene_handoff")
+_DB_ERRORS: tuple = (sqlite3.Error,)
+try:
+    from pymysql import err as _pymysql_err
+    _DB_ERRORS = _DB_ERRORS + (_pymysql_err.MySQLError,)
+except Exception:
+    pass
 
 
 def _event_a2a_payload(evt: dict | None) -> dict:
@@ -3872,7 +3878,7 @@ def _persist_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
         else:
             try:
                 merge_event_payload(int(seq), _updates)
-            except (TypeError, ValueError, KeyError, sqlite3.Error) as _pe:
+            except (TypeError, ValueError, KeyError, *_DB_ERRORS) as _pe:
                 log.warning(f"Pipeline: a2a baseline payload sync failed seq={seq} "
                             f"repo={repo_key or '-'} exc={type(_pe).__name__}: {_pe}")
 

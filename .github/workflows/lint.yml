@@ -2137,6 +2137,11 @@ jobs:
       - name: "Hermes session task env refresh regression (issue #8048)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8048_hermes_session_task_env_refresh.py
+      - name: "A2A baseline payload restore regression (issue #8345)"
+        # PR #5177 QA CS8-02: new suite must be registered here or CI stays green
+        # if _persist_event_a2a_baseline_payload (or either call site) is dropped again.
+        run: |
+          python -m pytest -q tests/runtime/test_direct_executor_a2a_baseline_payload.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest
