@@ -449,3 +449,35 @@ def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
     assert len(grant_calls) == 1
     assert grant_calls[0]["scope"] == "org:org-1/repo:demo"
     assert grant_calls[0]["subject"] == f"key:{data['id']}"
+
+
+def test_api_key_cannot_create_key_with_grants():
+    user = _make_user()
+    bootstrap_resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "bootstrap-actor", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert bootstrap_resp.status_code == 200
+    api_headers = {"Authorization": f"Bearer {bootstrap_resp.json()['key']}"}
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={
+            "name": "escalated",
+            "valid_until": _VALID_UNTIL,
+            "grants": [{
+                "org_id": "org-1",
+                "scope": "org:org-1/repo:demo",
+                "capabilities": ["repo.code.read"],
+            }],
+        },
+        headers=api_headers,
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == "API_KEY_MANAGEMENT_REQUIRES_JWT"
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT COUNT(*) FROM api_tokens WHERE user_id=? AND name='escalated'",
+            (user["id"],),
+        ).fetchone()
+    assert row[0] == 0

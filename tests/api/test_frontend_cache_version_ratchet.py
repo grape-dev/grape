@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '558',
+        'all-views.css': '559',
         'api.js': '47',
         'app.css': '33',
         'app.js': '407',
@@ -40,10 +40,10 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'tokens.css': '13',
+        'tokens.css': '14',
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '19',
-        'workbench-views.css': '186',
+        'workbench-views.css': '187',
         'workbench.css': '51',
         'worker-name.js': '2',
     },
@@ -51,7 +51,7 @@ FROZEN = {
         'admin-view.css': '15',
         'ag-ui.css': '1',
         'pwd-blocklist.js': '3',
-        'tokens.css': '13',
+        'tokens.css': '14',
     },
     'register.html': {
         'api.js': '47',
@@ -166,7 +166,7 @@ def test_register_and_forgot_agree():
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
 # 2026-12-28（同步 dev 77d25e0f51 并集）：dev 侧 view 样式改动与 492 档并集，再抬一档 492→493，重算指纹。
 # 2026-12-28（同步 dev 49ac40e637 并集）：dev 侧 TinyPager/分页器共享 CSS 与 PR 侧 ObservabilityView 样式并集，525→526，重算指纹。
-ALL_VIEWS = ('558', '988697615c114b18')
+ALL_VIEWS = ('559', '91aed6e879c0b4d0')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

@@ -250,7 +250,9 @@ import {
   capabilityDomainOf,
   applyCatalogLevel,
   catalogLabel,
+  catalogDesc,
   catalogLevelAllowed,
+  catalogLevelLabel,
   catalogSummaries,
   catalogState,
   catalogSelectedCount,
@@ -261,7 +263,6 @@ import { createPermissionLabels } from './permissions/helpers.js'
 
 const G = globalThis
 const _ = (key, params) => G.I18N.t('app.account.' + key, params)
-const en = () => (G.I18N && G.I18N.getLang && G.I18N.getLang()) === 'en'
 
 function t(key, params) {
   const full = 'app.account.' + key
@@ -271,11 +272,7 @@ function t(key, params) {
   const p = G.I18N.t(permissionKey, params)
   return p && p !== permissionKey ? p : key
 }
-function catalogLabelText(catalog) { return catalogLabel(catalog, en()) }
-function levelLabel(level) {
-  if (en()) return level === 'rw' ? 'Read & write' : level === 'ro' ? 'Read-only' : 'No access'
-  return level === 'rw' ? '读写' : level === 'ro' ? '只读' : '禁止'
-}
+function levelLabel(level) { return catalogLevelLabel(level, t) }
 function levelAllowed(catalog, level) { return catalogLevelAllowed(catalog, level) }
 function capLabel(code) {
   const key = 'cap_label_' + String(code || '').replace(/\./g, '_')
@@ -367,8 +364,10 @@ function keyStatus(key) {
   return 'active'
 }
 function statusLabel(code) {
-  if (en()) return code === 'expired' ? 'Expired' : code === 'ungranted' ? 'Ungranted' : code === 'expiring' ? 'Expiring soon' : 'Active'
-  return code === 'expired' ? '已过期' : code === 'ungranted' ? '未授权' : code === 'expiring' ? '即将过期' : '有效'
+  if (code === 'expired') return t('expired')
+  if (code === 'ungranted') return t('ux_key_ungranted')
+  if (code === 'expiring') return t('ux_key_expiring')
+  return t('ux_key_active')
 }
 function dateParts(v) {
   const d = new Date(v)
@@ -419,20 +418,12 @@ function expiryForecast(key) {
 function summaryText() {
   const counts = { active: 0, expiring: 0, expired: 0, epxiring: 0, ungranted: 0 }
   keys.value.forEach(function (k) { counts[keyStatus(k)] = (counts[keyStatus(k)] || 0) + 1 })
-  if (en()) {
-    let text = keys.value.length + ' API keys'
-    if (counts.active) text += ' · ' + counts.active + ' active'
-    if (counts.expiring) text += ' · ' + counts.expiring + ' expiring soon'
-    if (counts.expired) text += ' · ' + counts.expired + ' expired'
-    if (counts.ungranted) text += ' · ' + counts.ungranted + ' ungranted'
-    return text
-  }
-  let text = keys.value.length + ' 个 API Key'
-  if (counts.active) text += ' · ' + counts.active + ' 个有效'
-  if (counts.expiring) text += ' · ' + counts.expiring + ' 个即将过期'
-  if (counts.expired) text += ' · ' + counts.expired + ' 个已过期'
-  if (counts.ungranted) text += ' · ' + counts.ungranted + ' 个未授权'
-  return text
+  const parts = [t('ux_key_count', { n: keys.value.length })]
+  if (counts.active) parts.push(t('ux_key_count_active', { n: counts.active }))
+  if (counts.expiring) parts.push(t('ux_key_count_expiring', { n: counts.expiring }))
+  if (counts.expired) parts.push(t('ux_key_count_expired', { n: counts.expired }))
+  if (counts.ungranted) parts.push(t('ux_key_count_ungranted', { n: counts.ungranted }))
+  return parts.join(' · ')
 }
 function directoryTags(key) {
   const set = new Set()
@@ -444,8 +435,8 @@ function directoryTags(key) {
   if (!set.size) return []
   return catalogSummaries(Array.from(set)).map(function (item) {
     const total = item.catalog.read.length + item.catalog.write.length
-    return { id: item.catalog.id, state: item.state, label: catalogLabel(item.catalog, en()), level: levelLabel(item.state),
-      title: en() ? item.selected + ' of ' + total + ' permissions' : item.selected + ' / ' + total + ' 个权限点' }
+    return { id: item.catalog.id, state: item.state, label: catalogLabel(item.catalog, t), level: levelLabel(item.state),
+      title: t('catalog_selected_of_total', { n: item.selected, total: total }) }
   })
 }
 function visibleFilter(key) {
@@ -538,8 +529,8 @@ const applicableCatalogs = computed(function () {
   return PERMISSION_CATALOGS.filter(function (c) { return !builder.repoRef || c.domain === 'repo' }).map(function (c) {
     return {
       ...c,
-      label: catalogLabel(c, en()),
-      desc: c.desc ? c.desc[en() ? 1 : 0] : '',
+      label: catalogLabel(c, t),
+      desc: catalogDesc(c, t),
     }
   })
 })
@@ -726,32 +717,7 @@ onBeforeUnmount(function () {
 <style scoped src="./permissions/redesign/v2.css"></style>
 <style scoped>
 .keys-redesign {
-  --surf: #fff;
-  --bg: #f5f5f7;
-  --bg-soft: #f7f7f8;
-  --hov: #ececee;
-  --line: #ececee;
-  --line2: #e3e3e7;
-  --ink: #1d1d1f;
-  --ink2: #6e6e73;
-  --ink3: #86868b;
-  --blue: #0071e3;
-  --green: #32a852;
-  --green-ink: #1f8a3b;
-  --green-bg: #e6f6ec;
-  --orange: #d6870c;
-  --orange-ink: #a65f00;
-  --orange-bg: #fff4e3;
-  --red: #e0392f;
-  --red-ink: #c53030;
-  --red-bg: #fdecec;
-  --purple-ink: #8b3fbf;
-  --purple-bg: #f6ecfc;
-  --info-ink: #1d5db3;
-  --info-bg: #e8f1fd;
-  --font: -apple-system, "huaweisans", "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  color: var(--ink);
+  color: var(--t);
   font-family: var(--font);
   font-size: 14px;
   line-height: 1.55;
@@ -767,17 +733,17 @@ onBeforeUnmount(function () {
 .keys-redesign .api-key-card .status { white-space: nowrap; }
 .keys-redesign .api-key-card .key-meta-item .scope-text { overflow-wrap: anywhere; white-space: normal; }
 .keys-redesign .drawer .field-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.keys-redesign .drawer .field-label small { color: var(--ink3); font-size: 11px; font-weight: 400; }
+.keys-redesign .drawer .field-label small { color: var(--t3); font-size: 11px; font-weight: 400; }
 .keys-redesign .drawer .catalog-controls { display: flex; align-items: center; gap: 5px; flex: none; }
 .keys-redesign .drawer .catalog-detail { grid-column: 1 / -1; margin-top: 6px; display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 2px 10px; }
 .keys-redesign .drawer .catalog-row { flex-wrap: wrap; }
 .keys-redesign .drawer .catalog-name-line { display: flex; align-items: center; gap: 6px; }
 .keys-redesign .drawer .cap-option { display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px; padding: 3px 0; }
 .keys-redesign .drawer .cap-option input { margin-top: 2px; }
-.keys-redesign .drawer .cap-option code { color: var(--ink3); font-family: var(--mono); font-size: 10.5px; }
-.keys-redesign .drawer .catalog-detail-btn { font-size: 11px; color: var(--ink2); padding: 3px 4px; }
-.keys-redesign .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid #e7e7e7; border-radius: 14px; color: var(--ink3); }
-.keys-redesign .empty-state b { color: var(--ink2); font-weight: 500; font-size: 12px; }
+.keys-redesign .drawer .cap-option code { color: var(--t3); font-family: var(--mono); font-size: 10.5px; }
+.keys-redesign .drawer .catalog-detail-btn { font-size: 11px; color: var(--t2); padding: 3px 4px; }
+.keys-redesign .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid var(--b); border-radius: 14px; color: var(--t3); }
+.keys-redesign .empty-state b { color: var(--t2); font-weight: 500; font-size: 12px; }
 .keys-redesign .empty-state svg { width: 22px; height: 22px; }
 @media (max-width: 767px) {
   .keys-redesign .keys-toolbar .search-box { width: 100%; flex: 1 1 100%; }
@@ -785,11 +751,11 @@ onBeforeUnmount(function () {
 
 .keys-redesign .drawer .perm-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 .keys-redesign .drawer .scope-box .catalog-head { margin-top: 12px; }
-.keys-redesign .drawer .catalog-custom { color: var(--orange-ink); font-size: 11px; margin-left: 5px; }
-.keys-redesign .drawer .edit-target { display: flex; align-items: center; gap: 11px; margin-bottom: 16px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-soft); }
+.keys-redesign .drawer .catalog-custom { color: var(--y); font-size: 11px; margin-left: 5px; }
+.keys-redesign .drawer .edit-target { display: flex; align-items: center; gap: 11px; margin-bottom: 16px; padding: 11px 12px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--hover-row); }
 .keys-redesign .drawer .edit-target .key-name-texts { flex: 1; min-width: 0; }
 .keys-redesign .drawer .edit-target .key-name { font-weight: 650; }
-.keys-redesign .drawer .edit-target .key-prefix { color: var(--ink3); font-family: var(--mono); font-size: 10.5px; }
+.keys-redesign .drawer .edit-target .key-prefix { color: var(--t3); font-family: var(--mono); font-size: 10.5px; }
 .keys-redesign .drawer .field { margin-bottom: 12px; }
 .keys-redesign .drawer .field .select { width: 100%; }
 </style>
