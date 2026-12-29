@@ -18,6 +18,49 @@ _MAX_LIST_PAGES_WARN = (
     "vcs list pagination hit the {pages}-page cap ({rows} rows): result truncated, "
     "raise the cap or add search-based paging if this account really has more")
 
+class VCSHTTPError(RuntimeError):
+
+    def __init__(self, provider: str, method: str, path: str, status_code: int,
+                 detail: str = ""):
+        self.provider = str(provider or "")
+        self.method = str(method or "")
+        self.path = str(path or "")
+        self.status_code = int(status_code or 0)
+        self.detail = str(detail or "")
+        msg = f"{self.provider} API {self.method} {self.path} failed ({self.status_code})"
+        if self.detail:
+            msg = f"{msg}: {self.detail}"
+        super().__init__(msg)
+
+
+def structured_http_status(exc: Exception) -> int:
+    """Extract a structured HTTP/upstream status from an exception chain."""
+    seen: set[int] = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        for attr in ("status_code", "upstream_status", "http_status", "code"):
+            raw = getattr(cur, attr, None)
+            try:
+                code = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if 100 <= code <= 599:
+                return code
+        resp = getattr(cur, "response", None)
+        if resp is not None:
+            try:
+                code = int(getattr(resp, "status_code", 0) or 0)
+            except (TypeError, ValueError):
+                code = 0
+            if 100 <= code <= 599:
+                return code
+        cur = (getattr(cur, "cause", None) or getattr(cur, "err", None)
+               or getattr(cur, "__cause__", None)
+               or getattr(cur, "__context__", None))
+    return 0
+
+
 def _owner_fallback_allowed(provider_name: str) -> bool:
     try:
         from src.kernel.token_resolver import agent_credential_requires_bot
@@ -42,6 +85,7 @@ def _audit_owner_identity_fallback(repo_key: str, provider_name: str, owner: str
         _logging.getLogger("base").warning(
             "owner identity fallback audit failed repo=%s provider=%s: %s",
             repo_key, provider_name, e)
+
 
 
 class TokenCapability(ABC):
@@ -97,12 +141,38 @@ class TokenCapability(ABC):
         from src.kernel.token_resolver import TokenResolver
         return TokenResolver(self).get_token(repo_key) or ""
 
+def admin_probe_status_result(status: int, *, role: str = "",
+                             access_level: int = 0,
+                             reason: str = "") -> dict:
+    code = int(status or 0)
+    if code == 429:
+        return {"state": "unknown", "role": role, "access_level": access_level,
+                "reason": "rate_limited", "upstream_status": code}
+    if code == 401:
+        return {"state": "denied", "role": role, "access_level": access_level,
+                "reason": "credential_rejected", "upstream_status": code}
+    if code in (403, 404):
+        return {"state": "denied", "role": role, "access_level": access_level,
+                "reason": "upstream_denied", "upstream_status": code}
+    return {"state": "unknown", "role": role, "access_level": access_level,
+            "reason": reason or "upstream_error",
+            "upstream_status": code}
+
+
 class RepoCapability(ABC):
 
     supports_fetch_archive: bool = False
     supports_permission_probe: bool = False
     permission_probe_returns_role_dict: bool = False
     supports_assignee_member_check: bool = False
+    host_roles: frozenset[str] = frozenset({"admin", "owner"})
+    admin_roles: frozenset[str] = frozenset({"admin", "owner"})
+
+    def role_allows_host(self, role: str) -> bool:
+        return str(role or "").strip().lower() in self.host_roles
+
+    def role_allows_admin(self, role: str) -> bool:
+        return str(role or "").strip().lower() in self.admin_roles
 
     def fetch_archive(self, owner: str, repo: str, branch: str = "",
                       token: str = "") -> dict:
@@ -137,6 +207,23 @@ class RepoCapability(ABC):
     def get_collaborator_permission(self, api_token: str, owner: str,
                                     repo: str, username: str) -> "dict | str | None":
         return None
+
+    def _upstream_admin_common(self, api_token, owner, username) -> dict | None:
+        if not api_token:
+            return {"state": "unknown", "role": "", "access_level": 0,
+                    "reason": "no_credential", "upstream_status": 0}
+        if username and owner and str(username).lower() == str(owner).lower():
+            return {"state": "allowed", "role": "owner", "access_level": 50,
+                    "reason": "repo_owner", "upstream_status": 200}
+        return None
+
+    def is_upstream_repo_admin(self, api_token: str, owner: str,
+                               repo: str, username: str) -> dict:
+        pre = self._upstream_admin_common(api_token, owner, username)
+        if pre is not None:
+            return pre
+        return {"state": "unknown", "role": "", "access_level": 0,
+                "reason": "unsupported"}
 
     def list_collaborators(self, api_token: str, owner: str,
                            repo: str) -> "list[dict]":
@@ -239,9 +326,9 @@ class GenericVcsProvider(VCSProvider):
                     endpoint=f"{self._card.api_base}{_log_path}",
                     upstream=(str(getattr(e, "msg", "") or "") or "Bad credentials"),
                 ) from e
-            raise RuntimeError(
-                f"{self._card.name} API {method} {path} failed ({e.code}): {e}"
-                + (f" | {_detail}" if _detail else "")) from e
+            raise VCSHTTPError(
+                self._card.name, method, path, int(getattr(e, "code", 0) or 0),
+                (f"{e}" + (f" | {_detail}" if _detail else ""))) from e
 
     def _http(self, method: str, path: str, token: str, data: dict | None = None,
               form: bool = False) -> dict:

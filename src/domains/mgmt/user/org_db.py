@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+
 from src.kernel.session_manager import db, db_lock
 from src.kernel.config import log
 from src.kernel.lock import (
@@ -17,7 +19,9 @@ from src.kernel.lock import (
 _ORG_REPO_BIND_LEASE_TTL = 30  
 _ORG_REPO_BIND_LOCK_ATTEMPTS = 20  
 _ORG_REPO_BIND_LOCK_INTERVAL = 0.05  
-_REPO_DISPATCH_LEASE_TTL = 30  
+_REPO_DISPATCH_LEASE_TTL = 30
+# 综合组织预取分批大小：低于 SQLite SQLITE_MAX_VARIABLE_NUMBER=999，留参数余量。
+ORG_PREFETCH_BATCH_SIZE = 200
 
 
 def _seed_org_overview_basic(org: dict) -> None:
@@ -179,18 +183,167 @@ def get_org_by_slug(slug: str) -> dict | None:
         return dict(zip(cols, row))
 
 
-def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
+def get_org_ids_by_repo_keys(repo_keys, *, strict: bool = False,
+                             chunk_size: int = ORG_PREFETCH_BATCH_SIZE) -> dict[str, list[str]]:
+    keys = [str(k or "").strip() for k in (repo_keys or [])]
+    keys = [k for k in dict.fromkeys(keys) if k]
+    if not keys:
+        return {}
+    from src.kernel.bulk_read import reader
+    from src.kernel.repo_key import parse_repo_key
+    key_low = {k.lower(): k for k in keys}
+    pairs: dict[tuple[str, str], list[str]] = {}
+    for k in keys:
+        try:
+            _prov, owner, repo = parse_repo_key(k)
+        except Exception:
+            owner, repo = "", ""
+        if owner and repo:
+            pairs.setdefault((owner.lower(), repo.lower()), []).append(k)
+    out: dict[str, list[str]] = {k: [] for k in keys}
+    chunk_keys = list(key_low.keys())
+    chunk_pairs = list(pairs.keys())
+    _size = max(1, int(chunk_size))
+    try:
+        with reader("mgmt") as c:
+            for start in range(0, len(chunk_keys), _size):
+                part = chunk_keys[start:start + _size]
+                _ph = ",".join("?" * len(part))
+                c.execute(
+                    "SELECT id, COALESCE(org_repo_key,'') FROM organization "
+                    f"WHERE LOWER(COALESCE(org_repo_key,'')) IN ({_ph}) "
+                    "AND COALESCE(id,'')<>''",
+                    tuple(part),
+                )
+                for row in c.fetchall():
+                    if not row or not row[0]:
+                        continue
+                    _k = str(row[1] or "").lower()
+                    if _k in key_low:
+                        out[key_low[_k]].append(str(row[0]))
+            for start in range(0, len(chunk_pairs), _size):
+                part_pairs = chunk_pairs[start:start + _size]
+                conds = []
+                params: list[str] = []
+                for owner, repo in part_pairs:
+                    conds.append("(LOWER(COALESCE(org_repo_owner,''))=? "
+                                 "AND LOWER(COALESCE(org_repo_name,''))=?)")
+                    params.extend([owner, repo])
+                c.execute(
+                    "SELECT id, COALESCE(org_repo_owner,''), COALESCE(org_repo_name,'') "
+                    "FROM organization WHERE (" + " OR ".join(conds) + ") "
+                    "AND COALESCE(id,'')<>''",
+                    tuple(params),
+                )
+                for row in c.fetchall():
+                    if not row or not row[0]:
+                        continue
+                    _pair = (str(row[1] or "").lower(), str(row[2] or "").lower())
+                    for _k in pairs.get(_pair, []):
+                        _id = str(row[0])
+                        if _id not in out[_k]:
+                            out[_k].append(_id)
+    except Exception as exc:
+        if strict:
+            raise
+        log.warning(f"get_org_ids_by_repo_keys failed: {exc}")
+        return {k: [] for k in keys}
+    return out
+
+
+def get_org_ids_by_repo_key(repo_key: str, *, strict: bool = False) -> list[str]:
     rk = str(repo_key or "").strip()
     if not rk:
         return []
-    from src.kernel.bulk_read import reader
-    with reader("mgmt") as c:
-        c.execute(
-            "SELECT id FROM organization "
-            "WHERE LOWER(COALESCE(org_repo_key,''))=LOWER(?) AND COALESCE(id,'')<>''",
-            (rk,),
-        )
-        return [str(r[0]) for r in c.fetchall() if r and r[0]]
+    return get_org_ids_by_repo_keys([rk], strict=strict).get(rk, [])
+
+
+def _accepts_strict(fn) -> bool:
+    """Whether a lookup callable accepts keyword argument ``strict``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "strict"
+               for p in sig.parameters.values())
+
+
+def call_with_strict(fn, *args):
+    """Invoke an org lookup with ``strict=True`` when supported.
+
+    Tests monkeypatch these lookups with single-argument lambdas; signature
+    probing keeps strict production behavior without TypeError control flow.
+    """
+    if _accepts_strict(fn):
+        return fn(*args, strict=True)
+    return fn(*args)
+
+
+def get_org_owner_info_map(org_ids, *, strict: bool = False) -> dict[str, dict]:
+    ids = [str(i or "").strip() for i in (org_ids or [])]
+    ids = [i for i in dict.fromkeys(ids) if i]
+    if not ids:
+        return {}
+    out: dict[str, dict] = {}
+    try:
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
+            for start in range(0, len(ids), ORG_PREFETCH_BATCH_SIZE):
+                chunk = ids[start:start + ORG_PREFETCH_BATCH_SIZE]
+                ph = ",".join("?" * len(chunk))
+                c.execute(
+                    "SELECT id, COALESCE(owner_id,''), COALESCE(is_personal, 0), "
+                    "COALESCE(org_repo_key,''), COALESCE(org_repo_owner,''), "
+                    "COALESCE(org_repo_name,'') "
+                    f"FROM organization WHERE id IN ({ph})", tuple(chunk))
+                for row in c.fetchall():
+                    if not row or not row[0]:
+                        continue
+                    out[str(row[0])] = {"id": str(row[0] or ""),
+                                        "owner_id": str(row[1] or ""),
+                                        "is_personal": bool(row[2]),
+                                        "org_repo_key": str(row[3] or ""),
+                                        "org_repo_owner": str(row[4] or ""),
+                                        "org_repo_name": str(row[5] or "")}
+    except Exception as exc:
+        if strict:
+            raise
+        log.warning(f"get_org_owner_info_map failed: {exc}")
+        return {}
+    return out
+
+
+def get_org_member_pairs_map(org_ids, user_ids, *, strict: bool = False) -> set[tuple[str, str]]:
+    _orgs = [str(i or "").strip() for i in (org_ids or [])]
+    _orgs = [i for i in dict.fromkeys(_orgs) if i]
+    _users = [str(i or "").strip() for i in (user_ids or [])]
+    _users = [i for i in dict.fromkeys(_users) if i]
+    if not _orgs or not _users:
+        return set()
+    out: set[tuple[str, str]] = set()
+    _chunk = max(1, ORG_PREFETCH_BATCH_SIZE // 2)
+    try:
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
+            for oi in range(0, len(_orgs), _chunk):
+                org_chunk = _orgs[oi:oi + _chunk]
+                for ui in range(0, len(_users), _chunk):
+                    user_chunk = _users[ui:ui + _chunk]
+                    ph_o = ",".join("?" * len(org_chunk))
+                    ph_u = ",".join("?" * len(user_chunk))
+                    c.execute(
+                        "SELECT org_id, user_id FROM org_member "
+                        f"WHERE org_id IN ({ph_o}) AND user_id IN ({ph_u})",
+                        tuple(org_chunk) + tuple(user_chunk))
+                    for row in c.fetchall():
+                        if row and row[0] and row[1]:
+                            out.add((str(row[0]), str(row[1])))
+    except Exception as exc:
+        if strict:
+            raise
+        log.warning(f"get_org_member_pairs_map failed: {exc}")
+        return set()
+    return out
 
 
 def list_user_orgs(user_id: str) -> list[dict]:
@@ -614,8 +767,8 @@ def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
     from src.kernel.db_registry import cursor_for
 
     with cursor_for("mgmt") as c:
-        for start in range(0, len(keys), 500):
-            chunk = keys[start:start + 500]
+        for start in range(0, len(keys), ORG_PREFETCH_BATCH_SIZE):
+            chunk = keys[start:start + ORG_PREFETCH_BATCH_SIZE]
             placeholders = ",".join("?" * len(chunk))
             c.execute(
                 "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
@@ -658,14 +811,34 @@ def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:
         return c.rowcount > 0
 
 
+def get_org_owner_info(org_id: str, *, strict: bool = False) -> dict:
+    if not org_id:
+        return {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT id, owner_id, COALESCE(is_personal, 0) "
+                      "FROM organization WHERE id=? LIMIT 1", (str(org_id),))
+            row = c.fetchone()
+        if not row:
+            return {}
+        return {"id": str(row[0] or ""), "owner_id": str(row[1] or ""),
+                "is_personal": bool(row[2])}
+    except Exception as exc:
+        if strict:
+            raise
+        log.warning(f"get_org_owner_info failed org={org_id}: {exc}")
+        return {}
+
+
 def clear_managed_repo_org_binding(repo_key: str, org_id: str) -> int:
     with db_lock:
         c = db.cursor()
         c.execute(
             "UPDATE managed_repos SET org_id='', is_org_repo=0, linked_by='', "
-            "linked_at='', host_status='webhook_pending', host_step='org_reclaim', "
-            "host_error='组织归属回收，webhook 待与上游核对', "
-            "host_updated_at=datetime('now') WHERE repo_key=? AND org_id=?",
+            "linked_at='', host_step='org_reclaim', "
+            "host_error='组织归属回收，webhook 待与上游核对' "
+            "WHERE repo_key=? AND org_id=?",
             (repo_key, org_id),
         )
         db.commit()

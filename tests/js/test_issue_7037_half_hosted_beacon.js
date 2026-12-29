@@ -43,6 +43,8 @@ const GUARD = fs.readFileSync(
 const PIPE = fs.readFileSync(path.join(ROOT, 'src/api/pipeline_executor.py'), 'utf8');
 const WEBHOOK = fs.readFileSync(
   path.join(ROOT, 'src/domains/runtime/routes/webhook.py'), 'utf8');
+const A2A_DISPATCH = fs.readFileSync(
+  path.join(ROOT, 'src/domains/runtime/a2a_dispatch.py'), 'utf8');
 const REPOS_PY = fs.readFileSync(
   path.join(ROOT, 'src/domains/mgmt/routes/repos.py'), 'utf8');
 
@@ -140,9 +142,11 @@ check('修复只暴露一个按钮，两步编排在同一个动作里', functio
     '分步动作的点击入口必须删除');
   const fn = funcBody(SETTINGS, 'repairHosting');
   assert.ok(/webhook\/rebuild/.test(fn), '第一步：重建 webhook（含验签密钥）');
-  assert.ok(/rehost/.test(fn), '第二步：用我的账号重新托管');
-  assert.ok(fn.indexOf('webhook/rebuild') < fn.indexOf("'rehost'"),
-    '顺序必须先平台自愈、再绑定我的账号（不能上手就改托管人）');
+  assert.ok(/repair-host/.test(fn), '第二步：只走 repair-host 自愈，不动 host_user_id');
+  assert.ok(!/'rehost'/.test(fn) && !/\/rehost\b/.test(fn),
+    'Issue #8322：一键修复不得自动调用 rehost 静默换主');
+  assert.ok(fn.indexOf('webhook/rebuild') < fn.indexOf('repair-host'),
+    '顺序必须先重建 webhook、再 repair-host 自愈');
   assert.ok(/missing/.test(fn) && /action_still_missing/.test(fn), '仍缺项要如实回执');
   assert.ok(/action_repair_hint/.test(SETTINGS), '主按钮下应有一行人话说明它做了什么');
   const url = funcBody(SETTINGS, '_actionUrl');
@@ -235,7 +239,10 @@ check('写仓前兜底 409 REPO_CREDENTIAL_INCOMPLETE 已落地', function () {
   assert.ok(/REPO_WRITERS/.test(GUARD) && /def is_write_repo_agent/.test(GUARD),
     '只拦写仓 Agent，只读分析不拦');
   assert.ok(/require_repo_credentials_complete/.test(PIPE), '流水线派发接入守卫');
-  assert.ok(/require_repo_creds/.test(WEBHOOK), 'A2A 派发接入守卫');
+  assert.ok(/require_repo_credentials_complete/.test(A2A_DISPATCH),
+    'A2A 派发接入守卫（a2a_dispatch）');
+  assert.ok(/run_a2a_dispatch/.test(WEBHOOK),
+    'webhook 路由委托 a2a_dispatch');
   assert.ok(/host-request/.test(REPOS_PY), 'D3 host-request 端点已落地');
 });
 

@@ -298,6 +298,9 @@ EVENT_TYPES = frozenset({
     "runtime_credential_renamed",
     "devbox_credential_reissue_failed",
     "repos_host_takeover",
+    "repos_rehost_self",
+    "repos_host_user_bind",
+    "repo_host_requested",
     "notify_pref_repo_update",
     "repos_scene_recommend_config_set",
     "runtime_credential_max_concurrent_set",
@@ -359,29 +362,38 @@ def log_audit(
         log.warning(f"Unknown audit event type: {event_type}")
         return
 
-    try:
-        for attempt in range(3):
+    from src.domains.mgmt.audit.serial import (
+        AUDIT_WRITE_RETRIES,
+        acquire_audit_serial,
+        audit_dialect,
+        release_audit_serial,
+        sleep_audit_retry,
+    )
+    _dialect = audit_dialect(db)
+    _locked = False
+    for attempt in range(AUDIT_WRITE_RETRIES):
+        try:
             with db_lock:
-                c = db.cursor()
-                seq = _next_seq()
-                prev_hash = _get_last_hash()
-                created_at = _now_str()
-
-                
-                content = json.dumps({
-                    "seq": seq,
-                    "event_type": event_type,
-                    "user_id": user_id,
-                    "operator_id": operator_id,
-                    "ip": ip,
-                    "detail": detail or {},
-                    "prev_hash": prev_hash,
-                    "created_at": created_at,
-                }, sort_keys=True, ensure_ascii=False)
-                curr_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-
-                
                 try:
+                    c = db.cursor()
+                    _dialect = acquire_audit_serial(db, _dialect)
+                    _locked = True
+                    c.execute("SELECT seq, curr_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
+                    row = c.fetchone()
+                    seq = int(row[0]) + 1 if row and row[0] is not None else 1
+                    prev_hash = str(row[1] or "") if row else ""
+                    created_at = _now_str()
+                    content = json.dumps({
+                        "seq": seq,
+                        "event_type": event_type,
+                        "user_id": user_id,
+                        "operator_id": operator_id,
+                        "ip": ip,
+                        "detail": detail or {},
+                        "prev_hash": prev_hash,
+                        "created_at": created_at,
+                    }, sort_keys=True, ensure_ascii=False)
+                    curr_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
                     c.execute(
                         "INSERT INTO audit_logs "
                         "(seq, event_type, user_id, operator_id, ip, detail, "
@@ -392,15 +404,28 @@ def log_audit(
                          prev_hash, curr_hash, created_at),
                     )
                     db.commit()
-                    return  
-                except Exception as insert_err:
-                    db.rollback()
-                    if attempt < 2:
-                        
-                        continue
-                    raise insert_err  
-    except Exception as e:
-        log.warning(f"Audit log failed: {e}")
+                    if _locked:
+                        release_audit_serial(db, _dialect)
+                        _locked = False
+                    return
+                except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    if _locked:
+                        try:
+                            release_audit_serial(db, _dialect)
+                        except Exception:
+                            pass
+                        _locked = False
+                    raise
+        except Exception as e:
+            if attempt < AUDIT_WRITE_RETRIES - 1:
+                sleep_audit_retry(attempt)
+                continue
+            log.warning(f"Audit log failed: {e}")
+            return
 
 
 def count_recent_events(event_type: str, since_seconds: float | None = None,

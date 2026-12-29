@@ -2008,6 +2008,7 @@ class HookBuildError(RuntimeError):
     def __init__(self, err: Exception, removed: bool):
         super().__init__(str(err))
         self.removed = bool(removed)
+        self.cause = err
 
 
 def build_repo_webhook_with_candidates(hcfg: dict | None, repo_key: str, owner: str, repo: str,

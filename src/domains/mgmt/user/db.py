@@ -2166,7 +2166,36 @@ def get_default_fallback_scene(repo_key: str) -> str:
         log.warning(f"use_fallback_as_default_unavailable repo={repo_key} reason=error:{e}")
         return ""
 
-def set_host_status(repo_key: str, status: str = "", step: str = "", error: str = ""):
+def clear_host_status_no_touch(repo_key: str) -> None:
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "UPDATE managed_repos SET host_status='', host_step='', host_error='' "
+                "WHERE repo_key=?", (repo_key,))
+            _mg_db.commit()
+    except Exception as e:
+        log.warning(f"Clear host status failed: {e}")
+
+
+def update_host_diagnostics(repo_key: str, step: str = "", error: str = "") -> None:
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "UPDATE managed_repos SET host_step=?, host_error=? WHERE repo_key=?",
+                (step or "", error or "", repo_key))
+            _mg_db.commit()
+    except Exception as e:
+        log.warning(f"Update host diagnostics failed: {e}")
+
+
+def set_host_status(repo_key: str, status: str = "", step: str = "", error: str = "",
+                    *, touch: bool = True):
     """写入仓库托管状态与诊断信息（managed_repos.host_status），幂等（方案 F / Issue #2126）。
 
     空串=托管完整；bot_missing=bot 未成功加入；webhook_missing=webhook 未创建；partial=流程部分执行。
@@ -2180,10 +2209,16 @@ def set_host_status(repo_key: str, status: str = "", step: str = "", error: str 
     try:
         with db_lock:
             c = _mg_db.cursor()
-            c.execute(
-                "UPDATE managed_repos SET host_status=?, host_step=?, host_error=?, "
-                "host_updated_at=datetime('now') WHERE repo_key=?",
-                (_status, step or "", error or "", repo_key))
+            if touch:
+                c.execute(
+                    "UPDATE managed_repos SET host_status=?, host_step=?, host_error=?, "
+                    "host_updated_at=datetime('now') WHERE repo_key=?",
+                    (_status, step or "", error or "", repo_key))
+            else:
+                c.execute(
+                    "UPDATE managed_repos SET host_status=?, host_step=?, host_error=? "
+                    "WHERE repo_key=?",
+                    (_status, step or "", error or "", repo_key))
             _mg_db.commit()
     except Exception as e:
         log.warning(f"Set host status failed: {e}")
@@ -2305,7 +2340,8 @@ def clear_host_failure(repo_key: str) -> int:
         return -1
 
 
-def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: str = ""):
+def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: str = "",
+                       *, touch: bool = True):
     """写入托管失败诊断（Issue #3427 / #5472）。
 
     失败出口统一调用本函数。注册仓写 managed_repos.host_*（既有口径）；
@@ -2319,7 +2355,7 @@ def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: s
     rk = to_repo_key(repo_key) or ""
     _status = status or ""
     if managed_repo_exists(rk):
-        set_host_status(rk, _status, step, error)
+        set_host_status(rk, _status, step, error, touch=touch)
         if not _status:
             clear_host_failure(rk)
     elif _status:
@@ -3821,6 +3857,47 @@ def set_managed_repo_host_user(repo_key: str, host_user_id) -> bool:
             pass
         log.warning(f"set_managed_repo_host_user failed repo={_rk}: {e}")
         return False
+
+
+def update_managed_repo_host_user_cas(repo_key: str, host_user_id,
+                                       expected_host_user_id) -> str:
+    from src.kernel.repo_key import to_repo_key
+    _rk = to_repo_key(repo_key) if repo_key else ""
+    _hid = "" if str(host_user_id or "") in ("", "0") else str(host_user_id)
+    if not _rk or not _hid:
+        return "not_found"
+    _exp = "" if str(expected_host_user_id or "") in ("", "0", "None") else str(expected_host_user_id)
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SELECT host_user_id FROM managed_repos WHERE repo_key=? LIMIT 1", (_rk,))
+            row = c.fetchone()
+            if not row:
+                return "not_found"
+            _cur = "" if str(row[0] or "") in ("", "0", "None") else str(row[0] or "")
+            if _cur != _exp:
+                return "conflict"
+            if _cur == _hid:
+                return "updated"
+            if _exp:
+                c.execute(
+                    "UPDATE managed_repos SET host_user_id=? WHERE repo_key=? "
+                    "AND host_user_id=?", (_hid, _rk, _exp))
+            else:
+                c.execute(
+                    "UPDATE managed_repos SET host_user_id=? WHERE repo_key=? "
+                    "AND COALESCE(host_user_id, '') IN ('', '0')", (_hid, _rk))
+            _mg_db.commit()
+            if int(getattr(c, "rowcount", 0) or 0) > 0:
+                return "updated"
+            return "conflict"
+    except Exception as e:
+        try:
+            _mg_db.rollback()
+        except Exception:
+            pass
+        log.warning(f"update_managed_repo_host_user_cas failed repo={_rk}: {e}")
+        return "error"
 
 
 def reconcile_credential_host_status(repo_key: str) -> "dict | None":
@@ -5834,6 +5911,15 @@ def init_user_repo_favorites_table():
         _mg_db.commit()
     _ensure_favorites_user_id_text()
 
+def _user_repos_has_snapshot_columns(c) -> bool:
+    from src.kernel import ddl_safety as _ddl
+    cols, err = _ddl.table_columns_probe(c, "user_repos")
+    if err:
+        log.warning("user_repos schema probe failed: %s", err)
+        raise RuntimeError(f"user_repos schema probe failed: {err}")
+    return {"vcs_role", "vcs_role_state", "vcs_role_at"}.issubset(set(cols))
+
+
 def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None = None,
                     declared_providers: set[str] | None = None):
     """批量写入用户仓库缓存（repos 元素含 full_name/owner/name/...，full_name 无前缀）
@@ -5854,6 +5940,15 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
         c = _mg_db.cursor()
         c.execute("SELECT repo_key FROM user_repos WHERE user_id=? AND is_join=1 AND is_admin=1", (user_id,))
         joined_keys = {row[0] for row in c.fetchall()}
+        _has_snap_cols = _user_repos_has_snapshot_columns(c)
+        if _has_snap_cols:
+            c.execute("SELECT repo_key, COALESCE(vcs_role,''), COALESCE(vcs_role_state,''), "
+                      "COALESCE(vcs_role_at,'') FROM user_repos WHERE user_id=?", (user_id,))
+            _vcs_snapshots = {row[0]: (row[1] or "", row[2] or "", row[3] or "")
+                              for row in c.fetchall()}
+        else:
+            log.warning("user_repos missing vcs snapshot columns; using legacy compatibility mode")
+            _vcs_snapshots = {}
         if providers is None:
             c.execute("DELETE FROM user_repos WHERE user_id=?", (user_id,))
         else:
@@ -5881,12 +5976,26 @@ def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None
             # 优先使用 repos 中已有的 repo_key（含 provider 前缀），否则用 full_name 生成
             repo_key = r.get("repo_key", "") or to_repo_key(full_name)
             is_join = 1 if repo_key in joined_keys else 0
-            c.execute(
-                "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, description, role, is_admin, is_join, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (user_id, repo_key, r.get("owner", ""), r.get("name", ""),
-                 r.get("description", ""), r.get("role", ""), 1 if r.get("is_admin") else 0, is_join,
-                 r.get("created_at", "") or "")
-            )
+            if repo_key in _vcs_snapshots:
+                _sr, _ss, _sa = _vcs_snapshots[repo_key]
+            else:
+                _sr, _ss, _sa = (str(r.get("vcs_role") or ""),
+                                 str(r.get("vcs_role_state") or ""),
+                                 str(r.get("vcs_role_at") or ""))
+            if _has_snap_cols:
+                c.execute(
+                    "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, description, role, is_admin, is_join, created_at, vcs_role, vcs_role_state, vcs_role_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (user_id, repo_key, r.get("owner", ""), r.get("name", ""),
+                     r.get("description", ""), r.get("role", ""), 1 if r.get("is_admin") else 0, is_join,
+                     r.get("created_at", "") or "", _sr, _ss, _sa)
+                )
+            else:
+                c.execute(
+                    "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, description, role, is_admin, is_join, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (user_id, repo_key, r.get("owner", ""), r.get("name", ""),
+                     r.get("description", ""), r.get("role", ""), 1 if r.get("is_admin") else 0, is_join,
+                     r.get("created_at", "") or "")
+                )
         _mg_db.commit()
 
 def get_user_repos(user_id: int | str, org_id: str = "") -> list[dict]:
@@ -5898,12 +6007,24 @@ def get_user_repos(user_id: int | str, org_id: str = "") -> list[dict]:
     from src.kernel.repo_key import from_repo_key
     from src.kernel.bulk_read import reader
     with reader("mgmt") as c:
-        c.execute("SELECT repo_key, owner, name, description, role, is_admin, is_join, created_at FROM user_repos WHERE user_id=? ORDER BY repo_key", (user_id,))
+        has_snap = _user_repos_has_snapshot_columns(c)
+        if has_snap:
+            c.execute("SELECT repo_key, owner, name, description, role, is_admin, is_join, created_at, "
+                      "COALESCE(vcs_role,''), COALESCE(vcs_role_state,''), COALESCE(vcs_role_at,'') "
+                      "FROM user_repos WHERE user_id=? ORDER BY repo_key", (user_id,))
+        else:
+            log.warning("user_repos missing vcs snapshot columns; using legacy compatibility read")
+            c.execute("SELECT repo_key, owner, name, description, role, is_admin, is_join, created_at "
+                      "FROM user_repos WHERE user_id=? ORDER BY repo_key", (user_id,))
+        rows = c.fetchall()
         return [
             {"repo_key": r[0], "full_name": from_repo_key(r[0]), "owner": r[1], "name": r[2],
              "description": r[3], "role": r[4], "is_admin": bool(r[5]), "is_join": bool(r[6]),
-             "created_at": r[7] or ""}
-            for r in c.fetchall()
+             "created_at": r[7] or "",
+             "vcs_role": (r[8] or "") if has_snap else "",
+             "vcs_role_state": (r[9] or "") if has_snap else "",
+             "vcs_role_at": (r[10] or "") if has_snap else ""}
+            for r in rows
         ]
 
 def list_user_repo_rows() -> list[tuple[str, str]]:
