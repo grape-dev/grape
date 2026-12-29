@@ -12798,7 +12798,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/agent-runtimes/{rid}": {
@@ -44995,10 +44995,44 @@
             "type": "string",
             "title": "Valid Until",
             "default": ""
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/CreateApiKeyGrant"
+            },
+            "type": "array",
+            "title": "Grants",
+            "default": []
           }
         },
         "type": "object",
         "title": "CreateApiKeyBody"
+      },
+      "CreateApiKeyGrant": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Capabilities",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "scope"
+        ],
+        "title": "CreateApiKeyGrant"
       },
       "CreateBranchRequest": {
         "properties": {
@@ -54116,8 +54150,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "7f4475516543",
-  "x-generated-at": "2026-12-29T12:30:08.830901+00:00",
-  "change_reason": "sync dev baseline after merge for issue 8358",
-  "updated_at": "2026-12-29T12:30:32.236177+00:00"
+  "x-source-commit": "d63fb9e582",
+  "x-generated-at": "2026-12-29T13:54:10.759608+00:00",
+  "change_reason": "Sync OpenAPI baseline after merging latest dev permission schema",
+  "updated_at": "2026-12-29T13:54:35.719210+00:00"
 }

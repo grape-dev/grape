@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync dev baseline after merge for issue 8358",
-  "source_commit": "7f4475516543"
+  "change_reason": "Sync OpenAPI baseline after merging latest dev permission schema",
+  "source_commit": "d63fb9e582"
 }
