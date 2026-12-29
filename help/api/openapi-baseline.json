@@ -54199,8 +54199,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "03bd71e67e",
-  "x-generated-at": "2026-12-29T06:23:55.907797+00:00",
-  "change_reason": "Issue #8312: close QA round 5 follow-ups",
-  "updated_at": "2026-12-29T06:24:30.652369+00:00"
+  "x-source-commit": "8439af9684",
+  "x-generated-at": "2026-12-29T06:32:26.758523+00:00",
+  "change_reason": "Issue #8312: expose repair batch state and sync dev",
+  "updated_at": "2026-12-29T06:33:00.077545+00:00"
 }
