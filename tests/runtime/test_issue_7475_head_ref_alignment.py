@@ -64,6 +64,9 @@ def test_hook_main_blocks_mismatch_before_lease(tmp_path, monkeypatch):
     monkeypatch.setattr(bg, "_hook_repo_dir", lambda: str(tmp_path))
     monkeypatch.setattr(bg, "_missing_hook_deps", list)
     monkeypatch.setattr(bg, "_mark_guard_checked", lambda: None)
+    monkeypatch.setattr(
+        bg, "fetch_pr_state",
+        lambda rk, hr, token="": {"state": "open", "number": 4219, "base": "dev"})
     stdin = io.StringIO(
         "refs/heads/feat/issue-7463-pr-4219 aaaa refs/heads/feat/issue-7463-pr-4219 bbbb\n")
     monkeypatch.setattr(bg.sys, "stdin", stdin)
@@ -100,6 +103,9 @@ def test_check_receive_pack_refs_allows_matching(tmp_path):
 def test_receive_pack_gate_blocks_and_skips(tmp_path, monkeypatch):
     _write_marker(tmp_path, pr_head_ref="feat/issue-7463")
     import src.domains.runtime.engine.service as svc
+    monkeypatch.setattr(
+        bg, "fetch_pr_state",
+        lambda rk, hr, token="": {"state": "open", "number": 4219, "base": "dev"})
 
     monkeypatch.setattr(svc, "get_task", lambda task_id: {
         "id": task_id, "repo_key": "gitcode:owner/repo", "cwd": str(tmp_path)})

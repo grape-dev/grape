@@ -122,7 +122,10 @@ lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + du
 		tests/scripts/test_check_metric_collectable.py \
 		tests/scripts/test_check_secrets_sql_literals.py \
 		tests/scripts/test_check_import_boundaries.py \
-		tests/scripts/test_check_comment_hygiene.py
+		tests/scripts/test_check_comment_hygiene.py \
+		tests/runtime/test_issue_8289_browser_cache_fallback.py \
+		tests/runtime/test_issue_7358_native_arch_preflight.py \
+		tests/runtime/test_issue_5176_workspace_cache.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info

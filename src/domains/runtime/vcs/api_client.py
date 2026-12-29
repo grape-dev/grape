@@ -1045,7 +1045,7 @@ class VcsApiClient:
 
     def list_prs(self, state: str = "all", head: str = "",
                  max_pages: int = 20, page: int = 0,
-                 per_page: int = 100) -> list | dict:
+                 per_page: int = 100, timeout: float = 30.0) -> list | dict:
         _card = self._platform_card()
         if _card is None:
             return {"error": f"unsupported provider: {self.provider}"}
@@ -1054,7 +1054,7 @@ class VcsApiClient:
             def _fetch(_page):
                 path = (f"/projects/{self._project_path}/merge_requests"
                         f"?state={state}&per_page={_size}&page={_page}")
-                return self._request("GET", path)
+                return self._request("GET", path, timeout=timeout)
         else:
             _head_val = (f"{self.owner}:{head}"
                          if getattr(_card, "pr_head_filter", "owner_ref") == "owner_ref"
@@ -1063,7 +1063,7 @@ class VcsApiClient:
             def _fetch(_page):
                 path = (f"/repos/{self.owner}/{self.repo}/pulls?state={state}"
                         f"{_head_q}&per_page={_size}&page={_page}")
-                return self._request("GET", path)
+                return self._request("GET", path, timeout=timeout)
         if page and int(page) > 0:
             return _fetch(int(page))
         return paginate_pages(_fetch, page_size=_size, max_pages=max_pages)

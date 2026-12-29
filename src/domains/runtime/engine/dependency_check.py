@@ -398,6 +398,54 @@ def _native_targets(env: dict) -> list:
             if item.strip()]
 
 
+PLAYWRIGHT_PACKAGE_DIRS = ("playwright", "playwright-core", "@playwright/test")
+ENV_BROWSER_DEPENDENCY_PROBE = "GRAPE_BROWSER_DEPENDENCY_PROBE"
+
+
+def _playwright_installed(workdir: str) -> bool:
+    node_modules = os.path.join(workdir, "node_modules")
+    return any(os.path.isdir(os.path.join(node_modules, pkg))
+               for pkg in PLAYWRIGHT_PACKAGE_DIRS)
+
+
+def probe_browser_dependencies(workdir: str, env: dict | None = None,
+                               *, host: str | None = None,
+                               platform_id: str | None = None) -> dict:
+    env = env if isinstance(env, dict) else {}
+    out = {
+        "node_modules": "missing",
+        "playwright": "missing",
+        "browser_path": "",
+        "browser_source": "",
+        "suggested_action": "",
+        "ok": False,
+    }
+    if not workdir or not os.path.isdir(workdir):
+        out["suggested_action"] = "工作区目录不存在，确认任务工作区已创建后复探"
+        return out
+    from src.domains.runtime.engine.workspace_cache_env import (
+        resolve_native_framework_dir,
+    )
+    if os.path.isdir(os.path.join(workdir, "node_modules")):
+        out["node_modules"] = "present"
+        if _playwright_installed(workdir):
+            out["playwright"] = "present"
+    browser_path, source = resolve_native_framework_dir(
+        env, "playwright", workdir=workdir, host=host, platform_id=platform_id)
+    out["browser_path"] = browser_path
+    out["browser_source"] = source
+    actions: list = []
+    if out["node_modules"] != "present":
+        actions.append(f"在 {workdir} 执行 `npm ci` 安装 node_modules 后复探")
+    elif out["playwright"] != "present":
+        actions.append(f"在 {workdir} 执行 `npm install` 补齐 playwright 依赖后复探")
+    if not out["browser_path"]:
+        actions.append("执行 `npx playwright install chromium` 安装浏览器后复探")
+    out["suggested_action"] = "；".join(actions)
+    out["ok"] = not actions
+    return out
+
+
 def _native_arch_missing(task: dict, env: dict) -> list:
     workdir = _workspace_dir(task, env)
     if not workdir:
@@ -642,6 +690,23 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None,
         missing.extend(_native_arch_missing(task, env))
     except Exception as _nae:
         log.warning(f"native arch preflight skipped (task={tid}): {_nae}")
+
+    _workdir = _workspace_dir(task, env)
+    if _workdir and os.path.isfile(os.path.join(_workdir, "package.json")):
+        try:
+            _browser_probe = probe_browser_dependencies(_workdir, env)
+            env[ENV_BROWSER_DEPENDENCY_PROBE] = json.dumps(
+                _browser_probe, ensure_ascii=False)
+            if not _browser_probe.get("ok"):
+                log.warning(
+                    f"browser dependency preflight incomplete "
+                    f"(task={tid}, agent={agent_type}, "
+                    f"node_modules={_browser_probe.get('node_modules')}, "
+                    f"playwright={_browser_probe.get('playwright')}, "
+                    f"browser_path={_browser_probe.get('browser_path') or '-'}, "
+                    f"suggested_action={_browser_probe.get('suggested_action') or '-'})")
+        except Exception as _bpe:
+            log.warning(f"browser dependency preflight skipped (task={tid}): {_bpe}")
 
     _android_missing = android_toolchain_missing(task, env, cwd=cwd)
     if _android_missing:

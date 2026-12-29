@@ -6,6 +6,7 @@ import platform
 import re
 import shlex
 import struct
+import sys
 from collections.abc import Iterable
 
 log = logging.getLogger("devops-bot")
@@ -49,6 +50,37 @@ NATIVE_BINARY_NAMES = frozenset({
 
 NATIVE_CACHE_DIRNAME = ".native-cache"
 NATIVE_CACHE_FRAMEWORKS = ("puppeteer", "playwright")
+
+_BROWSER_CACHE_HOME_SUBDIRS = {
+    "puppeteer": os.path.join(".cache", "puppeteer"),
+    "playwright": os.path.join(".cache", "ms-playwright"),
+}
+
+_BROWSER_EXECUTABLE_NAMES = frozenset({
+    "chrome",
+    "chromium",
+    "chrome-headless-shell",
+    "headless_shell",
+})
+
+_MACHO_MAGICS = {
+    b"\xce\xfa\xed\xfe": "<",
+    b"\xcf\xfa\xed\xfe": "<",
+    b"\xfe\xed\xfa\xce": ">",
+    b"\xfe\xed\xfa\xcf": ">",
+}
+_MACHO_FAT_MAGICS = {
+    b"\xca\xfe\xba\xbe": 20,
+    b"\xca\xfe\xba\xbf": 32,
+}
+_MACHO_CPU_TO_ARCH = {
+    0x01000007: "x86-64",
+    0x0100000C: "aarch64",
+}
+_PE_MACHINE_TO_ARCH = {
+    0x8664: "x86-64",
+    0xAA64: "aarch64",
+}
 
 _CACHE_SUBDIRS = (
     NATIVE_CACHE_DIRNAME,
@@ -121,6 +153,155 @@ def native_framework_cache_dirs(workdir: str, arch: str | None = None) -> dict:
     return {name: os.path.join(arch_dir, name) for name in NATIVE_CACHE_FRAMEWORKS}
 
 
+def _normalize_platform(value: str | None) -> str:
+    token = str(value or "").strip().lower()
+    if token in ("darwin", "macos", "mac", "osx"):
+        return "darwin"
+    if token.startswith("win") or token in ("cygwin", "msys", "mingw"):
+        return "win32"
+    if token.startswith("linux"):
+        return "linux"
+    return token
+
+
+def host_platform() -> str:
+    return _normalize_platform(sys.platform)
+
+
+def read_macho_archs(path: str) -> list:
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8)
+            if len(head) < 4:
+                return []
+            magic = head[:4]
+            if magic in _MACHO_MAGICS:
+                if len(head) < 8:
+                    return []
+                endian = _MACHO_MAGICS[magic]
+                cpu = struct.unpack_from(f"{endian}I", head, 4)[0]
+                arch = _MACHO_CPU_TO_ARCH.get(cpu)
+                return [arch] if arch else []
+            if magic not in _MACHO_FAT_MAGICS:
+                return []
+            if len(head) < 8:
+                return []
+            nfat = struct.unpack_from(">I", head, 4)[0]
+            stride = _MACHO_FAT_MAGICS[magic]
+            if nfat <= 0 or nfat > 64:
+                return []
+            payload = fh.read(nfat * stride)
+    except OSError:
+        return []
+    archs: list = []
+    for idx in range(nfat):
+        base = idx * stride
+        if len(payload) < base + 4:
+            break
+        cpu = struct.unpack_from(">I", payload, base)[0]
+        arch = _MACHO_CPU_TO_ARCH.get(cpu)
+        if arch and arch not in archs:
+            archs.append(arch)
+    return archs
+
+
+def read_pe_arch(path: str) -> str:
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(0x40)
+            if len(head) < 0x40 or head[:2] != b"MZ":
+                return ""
+            pe_offset = struct.unpack_from("<I", head, 0x3C)[0]
+            if pe_offset < 0x40 or pe_offset > 16 * 1024 * 1024:
+                return ""
+            fh.seek(pe_offset)
+            sig = fh.read(6)
+    except OSError:
+        return ""
+    if len(sig) < 6 or sig[:4] != b"PE\x00\x00":
+        return ""
+    machine = struct.unpack_from("<H", sig, 4)[0]
+    return _PE_MACHINE_TO_ARCH.get(machine, "")
+
+
+def _binary_arch_matches(path: str, expected: str, platform_name: str):
+    if platform_name == "darwin":
+        archs = read_macho_archs(path)
+        if not archs:
+            return None
+        return expected in archs
+    if platform_name == "win32":
+        actual = read_pe_arch(path)
+        if not actual:
+            return None
+        return actual == expected
+    actual = read_elf_arch(path)
+    if actual:
+        return actual == expected
+    if platform_name == "linux":
+        return None
+    archs = read_macho_archs(path)
+    if archs:
+        return expected in archs
+    actual = read_pe_arch(path)
+    if actual:
+        return actual == expected
+    return None
+
+
+def _is_executable_binary(path: str, platform_name: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    if platform_name == "win32":
+        return os.path.basename(path).lower().endswith(".exe")
+    return os.access(path, os.X_OK)
+
+
+def usable_browser_binary(path: str, host: str | None = None,
+                          platform_id: str | None = None) -> str:
+    expected = normalize_arch(host or "") or host_arch()
+    if not expected or not path or not os.path.isdir(path):
+        return ""
+    platform_name = _normalize_platform(platform_id or host_platform())
+    for item in _walk_binaries(path, False, _SCAN_MAX_DEPTH,
+                               _SCAN_MAX_DIRS, _SCAN_MAX_FILES):
+        name = os.path.basename(item).lower()
+        is_browser_name = name in _BROWSER_EXECUTABLE_NAMES or (
+            platform_name == "win32" and name.endswith(".exe")
+            and name[:-4] in _BROWSER_EXECUTABLE_NAMES)
+        if not is_browser_name:
+            continue
+        if not _is_executable_binary(item, platform_name):
+            continue
+        matched = _binary_arch_matches(item, expected, platform_name)
+        if matched is False:
+            continue
+        if matched is None and platform_name == "linux":
+            continue
+        return item
+    return ""
+
+
+def local_browser_cache_candidates(framework: str,
+                                   home: str | None = None) -> list:
+    rel = _BROWSER_CACHE_HOME_SUBDIRS.get(str(framework or "").strip().lower())
+    if not rel:
+        return []
+    home_dir = str(home or "").strip() or os.path.expanduser("~")
+    if not home_dir:
+        return []
+    return [os.path.join(home_dir, rel)]
+
+
+def detect_local_browser_cache(framework: str, *, home: str | None = None,
+                               host: str | None = None,
+                               platform_id: str | None = None) -> str:
+    for candidate in local_browser_cache_candidates(framework, home=home):
+        if usable_browser_binary(candidate, host=host, platform_id=platform_id):
+            return candidate
+    return ""
+
+
 def read_elf_arch(path: str) -> str:
     try:
         with open(path, "rb") as fh:
@@ -153,7 +334,10 @@ def declared_arch_from_path(path: str) -> str:
 
 
 def _is_native_binary_name(name: str) -> bool:
-    return name.lower() in NATIVE_BINARY_NAMES
+    token = name.lower()
+    if token in NATIVE_BINARY_NAMES:
+        return True
+    return token.endswith(".exe") and token[:-4] in NATIVE_BINARY_NAMES
 
 
 def _resolve_root(workdir: str, raw: str) -> str:

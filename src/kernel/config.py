@@ -99,15 +99,30 @@ class _JsonFormatter(logging.Formatter):
         return json.dumps(log_entry, ensure_ascii=False)
 
 
-def _parse_level(s: str) -> int:
+def _parse_level(s: str, default: int = logging.INFO) -> int:
     s = (s or "").strip().lower()
     if s == "debug":
         return logging.DEBUG
+    if s == "info":
+        return logging.INFO
     if s in ("warn", "warning"):
         return logging.WARNING
     if s == "error":
         return logging.ERROR
-    return logging.INFO
+    if s in ("critical", "fatal"):
+        return logging.CRITICAL
+    return default
+
+
+_LOG_LEVEL = _parse_level(os.environ.get("LOG_LEVEL", ""))
+LOG_QUIET = (os.environ.get("GRAPE_LOG_QUIET") or "").strip().lower() in (
+    "1", "true", "yes", "on")
+_LOG_STDERR_LEVEL_RAW = (os.environ.get("GRAPE_LOG_STDERR_LEVEL") or "").strip()
+if _LOG_STDERR_LEVEL_RAW:
+    _LOG_STDERR_LEVEL = _parse_level(
+        _LOG_STDERR_LEVEL_RAW, default=logging.ERROR if LOG_QUIET else _LOG_LEVEL)
+else:
+    _LOG_STDERR_LEVEL = logging.ERROR if LOG_QUIET else _LOG_LEVEL
 
 
 def _ensure_dir(path: str) -> str:
@@ -119,6 +134,8 @@ def _ensure_dir(path: str) -> str:
 
 
 def _warn_stderr(message: str) -> bool:
+    if LOG_QUIET and _LOG_STDERR_LEVEL > logging.WARNING:
+        return False
     try:
         sys.stderr.write(message)
         sys.stderr.flush()
@@ -127,7 +144,6 @@ def _warn_stderr(message: str) -> bool:
         return False
 
 
-_LOG_LEVEL = _parse_level(os.environ.get("LOG_LEVEL", ""))
 LOG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data/logs"))
 
 LOG_FILE_DEGRADED = False
@@ -160,7 +176,7 @@ if _log_dir_error:
 del _log_init_stage, _log_dir_error
 
 _stream_handler = logging.StreamHandler(sys.stderr)
-_stream_handler.setLevel(_LOG_LEVEL)
+_stream_handler.setLevel(_LOG_STDERR_LEVEL)
 _stream_handler.setFormatter(_JsonFormatter())
 _stream_handler.addFilter(_RequestIdFilter())
 

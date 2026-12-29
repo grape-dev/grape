@@ -30,6 +30,8 @@ _REUSE_CLEAN_AGENTS = ("qa", "sre")
 WORKSPACE_MARKER = ".grape-workspace.json"
 WORKSPACE_LEASE = ".grape-workspace-lease.json"
 WORKSPACE_CHILDREN = ".grape-workspace-children.json"
+PR_HEAD_MARKER_KEYS = ("pr_head_available", "pr_head_ref", "pr_head_sha",
+                       "pr_head_head_check", "pr_head_hint")
 
 _DIRT_IGNORE_NAMES = (WORKSPACE_MARKER, WORKSPACE_LEASE, WORKSPACE_CHILDREN,
                       ".git-askpass.sh", ".git-askpass-wrapper.sh")
@@ -10257,11 +10259,15 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
             remote_sha=remote_tip,
             expected_remote_sha=branch_guard.load_lease_state(
                 repo_key, target_branch).get("expected_remote_sha", ""),
-            pr_state=_pr_state, local_sha=head_sha, repo_dir=base)
+            pr_state=_pr_state, local_sha=head_sha, repo_dir=base,
+            token=token)
     except Exception as e:
         return None, ("guard_blocked", f"push guard check failed: {e}"[:300],
                       getattr(e, "reason_code", "") or "")
     if not _verdict.get("allowed"):
+        if not dry_run:
+            branch_guard.apply_marker_pr_head_cleanup(
+                _verdict, base, repo_key=repo_key)
         return None, ("guard_blocked",
                       (_verdict.get("message")
                        or f"push guard blocked: {_verdict.get('reason') or ''}")[:300],
@@ -10277,6 +10283,7 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
                 "reason": (f"dry-run：将推送 {target_branch} @ {head_sha[:12]}"
                            + ("（远端为空，新建分支）" if not remote_tip
                               else "（fast-forward）"))}, None
+    branch_guard.apply_marker_pr_head_cleanup(_verdict, base, repo_key=repo_key)
     _push = _run_git(["-C", base, "push", url,
                       f"{head_sha}:refs/heads/{target_branch}"],
                      token=token, timeout=_BUNDLE_FETCH_TIMEOUT, **_gkw)

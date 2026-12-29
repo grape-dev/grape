@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 import re
 import shutil
@@ -11,6 +12,18 @@ import uuid
 WINDOWSAPPS_PATH_RE = re.compile(r"windowsapps", re.IGNORECASE)
 INTERPRETER_PROBE_TIMEOUT_ENV = "GRAPE_INTERPRETER_PROBE_TIMEOUT_SECONDS"
 LOCK_PROBE_TTL_ENV = "GRAPE_LOCK_PROBE_TTL_SECONDS"
+PR_QUERY_TIMEOUT_ENV = "BRANCH_GUARD_PR_QUERY_TIMEOUT_SECONDS"
+PR_QUERY_RETRIES_ENV = "BRANCH_GUARD_PR_QUERY_RETRIES"
+PR_QUERY_BACKOFF_ENV = "BRANCH_GUARD_PR_QUERY_BACKOFF_SECONDS"
+PR_QUERY_CACHE_TTL_ENV = "BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS"
+# 来源=五源登记：<undecided: 缺 pulls list 延迟分布与推送时延预算实测>。
+DEFAULT_PR_QUERY_TIMEOUT = 30.0
+# 来源=五源登记：<undecided: 缺上游超时分布与可接受附加推送时延实测>。
+DEFAULT_PR_QUERY_RETRIES = 1
+# 来源=五源登记：<undecided: 缺上游故障恢复时间与重试退避预算实测>。
+DEFAULT_PR_QUERY_BACKOFF = 0.5
+# 来源=五源登记：<undecided: 缺 PR 状态变更频率与陈旧容忍度实测>。
+DEFAULT_PR_QUERY_CACHE_TTL = 15
 GUARD_DEP_UNAVAILABLE_REASON = "guard_dependency_unavailable"
 GUARD_TABLE_NAMES = ("distributed_locks", "branch_guard_state")
 
@@ -63,6 +76,62 @@ def lock_probe_ttl() -> "int | None":
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+def _env_float(name: str, default: float, *, allow_zero: bool) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    if value < 0 or (not allow_zero and value == 0):
+        return default
+    return value
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    return _env_float(name, default, allow_zero=False)
+
+
+def _env_nonnegative_float(name: str, default: float) -> float:
+    return _env_float(name, default, allow_zero=True)
+
+
+def _env_nonnegative_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = None
+    if value is not None:
+        return value if value >= 0 else default
+    try:
+        from src.kernel.config import env_int
+    except ImportError:
+        return default
+    return env_int(name, default, minimum=0)
+
+
+def pr_query_timeout() -> float:
+    return _env_positive_float(PR_QUERY_TIMEOUT_ENV, DEFAULT_PR_QUERY_TIMEOUT)
+
+
+def pr_query_retries() -> int:
+    return _env_nonnegative_int(PR_QUERY_RETRIES_ENV, DEFAULT_PR_QUERY_RETRIES)
+
+
+def pr_query_backoff() -> float:
+    return _env_nonnegative_float(PR_QUERY_BACKOFF_ENV, DEFAULT_PR_QUERY_BACKOFF)
+
+
+def pr_query_cache_ttl() -> int:
+    return _env_nonnegative_int(PR_QUERY_CACHE_TTL_ENV, DEFAULT_PR_QUERY_CACHE_TTL)
 
 
 def _lock_probe_call_kwargs(holder: str) -> dict:

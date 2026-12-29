@@ -618,9 +618,42 @@ def native_cache_dir(workdir: str, arch: str | None = None) -> str:
     return native_arch.native_cache_dir(workdir, arch)
 
 
+ENV_HOME = "HOME"
+_NATIVE_FRAMEWORK_ENV_VARS = {
+    "puppeteer": ENV_PUPPETEER_CACHE_DIR,
+    "playwright": ENV_PLAYWRIGHT_BROWSERS_PATH,
+}
+
+
+def resolve_native_framework_dir(env: dict, framework: str, *,
+                                 workdir: str = "",
+                                 host: str | None = None,
+                                 platform_id: str | None = None) -> tuple[str, str]:
+    env_name = _NATIVE_FRAMEWORK_ENV_VARS[framework]
+    expected = host or native_arch.host_arch()
+    existing = str(env.get(env_name) or "").strip()
+    if existing and native_arch.usable_browser_binary(
+            existing, host=expected, platform_id=platform_id):
+        return existing, "existing"
+    default_dir = ""
+    if workdir:
+        default_dir = native_arch.native_framework_cache_dirs(
+            workdir, expected)[framework]
+        if default_dir and native_arch.usable_browser_binary(
+                default_dir, host=expected, platform_id=platform_id):
+            return default_dir, "workspace"
+    home = str(env.get(ENV_HOME) or "").strip() or None
+    local = native_arch.detect_local_browser_cache(
+        framework, home=home, host=expected, platform_id=platform_id)
+    if local:
+        return local, "local"
+    return "", "default"
+
+
 def inject_native_cache_env(env: dict, workdir: str) -> dict:
     env = env if isinstance(env, dict) else {}
-    out = {"applicable": False, "arch": "", "root": "", "dir": ""}
+    out = {"applicable": False, "arch": "", "root": "", "dir": "",
+           "playwright": "", "puppeteer": "", "sources": {}}
     if not workdir:
         return out
     arch = native_arch.host_arch()
@@ -632,8 +665,14 @@ def inject_native_cache_env(env: dict, workdir: str) -> dict:
         "root": native_cache_root(workdir),
         "dir": cache_dir,
     })
-    env[ENV_PUPPETEER_CACHE_DIR] = framework_dirs["puppeteer"]
-    env[ENV_PLAYWRIGHT_BROWSERS_PATH] = framework_dirs["playwright"]
+    for framework, env_name in _NATIVE_FRAMEWORK_ENV_VARS.items():
+        resolved, source = resolve_native_framework_dir(
+            env, framework, workdir=workdir, host=arch)
+        target = resolved or framework_dirs[framework]
+        if target:
+            env[env_name] = target
+        out[framework] = resolved
+        out["sources"][framework] = source
     return out
 
 

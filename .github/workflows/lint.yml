@@ -75,6 +75,12 @@ jobs:
       - name: Worker notification and health paths avoid API server imports
         run: |
           python -m pytest -q tests/runtime/test_worker_no_server_import.py
+      - name: Head-ref terminal marker and alignment regression (issue #8232)
+        # PR #4994 QA F3: new/updated head_ref suites were not registered in CI,
+        # so terminal-marker and alignment regressions could silently pass.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8232_head_ref_terminal_marker.py \
+            tests/runtime/test_issue_7475_head_ref_alignment.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -819,6 +825,9 @@ jobs:
         # 变红。缺表时分支守卫 fail-closed 由 tests/runtime/test_issue_7595_*.py 守护。
         run: |
           python -m pytest -q tests/runtime/test_issue_6380_branch_guard_lock_table.py
+      - name: "Branch guard hook log noise regression (issue #8275)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8275_branch_guard_log_noise.py
       - name: "Profile idempotent save / avatar keep regression (issue #4342)"
         # PR #2209 复审 Required：本单 8 例新增回归此前只在本地跑过，未接入任何 CI
         # 白名单——`make lint` 只跑 AST 门禁、不跑用例，于是「同值 UPDATE rowcount==0
