@@ -625,7 +625,8 @@ def _probe_session_fingerprint(cli_path: str) -> str:
     import re as _re
     h = _hashlib.sha256()
     h.update((cli_path or "").encode("utf-8", errors="replace"))
-    hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    from src.kernel.hermes_home import hermes_home as _hermes_home_path
+    hermes_home = _hermes_home_path()
     h.update(hermes_home.encode("utf-8", errors="replace"))
     names = {
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
@@ -3711,13 +3712,13 @@ def _prepare_codearts_data_dir(tid: str, cwd: str) -> str:
     for _fname in ("global.json", "config.json"):
         _f = _os.path.join(_perm_dir, _fname)
         if not _os.path.exists(_f):
-            with open(_f, "w") as f:
+            with open(_f, "w", encoding="utf-8") as f:
                 json.dump(_CODEARTS_ALLOW_PERMS, f, indent=2)
     _sandbox_dir = _os.path.join(_cli_data, "storage", "sandbox")
     _os.makedirs(_sandbox_dir, exist_ok=True)
     _sandbox_cfg = _os.path.join(_sandbox_dir, "config.json")
     if not _os.path.exists(_sandbox_cfg):
-        with open(_sandbox_cfg, "w") as f:
+        with open(_sandbox_cfg, "w", encoding="utf-8") as f:
             f.write('{"network_policy": "allow_all"}')
     from src.domains.runtime.engine.codearts import write_trust_settings
     write_trust_settings(_cli_data, [cwd])
@@ -4482,6 +4483,93 @@ def _backfill_task_event_type(task: dict) -> bool:
     return True
 
 
+def _session_token_verify_state(token: str, task_id: str,
+                                repo_key: str, agent_type: str) -> bool | None:
+    text = str(token or "").strip()
+    if not text:
+        return False
+    if not text.startswith("tk_"):
+        return False
+    from src.kernel.auth_sdk.auth_token import inspect_session_token, session_token_matches_task
+    try:
+        state = inspect_session_token(text)
+    except Exception as exc:
+        log.warning(f"task {task_id}: session token inspection failed: {type(exc).__name__}")
+        return None
+    status = str((state or {}).get("status") or "")
+    if status == "valid":
+        return session_token_matches_task(
+            state.get("info") or {}, task_id, repo_key, agent_type)
+    if status in ("expired", "missing", "not_session_token"):
+        return False
+    log.info(f"task {task_id}: session token verification unavailable "
+             f"(status={status or 'unknown'}); keeping token")
+    return None
+
+
+def _session_token_refresh_attempts() -> int:
+    raw = str(os.environ.get("GRAPE_SESSION_TOKEN_REFRESH_ATTEMPTS", "")).strip()
+    if not raw.isdigit() or int(raw) < 1:
+        return 1
+    return int(raw)
+
+
+def _session_token_refresh_delay_seconds() -> float:
+    raw = str(os.environ.get("GRAPE_SESSION_TOKEN_REFRESH_DELAY_SECONDS", "")).strip()
+    try:
+        value = float(raw) if raw else 0.0
+    except ValueError:
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+async def _refresh_session_token_before_execution(client, tid: str, task: dict, env: dict) -> bool:
+    if not isinstance(env, dict):
+        return True
+    token = str(env.get("GRAPE_SESSION_TOKEN") or "").strip()
+    if not token:
+        return True
+    state = _session_token_verify_state(
+        token, tid, str(task.get("repo_key") or ""), str(task.get("agent_type") or ""))
+    if state is not False:
+        return True
+    if not (task.get("repo_key") and task.get("agent_type")):
+        log.warning(f"task {tid}: session token refresh skipped; task lacks repo_key or agent_type")
+        return True
+    delay = _session_token_refresh_delay_seconds()
+    attempts = _session_token_refresh_attempts()
+    for attempt in range(attempts):
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            fetch = getattr(client, "get_task_env_with_extra", None)
+            if fetch is not None:
+                fresh, _included, _plain = await fetch(tid)
+            else:
+                fresh = await client.get_task_env(tid)
+        except Exception as exc:
+            log.warning(f"task {tid}: session token refresh attempt {attempt + 1} failed: {type(exc).__name__}")
+            continue
+        new_token = ""
+        if isinstance(fresh, dict):
+            new_token = str(fresh.get("GRAPE_SESSION_TOKEN") or "").strip()
+        if not new_token:
+            continue
+        if _session_token_verify_state(
+                new_token, tid, str(task.get("repo_key") or ""),
+                str(task.get("agent_type") or "")) is False:
+            continue
+        env["GRAPE_SESSION_TOKEN"] = new_token
+        if isinstance(task.get("env_extra"), dict):
+            task["env_extra"]["GRAPE_SESSION_TOKEN"] = new_token
+        log.info(f"task {tid}: session token refreshed before execution")
+        return True
+    env.pop("GRAPE_SESSION_TOKEN", None)
+    env.pop("GRAPE_AUTH_FILE", None)
+    log.warning(f"task {tid}: session token still invalid after refresh attempts; cleared for execution")
+    return False
+
+
 async def _execute_task_impl(client, task, engine_name: str = ""):
     import os as _os
     tid = task.get("id", "")
@@ -4633,6 +4721,18 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         _sanitize_task_env(env)
     except Exception as e:
         log.warning(f"task {tid} python env sanitize skipped: {e}")
+    # Issue #4758：任务 env 仅带 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN。
+    # 显式 token 优先；文件异常只留痕不判死任务（worker 启动脚本侧才严格非零退出）。
+    try:
+        from src.domains.runtime.engine.session_token_env import normalize_session_token_env as _norm_token
+        _norm_token(env, source=f"task {tid} env", cwd=cwd,
+                    task_id=str(tid))
+    except Exception as e:
+        log.warning(f"task {tid} session token normalize skipped: {e}")
+    try:
+        await _refresh_session_token_before_execution(client, tid, task, env)
+    except Exception as _tk_pf_err:
+        log.warning(f"task {tid} session token preflight refresh failed: {_tk_pf_err}")
     try:
         from src.domains.runtime.engine import timeout_policy as _tp
         _policy = _tp.apply_policy_env(env, task=task)
@@ -4687,10 +4787,12 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 cwd=cwd)
         except Exception as _sess_e:
             _sess_res = {"ok": False, "reason": "session_register_failed",
-                         "detail": str(_sess_e)[:200]}
+                         "detail": f"{type(_sess_e).__name__}: {_sess_e}"[:200]}
         if not (_sess_res or {}).get("ok"):
-            _sess_msg = (f"[engine_session_conflict] task {tid} 会话启动被拒绝："
-                         f"{(_sess_res or {}).get('reason') or 'old_session_active'}")
+            _sess_reason = (_sess_res or {}).get("reason") or "old_session_active"
+            _sess_detail = str((_sess_res or {}).get("detail") or "")
+            _sess_msg = (f"[engine_session_conflict] task {tid} 会话启动被拒绝：{_sess_reason}"
+                         + (f" ({_sess_detail})" if _sess_detail else ""))
             log.error(_sess_msg)
             try:
                 _res.dispose()
@@ -5051,6 +5153,20 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                             f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"task {tid}: maven workspace env inject failed: {_mv_e}")
+    # Issue #7735：npm/pnpm/yarn 依赖源覆盖 + 可写缓存 + 按锁文件 seed；不可达时预检告警。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import maybe_inject_npm_env
+        _npm = maybe_inject_npm_env(env, cwd)
+        if _npm.get("applicable"):
+            log.info(f"task {tid}: npm workspace cache wired "
+                     f"cache={_npm.get('cache_dir') or '-'} "
+                     f"registry={_npm.get('effective_registry') or '-'} "
+                     f"source={_npm.get('registry_source') or '-'}")
+            from src.domains.runtime.engine.dependency_check import preflight_npm_registry
+            preflight_npm_registry(task, env, workdir=cwd)
+    except Exception as _npm_e:
+        log.warning(f"task {tid}: npm workspace env inject failed: {_npm_e}")
+    # Issue #7358：原生二进制缓存按架构分目录，并清理与主机架构不符的存量分发副本。
     try:
         from src.domains.runtime.engine.workspace_cache_env import (
             maybe_inject_native_cache_env_logged,
@@ -6148,6 +6264,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             annotate_task_result_text,
                         )
                         text = annotate_task_result_text(t, text)
+                        from src.domains.runtime.engine.dependency_check import (
+                            annotate_npm_degrade_text,
+                        )
+                        text = annotate_npm_degrade_text(t, text)
                     except Exception as _ann_e:
                         log.warning(f"task {_tid}: prerender degrade annotation failed: {_ann_e}")
                     _cur_tok = str(active_run_tokens.get(_tid, "") or "")
@@ -7003,6 +7123,14 @@ def main():
     if not token:
         print("RUNTIME_TOKEN not set", file=sys.stderr)
         sys.exit(1)
+
+    # Issue #4758：启动级严格归一（systemd ExecStart 直跑本模块也覆盖）。与
+    # start-worker.sh 同口径：仅 GRAPE_AUTH_FILE 时导出 GRAPE_SESSION_TOKEN；
+    # 文件缺失/为空明确报错并以 78 退出，发生在联网/干活之前。
+    from src.domains.runtime.engine.session_token_env import (
+        boot_normalize_session_token_env as _boot_norm_session_token,
+    )
+    _boot_norm_session_token(os.environ)
 
     if _startup_credential_guard(token):
         raise SystemExit(42)

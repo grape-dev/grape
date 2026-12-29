@@ -51,11 +51,23 @@ def test_branch_tip_resolver_explicit_errors(monkeypatch):
     monkeypatch.setattr(repogit, "_run_git", lambda *a, **k: None)
     assert repogit.resolve_branch_tip_sha(RK, BRANCH)["error"] == "vcs_unreachable"
 
+    def _nonempty_missing_branch(*a, **k):
+        args = a[0] if a else []
+        if "--symref" in args:
+            return _ls_remote_result(f"ref: refs/heads/other\tHEAD\nabc\tHEAD\n")
+        return _ls_remote_result("")
+
+    monkeypatch.setattr(repogit, "_run_git", _nonempty_missing_branch)
+    assert repogit.resolve_branch_tip_sha(
+        RK, BRANCH)["error"] == "target_branch_not_found"
+
     monkeypatch.setattr(
         repogit, "_run_git",
         lambda *a, **k: _ls_remote_result(""))
     assert repogit.resolve_branch_tip_sha(
-        RK, BRANCH)["error"] == "target_branch_not_found"
+        RK, BRANCH)["error"] == "empty_repo"
+    assert repogit.resolve_branch_tip_sha(
+        RK, BRANCH)["empty_repo"] is True
 
 
 
@@ -88,7 +100,8 @@ def test_resolve_priority_pr_then_tip_then_snapshot():
 def test_resolve_failure_returns_explicit_error_never_default_branch():
     from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
 
-    no_branch = resolve_target_base_sha(RK)
+    no_branch = resolve_target_base_sha(
+        RK, empty_repo_probe=lambda repo_key: False)
     assert no_branch["target_base_sha"] == ""
     assert no_branch["target_base_sha_error"] == "target_branch_unresolved"
 

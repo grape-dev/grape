@@ -375,7 +375,7 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict"}` |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict", "as_of", "inflight_event", "last_failed_event", "current_event", "current_event_seq"}` |
 | 返回 | 200；404 需求不存在；401 |
 
 > **缺台账回退（Issue #7048 AC-4）**：`issue` 无该卡片行时，PR 订阅伪 id 先按
@@ -388,6 +388,7 @@ Issue 对象字段：
 > 回退分支无台账行，`title`/`stage` 为空串。
 > 数字入参是内部卡片主键，缺台账行时无法映射 Issue 编号，仍 404（不把主键当编号，避免返回同号其它 Issue）；
 > 无任务态可回退亦 404。正常台账命中时 `source=""`、`task_status=null`、`task_issue_id=""`。
+> **在途优先（Issue #7718）**：存在未终结的在途派发事件（pending/queued/dispatched/running）时，`status` 反映该事件状态（`completed`/`cancelled` 保持既有终态）；同时返回 `inflight_event`（含 seq/状态/agent/时间戳）、`last_failed_event`（最近 failed/timeout_failed 事件的 seq/状态/时间戳）、`current_event`/`current_event_seq` 与读数时点 `as_of`。无在途派发时既有状态读数不变。
 
 > 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
 
@@ -1144,7 +1145,7 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict"}` |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict", "as_of", "inflight_event", "last_failed_event", "current_event", "current_event_seq"}` |
 | 返回 | 200；404 需求不存在；401 |
 
 > **缺台账回退（Issue #7048 AC-4）**：`issue` 无该卡片行时，PR 订阅伪 id 先按
@@ -1157,6 +1158,7 @@ Issue 对象字段：
 > 回退分支无台账行，`title`/`stage` 为空串。
 > 数字入参是内部卡片主键，缺台账行时无法映射 Issue 编号，仍 404（不把主键当编号，避免返回同号其它 Issue）；
 > 无任务态可回退亦 404。正常台账命中时 `source=""`、`task_status=null`、`task_issue_id=""`。
+> **在途优先（Issue #7718）**：存在未终结的在途派发事件（pending/queued/dispatched/running）时，`status` 反映该事件状态（`completed`/`cancelled` 保持既有终态）；同时返回 `inflight_event`（含 seq/状态/agent/时间戳）、`last_failed_event`（最近 failed/timeout_failed 事件的 seq/状态/时间戳）、`current_event`/`current_event_seq` 与读数时点 `as_of`。无在途派发时既有状态读数不变。
 
 > 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
 

@@ -59,6 +59,7 @@ MANIFEST = [
     "src/domains/mgmt/auth/",
     "src/api/__init__.py",
     "src/api/routing.py",
+    "src/api/event_rule.py",
     "src/kernel/time_utils.py",
     "src/domains/runtime/event_store.py",
     "src/api/pipeline_constants.py",
@@ -844,6 +845,7 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "devbox-sdk>=0.1",
                "DBUtils>=3.0",
                "prometheus_client>=0.20",
+               "psutil>=5.9",
                "ruff>=0.6,<0.18",
                "opentelemetry-sdk>=1.27,<2",
                "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
@@ -1108,6 +1110,26 @@ def _ensure_wheels_impl(py_version: str = "") -> str:
     return WHEELS_DIR
 
 
+def ensure_wheels(py_version: str = "") -> str:
+    """公开入口：准备 worker 依赖 wheel 缓存并返回目录路径。"""
+    return _ensure_wheels(py_version)
+
+
+def ensure_grape_cli_wheel(whl_dir: str) -> str:
+    """公开入口：确保 wheels 目录内存在满足下限的 grape-cli 轮子。"""
+    return _ensure_grape_cli_wheel(whl_dir)
+
+
+def grape_wheel_files(whl_dir: str) -> list[str]:
+    """公开入口：列出 wheels 目录中的 grape / grape_cli 轮子文件名。"""
+    return _grape_wheel_files(whl_dir)
+
+
+def wheel_version(whl_name: str) -> tuple[int, ...] | None:
+    """公开入口：解析 wheel 文件名中的发行版本号。"""
+    return _wheel_version(whl_name)
+
+
 def _wheels_fingerprint() -> str:
     h = hashlib.sha256()
     try:
@@ -1354,6 +1376,7 @@ WORKER_REQUIRED_IMPORTS = (
     "src.domains.runtime.pipeline_status",
     *HOOK_RUNTIME_MODULES,
     "src.api.event_rule",
+    "src.domains.runtime.pipeline.event_pipeline",
     "src.api.deps",
     "src.api.auth_caps",
 )

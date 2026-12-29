@@ -280,7 +280,7 @@ def test_collision_renumber_20261224_pinned():
         by_version.setdefault(m.version, []).append(m.name)
     expected = {
         "202612210003": ["issue7074-review-pass-record-column"],
-        "202612210004": ["issue7146-session-tmpdir-metrics-columns"],
+        "202612290001": ["issue7146-session-tmpdir-metrics-columns"],
         "202612240002": ["issue6708-opencode-probe-metrics-columns"],
         "202612240010": ["issue7401-fill-org-scene-template-nodes"],
         "202612240011": ["issue6734-runtime-credential-max-concurrent"],

@@ -1,4 +1,5 @@
 
+import hashlib
 import os
 
 import stat as _stat
@@ -14,8 +15,6 @@ import threading
 import subprocess
 
 import shutil
-
-import signal
 
 from typing import Generator
 
@@ -147,7 +146,8 @@ class HermesACPBackend:
             return
 
         import hashlib
-        src_home = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
+        from src.kernel.hermes_home import hermes_home as _hermes_home
+        src_home = _hermes_home()
         _use_overlay = _overlay_supported()
         _shared_home_mode = False
         if _use_overlay:
@@ -184,6 +184,15 @@ class HermesACPBackend:
         if _shared_home_mode:
             _SHARED_HOME_LOCK.acquire()
             _locked = True
+
+        if env:
+            try:
+                _refreshed = _refresh_gateway_env_for_task(iso_home, env, label=label)
+                if _refreshed and session_id:
+                    log.info(f"{label}hermes ACP session resume gateway env refreshed: "
+                             f"session={session_id[:12]}...")
+            except Exception as _gw_refresh_err:
+                log.warning(f"{label}hermes ACP gateway env refresh failed: {_gw_refresh_err}")
 
         _skip_resume = False
         _state_db_health = None
@@ -1286,6 +1295,192 @@ def _gateway_recovery_if_disconnect(client, session_id: str, cwd: str, probe: di
     return frames
 
 
+_GATEWAY_TASK_ENV_MARKER_NAME = ".grape-task-env.json"
+_GATEWAY_TASK_ENV_CONTROL_FILES = (
+    "gateway.sock", "gateway.sock.path", "gateway.lock",
+    "gateway.pid", "gateway_state.json", "gateway-starts.log",
+)
+
+
+def _task_env_identity(env: dict | None) -> dict:
+    if not isinstance(env, dict):
+        return {}
+    task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
+    if not task_id:
+        return {}
+    token = str(env.get("GRAPE_SESSION_TOKEN") or "").strip()
+    token_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else ""
+    return {"task_id": task_id, "token_sha": token_sha}
+
+
+def _read_gateway_task_env_marker(iso_home: str) -> dict:
+    path = os.path.join(iso_home, _GATEWAY_TASK_ENV_MARKER_NAME)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    task_id = str(data.get("task_id") or "").strip()
+    if not task_id:
+        return {}
+    return {"task_id": task_id, "token_sha": str(data.get("token_sha") or "")}
+
+
+def _write_gateway_task_env_marker(iso_home: str, identity: dict) -> bool:
+    task_id = str((identity or {}).get("task_id") or "").strip()
+    if not iso_home or not task_id:
+        return False
+    path = os.path.join(iso_home, _GATEWAY_TASK_ENV_MARKER_NAME)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(identity, fh, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return True
+    except OSError as exc:
+        log.debug(f"hermes gateway task env marker write failed: {exc}")
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _coerce_pid(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 1 else None
+    text = str(value or "").strip()
+    if text.isdigit():
+        pid = int(text)
+        return pid if pid > 1 else None
+    return None
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        import psutil as _psutil
+    except ImportError:
+        from src.domains.runtime.engine.os_adapter import proc_alive
+        return proc_alive(pid)
+    try:
+        if not _psutil.pid_exists(pid):
+            return False
+        try:
+            return _psutil.Process(pid).status() != _psutil.STATUS_ZOMBIE
+        except _psutil.AccessDenied:
+            return True
+        except _psutil.NoSuchProcess:
+            return False
+    except _psutil.Error:
+        return False
+
+
+def _pid_is_hermes_gateway(pid: int, iso_home: str) -> bool:
+    try:
+        import psutil as _psutil
+    except ImportError:
+        from src.domains.runtime.engine.os_adapter import proc_cmdline, proc_environ
+        cmdline = proc_cmdline(pid).lower()
+        env = proc_environ(pid)
+    else:
+        try:
+            proc = _psutil.Process(pid)
+            cmdline = " ".join(proc.cmdline() or []).lower()
+            env = proc.environ()
+        except (_psutil.Error, OSError, ValueError) as exc:
+            log.debug(f"hermes gateway identity check unavailable pid={pid}: {type(exc).__name__}")
+            return False
+    if not cmdline.strip() or "gateway" not in cmdline:
+        return False
+    expected = os.path.realpath(iso_home)
+    actual = str((env or {}).get("HERMES_HOME") or "").strip()
+    if not actual:
+        return False
+    return os.path.realpath(actual) == expected
+
+
+def _running_gateway_pid(iso_home: str) -> int | None:
+    self_pid = os.getpid()
+    for name in ("gateway_state.json", "gateway.pid"):
+        path = os.path.join(iso_home, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = fh.read().strip()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        candidates = []
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = raw
+        if isinstance(data, dict):
+            candidates = [data.get("pid"), data.get("running_pid"), data.get("gateway_pid")]
+        else:
+            candidates = [data]
+        for candidate in candidates:
+            pid = _coerce_pid(candidate)
+            if pid is None or pid == self_pid or pid == os.getppid():
+                continue
+            if not _pid_alive(pid):
+                continue
+            if not _pid_is_hermes_gateway(pid, iso_home):
+                continue
+            return pid
+    return None
+
+
+def _stop_gateway_pid(pid: int, label: str = "") -> bool:
+    from src.domains.runtime.engine.os_adapter import (
+        TERM_GRACE_SECONDS, is_windows, terminate_process_tree)
+    facts = terminate_process_tree(
+        pid, force=is_windows(), grace_seconds=TERM_GRACE_SECONDS)
+    if pid in (facts.get("failed") or ()) or _pid_alive(pid):
+        log.warning(f"{label}hermes gateway stop pid={pid} failed: {facts}")
+        return False
+    return True
+
+
+def _clear_gateway_task_env_control_files(iso_home: str) -> None:
+    for name in _GATEWAY_TASK_ENV_CONTROL_FILES:
+        path = os.path.join(iso_home, name)
+        try:
+            if os.path.lexists(path) and not os.path.isdir(path):
+                os.unlink(path)
+        except OSError as exc:
+            log.debug(f"hermes gateway control file cleanup {name} failed: {exc}")
+
+
+def _refresh_gateway_env_for_task(iso_home: str, env: dict, label: str = "") -> bool:
+    identity = _task_env_identity(env)
+    if not identity or not iso_home:
+        return False
+    marker = _read_gateway_task_env_marker(iso_home)
+    if marker == identity:
+        return False
+    pid = _running_gateway_pid(iso_home)
+    stopped = False
+    if pid is not None:
+        if not _stop_gateway_pid(pid, label=label):
+            log.warning(f"{label}hermes gateway task env refresh failed to stop pid={pid} task={identity['task_id']}")
+            return False
+        _clear_gateway_task_env_control_files(iso_home)
+        stopped = True
+    if not _write_gateway_task_env_marker(iso_home, identity):
+        log.warning(f"{label}hermes gateway task env marker write failed task={identity['task_id']}")
+        return stopped
+    if stopped:
+        log.info(f"{label}hermes gateway task env refreshed task={identity['task_id']} "
+                 f"previous_task={marker.get('task_id') or '-'}")
+    return stopped
+
+
 def _check_state_db_before_resume(iso_home: str, session_id: str, label: str = "",
                                   shared_home_mode: bool = False):
     from src.domains.runtime.engine.context_compaction import check_state_db_size
@@ -1328,9 +1523,7 @@ _OVERLAY_FORCE_SYMLINK_DIRS = _OVERLAY_RUNTIME_SYMLINK_DIRS | frozenset({"profil
 _OVERLAY_NOT_MIRRORED = frozenset({
     "state.db", "state.db-wal", "state.db-shm",
     "config.yaml", ".env", "active_profile",
-    "gateway.sock", "gateway.sock.path", "gateway.lock",
-    "gateway.pid", "gateway_state.json", "gateway-starts.log",
-})
+}) | frozenset(_GATEWAY_TASK_ENV_CONTROL_FILES)
 
 _OVERLAY_REQUIRED_ENTRIES = ("tools", "installs", "skills", "plugins", "auth", "profiles")
 
@@ -1576,8 +1769,7 @@ def _build_overlay_home(iso_home: str, src_home: str) -> list[str]:
 
         ensure_overlay_writable_dirs(iso_home)
 
-        for _gw_entry in ("gateway.sock", "gateway.sock.path", "gateway.lock",
-                          "gateway.pid", "gateway_state.json", "gateway-starts.log"):
+        for _gw_entry in _GATEWAY_TASK_ENV_CONTROL_FILES:
             _gw_dst = os.path.join(iso_home, _gw_entry)
             try:
                 if os.path.islink(_gw_dst):

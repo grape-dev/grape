@@ -705,7 +705,7 @@ class DevBoxProvider(CloudProviderBase):
             "devbox-config.json",
         )
         try:
-            with open(config_path, "r") as f:
+            with open(config_path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except FileNotFoundError:
             log.warning(f"[devbox] config not found: {config_path}")

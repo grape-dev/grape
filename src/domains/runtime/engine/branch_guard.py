@@ -1421,6 +1421,19 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
     if not branch.startswith(_DELIVERY_BRANCH_PREFIX):
         out["reason"] = "not_delivery_branch"
         return out
+    # Issue #7722: an empty-repo baseline is only valid while the remote still
+    # has no refs; probe the remote so a stale env flag cannot skip the snapshot
+    # gate after the first push creates a remote branch.
+    try:
+        from src.kernel.sha_snapshot import empty_repo_env_enabled
+        if empty_repo_env_enabled():
+            from src.domains.runtime.engine.repogit import repo_remote_is_empty
+            if repo_remote_is_empty(
+                    repo_key, worktree_dir=repo_dir) is True:
+                out["reason"] = "empty_repo"
+                return out
+    except Exception as _empty_e:  # noqa: BLE001 - probe failure falls through
+        log.debug(f"branch guard empty-repo probe failed {repo_key}: {_empty_e}")
     if not snap:
         out["reason"] = "skipped_no_snapshot"
         return out

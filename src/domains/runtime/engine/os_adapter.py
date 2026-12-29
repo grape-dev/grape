@@ -733,6 +733,23 @@ def proc_cmdline(pid: int) -> str:
         return ""
 
 
+def proc_environ(pid: int) -> dict:
+    if _IS_WINDOWS:
+        return {}
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read()
+    except Exception:
+        return {}
+    out = {}
+    for entry in raw.split(b"\x00"):
+        key, sep, value = entry.partition(b"=")
+        if not sep or not key:
+            continue
+        out[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return out
+
+
 def ancestor_pids(pid: int, limit: int = 64) -> set:
     seen = set()
     cur = int(pid or 0)

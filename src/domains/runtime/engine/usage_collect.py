@@ -57,7 +57,8 @@ def _hermes_shared_home_fallback(cwd: str) -> bool:
 
 
 def _hermes_shared_state_db_path() -> str:
-    shared_home = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
+    from src.kernel.hermes_home import hermes_home as _hermes_home_path
+    shared_home = _hermes_home_path()
     return os.path.join(shared_home, "state.db")
 
 

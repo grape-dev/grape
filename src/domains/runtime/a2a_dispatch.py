@@ -995,6 +995,14 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                 from src.kernel.sha_snapshot import inject_article_target_branch_env
                 inject_article_target_branch_env(ext, base_ref=fields["target_base_ref"])
             evt["_env_extra"] = ext
+        # Issue #7722: always propagate empty_repo state to _env_extra so
+        # downstream gates and env injection can read it even when there is
+        # no delivery_sha or target_base_sha (empty-repo first dispatch).
+        ext = evt.get("_env_extra")
+        if not isinstance(ext, dict):
+            ext = {}
+        ext["GRAPE_TARGET_BASE_EMPTY_REPO"] = "1" if fields.get("empty_repo") else "0"
+        evt["_env_extra"] = ext
     if int(seq or 0) > 0:
         try:
             from src.domains.runtime.event_store import merge_event_payload
@@ -3347,6 +3355,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 queue_explicit=_queue_explicit,
                 issue_sync_anchor=_issue_sync_anchor,
                 force=bool(_force),
+                idempotency_key=_idem_key,
             )
             if _redirect.get("ok"):
                 log.info(f"A2A #329: cross-pipeline handoff redirected to scene={target_scene_id} node={target_node or _DEFAULT_TARGET_NODE}")
@@ -3399,6 +3408,13 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                             "issue_number", ""),
                         "target_node": target_node or "vod",
                     }
+                if _skip_code == "duplicate_handoff":
+                    _skip_detail = {
+                        "existing_seq": int(_redirect.get("existing_seq") or 0),
+                        "existing_agent": str(_redirect.get("existing_agent") or ""),
+                        "checked_dimensions": list(
+                            _redirect.get("checked_dimensions") or []),
+                    }
                 # Full repo-scoped list, no text-side truncation: a shortened
                 # message would read as "these are all the scenes you have".
                 _avail_txt = "、".join(
@@ -3416,6 +3432,14 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 if _skip_code == "issue_sync_already_handed_off":
                     _hint = ("同一 PR→Issue 的生命周期交棒已完成，默认不重派；"
                              "确需重派请带 force=true，绑定时会刷新为最新事件")
+                if _skip_code == "duplicate_handoff":
+                    _hint = ("同一 Issue 的目标节点已有真实历史事件判定为重复；"
+                             "可等待前序交接完成，或带 force=true 重派。")
+                _skip_extra = {k: v for k, v in _build_handoff_endpoint_hint(
+                    available_endpoint=_PIPELINE_HANDOFF_PATH).items()
+                    if k != "reason"}
+                if _skip_code == "duplicate_handoff":
+                    _skip_extra.update(_skip_detail)
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     _skip_code, agent=target_node or _DEFAULT_TARGET_NODE, source_seq=_source_seq,
                     status="error" if _skip_code == "target_scene_not_in_repo" else "ok",
@@ -3432,9 +3456,9 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     repo_key=repo_key,
                     resolution_source=_a2a_resolution_source,
                     idempotency_key=_idem_key,
-                    extra={**_skip_extra, **{k: v for k, v in _build_handoff_endpoint_hint(
-                        available_endpoint=_PIPELINE_HANDOFF_PATH).items()
-                        if k != "reason"}},
+                    # Issue #6986：跨流水线条带与 mgmt 代理失败同一份端点提示
+                    # （reason 已由顶层 skip 原因占用，这里只补端点与改道样例）。
+                    extra=_skip_extra,
                 ), _a2a_degraded)
 
         _issue_vcs_verdict_cache = ""
