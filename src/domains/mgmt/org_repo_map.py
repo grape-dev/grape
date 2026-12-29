@@ -15,6 +15,7 @@ from src.domains.mgmt.user.org_db import (
     list_org_repos,
 )
 from src.kernel.config import log
+from src.kernel.keyed_lock import KeyedLockRegistry
 from src.kernel.bulk_read import SQL_IN_TERMS
 from src.kernel.repo_key import parse_repo_key, workspace_repo_dir
 from src.domains.mgmt.org_repo_map_present import (
@@ -22,7 +23,7 @@ from src.domains.mgmt.org_repo_map_present import (
     _presentation_fields)
 from src.domains.mgmt.org_repo_map_routing import score_candidate
 
-_ORG_LOCKS: dict[str, threading.Lock] = {}
+_ORG_LOCKS = KeyedLockRegistry()
 
 _ENSURE_LOCK = threading.Lock()
 _ENSURED_DB_KEYS: set[tuple] = set()
@@ -69,13 +70,8 @@ _QUERY_NOISE = {
 }
 
 
-def _org_lock(org_id: str) -> threading.Lock:
-    with _GUARD:
-        lock = _ORG_LOCKS.get(str(org_id))
-        if lock is None:
-            lock = threading.Lock()
-            _ORG_LOCKS[str(org_id)] = lock
-        return lock
+def _org_lock(org_id: str):
+    return _ORG_LOCKS.handle(str(org_id))
 
 
 def _utc_now() -> str:

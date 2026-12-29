@@ -829,46 +829,60 @@ def _has_business_data(grape_user_id, cursor=None) -> bool:
     return BusinessDataProbe(cursor=cursor).has_business_data(grape_user_id)
 
 
-def transfer_business_data(from_user_id: str, to_user_id: str) -> bool:
-    c = _mg_db.cursor()
+_TRANSFER_CONFLICT_KEYS = {
+    "user_repos": ("repo_key",),
+    "user_credentials": ("provider", "kind"),
+    "scene_likes": ("scene_id",),
+    "skill_likes": ("skill_id",),
+}
+
+
+def _transfer_error_code(exc: BaseException) -> str:
+    args = getattr(exc, "args", ()) or ()
+    if args and isinstance(args[0], int):
+        return str(args[0])
+    return ""
+
+
+def transfer_business_data(from_user_id: str, to_user_id: str, cursor=None) -> bool:
+    c = cursor or _mg_db.cursor()
     for table, col, _ in _BUSINESS_TABLES:
+        sql = ""
         try:
-            
-            
             if table == "user_repos":
-                
-                
-                
-                
-                c.execute(
+                sql = (
                     f"UPDATE {table} SET {col}=? "
                     f"WHERE {col}=? AND repo_key NOT IN "
-                    f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)",
-                    (to_user_id, from_user_id, to_user_id),
+                    f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)"
                 )
-                
-                
-                c.execute(
+                c.execute(sql, (to_user_id, from_user_id, to_user_id))
+                sql = (
                     f"DELETE FROM {table} WHERE {col}=? AND repo_key IN "
-                    f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)",
-                    (from_user_id, to_user_id),
+                    f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)"
                 )
-            else:
-                c.execute(
-                    f"UPDATE {table} SET {col}=? WHERE {col}=?",
-                    (to_user_id, from_user_id),
-                )
+                c.execute(sql, (from_user_id, to_user_id))
+                continue
+            keys = _TRANSFER_CONFLICT_KEYS.get(table)
+            if keys:
+                cols = ", ".join(keys)
+                sub = f"SELECT {cols} FROM (SELECT {cols} FROM {table} WHERE {col}=?) t"
+                sql = f"DELETE FROM {table} WHERE {col}=? AND ({cols}) IN ({sub})"
+                c.execute(sql, (from_user_id, to_user_id))
+            sql = f"UPDATE {table} SET {col}=? WHERE {col}=?"
+            c.execute(sql, (to_user_id, from_user_id))
         except Exception as e:
-            log.warning(f"transfer_business_data: table {table} failed: {e}")
-            
+            log.warning(
+                f"transfer_business_data: table {table} failed "
+                f"code={_transfer_error_code(e)} sql={sql}: {e}")
             return False
-    
-    
+
     try:
         from src.kernel.provider import get_runtime_service
         get_runtime_service().transfer_user_business_data(from_user_id, to_user_id)
     except Exception as e:
-        log.warning(f"transfer_business_data: runtime business rows transfer failed: {e}")
+        log.warning(
+            f"transfer_business_data: runtime business rows transfer failed "
+            f"code={_transfer_error_code(e)}: {e}")
         return False
     return True
 

@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '530',
+        'all-views.css': '531',
         'api.js': '47',
         'app.css': '33',
-        'app.js': '406',
+        'app.js': '407',
         'auth.css': '3',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -170,7 +170,7 @@ def test_register_and_forgot_agree():
 # 2026-12-29（补回 Loop 卡片 wb-loop-card class）：527→528，重算指纹。
 # 2026-12-29（移除 Loop 卡片重复描述 descrow）：528→529，重算指纹。
 # 2026-12-29（恢复 dev-cdd-protal 的 Loop 紧凑卡片头）：529→530，重算指纹。
-ALL_VIEWS = ('530', '1c5a3207a241a4a0')
+ALL_VIEWS = ('531', 'c32bbfb3ead2280c')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -202,7 +202,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('406', 'c472c32147bedd00')
+APP_JS = ('407', '5973c7a1c13d0f8e')
 
 def _app_js_fingerprint() -> str:
     import hashlib

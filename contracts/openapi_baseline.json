@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #8312: agent identity inventory/repair/blocked endpoints; preserves #8142 voice feedback contract note",
-  "source_commit": "78892434dac99f031eafdd78fbd9d7f25e346f13"
+  "change_reason": "sync latest dev 4bc4938058 into feat/issue-8312",
+  "source_commit": "b60730e9ed"
 }
