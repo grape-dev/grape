@@ -753,9 +753,16 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
 DEFAULT_API_KEY_TTL_DAYS = 90
 
 
+class CreateApiKeyGrant(BaseModel):
+    org_id: str
+    scope: str
+    capabilities: list[str] = []
+
+
 class CreateApiKeyBody(BaseModel):
     name: str = ""
     valid_until: str = ""
+    grants: list[CreateApiKeyGrant] = []
 
 def _normalize_api_key_expiry(raw: str) -> str | None:
     from datetime import datetime, timedelta, timezone
@@ -773,6 +780,47 @@ def _normalize_api_key_expiry(raw: str) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).isoformat()
+
+
+def _normalize_create_grants(user: dict, grants: list[CreateApiKeyGrant]) -> list[dict]:
+    from src.api import authz_local
+
+    uid = str(user.get("id") or "")
+    merged: dict[tuple[str, str], list[str]] = {}
+    for grant in grants or []:
+        org_id = str(grant.org_id or "").strip()
+        scope = str(grant.scope or "").strip()
+        if not org_id or not scope.startswith(f"org:{org_id}"):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "API_KEY_GRANT_SCOPE_INVALID",
+                "message": "scope 与 org_id 不匹配",
+            })
+        key = (org_id, scope)
+        bucket = merged.setdefault(key, [])
+        for raw in grant.capabilities or []:
+            cap = str(raw or "").strip()
+            if not cap or cap in bucket:
+                continue
+            eff = authz_local.get_effective(subject=f"grape:{uid}", capability=cap, scope=scope)
+            if eff.get("allow"):
+                bucket.append(cap)
+    return [
+        {"org_id": org_id, "scope": scope, "capabilities": caps}
+        for (org_id, scope), caps in merged.items() if caps
+    ]
+
+
+def _apply_create_grants(token_id: str, uid: str, grants: list[dict]) -> None:
+    import hashlib
+    from src.api import authz_local
+
+    ref = f"key:{token_id}"
+    for grant in grants:
+        suffix = hashlib.sha1(grant["scope"].encode("utf-8")).hexdigest()[:10]
+        code = f"key-{token_id}-{suffix}"
+        authz_local.upsert_role(code, grant["org_id"], {"capabilities": grant["capabilities"]})
+        authz_local.grant(subject=ref, bundle=code, scope=grant["scope"],
+                          org_id=grant["org_id"], granted_by=uid)
 
 
 @router.post("/api-keys", operation_id="settings_key_create", summary="Create API key", description="Generates a grape_-prefixed API key. Plaintext is returned exactly once; the DB stores the SHA-256 hash.")
@@ -793,6 +841,7 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
             "code": 400, "error_code": "VALID_UNTIL_INVALID",
             "message": "valid_until 必须晚于当前时间",
         })
+    normalized_grants = _normalize_create_grants(user, body.grants)
     result = generate_api_token(user["id"], name, valid_until=valid_until)
     if not result:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "生成 API Key 失败（同名 key 可能已存在）"})
@@ -801,18 +850,31 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
         from src.domains.authz.service import upsert_subject
         upsert_subject(f"key:{result['id']}", kind="service",
                        accountable=str(user.get("id") or ""), origin="user")
+        _apply_create_grants(result["id"], str(user.get("id") or ""), normalized_grants)
     except Exception as exc:
-        log.warning(f"API key subject upsert failed: id={result.get('id')} err={exc}")
+        log.exception(f"API key initial grants failed: id={result.get('id')} err={exc}")
+        try:
+            from src.kernel.auth_sdk.auth_token import revoke_api_token
+            revoke_api_token(user["id"], result["id"])
+        except Exception:
+            log.warning(f"API key rollback revoke failed: id={result.get('id')}")
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "error_code": "API_KEY_CREATE_GRANTS_FAILED",
+            "message": "API Key 初始化授权失败，请重试",
+        }) from exc
 
     log.info(f"API key created: user={user['username']} id={result['id']} name={name}")
+    granted_scopes = [g["scope"] for g in normalized_grants]
     return {
         "id": result["id"],
         "key": result["token"],
         "name": name,
         "valid_until": valid_until,
         "subject_ref": f"key:{result['id']}",
-        "permission_status": "ungranted",
-        "message": "API Key 已生成，明文仅展示此次，请立即保存并配置权限",
+        "permission_status": "granted" if normalized_grants else "ungranted",
+        "grant_count": len(normalized_grants),
+        "granted_scopes": granted_scopes,
+        "message": "API Key 已生成，明文仅展示此次，请立即保存",
     }
 
 @router.get("/api-keys", operation_id="settings_keys", summary="List API keys", description="Lists the current user's API keys without plaintext (name + status + timestamps only).")

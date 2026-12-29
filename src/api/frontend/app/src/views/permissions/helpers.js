@@ -23,15 +23,30 @@ const CATEGORY_EN = {
 }
 const ROLE_EN = {
   'repo-viewer': 'Repository viewer', 'repo-admin': 'Repository admin',
-  'org-member': 'Organization member', 'org-admin': 'Organization admin',
-  'org-owner': 'Organization owner', 'platform-admin': 'Platform admin',
+  'org-member': 'Space member', 'org-admin': 'Space admin',
+  'org-owner': 'Space owner', 'platform-admin': 'Platform admin',
   'platform-operator': 'Platform operator', 'platform-auditor': 'Platform auditor',
 }
 
 export function createPermissionLabels(isEn, t) {
   const categoryLabel = (name) => (isEn() ? (CATEGORY_EN[name] || name) : name)
-  const capName = (c) => (isEn() ? (c.name_en || c.code) : (c.name_zh || c.code))
-  const roleLabel = (r) => (isEn() ? (r.name_en || ROLE_EN[r.code] || r.code) : (r.name_zh || r.code))
+  const capName = (c) => {
+    if (!isEn()) return c.name_zh || c.code
+    const code = c && c.code
+    const key = 'cap_label_' + String(code || '').replace(/\./g, '_')
+    const localized = t(key)
+    if (localized && localized !== key && localized !== 'permissions.' + key && localized !== 'app.account.' + key) return localized
+    return c.name_en || code
+  }
+  const spaceRoleKey = { 'org-member': 'role_space_member', 'org-admin': 'role_space_admin', 'org-owner': 'role_space_owner' }
+  const roleLabel = (r) => {
+    const key = r && spaceRoleKey[r.code]
+    if (key) {
+      const value = t(key)
+      if (value && value !== key && value !== 'permissions.' + key && value !== 'app.account.' + key) return value
+    }
+    return isEn() ? (r.name_en || ROLE_EN[r.code] || r.code) : (r.name_zh || r.code)
+  }
   const reasonText = (r) => (isEn() ? (r.reason || r.reason_zh || '') : (r.reason_zh || r.reason || ''))
   const roleDomainLabel = (domain) => (domain === 'org' ? t('role_domain_org')
     : domain === 'repo' ? t('role_domain_repo') : t('role_domain_mixed'))
