@@ -3780,8 +3780,13 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         if not row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
         status, repo_key, issue_number = row[0], row[1], row[2]
+        if status == "processing":
+            return {"ok": True, "issue_id": issue_id, "resumed": False,
+                    "dispatch": "skipped", "status": status}
         if status not in RESUME_SOURCE_STATUSES:
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消、失败或等待输入的需求可恢复"})
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": f"仅已取消、失败或等待输入的需求可恢复（当前状态：{status}）"})
 
     out = await asyncio.to_thread(issue_resume_core, repo_key, issue_number, issue_id=issue_id)
     if out.get("dispatch") == "failed":
@@ -6339,12 +6344,6 @@ def list_repo_issues(owner: str, repo: str,
         for _pit in pr_items:
             _pit.setdefault("attachments", [])
             _pit.setdefault("creator", "")
-    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys, cache=True),
-                                q, _pr_status_filter, scene_id)
-    for _pit in pr_items:
-        _pit.setdefault("attachments", [])
-        # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
-        _pit.setdefault("creator", "")
     if per_page > 0:
         _offset = (page - 1) * per_page
         if _offset > 20000:

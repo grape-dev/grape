@@ -30,6 +30,8 @@ _REUSE_CLEAN_AGENTS = ("qa", "sre")
 WORKSPACE_MARKER = ".grape-workspace.json"
 WORKSPACE_LEASE = ".grape-workspace-lease.json"
 WORKSPACE_CHILDREN = ".grape-workspace-children.json"
+PR_HEAD_MARKER_KEYS = ("pr_head_available", "pr_head_ref", "pr_head_sha",
+                       "pr_head_head_check", "pr_head_hint")
 
 _DIRT_IGNORE_NAMES = (WORKSPACE_MARKER, WORKSPACE_LEASE, WORKSPACE_CHILDREN,
                       ".git-askpass.sh", ".git-askpass-wrapper.sh")
@@ -367,13 +369,51 @@ def _marker_path(issue_dir: str) -> str:
     return os.path.join(issue_dir, WORKSPACE_MARKER)
 
 
-def _read_workspace_marker(issue_dir: str) -> dict:
+def read_workspace_marker(issue_dir: str) -> dict:
     try:
         with open(_marker_path(issue_dir), "r", encoding="utf-8") as f:
             m = json.load(f)
         return m if isinstance(m, dict) else {}
     except Exception:
         return {}
+
+
+def _read_workspace_marker(issue_dir: str) -> dict:
+    return read_workspace_marker(issue_dir)
+
+
+def workspace_marker_lock(base: str):
+    return _repo_lock(base)
+
+
+def clear_workspace_pr_head_marker(issue_dir: str, head_branch: str = "",
+                                   lock_base: str = "") -> bool:
+    if not issue_dir:
+        return False
+    path = _marker_path(issue_dir)
+    with workspace_marker_lock(lock_base or issue_dir):
+        marker = read_workspace_marker(issue_dir)
+        if not marker or not marker.get("pr_head_ref"):
+            return False
+        if head_branch and str(marker.get("pr_head_ref") or "").strip() != head_branch:
+            return False
+        for key in PR_HEAD_MARKER_KEYS:
+            marker.pop(key, None)
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".grape-workspace-",
+                                            suffix=".tmp", dir=issue_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(marker, f, ensure_ascii=False, indent=1)
+            os.replace(tmp_path, path)
+            tmp_path = ""
+            return True
+        except Exception as e:
+            log.warning(f"workspace marker pr_head clear failed {path}: {e}")
+            if tmp_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+            return False
 
 
 def read_workspace_pr_head(issue_dir: str) -> dict:
@@ -10257,11 +10297,15 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
             remote_sha=remote_tip,
             expected_remote_sha=branch_guard.load_lease_state(
                 repo_key, target_branch).get("expected_remote_sha", ""),
-            pr_state=_pr_state, local_sha=head_sha, repo_dir=base)
+            pr_state=_pr_state, local_sha=head_sha, repo_dir=base,
+            token=token)
     except Exception as e:
         return None, ("guard_blocked", f"push guard check failed: {e}"[:300],
                       getattr(e, "reason_code", "") or "")
     if not _verdict.get("allowed"):
+        if not dry_run:
+            branch_guard.apply_marker_pr_head_cleanup(
+                _verdict, base, repo_key=repo_key)
         return None, ("guard_blocked",
                       (_verdict.get("message")
                        or f"push guard blocked: {_verdict.get('reason') or ''}")[:300],
@@ -10277,6 +10321,7 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
                 "reason": (f"dry-run：将推送 {target_branch} @ {head_sha[:12]}"
                            + ("（远端为空，新建分支）" if not remote_tip
                               else "（fast-forward）"))}, None
+    branch_guard.apply_marker_pr_head_cleanup(_verdict, base, repo_key=repo_key)
     _push = _run_git(["-C", base, "push", url,
                       f"{head_sha}:refs/heads/{target_branch}"],
                      token=token, timeout=_BUNDLE_FETCH_TIMEOUT, **_gkw)

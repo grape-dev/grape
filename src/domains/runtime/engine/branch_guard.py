@@ -10,9 +10,11 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict
 
 from src.domains.runtime.engine import branch_guard_deps as _deps
 
@@ -71,6 +73,37 @@ def _safe_debug(message: str) -> None:
         return
 
 
+def _guard_obs_span(name: str, attrs: dict | None = None):
+    """A13: trace span; worker hook closure may lack otel -> no-op, never block."""
+    try:
+        from src.kernel.otel import feature_span
+    except ImportError as _e:
+        _safe_debug(f"branch guard otel span unavailable: {type(_e).__name__}")
+        return contextlib.nullcontext()
+    return feature_span(name, attrs)
+
+
+def _guard_obs_profile(labels: dict):
+    """A13: profile tags; profiling unavailable -> no-op, never block."""
+    try:
+        from src.kernel.profiling import feature_profile
+    except ImportError as _e:
+        _safe_debug(f"branch guard profile unavailable: {type(_e).__name__}")
+        return contextlib.nullcontext()
+    return feature_profile(labels)
+
+
+def _record_pr_query_metric(outcome: str, reason_code: str = "",
+                            cache_hit: bool = False) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_branch_guard_pr_query
+    except ImportError as _e:
+        _safe_debug(f"branch guard metrics unavailable: {type(_e).__name__}")
+        return
+    record_branch_guard_pr_query(
+        outcome, reason_code=reason_code, cache_hit=cache_hit)
+
+
 def _guard_stage_failed(stage: str, message: str) -> None:
     _safe_debug(message)
     sink = _guard_issue_sink.get()
@@ -90,8 +123,12 @@ HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 LEASE_LOCK_MODULE = "src.kernel.lock"
 ALLOW_UNVERIFIED_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
 _ALLOW_UNVERIFIED_VALUES = ("1", "true", "yes", "on")
-HOOK_TEMPLATE_VERSION = "2028-18"
+HOOK_TEMPLATE_VERSION = "2028-19"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
+_HOOK_LOG_QUIET_CODE = (
+    "if not (os.environ.get('GRAPE_LOG_STDERR_LEVEL') or '').strip():\n"
+    "    os.environ.setdefault('GRAPE_LOG_QUIET', '1')\n"
+)
 
 HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
 _ISSUE_WORKTREE_PATH_RE = re.compile(r"(?:^|/)issues/\d+/[^/]+$")
@@ -144,9 +181,30 @@ FAULT_CLASS_VALIDATION = "validation_failure"
 REASON_CODE_SCHEMA_MISSING = "schema-missing"
 REASON_CODE_DB_UNAVAILABLE = "db-unavailable"
 REASON_CODE_DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
+REASON_CODE_DEPENDENCY_TIMEOUT = "dependency-timeout"
 REASON_CODE_RUNTIME_ERROR = "runtime-error"
 REASON_CODE_LOCK_STORE_READONLY = "lock_store_readonly"
+PREFLIGHT_FAIL_OPEN_REASON_CODES = (
+    REASON_CODE_SCHEMA_MISSING,
+    REASON_CODE_DB_UNAVAILABLE,
+    REASON_CODE_DEPENDENCY_UNAVAILABLE,
+    REASON_CODE_DEPENDENCY_TIMEOUT,
+    REASON_CODE_RUNTIME_ERROR,
+)
+# Issue #8280 REQ-D14：preflight 与 hook（acquire / check_push）共用同一
+# fail-open 原因集，避免调用面遗漏原因码导致放行链路断链。
+FAIL_OPEN_REASON_CODES = PREFLIGHT_FAIL_OPEN_REASON_CODES
 ALLOW_RESULT_BLOCKED = "blocked"
+FAIL_CLOSED_CONCLUSION = "本次推送默认阻断（fail-closed）。"
+FAIL_OPEN_CONCLUSION = "本次推送已放行（fail-open）。"
+
+
+def _append_conclusion(hint: str, conclusion: str) -> str:
+    """Issue #8280 CS8-05：按需补分隔符后拼接放行/阻断结论。"""
+    text = str(hint or "").rstrip()
+    if text and text[-1] not in "。；;.":
+        text += "；"
+    return text + conclusion
 BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT = "branch_guard_fail_open"
 DEGRADED_REASON_LOCK_STORE_READONLY = "guard_lock_store_readonly"
 _lock_store_alert_emitted = False
@@ -169,14 +227,14 @@ def _missing_schema_tables(exc_or_text) -> list[str]:
 
 
 def _schema_missing_hint(tables=None) -> str:
+    """Issue #8280 CS8-05：仅返回修复步骤，放行/阻断结论由调用方按实际结果拼接。"""
     names = "、".join([t for t in (tables or []) if t]) or (
         "distributed_locks / branch_guard_state")
     return (
         f"分支守卫运行库缺表（{names}，reason_code={REASON_CODE_SCHEMA_MISSING}）："
         "请重装/升级 worker 发行包，或在 worker 安装根目录执行 "
         "python -m src.domains.runtime.distributed_locks_schema --ensure"
-        "（等价迁移 202612190004 / 202612240004，幂等补建两表）；"
-        "修复前推送默认阻断，需显式配置降级开关方可放行。")
+        "（等价迁移 202612190004 / 202612240004，幂等补建两表）。")
 
 
 def _is_db_operational_error(exc: Exception) -> bool:
@@ -186,9 +244,9 @@ def _is_db_operational_error(exc: Exception) -> bool:
 
 
 def _db_unavailable_message() -> str:
+    """Issue #8280 CS8-05：仅返回修复步骤，放行/阻断结论由调用方按实际结果拼接。"""
     return ("分支守卫无法完成校验：worker 运行库访问失败（OperationalError，非缺表）；"
-            "该故障与端口未绑定无关，请检查 worker 运行库连接/权限后重试；"
-            "本次推送默认阻断（fail-closed）。")
+            "该故障与端口未绑定无关，请检查 worker 运行库连接/权限后重试。")
 
 
 def _state_error_code(exc: Exception) -> str:
@@ -198,6 +256,8 @@ def _state_error_code(exc: Exception) -> str:
         return REASON_CODE_SCHEMA_MISSING
     if _is_db_operational_error(exc):
         return REASON_CODE_DB_UNAVAILABLE
+    if isinstance(exc, subprocess.TimeoutExpired) or isinstance(exc, TimeoutError):
+        return REASON_CODE_DEPENDENCY_TIMEOUT
     if isinstance(exc, ImportError) or _unverified_port_name(exc):
         return REASON_CODE_DEPENDENCY_UNAVAILABLE
     return REASON_CODE_RUNTIME_ERROR
@@ -740,7 +800,7 @@ def _db_unavailable_lease(repo_key: str, head_branch: str, key: str,
                           holder: str | None, exc: Exception) -> dict:
     res = _blocked_guard_result(
         REASON_CODE_DB_UNAVAILABLE, "guard_state_unavailable",
-        _db_unavailable_message(),
+        _db_unavailable_message() + FAIL_CLOSED_CONCLUSION,
         exception_type=exc.__class__.__name__)
     res.update({"lock_key": key, "holder": holder})
     _audit_guard_blocked(REASON_CODE_DB_UNAVAILABLE, str(exc),
@@ -898,7 +958,7 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             _tables = _missing_schema_tables(e)
             _msg += f"；{_schema_missing_hint(_tables)}"
         elif e.reason_code == REASON_CODE_DB_UNAVAILABLE:
-            _msg = _db_unavailable_message()
+            _msg = _db_unavailable_message() + FAIL_CLOSED_CONCLUSION
         res = _blocked_guard_result(
             e.reason_code, "guard_state_unavailable", _msg,
             exception_type=e.exception_type, degraded=bool(
@@ -1177,7 +1237,12 @@ def _check_state_unavailable(exc: BranchGuardStateError, repo_key: str,
     if tables or exc.reason_code == REASON_CODE_SCHEMA_MISSING:
         msg += f"；{_schema_missing_hint(tables)}"
     elif exc.reason_code == REASON_CODE_DB_UNAVAILABLE:
-        msg = _db_unavailable_message()
+        msg = _db_unavailable_message() + FAIL_CLOSED_CONCLUSION
+    elif exc.reason_code == REASON_CODE_DEPENDENCY_TIMEOUT:
+        msg = (f"分支守卫 PR 状态查询超时（{repo_key}:{head_branch}，"
+               f"reason_code={REASON_CODE_DEPENDENCY_TIMEOUT}），无法完成租约/漂移校验；"
+               "可重试推送，或调整查询超时/重试/缓存配置；"
+               f"依赖持续不可用时需显式配置 {ALLOW_UNVERIFIED_ENV}=1 放行")
     verdict = _blocked_guard_result(
         exc.reason_code, "guard_state_unavailable",
         msg,
@@ -1226,6 +1291,78 @@ def read_workspace_head_ref(repo_dir: str) -> tuple[str, str]:
     return "ok", str(marker.get("pr_head_ref") or "").strip()
 
 
+MARKER_PR_HEAD_CLEANUP_KEY = "marker_pr_head_cleanup"
+
+
+def _marker_lock_base(repo_dir: str, repo_key: str = "") -> str:
+    if repo_key:
+        try:
+            from src.domains.runtime.engine.repogit import repo_base_dir
+            base = repo_base_dir(repo_key)
+            if base:
+                return base
+        except Exception as e:
+            log.debug(f"branch guard marker lock base resolve failed {repo_key}: {e}")
+    return repo_dir
+
+
+def _clear_marker_pr_head(repo_dir: str, head_branch: str = "",
+                          repo_key: str = "") -> bool:
+    if not repo_dir:
+        return False
+    try:
+        from src.domains.runtime.engine.repogit import (
+            clear_workspace_pr_head_marker)
+    except Exception as e:
+        log.warning(f"branch guard workspace marker helpers unavailable: {e}")
+        return False
+    return clear_workspace_pr_head_marker(
+        repo_dir, head_branch, lock_base=_marker_lock_base(repo_dir, repo_key))
+
+
+def apply_marker_pr_head_cleanup(verdict: dict, repo_dir: str,
+                                 repo_key: str = "") -> bool:
+    head_ref = str((verdict or {}).get(MARKER_PR_HEAD_CLEANUP_KEY) or "")
+    if not head_ref or not repo_dir:
+        return False
+    return _clear_marker_pr_head(repo_dir, head_ref, repo_key=repo_key)
+
+
+def _marker_pr_terminal_verdict(head_ref: str, repo_key: str,
+                                token: str = "",
+                                terminal_cache: dict | None = None) -> dict:
+    cache = terminal_cache if isinstance(terminal_cache, dict) else None
+    if cache is not None and head_ref in cache:
+        cached = cache[head_ref]
+        return dict(cached) if cached else {}
+    try:
+        pr = fetch_pr_state(repo_key, head_ref, token=token)
+    except BranchGuardStateError:
+        result = {"checked": True, "ok": False, "reason": "pr_state_unavailable",
+                  "head_ref": head_ref,
+                  "message": "无法确认 PR 目标分支当前状态，已阻断推送（fail-closed）"}
+        if cache is not None:
+            cache[head_ref] = dict(result)
+        return result
+    if not pr:
+        result = {"checked": False, "ok": True, "reason": "no_open_pr",
+                  "head_ref": head_ref}
+        if cache is not None:
+            cache[head_ref] = dict(result)
+        return result
+    pr_state = str(pr.get("state") or "").lower()
+    if pr_state in ("merged", "closed"):
+        result = {"checked": True, "ok": True, "reason": "pr_terminal",
+                  "head_ref": head_ref, "pr_state": pr_state,
+                  MARKER_PR_HEAD_CLEANUP_KEY: head_ref}
+        if cache is not None:
+            cache[head_ref] = dict(result)
+        return result
+    if cache is not None:
+        cache[head_ref] = {}
+    return {}
+
+
 def _head_ref_mismatch_message(local_branch: str, head_ref: str) -> str:
     return (f"[{ERR_CODE_HEAD_REF_MISMATCH}] 本地分支 {local_branch} 与 PR 目标分支 "
             f"{head_ref} 不一致，继续推送会在远端新建游离分支；请改用 "
@@ -1233,7 +1370,9 @@ def _head_ref_mismatch_message(local_branch: str, head_ref: str) -> str:
             f"（或先 checkout 到 {head_ref} 再推送）")
 
 
-def check_pushed_head_ref(pushed: str, repo_dir: str) -> dict:
+def check_pushed_head_ref(pushed: str, repo_dir: str, repo_key: str = "",
+                          token: str = "", *,
+                          terminal_cache: dict | None = None) -> dict:
     status, head_ref = read_workspace_head_ref(repo_dir)
     if status == "absent":
         return {"checked": False, "ok": True, "reason": "no_marker", "head_ref": ""}
@@ -1245,6 +1384,12 @@ def check_pushed_head_ref(pushed: str, repo_dir: str) -> dict:
         return {"checked": False, "ok": True, "reason": "no_pr", "head_ref": ""}
     if (pushed or "").strip() == head_ref:
         return {"checked": True, "ok": True, "reason": "ok", "head_ref": head_ref}
+    if repo_key:
+        terminal = _marker_pr_terminal_verdict(head_ref, repo_key,
+                                               token=token,
+                                               terminal_cache=terminal_cache)
+        if terminal:
+            return terminal
     return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
             "head_ref": head_ref,
             "message": _head_ref_mismatch_message(pushed, head_ref)}
@@ -1272,7 +1417,9 @@ def parse_receive_pack_refs(header: bytes) -> list[str]:
     return refs
 
 
-def check_receive_pack_refs(ref_names: list[str], repo_dir: str) -> dict:
+def check_receive_pack_refs(ref_names: list[str], repo_dir: str,
+                            repo_key: str = "", token: str = "", *,
+                            terminal_cache: dict | None = None) -> dict:
     status, head_ref = read_workspace_head_ref(repo_dir)
     if status == "absent":
         return {"checked": False, "ok": True, "head_ref": ""}
@@ -1281,15 +1428,30 @@ def check_receive_pack_refs(ref_names: list[str], repo_dir: str) -> dict:
                 "message": "无法读取工作区标记以确定 PR 目标分支，已阻断推送（fail-closed）"}
     if not head_ref:
         return {"checked": False, "ok": True, "head_ref": ""}
+    _cache = terminal_cache if isinstance(terminal_cache, dict) else {}
+    _cleanup_head_ref = ""
     for ref in ref_names or []:
         if not ref.startswith("refs/heads/"):
             continue
         pushed = ref[len("refs/heads/"):]
         if pushed != head_ref:
+            if repo_key:
+                terminal = _marker_pr_terminal_verdict(head_ref, repo_key,
+                                                       token=token,
+                                                       terminal_cache=_cache)
+                if terminal:
+                    if terminal.get("ok"):
+                        _cleanup_head_ref = str(
+                            terminal.get(MARKER_PR_HEAD_CLEANUP_KEY) or head_ref)
+                        continue
+                    return terminal
             return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
                     "head_ref": head_ref, "pushed": pushed,
                     "message": _head_ref_mismatch_message(pushed, head_ref)}
-    return {"checked": True, "ok": True, "head_ref": head_ref}
+    result = {"checked": True, "ok": True, "head_ref": head_ref}
+    if _cleanup_head_ref:
+        result[MARKER_PR_HEAD_CLEANUP_KEY] = _cleanup_head_ref
+    return result
 
 
 def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
@@ -1305,7 +1467,8 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
                 "reason": "pr_merged", "message": msg,
                 "reason_code": REASON_CODE_PR_MERGED,
                 "fault_class": FAULT_CLASS_VALIDATION,
-                "pr_number": pr_number, "base_branch": base_branch}
+                "pr_number": pr_number, "base_branch": base_branch,
+                MARKER_PR_HEAD_CLEANUP_KEY: head_branch}
     if state == "closed":
         msg = (f"PR #{pr_number or '?'} 已关闭，继续向 {head_branch} push 不会进入基线；"
                f"请从 {base_branch or '目标基线'} 新建分支并开新 PR")
@@ -1313,7 +1476,8 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
                 "reason": "pr_closed", "message": msg,
                 "reason_code": REASON_CODE_PR_CLOSED,
                 "fault_class": FAULT_CLASS_VALIDATION,
-                "pr_number": pr_number, "base_branch": base_branch}
+                "pr_number": pr_number, "base_branch": base_branch,
+                MARKER_PR_HEAD_CLEANUP_KEY: head_branch}
     state_row = {}
     expected = expected_remote_sha
     if expected is None:
@@ -1754,22 +1918,35 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
         log_msg = f"branch guard blocked push {repo_key}:{head_branch}: {pre.get('reason')}"
         if pre.get("reason") == "remote_drift":
             log_msg += " " + _drift_log_fields(pre)
-        _block(log_msg, pre.get("message") or "push blocked",
-               code=pre.get("code") or ERR_CODE_VERIFICATION_FAILED)
-        if pre.get("reason_code") in (
-                REASON_CODE_SCHEMA_MISSING, REASON_CODE_DB_UNAVAILABLE,
-                REASON_CODE_LOCK_STORE_READONLY,
-                REASON_CODE_DEPENDENCY_UNAVAILABLE, REASON_CODE_RUNTIME_ERROR):
-            _audit_guard_blocked(
-                pre.get("reason_code"), pre.get("message") or log_msg,
+        if (pre.get("reason_code") in PREFLIGHT_FAIL_OPEN_REASON_CODES
+                and _allow_unverified()):
+            _audit_guard_fail_open(
+                pre.get("reason_code") or "", pre.get("message") or log_msg,
                 pre.get("exception_type", ""), stage="preflight",
                 repo_key=repo_key, head_branch=head_branch)
-        return {"ok": False, "stage": "preflight",
-                "reason": pre.get("reason", "guard_blocked"),
-                "reason_code": pre.get("reason_code", ""),
-                "fault_class": pre.get("fault_class", ""),
-                "exception_type": pre.get("exception_type", ""),
-                "message": pre.get("message", "")}
+            _fail_open(
+                log_msg,
+                f"守卫无法完成校验，已按 {ALLOW_UNVERIFIED_ENV}=1 显式降级放行",
+                reason_code=pre.get("reason_code") or "", stage="preflight")
+        else:
+            _block(log_msg, pre.get("message") or "push blocked",
+                   code=pre.get("code") or ERR_CODE_VERIFICATION_FAILED)
+            if pre.get("reason_code") in (
+                    REASON_CODE_SCHEMA_MISSING, REASON_CODE_DB_UNAVAILABLE,
+                    REASON_CODE_LOCK_STORE_READONLY,
+                    REASON_CODE_DEPENDENCY_UNAVAILABLE,
+                    REASON_CODE_DEPENDENCY_TIMEOUT,
+                    REASON_CODE_RUNTIME_ERROR):
+                _audit_guard_blocked(
+                    pre.get("reason_code") or "", pre.get("message") or log_msg,
+                    pre.get("exception_type", ""), stage="preflight",
+                    repo_key=repo_key, head_branch=head_branch)
+            return {"ok": False, "stage": "preflight",
+                    "reason": pre.get("reason", "guard_blocked"),
+                    "reason_code": pre.get("reason_code", ""),
+                    "fault_class": pre.get("fault_class", ""),
+                    "exception_type": pre.get("exception_type", ""),
+                    "message": pre.get("message", "")}
     if run_git is None:
         from src.domains.runtime.engine.repogit import _run_git as run_git
     from src.domains.runtime.engine.repogit import push_branch_with_baseline
@@ -1937,63 +2114,363 @@ def _match_pr(items, head_branch: str) -> dict:
     return max(matched, key=lambda m: m["number"])
 
 
+def _pr_query_reason_code(exc: Exception | None = None, *,
+                          error_code: str = "", status_code=None,
+                          message: str = "") -> str:
+    if exc is not None:
+        if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+            return REASON_CODE_DEPENDENCY_TIMEOUT
+        if isinstance(exc, (OSError, ConnectionError)):
+            return REASON_CODE_DEPENDENCY_UNAVAILABLE
+        if isinstance(exc, ImportError) or _unverified_port_name(exc):
+            return REASON_CODE_DEPENDENCY_UNAVAILABLE
+    code = str(error_code or "").strip().lower()
+    try:
+        status = int(status_code) if status_code is not None else 0
+    except (TypeError, ValueError):
+        status = 0
+    text = str(message or "").lower()
+    if (code in ("timeout", "timed_out") or status in (408, 504)
+            or (code == "network_error"
+                and ("timeout" in text or "timed out" in text))):
+        return REASON_CODE_DEPENDENCY_TIMEOUT
+    if (code in ("network_error", "upstream_error", "rate_limited")
+            or status >= 500 or status == 429):
+        return REASON_CODE_DEPENDENCY_UNAVAILABLE
+    return REASON_CODE_RUNTIME_ERROR
+
+
+def _log_pr_query_interface(*, source: str, repo_key: str, head_branch: str,
+                            attempt: int, outcome: str, elapsed_ms: float,
+                            page: int = 0, rc=None, reason_code: str = "",
+                            exception_type: str = "",
+                            cache_hit: bool = False) -> None:
+    payload = {
+        "event": "branch_guard_pr_query",
+        "source": source,
+        "repo_key": repo_key,
+        "head_branch": head_branch,
+        "page": page,
+        "attempt": attempt,
+        "outcome": outcome,
+        "elapsed_ms": round(float(elapsed_ms), 1),
+        "rc": rc,
+        "reason_code": reason_code,
+        "exception_type": exception_type,
+        "cache_hit": bool(cache_hit),
+    }
+    try:
+        log.info("branch_guard_pr_query " +
+                 json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    except Exception:
+        _safe_debug("branch guard PR query interface log failed")
+    _record_pr_query_metric(
+        outcome=outcome, reason_code=reason_code, cache_hit=cache_hit)
+
+
 def fetch_pr_state(repo_key: str, head_branch: str, token: str = "") -> dict:
     if not token:
         return _fetch_pr_state_via_grape(repo_key, head_branch)
+    return _fetch_pr_state_via_api(repo_key, head_branch, token)
+
+
+PR_QUERY_CACHE: dict = {}
+PR_QUERY_CACHE_LOCK = threading.Lock()
+
+
+def clear_pr_query_cache() -> None:
+    with PR_QUERY_CACHE_LOCK:
+        PR_QUERY_CACHE.clear()
+
+
+def _pr_query_cache_retention(ttl: int) -> int:
+    stale_ttl = _deps.pr_query_cache_stale_ttl() or 0
+    return max(int(ttl), int(stale_ttl))
+
+
+def _prune_pr_query_cache_locked(now: float) -> None:
+    expired = []
+    for key, entry in PR_QUERY_CACHE.items():
+        stored_at = float(entry.get("stored_at", 0.0))
+        ttl = int(entry.get("ttl", 0) or 0)
+        if ttl <= 0 or now - stored_at > _pr_query_cache_retention(ttl):
+            expired.append(key)
+    for key in expired:
+        PR_QUERY_CACHE.pop(key, None)
+    max_entries = _deps.pr_query_cache_max_entries()
+    if max_entries is not None:
+        while len(PR_QUERY_CACHE) > max_entries:
+            oldest = min(PR_QUERY_CACHE,
+                         key=lambda k: float(PR_QUERY_CACHE[k].get("stored_at", 0.0)))
+            PR_QUERY_CACHE.pop(oldest, None)
+
+
+def _pr_query_cache_get(repo_key: str, head_branch: str, ttl, *,
+                        stale: bool = False):
+    if not ttl:
+        return None
+    now = time.monotonic()
+    with PR_QUERY_CACHE_LOCK:
+        _prune_pr_query_cache_locked(now)
+        entry = PR_QUERY_CACHE.get((repo_key, head_branch))
+        if not entry:
+            return None
+        limit = int(ttl)
+        if stale:
+            stale_ttl = _deps.pr_query_cache_stale_ttl()
+            if not stale_ttl:
+                return None
+            limit = int(stale_ttl)
+        if now - float(entry.get("stored_at", 0.0)) > limit:
+            return None
+        return dict(entry.get("value") or {})
+
+
+def _pr_query_cache_put(repo_key: str, head_branch: str, value: dict,
+                        ttl) -> None:
+    if not ttl:
+        return
+    now = time.monotonic()
+    with PR_QUERY_CACHE_LOCK:
+        PR_QUERY_CACHE[(repo_key, head_branch)] = {
+            "stored_at": now,
+            "ttl": int(ttl),
+            "value": dict(value or {}),
+        }
+        _prune_pr_query_cache_locked(now)
+
+
+class _PrQueryCtx(TypedDict):
+    source: str
+    repo_key: str
+    head_branch: str
+    page: int
+    attempt: int
+    started: float
+
+
+def _pr_query_failure(*, source: str, repo_key: str, head_branch: str,
+                      reason_code: str, message: str, started: float,
+                      attempt: int, page: int = 0, rc=None,
+                      exception_type: str = "",
+                      cause: Exception | None = None):
+    exc_type = exception_type or (
+        cause.__class__.__name__ if cause is not None else "")
+    _log_pr_query_interface(
+        source=source, repo_key=repo_key, head_branch=head_branch,
+        page=page, attempt=attempt, outcome="error",
+        elapsed_ms=(time.monotonic() - started) * 1000.0,
+        rc=rc, reason_code=reason_code, exception_type=exc_type)
+    err = BranchGuardStateError(reason_code, message, exc_type)
+    if cause is not None:
+        raise err from cause
+    raise err
+
+
+def _grape_pulls_list_cmd(owner: str, repo: str, page: int) -> list:
+    return ["grape", "git-repo", "pulls", "list", "--owner", owner,
+            "--repo", repo, "--state", "all", "--per_page", "100",
+            "--page", str(page), "--json-out"]
+
+
+def _classify_grape_pulls_error(parsed: dict) -> tuple:
+    error_code = str(parsed.get("error_code") or "").strip()
+    message = " ".join(
+        str(item) for item in (parsed.get("error"), parsed.get("message"),
+                               parsed.get("detail")) if item)
+    if not error_code:
+        lowered = message.lower()
+        error_code = ("timeout" if ("timeout" in lowered
+                                    or "timed out" in lowered)
+                      else "upstream_error")
+    return error_code, message
+
+
+def _grape_pulls_list_page(repo_key: str, head_branch: str, owner: str,
+                           repo: str, page: int, timeout: float,
+                           attempt: int = 1) -> list:
+    cmd = _grape_pulls_list_cmd(owner, repo, page)
+    started = time.monotonic()
+    common: _PrQueryCtx = dict(
+        source="grape", repo_key=repo_key, head_branch=head_branch,
+        page=page, attempt=attempt, started=started)
     try:
-        from src.kernel.repo_key import parse_repo_key
-        from src.domains.runtime.vcs.api_client import VcsApiClient
-        provider, owner, repo = parse_repo_key(repo_key)
-        client = VcsApiClient(provider=provider, token=token, owner=owner, repo=repo)
-        items = client.list_prs(state="all", head=head_branch)
-        if isinstance(items, dict) and items.get("error"):
-            raise BranchGuardStateError(
-                REASON_CODE_RUNTIME_ERROR,
-                f"branch guard PR query failed {repo_key}:{head_branch}: "
-                f"{items.get('error')}")
-        return _match_pr(items, head_branch)
-    except BranchGuardStateError:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        _pr_query_failure(
+            **common, reason_code=_pr_query_reason_code(exc=e), cause=e,
+            message=(f"branch guard grape PR query timed out "
+                     f"{repo_key}:{head_branch} page={page} timeout={timeout}s"))
+    except OSError as e:
+        _pr_query_failure(
+            **common, reason_code=_pr_query_reason_code(exc=e), cause=e,
+            message=(f"branch guard grape PR query unavailable "
+                     f"{repo_key}:{head_branch}: {e}"))
+    if r.returncode != 0:
+        _pr_query_failure(
+            **common, rc=r.returncode, exception_type="GraperCliError",
+            reason_code=_pr_query_reason_code(error_code="upstream_error"),
+            message=(f"branch guard grape PR query failed {repo_key}:{head_branch} "
+                     f"page={page} rc={r.returncode}: {(r.stderr or '')[:200]}"))
+    try:
+        parsed = json.loads(r.stdout or "[]")
+    except ValueError as e:
+        _pr_query_failure(
+            **common, rc=r.returncode, cause=e,
+            reason_code=_pr_query_reason_code(exc=e),
+            message=(f"branch guard grape PR query invalid response "
+                     f"{repo_key}:{head_branch} page={page}: {e}"))
+    if isinstance(parsed, dict) and parsed.get("error"):
+        error_code, error_text = _classify_grape_pulls_error(parsed)
+        _pr_query_failure(
+            **common, rc=r.returncode,
+            exception_type=str(parsed.get("error_code") or "GraperCliError"),
+            reason_code=_pr_query_reason_code(
+                error_code=error_code, status_code=parsed.get("status_code"),
+                message=error_text),
+            message=(f"branch guard grape PR query failed {repo_key}:{head_branch} "
+                     f"page={page}: {parsed.get('error')}"))
+    _log_pr_query_interface(
+        source="grape", repo_key=repo_key, head_branch=head_branch,
+        page=page, attempt=attempt, outcome="ok",
+        elapsed_ms=(time.monotonic() - started) * 1000.0, rc=r.returncode)
+    return parsed
+
+
+def _fetch_pr_state_resilient(repo_key: str, head_branch: str,
+                              fetch_items, *, source: str = "") -> dict:
+    source_tag = source or "unknown"
+    attrs = {"feature": "branch_guard", "operation": "pr_query",
+             "source": source_tag}
+    with _guard_obs_span("branch_guard.pr_query", attrs), \
+            _guard_obs_profile({"feature": "branch_guard",
+                                "operation": "pr_query",
+                                "source": source_tag}):
+        return _fetch_pr_state_resilient_impl(
+            repo_key, head_branch, fetch_items, source=source_tag)
+
+
+def _fetch_pr_state_resilient_impl(repo_key: str, head_branch: str,
+                                   fetch_items, *, source: str = "") -> dict:
+    ttl = _deps.pr_query_cache_ttl()
+    cached = _pr_query_cache_get(repo_key, head_branch, ttl)
+    if cached is not None:
+        _log_pr_query_interface(
+            source="cache", repo_key=repo_key, head_branch=head_branch,
+            attempt=0, outcome="cache_hit", elapsed_ms=0.0, cache_hit=True)
+        return cached
+    retries = _deps.pr_query_retries()
+    backoff = _deps.pr_query_backoff()
+    attempts = 1 + max(0, int(retries or 0))
+    attempt = 0
+    try:
+        while True:
+            attempt += 1
+            try:
+                items = fetch_items(attempt)
+                break
+            except BranchGuardStateError as e:
+                if e.reason_code not in (
+                        REASON_CODE_DEPENDENCY_TIMEOUT,
+                        REASON_CODE_DEPENDENCY_UNAVAILABLE) or attempt >= attempts:
+                    raise
+                _safe_debug(
+                    f"branch guard PR query retry {repo_key}:{head_branch} "
+                    f"attempt={attempt}/{attempts} reason_code={e.reason_code}")
+                _record_pr_query_metric(
+                    outcome="retry", reason_code=e.reason_code, cache_hit=False)
+                if backoff is not None and backoff > 0:
+                    time.sleep(backoff * attempt)
+            except Exception as e:
+                code = _pr_query_reason_code(exc=e, message=str(e))
+                wrapped = BranchGuardStateError(
+                    code,
+                    f"branch guard PR query failed {repo_key}:{head_branch}: {e}",
+                    e.__class__.__name__)
+                if code not in (
+                        REASON_CODE_DEPENDENCY_TIMEOUT,
+                        REASON_CODE_DEPENDENCY_UNAVAILABLE) or attempt >= attempts:
+                    raise wrapped from e
+                _record_pr_query_metric(
+                    outcome="retry", reason_code=code, cache_hit=False)
+                if backoff is not None and backoff > 0:
+                    time.sleep(backoff * attempt)
+        result = _match_pr(items, head_branch)
+    except BranchGuardStateError as e:
+        if e.reason_code in (
+                REASON_CODE_DEPENDENCY_TIMEOUT,
+                REASON_CODE_DEPENDENCY_UNAVAILABLE):
+            stale = _pr_query_cache_get(
+                repo_key, head_branch, ttl, stale=True)
+            if stale is not None:
+                _log_pr_query_interface(
+                    source="cache", repo_key=repo_key, head_branch=head_branch,
+                    attempt=attempt, outcome="cache_stale_fallback",
+                    elapsed_ms=0.0, reason_code=e.reason_code,
+                    cache_hit=True)
+                _safe_debug(
+                    f"branch guard PR query dependency failure "
+                    f"({e.reason_code}) {repo_key}:{head_branch}; using cached result")
+                return stale
         raise
-    except Exception as e:
-        raise BranchGuardStateError(
-            _state_error_code(e),
-            f"branch guard PR query failed {repo_key}:{head_branch}: {e}",
-            e.__class__.__name__) from e
+    _pr_query_cache_put(repo_key, head_branch, result, ttl)
+    return result
 
 
 def _fetch_pr_state_via_grape(repo_key: str, head_branch: str) -> dict:
-    try:
+    def _fetch_items(attempt: int) -> list:
         from src.kernel.repo_key import parse_repo_key
         from src.domains.runtime.vcs.api_client import paginate_pages
         provider, owner, repo = parse_repo_key(repo_key)
+        timeout = _deps.pr_query_timeout()
+        return paginate_pages(
+            lambda page: _grape_pulls_list_page(
+                repo_key, head_branch, owner, repo, page, timeout,
+                attempt=attempt),
+            page_size=100, max_pages=20)
+    return _fetch_pr_state_resilient(
+        repo_key, head_branch, _fetch_items, source="grape")
 
-        def _fetch(page):
-            cmd = ["grape", "git-repo", "pulls", "list", "--owner", owner, "--repo", repo,
-                   "--state", "all", "--per_page", "100", "--page", str(page), "--json-out"]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
-                raise BranchGuardStateError(
-                    REASON_CODE_RUNTIME_ERROR,
-                    f"branch guard grape PR query failed {repo_key}:{head_branch}: "
-                    f"{(r.stderr or '')[:200]}", "GraperCliError")
-            return json.loads(r.stdout or "[]")
 
-        items = paginate_pages(_fetch, page_size=100, max_pages=20)
+def _fetch_pr_state_via_api(repo_key: str, head_branch: str,
+                            token: str) -> dict:
+    from src.kernel.repo_key import parse_repo_key
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    provider, owner, repo = parse_repo_key(repo_key)
+    client = VcsApiClient(provider=provider, token=token, owner=owner, repo=repo)
+
+    def _fetch_items(attempt: int) -> list:
+        timeout = _deps.pr_query_timeout()
+        started = time.monotonic()
+        try:
+            items = client.list_prs(
+                state="all", head=head_branch, timeout=timeout)
+        except BranchGuardStateError:
+            raise
+        except Exception as e:
+            _pr_query_failure(
+                source="api", repo_key=repo_key, head_branch=head_branch,
+                page=1, attempt=attempt, started=started, cause=e,
+                reason_code=_pr_query_reason_code(exc=e, message=str(e)),
+                message=(f"branch guard PR query failed {repo_key}:{head_branch}: {e}"))
         if isinstance(items, dict) and items.get("error"):
-            raise BranchGuardStateError(
-                REASON_CODE_RUNTIME_ERROR,
-                f"branch guard grape PR query failed {repo_key}:{head_branch}: "
-                f"{items.get('error')}")
-        return _match_pr(items, head_branch)
-    except BranchGuardStateError:
-        raise
-    except Exception as e:
-        raise BranchGuardStateError(
-            _state_error_code(e),
-            f"branch guard grape PR query failed {repo_key}:{head_branch}: {e}",
-            e.__class__.__name__) from e
-
-
+            _pr_query_failure(
+                source="api", repo_key=repo_key, head_branch=head_branch,
+                page=1, attempt=attempt, started=started,
+                exception_type=str(items.get("error_code") or "VcsApiError"),
+                reason_code=_pr_query_reason_code(
+                    error_code=items.get("error_code", ""),
+                    status_code=items.get("status_code"),
+                    message=f"{items.get('error')} {items.get('detail', '')}"),
+                message=(f"branch guard PR query failed {repo_key}:{head_branch}: "
+                         f"{items.get('error')}"))
+        _log_pr_query_interface(
+            source="api", repo_key=repo_key, head_branch=head_branch,
+            page=1, attempt=attempt, outcome="ok",
+            elapsed_ms=(time.monotonic() - started) * 1000.0)
+        return items
+    return _fetch_pr_state_resilient(
+        repo_key, head_branch, _fetch_items, source="api")
 
 def _hooks_dir(wt_dir: str) -> str:
     from src.domains.runtime.engine.repogit import _run_git
@@ -2080,8 +2557,9 @@ def _existing_hook_usable(existing: str, repo_key: str) -> bool:
 
 def _hook_entry_code(root: str, module_path: str) -> str:
     return (
-        "import sys, os, importlib.util; "
-        f"sys.path.insert(0, {json.dumps(root)}); "
+        "import sys, os, importlib.util\n"
+        + _HOOK_LOG_QUIET_CODE
+        + f"sys.path.insert(0, {json.dumps(root)})\n"
         "\ntry:\n"
         f"    _spec = importlib.util.spec_from_file_location('grape_branch_guard', {json.dumps(module_path)}); "
         "    _m = importlib.util.module_from_spec(_spec); "
@@ -2107,9 +2585,8 @@ def _hook_runtime_entry_code() -> str:
     rel = _hook_module_relpath()
     return (
         "import sys, os, importlib, importlib.util\n"
-        "if not (os.environ.get('GRAPE_LOG_STDERR_LEVEL') or '').strip():\n"
-        "    os.environ.setdefault('GRAPE_LOG_QUIET', '1')\n"
-        "_argv = sys.argv[1:]\n"
+        + _HOOK_LOG_QUIET_CODE
+        + "_argv = sys.argv[1:]\n"
         "_mode = _argv[0] if _argv and _argv[0] in (\"--probe\", \"--env-degrade\") else \"\"\n"
         "_args = _argv[1:] if _mode else _argv\n"
         "_root = _args[1] if len(_args) > 1 else \"\"\n"
@@ -2378,15 +2855,18 @@ def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送�
                port_name: str = "") -> None:
     structured = _structured_degraded_alert(
         reason_code, port_name, stage=stage)
+    restore_hint = _fail_open_restore_hint(reason_code)
+    repair_hint = _repair_hint_for_reason(reason_code)
     sys.stderr.write(f"\n[branch-guard] WARNING guard=fail-open (skipped) "
                      f"reason={reason_code} {user_hint} [{structured}]"
-                     "；请重装/升级 worker 包以恢复守卫校验\n")
-    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_DEGRADED_REPAIR_HINT}\n")
+                     f"；{restore_hint}\n")
+    sys.stderr.write("[branch-guard] 修复指引: "
+                     f"{_append_conclusion(repair_hint, FAIL_OPEN_CONCLUSION)}\n")
     _mark_guard_fail_open()
     _set_guard_status(STATUS_GUARD_DEGRADED, reason_code)
     try:
         log.warning(f"branch guard fail-open: {reason} [{structured}]"
-                    f"；修复指引: {HOOK_DEGRADED_REPAIR_HINT}")
+                    f"；修复指引: {_append_conclusion(repair_hint, FAIL_OPEN_CONCLUSION)}")
     except Exception:
         return
 
@@ -2395,16 +2875,47 @@ _STRUCTURED_REASON = {
     REASON_CODE_SCHEMA_MISSING: "missing_schema",
     REASON_CODE_DB_UNAVAILABLE: "db_unavailable",
     REASON_CODE_LOCK_STORE_READONLY: "lock_store_readonly",
+    REASON_CODE_DEPENDENCY_TIMEOUT: "dependency_timeout",
     REASON_CODE_RUNTIME_ERROR: "runtime_error",
 }
 
 _STRUCTURED_REPAIR = {
     REASON_CODE_DEPENDENCY_UNAVAILABLE: "reinstall_worker",
+    REASON_CODE_DEPENDENCY_TIMEOUT: "retry_push_or_check_upstream",
     REASON_CODE_SCHEMA_MISSING: "ensure_schema",
     REASON_CODE_DB_UNAVAILABLE: "check_db",
     REASON_CODE_LOCK_STORE_READONLY: "restore_lock_store",
     REASON_CODE_RUNTIME_ERROR: "check_logs",
 }
+
+DEPENDENCY_TIMEOUT_REPAIR_HINT = (
+    "分支守卫 PR 状态查询超时（reason_code=dependency-timeout）："
+    "可重试推送，或通过 BRANCH_GUARD_PR_QUERY_TIMEOUT_SECONDS / "
+    "BRANCH_GUARD_PR_QUERY_RETRIES / BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS "
+    "调整超时、重试与缓存；依赖持续不可用时需显式配置 "
+    f"{ALLOW_UNVERIFIED_ENV}=1 放行（记为 fail-open 审计）。")
+
+
+def _fail_open_restore_hint(reason_code: str) -> str:
+    """Issue #8280 CS8-05：fail-open 结论行按原因码给出对应降级指引。"""
+    if reason_code == REASON_CODE_DEPENDENCY_TIMEOUT:
+        return "PR 查询超时，可重试推送或调整查询超时/重试/缓存配置"
+    if reason_code == REASON_CODE_DB_UNAVAILABLE:
+        return "请检查 worker 运行库连接/权限后重试"
+    if reason_code == REASON_CODE_SCHEMA_MISSING:
+        return "请重装/升级 worker 包或补建守卫运行库表后重试"
+    return "请重装/升级 worker 包以恢复守卫校验"
+
+
+def _repair_hint_for_reason(reason_code: str, tables=None) -> str:
+    """Issue #8280 CS8-05/CS1-14：按原因码返回单一来源修复指引（不含结论）。"""
+    if reason_code == REASON_CODE_DEPENDENCY_TIMEOUT:
+        return DEPENDENCY_TIMEOUT_REPAIR_HINT
+    if reason_code == REASON_CODE_SCHEMA_MISSING:
+        return _schema_missing_hint(tables)
+    if reason_code == REASON_CODE_DB_UNAVAILABLE:
+        return _db_unavailable_message()
+    return HOOK_DEGRADED_REPAIR_HINT
 
 
 def _structured_reason(reason_code: str, port_name: str = "") -> str:
@@ -2461,15 +2972,13 @@ def _fail_closed(reason: str, user_hint: str,
             alert["fallback_path"] = diag.get("fallback_path", "")
     if stage:
         alert["stage"] = stage
-    repair_hint = HOOK_DEGRADED_REPAIR_HINT
     if alert["reason_code"] == REASON_CODE_SCHEMA_MISSING:
         tables = list(missing_tables or _missing_schema_tables(
             exc if exc is not None else reason))
         if tables:
             alert["missing_tables"] = tables
-        repair_hint = _schema_missing_hint(tables)
-    elif alert["reason_code"] == REASON_CODE_DB_UNAVAILABLE:
-        repair_hint = _db_unavailable_message()
+    repair_hint = _repair_hint_for_reason(
+        alert["reason_code"], alert.get("missing_tables"))
     exc_field = (f"，exception_type={alert['exception_type']}"
                  if alert["exception_type"] else "")
     tables_field = (f"，tables={','.join(alert['missing_tables'])}"
@@ -2489,13 +2998,16 @@ def _fail_closed(reason: str, user_hint: str,
             f"readonly_reason={alert.get('readonly_reason') or '-'} "
             f"exception_type={alert.get('exception_type') or '-'}\n")
     if alert.get("repair_action"):
-        sys.stderr.write(f"[branch-guard] 修复指引: {alert['repair_action']}\n")
+        sys.stderr.write("[branch-guard] 修复指引: "
+                         f"{_append_conclusion(str(alert['repair_action']), FAIL_CLOSED_CONCLUSION)}\n")
     else:
-        sys.stderr.write(f"[branch-guard] 修复指引: {repair_hint}\n")
+        sys.stderr.write("[branch-guard] 修复指引: "
+                         f"{_append_conclusion(repair_hint, FAIL_CLOSED_CONCLUSION)}\n")
     try:
         log.warning(f"branch guard blocked "
                     f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
-                    f" [{structured}]；修复指引: {repair_hint}")
+                    f" [{structured}]；修复指引: "
+                    f"{_append_conclusion(repair_hint, FAIL_CLOSED_CONCLUSION)}")
     except Exception:
         _safe_debug("branch guard blocked log write failed")
     _audit_fail_open(alert)
@@ -2510,16 +3022,45 @@ def _allow_unverified() -> bool:
             in _ALLOW_UNVERIFIED_VALUES)
 
 
+def _audit_guard_fail_open(reason_code: str, reason: str,
+                           exception_type: str = "", *, stage: str = "",
+                           missing_tables: list[str] | None = None,
+                           repo_key: str = "",
+                           head_branch: str = "") -> None:
+    detail = {
+        "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
+        "source": "pre_push_branch_guard",
+        "repo_key": repo_key,
+        "head_branch": head_branch,
+        "reason_code": reason_code or REASON_CODE_RUNTIME_ERROR,
+        "exception_type": str(exception_type or ""),
+        "error_message": _redact_fail_open(reason),
+        "fail_open": True,
+        "allow_result": "allowed",
+        "stage": stage,
+    }
+    if missing_tables:
+        detail["missing_tables"] = list(missing_tables)
+    _audit_fail_open(detail)
+
+
 def _handle_guard_failure(reason: str, user_hint: str, *,
                           reason_code: str = "", exc: Exception | None = None,
                           exception_type: str = "", stage: str = "",
                           missing_tables: list[str] | None = None,
-                          port_name: str = "") -> int:
+                          port_name: str = "", repo_key: str = "",
+                          head_branch: str = "") -> int:
     if _allow_unverified():
+        code = reason_code or _reason_code_for_exception(exc)
+        _audit_guard_fail_open(
+            code, reason,
+            exception_type or (exc.__class__.__name__ if exc is not None else ""),
+            stage=stage, missing_tables=missing_tables,
+            repo_key=repo_key, head_branch=head_branch)
         _fail_open(
             reason,
             f"守卫无法完成校验，已按 {ALLOW_UNVERIFIED_ENV}=1 显式降级放行",
-            reason_code=reason_code or "guard_error",
+            reason_code=code,
             stage=stage, port_name=port_name)
         return 0
     _fail_closed(reason, user_hint, reason_code=reason_code, exc=exc,
@@ -2536,6 +3077,8 @@ def _reason_code_for_exception(exc: Exception | None) -> str:
             return REASON_CODE_SCHEMA_MISSING
         if _is_db_operational_error(exc):
             return REASON_CODE_DB_UNAVAILABLE
+        if isinstance(exc, subprocess.TimeoutExpired) or isinstance(exc, TimeoutError):
+            return REASON_CODE_DEPENDENCY_TIMEOUT
         if _unverified_port_name(exc):
             return REASON_CODE_DEPENDENCY_UNAVAILABLE
     return REASON_CODE_RUNTIME_ERROR
@@ -2958,6 +3501,7 @@ def hook_main(argv: list | None = None) -> int:
     _current_guard_repo = ""
     _lock_store_alert_emitted = False
     _reset_lock_store_degraded()
+    clear_pr_query_cache()
     args = argv if argv is not None else sys.argv[1:]
     repo_key = args[0] if len(args) > 0 else ""
     _set_current_guard_repo(repo_key)
@@ -2993,7 +3537,7 @@ def hook_main(argv: list | None = None) -> int:
                 port_name = _unverified_port_name(e)
                 user_hint = ("分支守卫无法完成校验（依赖/缺表/运行异常），推送已阻断")
                 if code == REASON_CODE_DB_UNAVAILABLE:
-                    user_hint = _db_unavailable_message() + "\n推送已阻断"
+                    user_hint = _db_unavailable_message() + "\n" + FAIL_CLOSED_CONCLUSION
                 elif code == REASON_CODE_DEPENDENCY_UNAVAILABLE and port_name:
                     user_hint = _unverified_message(port_name) + "\n推送已阻断"
                 stage = "hook_fallback"
@@ -3005,7 +3549,8 @@ def hook_main(argv: list | None = None) -> int:
                     f"branch guard hook failed {e.__class__.__name__}: {e}",
                     user_hint,
                     reason_code=code, exc=e, exception_type=exc_type,
-                    stage=stage, port_name=port_name)
+                    stage=stage, port_name=port_name,
+                    repo_key=repo_key, head_branch=_current_guard_branch)
     finally:
         _guard_issue_sink.reset(token)
         _guard_outcome_ctx.reset(outcome_token)
@@ -3117,7 +3662,8 @@ def _hook_main(argv: list | None = None) -> int:
                 f"缺失项：{problems or 'unknown'}；请重装/升级 worker 包补齐依赖后重试",
                 reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
                 stage="dependency_check",
-                port_name=port_name)
+                port_name=port_name,
+                repo_key=repo_key, head_branch=_current_guard_branch)
         _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "dev")
         if missing_modules:
             missing_files = "、".join(m.replace(".", "/") + ".py" for m in missing_modules)
@@ -3126,7 +3672,8 @@ def _hook_main(argv: list | None = None) -> int:
                 f"分支守卫依赖缺失（缺失文件：{missing_files}），推送已阻断；"
                 "请在 worker 安装根目录核对这些文件并重装/升级 worker 包",
                 reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
-                stage="dependency_check")
+                stage="dependency_check",
+                repo_key=repo_key, head_branch=_current_guard_branch)
         if ("distributed_locks" in (deps.get("problems") or [])
                 and _distributed_locks_table_missing()):
             return _handle_guard_failure(
@@ -3134,7 +3681,8 @@ def _hook_main(argv: list | None = None) -> int:
                 "分支守卫依赖缺失（distributed_locks 锁表缺失，schema-missing），推送已阻断；"
                 "请重装/升级 worker 包或在 worker 安装根目录核对锁库迁移",
                 reason_code=REASON_CODE_SCHEMA_MISSING,
-                stage="dependency_check")
+                stage="dependency_check",
+                repo_key=repo_key, head_branch=_current_guard_branch)
         if ("distributed_locks" in (deps.get("problems") or [])
                 and _distributed_locks_store_readonly()):
             _reset_lock_store_degraded()
@@ -3146,14 +3694,21 @@ def _hook_main(argv: list | None = None) -> int:
                 "请重装/升级 worker 包补齐 kernel port 依赖",
                 reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
                 stage="dependency_check",
-                port_name=port_name)
+                port_name=port_name,
+                repo_key=repo_key, head_branch=_current_guard_branch)
 
     held: list[str] = []
     repo_dir = _hook_repo_dir()
 
     _hook_refs_ctx.set(refs)
+    _terminal_cache: dict = {}
+    _cleanup_head_refs: list[str] = []
     for pushed, local_sha, remote_sha in refs:
-        _mismatch = check_pushed_head_ref(pushed, repo_dir)
+        _mismatch = check_pushed_head_ref(pushed, repo_dir,
+                                          repo_key=repo_key,
+                                          terminal_cache=_terminal_cache)
+        if _mismatch.get(MARKER_PR_HEAD_CLEANUP_KEY):
+            _cleanup_head_refs.append(_mismatch[MARKER_PR_HEAD_CLEANUP_KEY])
         if _mismatch.get("checked") and not _mismatch.get("ok"):
             _block(f"branch guard blocked push {repo_key}:{pushed}: "
                    f"reason={_mismatch.get('reason')} head_ref={_mismatch.get('head_ref') or '-'}",
@@ -3161,6 +3716,8 @@ def _hook_main(argv: list | None = None) -> int:
                    code=ERR_CODE_HEAD_REF_MISMATCH,
                    reason=str(_mismatch.get("reason") or "head_ref_mismatch"))
             return 1
+    for _hr in _cleanup_head_refs:
+        _clear_marker_pr_head(repo_dir, _hr, repo_key=repo_key)
     try:
         for pushed, local_sha, remote_sha in refs:
             _set_current_guard_branch(pushed)
@@ -3176,10 +3733,7 @@ def _hook_main(argv: list | None = None) -> int:
                 return 1
             if not lease.get("ok"):
                 reason_code = lease.get("reason_code", "")
-                if reason_code in (
-                        REASON_CODE_SCHEMA_MISSING, REASON_CODE_DB_UNAVAILABLE,
-                        REASON_CODE_DEPENDENCY_UNAVAILABLE,
-                        REASON_CODE_RUNTIME_ERROR):
+                if reason_code in FAIL_OPEN_REASON_CODES:
                     return _handle_guard_failure(
                         f"branch lease rejected {repo_key}:{pushed}: "
                         f"reason={REASON_BRANCH_LEASE_REJECTED} "
@@ -3190,7 +3744,8 @@ def _hook_main(argv: list | None = None) -> int:
                         exception_type=lease.get("exception_type", ""),
                         stage="acquire",
                         missing_tables=lease.get("missing_tables"),
-                        port_name=lease.get("port", ""))
+                        port_name=lease.get("port", ""),
+                        repo_key=repo_key, head_branch=pushed)
                 _block(f"branch lease rejected {repo_key}:{pushed}: "
                        f"reason={REASON_BRANCH_LEASE_REJECTED} "
                        f"cause={lease.get('reason', 'branch_locked')} "
@@ -3227,6 +3782,7 @@ def _hook_main(argv: list | None = None) -> int:
                 base_branch=pr.get("base", ""),
                 local_sha=local_sha, repo_dir=repo_dir)
             if not verdict.get("allowed"):
+                apply_marker_pr_head_cleanup(verdict, repo_dir, repo_key=repo_key)
                 log_msg = (f"branch guard blocked push {repo_key}:{pushed}: "
                            f"reason={REASON_BRANCH_LEASE_REJECTED} "
                            f"cause={verdict.get('reason')}")
@@ -3241,9 +3797,7 @@ def _hook_main(argv: list | None = None) -> int:
                                  missing_tables=verdict.get("missing_tables"),
                                  port_name=verdict.get("port", ""))
                     return 1
-                if verdict.get("reason_code") in (
-                        REASON_CODE_SCHEMA_MISSING,
-                        REASON_CODE_DEPENDENCY_UNAVAILABLE, REASON_CODE_RUNTIME_ERROR):
+                if verdict.get("reason_code") in FAIL_OPEN_REASON_CODES:
                     return _handle_guard_failure(
                         log_msg,
                         verdict.get("message") or "push blocked",
@@ -3251,7 +3805,8 @@ def _hook_main(argv: list | None = None) -> int:
                         exception_type=verdict.get("exception_type", ""),
                         stage="check_push",
                         missing_tables=verdict.get("missing_tables"),
-                        port_name=verdict.get("port", ""))
+                        port_name=verdict.get("port", ""),
+                        repo_key=repo_key, head_branch=pushed)
                 else:
                     _block(log_msg, verdict.get("message") or "push blocked",
                            code=verdict.get("code") or ERR_CODE_VERIFICATION_FAILED,

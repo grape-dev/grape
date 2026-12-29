@@ -6,7 +6,10 @@ and PR base guard rejections.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+log = logging.getLogger("devops-bot")
 
 _INSTALL_REGISTRY: Any = None
 _UPSTREAM_PROBE: Any = None
@@ -15,12 +18,54 @@ _INTAKE_MERGE: Any = None
 _INTAKE_AUTOCLOSE: Any = None
 _PR_BASE_REJECTED: Any = None
 _NPM_REGISTRY_PROBE: Any = None
+_BRANCH_GUARD_PR_QUERY: Any = None
+_BROWSER_DEPENDENCY_PROBE: Any = None
+_BROWSER_CACHE_RESOLVE: Any = None
+_ENGINE_FAILURE_CLASSIFIED: Any = None
+_ENGINE_ANOMALY: Any = None
+_ENGINE_FAILOVER: Any = None
+
+_PR_QUERY_OUTCOMES = frozenset({
+    "ok", "error", "cache_hit", "cache_stale_fallback", "retry",
+})
+_PR_QUERY_REASON_CODES = frozenset({
+    "dependency-timeout", "dependency-unavailable", "runtime-error",
+})
+_BROWSER_CACHE_SOURCES = frozenset({"existing", "workspace", "local", "default"})
+_BROWSER_FRAMEWORKS = frozenset({"playwright", "puppeteer"})
+_ENGINE_FAILURE_CATEGORIES = frozenset({
+    "", "engine_crash", "model_stream_anomaly", "prompt_param_error",
+})
+_ENGINE_FAILURE_ACTIONS = frozenset({
+    "", "redispatch_other_runtime", "retry_once", "fail_fast",
+})
+_ENGINE_FAILURE_REASONS = frozenset({
+    "", "crash_signal", "truncated_output", "state_db_corrupt",
+    "prompt_param_error", "no_output_crash", "empty_output",
+})
+_ENGINE_ANOMALY_KINDS = frozenset({
+    "session_retry", "session_retry_result", "abrupt_retry",
+    "abrupt_retry_result", "invalid_completion_retry",
+    "invalid_completion_retry_result", "invalid_completion_no_retry",
+    "empty_stderr", "engine_failure", "termination",
+})
+_ENGINE_FAILOVER_OUTCOMES = frozenset({
+    "requeued", "exhausted", "already_requeued", "not_backend",
+})
+
+
+def _bounded(value: Any, allowed: frozenset, default: str = "other") -> str:
+    text = str(value or "")
+    return text if text in allowed else default
 
 
 def install(registry: Any) -> None:
     global _INSTALL_REGISTRY, _UPSTREAM_PROBE, _UPSTREAM_UNAVAILABLE
     global _INTAKE_MERGE, _INTAKE_AUTOCLOSE, _PR_BASE_REJECTED
     global _NPM_REGISTRY_PROBE
+    global _BRANCH_GUARD_PR_QUERY, _BROWSER_DEPENDENCY_PROBE
+    global _BROWSER_CACHE_RESOLVE, _ENGINE_FAILURE_CLASSIFIED
+    global _ENGINE_ANOMALY, _ENGINE_FAILOVER
     from prometheus_client import Counter
 
     if _INSTALL_REGISTRY is registry and _UPSTREAM_PROBE is not None:
@@ -50,6 +95,30 @@ def install(registry: Any) -> None:
             "grape_npm_registry_probe_total",
             "npm registry reachability probes (Issue #7735).",
             ["outcome"], registry=registry)
+        _BRANCH_GUARD_PR_QUERY = Counter(
+            "grape_branch_guard_pr_query_total",
+            "Branch guard PR state queries (PR #5206 A13).",
+            ["outcome", "reason_code", "cache_hit"], registry=registry)
+        _BROWSER_DEPENDENCY_PROBE = Counter(
+            "grape_browser_dependency_probe_total",
+            "Browser dependency probes for task workspaces (PR #5206 A13).",
+            ["node_modules", "playwright", "browser_source"], registry=registry)
+        _BROWSER_CACHE_RESOLVE = Counter(
+            "grape_browser_cache_resolve_total",
+            "Browser cache path resolution outcomes (PR #5206 A13).",
+            ["framework", "source"], registry=registry)
+        _ENGINE_FAILURE_CLASSIFIED = Counter(
+            "grape_engine_failure_classified_total",
+            "Engine failure classifications (PR #5206 A13).",
+            ["category", "action", "reason"], registry=registry)
+        _ENGINE_ANOMALY = Counter(
+            "grape_engine_anomaly_total",
+            "Engine anomaly diagnostics recorded (PR #5206 A13).",
+            ["backend", "kind"], registry=registry)
+        _ENGINE_FAILOVER = Counter(
+            "grape_engine_failover_total",
+            "Engine crash / backend failover decisions (PR #5206 A13).",
+            ["outcome", "engine_crash"], registry=registry)
     except ValueError:
         pass
     _INSTALL_REGISTRY = registry
@@ -101,3 +170,72 @@ def record_npm_registry_probe(outcome: str) -> None:
             _NPM_REGISTRY_PROBE.labels(outcome=outcome).inc()
         except Exception:
             pass
+
+
+def _inc(counter: Any, **labels: str) -> None:
+    if counter is None:
+        return
+    try:
+        if labels:
+            counter.labels(**labels).inc()
+        else:
+            counter.inc()
+    except Exception as exc:
+        log.debug("runtime obs metric inc skipped: %s", type(exc).__name__)
+
+
+def record_branch_guard_pr_query(outcome: str, reason_code: str = "",
+                                 cache_hit: bool = False) -> None:
+    _inc(
+        _BRANCH_GUARD_PR_QUERY,
+        outcome=_bounded(outcome, _PR_QUERY_OUTCOMES),
+        reason_code=_bounded(reason_code, _PR_QUERY_REASON_CODES, "none"),
+        cache_hit="true" if cache_hit else "false",
+    )
+
+
+def record_browser_dependency_probe(node_modules: str, playwright: str,
+                                    browser_source: str) -> None:
+    _inc(
+        _BROWSER_DEPENDENCY_PROBE,
+        node_modules=_bounded(node_modules, frozenset({"present", "missing"})),
+        playwright=_bounded(playwright, frozenset({"present", "missing"})),
+        browser_source=_bounded(browser_source, _BROWSER_CACHE_SOURCES),
+    )
+
+
+def record_browser_cache_resolve(framework: str, source: str) -> None:
+    _inc(
+        _BROWSER_CACHE_RESOLVE,
+        framework=_bounded(framework, _BROWSER_FRAMEWORKS),
+        source=_bounded(source, _BROWSER_CACHE_SOURCES),
+    )
+
+
+def record_engine_failure_classified(category: str, action: str,
+                                     reason: str) -> None:
+    _inc(
+        _ENGINE_FAILURE_CLASSIFIED,
+        category=_bounded(category, _ENGINE_FAILURE_CATEGORIES, "none"),
+        action=_bounded(action, _ENGINE_FAILURE_ACTIONS, "none"),
+        reason=_bounded(reason, _ENGINE_FAILURE_REASONS, "none"),
+    )
+
+
+def record_engine_anomaly(backend: str, kind: str) -> None:
+    _inc(
+        _ENGINE_ANOMALY,
+        backend=_bounded(backend, frozenset({
+            "opencode", "claude", "codex", "hermes", "atomcode", "aishell",
+            "acp", "opencode_acp",
+        })),
+        kind=_bounded(kind, _ENGINE_ANOMALY_KINDS),
+    )
+
+
+def record_engine_failover(outcome: str, engine_crash: bool) -> None:
+    _inc(
+        _ENGINE_FAILOVER,
+        outcome=_bounded(outcome, _ENGINE_FAILOVER_OUTCOMES),
+        engine_crash="true" if engine_crash else "false",
+    )

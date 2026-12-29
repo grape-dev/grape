@@ -4,9 +4,16 @@
 - _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
 - _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值；
 - _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC 负责 atomcode 版本探针的 3s 上限：来源=厂商 CLI 行为+实测（版本探针为本地亚秒级调用，3s 为卡死兜底；超时即回退空版本，不阻断执行）。
+- ENGINE_DIAG_TAIL_CHARS（GRAPE_ENGINE_DIAG_TAIL_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量崩溃现场 stderr/stdout 尾部所需诊断长度分布>；待决策占位（docs/issue-8330/pending-values.md）；
+- ENGINE_DIAG_STDOUT_TAIL_CHARS（GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量崩溃现场 stdout 尾部所需诊断长度分布>；待决策占位；
+- ENGINE_DIAG_TOOL_INPUT_CHARS（GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量最近工具调用输入长度>；待决策占位；
+- ENGINE_DIAG_TOOL_NAME_CHARS（GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量最近工具调用名称长度>；待决策占位；
+- ENGINE_DIAG_ERROR_CHARS（GRAPE_ENGINE_DIAG_ERROR_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需确认诊断展示字段长度约束或测量实际错误文本长度>；待决策占位；
+- GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES：未配置=跳过状态库探测；来源=五源登记：<undecided: 需测量 opencode 状态库大小分布与探测耗时>；待决策占位；
+- GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS：未配置=不传 sqlite timeout（None）；来源=五源登记：<undecided: 需测量各部署盘型下状态库探测时延>；待决策占位。
 """
 from src.kernel.user_ids import has_user_id
-import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid
+import os, subprocess, json, time, signal, contextlib, contextvars, re, shutil, tempfile, threading, uuid
 from typing import Any, Generator, AsyncGenerator
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.kernel.config import log
@@ -21,6 +28,18 @@ from src.kernel.prompt_untrusted import (
 )
 from src.kernel.host_identity import engine_host  # Issue #5362 F2：引擎/设备身份唯一入口
 from .base import AgentBackend
+from .failure_info import (
+    ENGINE_ANOMALY_ERROR_CODE,
+    ENGINE_FAILURE_ACTION_FAIL_FAST,
+    ENGINE_FAILURE_ACTION_REDISPATCH,
+    ENGINE_FAILURE_ACTION_RETRY_ONCE,
+    ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+    ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+    ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+    MAX_ENGINES,
+    MAX_MESSAGE,
+    signal_name_for_exit,
+)
 from .npm_global_path import finalize_agent_path
 from .opencode import OpencodeBackend
 from .codearts import CodeArtsBackend
@@ -76,7 +95,136 @@ def _note_bwrap_fail_once(message: str) -> None:
     log.warning(message)
 
 
-ENGINE_ANOMALY_ERROR_CODE = "ENGINE_EXECUTION_ANOMALY"
+def _env_int_optional(name: str) -> "int | None":
+    """Optional positive int env: unset/invalid = no explicit measurement value.
+
+    Issue #8330 / PR #5206 B2: pending five-source evidence, see
+    docs/issue-8330/pending-values.md.  Explicit env values override the
+    structural diagnostics bounds; when unset the serialization boundary still
+    applies the existing failure_info.MAX_MESSAGE bound so diagnostics and
+    done payloads stay bounded under the default deployment.
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("invalid %s %r, feature disabled (pending measurement)", name, raw)
+        return None
+    return value if value > 0 else None
+
+
+def _truncate_tail(text: str, limit: "int | None") -> str:
+    if not limit:
+        return text
+    return text[-limit:]
+
+
+def _truncate_head(text: str, limit: "int | None") -> str:
+    if not limit:
+        return text
+    return text[:limit]
+
+
+ENGINE_DIAG_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TAIL_CHARS")
+ENGINE_DIAG_STDOUT_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS")
+ENGINE_DIAG_TOOL_INPUT_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS")
+ENGINE_DIAG_TOOL_NAME_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS")
+ENGINE_DIAG_ERROR_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_ERROR_CHARS")
+
+
+def _engine_diag_limit(configured: "int | None") -> int:
+    """Explicit env override wins; unset falls back to failure_info.MAX_MESSAGE."""
+    return int(configured) if configured else int(MAX_MESSAGE)
+
+
+def _engine_diag_tail_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TAIL_CHARS)
+
+
+def _engine_diag_stdout_tail_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_STDOUT_TAIL_CHARS)
+
+
+def _engine_diag_tool_input_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TOOL_INPUT_CHARS)
+
+
+def _engine_diag_tool_name_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TOOL_NAME_CHARS)
+
+
+def _engine_diag_error_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_ERROR_CHARS)
+
+
+def _diag_max_items() -> int:
+    return max(0, int(MAX_ENGINES))
+
+
+def _bound_diag_text(text, *, limit: int, tail: bool = False) -> str:
+    value = "" if text is None else str(text)
+    limit = max(0, int(limit))
+    if len(value) <= limit:
+        return value
+    return value[-limit:] if tail and limit else value[:limit]
+
+
+def _bound_diag_value(value, key: str = "", depth: int = 0):
+    if depth > 4:
+        return _bound_diag_text(value, limit=MAX_MESSAGE)
+    if isinstance(value, str):
+        if key == "stdout_tail":
+            return _bound_diag_text(
+                value, limit=_engine_diag_stdout_tail_limit(), tail=True)
+        if key == "stderr_tail":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tail_limit(), tail=True)
+        if key == "input":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tool_input_limit())
+        if key == "tool":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tool_name_limit())
+        if key in ("error", "probe_error", "integrity"):
+            return _bound_diag_text(
+                value, limit=_engine_diag_error_limit())
+        return _bound_diag_text(value, limit=MAX_MESSAGE)
+    if isinstance(value, dict):
+        return {k: _bound_diag_value(v, key=str(k), depth=depth + 1)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        limit = _diag_max_items()
+        items = list(value)[-limit:] if limit else []
+        return [_bound_diag_value(v, key=key, depth=depth + 1) for v in items]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _bound_diag_text(value, limit=MAX_MESSAGE)
+
+
+def _bound_diag_record(record):
+    return _bound_diag_value(record, depth=0)
+
+
+def _bound_diagnostics(records) -> list:
+    """Bound diagnostics list length and every field before serialization."""
+    if not isinstance(records, (list, tuple)):
+        return []
+    limit = _diag_max_items()
+    items = list(records)[-limit:] if limit else []
+    return [_bound_diag_value(r, depth=0) for r in items]
+_OPENCODE_STATE_PROBE_MAX_BYTES_ENV = "GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES"
+_OPENCODE_STATE_PROBE_TIMEOUT_ENV = "GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS"
+_ENGINE_PROMPT_PARAM_RE = re.compile(
+    r"(?:^|\n|\s)(?:error:\s*)?(?:unknown|invalid|unrecognized)\s+"
+    r"(?:option|argument|parameter|flag|subcommand)"
+    r"|\busage:\s+\S"
+    r"|missing\s+required\s+(?:argument|option|parameter)"
+    r"|prompt\s+(?:is\s+)?too\s+long"
+    r"|prompt\s+(?:too\s+)?(?:large|exceeds?|max(?:imum)?\s+(?:length|tokens?))",
+    re.I)
+_ENGINE_CRASH_SIGNALS = frozenset({"SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE"})
 ENGINE_ANOMALY_DEDUP_SECONDS = float(
     os.environ.get("GRAPE_ENGINE_ANOMALY_DEDUP_SECONDS", "300") or 300)
 _engine_anomaly_dedup_lock = threading.Lock()
@@ -114,11 +262,182 @@ def log_engine_anomaly(message: str, *, backend_name: str, exit_code,
     log.error(message)
 
 
+def _opencode_state_probe_max_bytes() -> "int | None":
+    return _env_int_optional(_OPENCODE_STATE_PROBE_MAX_BYTES_ENV)
+
+
+def _opencode_state_probe_timeout() -> "float | None":
+    raw = (os.environ.get(_OPENCODE_STATE_PROBE_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning(f"invalid {_OPENCODE_STATE_PROBE_TIMEOUT_ENV} {raw!r}, "
+                    f"probe timeout disabled (pending measurement)")
+        return None
+    if val <= 0:
+        log.warning(f"{_OPENCODE_STATE_PROBE_TIMEOUT_ENV}={val} must be positive, "
+                    f"probe timeout disabled (pending measurement)")
+        return None
+    return val
+
+
+def _probe_opencode_state_db() -> dict:
+    out: dict = {}
+    max_bytes = _opencode_state_probe_max_bytes()
+    if max_bytes is None:
+        log.debug(
+            "opencode state probe skipped: "
+            f"{_OPENCODE_STATE_PROBE_MAX_BYTES_ENV} unset "
+            "(pending measurement, docs/issue-8330/pending-values.md)")
+        return {"skipped": "unconfigured"}
+    try:
+        from src.domains.runtime.engine import opencode_state_maintenance as _oc
+        db_path = _oc.opencode_db_path()
+        backup_dir = _oc.backup_dir_default()
+    except Exception as e:
+        log.debug(f"opencode state probe path failed: {type(e).__name__}: {e}")
+        return {}
+    try:
+        out["db_exists"] = os.path.isfile(db_path)
+        out["db_bytes"] = int(os.path.getsize(db_path)) if out["db_exists"] else 0
+    except OSError as e:
+        out["db_exists"] = False
+        out["db_bytes"] = 0
+        out["error"] = _truncate_head(f"db probe failed: {e}", _engine_diag_error_limit())
+    try:
+        out["wal_bytes"] = int(os.path.getsize(db_path + "-wal"))
+    except OSError as e:
+        out["wal_bytes"] = 0
+        log.debug(f"opencode state probe wal size failed: {type(e).__name__}: {e}")
+    try:
+        out["backup_exists"] = os.path.isdir(backup_dir)
+    except OSError as e:
+        out["backup_exists"] = False
+        prev = str(out.get("error") or "")
+        out["error"] = _truncate_head(
+            (f"{prev} backup probe failed: {e}").strip(), _engine_diag_error_limit())
+    if out.get("db_exists"):
+        if int(out.get("db_bytes") or 0) > max_bytes:
+            out["integrity"] = "skipped_large"
+        else:
+            try:
+                from urllib.parse import quote
+                import sqlite3
+            except ImportError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+                return out
+            try:
+                timeout_val = _opencode_state_probe_timeout()
+                connect_kwargs = {"uri": True}
+                if timeout_val is not None:
+                    connect_kwargs["timeout"] = timeout_val
+                conn = sqlite3.connect(
+                    f"file:{quote(db_path)}?mode=ro", **connect_kwargs)
+                try:
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                finally:
+                    conn.close()
+                out["integrity"] = "ok"
+            except sqlite3.OperationalError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+            except sqlite3.DatabaseError as e:
+                out["integrity"] = _truncate_head(
+                    f"error: {type(e).__name__}: {e}", _engine_diag_error_limit())
+            except OSError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+    return out
+
+
+def _effective_signal_name(code: int, signal_name: str) -> str:
+    if signal_name:
+        return signal_name
+    if code < 0:
+        return signal_name_for_exit(code)
+    if 128 < code <= 192:
+        return signal_name_for_exit(-(code - 128))
+    return ""
+
+
+def _probe_corrupt(probe: dict) -> bool:
+    return str(probe.get("integrity") or "").strip().lower().startswith("error")
+
+
+def classify_engine_failure(*, exit_code, stderr="", errors="",
+                            parsed_count=0, text_count=0,
+                            state_db_probe=None, signal_name="",
+                            has_output=None) -> dict:
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        code = 0
+    stderr_text = str(stderr or "")
+    errors_text = str(errors or "")
+    probe = state_db_probe if isinstance(state_db_probe, dict) else {}
+    signal_text = _effective_signal_name(code, str(signal_name or ""))
+    model_output = int(parsed_count or 0) >= 1 or int(text_count or 0) > 0
+    if code < 0:
+        if signal_text in _ENGINE_CRASH_SIGNALS:
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "crash_signal"}
+        if not stderr_text.strip() and model_output:
+            return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                    "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                    "reason": "truncated_output"}
+        return {"category": "", "action": "", "reason": ""}
+    if _probe_corrupt(probe):
+        return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                "reason": "state_db_corrupt"}
+    if code > 0:
+        if signal_text in _ENGINE_CRASH_SIGNALS:
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "crash_signal"}
+        if (code == 2 and not model_output
+                and _ENGINE_PROMPT_PARAM_RE.search(f"{stderr_text}\n{errors_text}")):
+            return {"category": ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+                    "action": ENGINE_FAILURE_ACTION_FAIL_FAST,
+                    "reason": "prompt_param_error"}
+        if not stderr_text.strip():
+            if model_output:
+                return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                        "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                        "reason": "truncated_output"}
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "no_output_crash"}
+        return {"category": "", "action": "", "reason": ""}
+    if has_output is not True and int(text_count or 0) == 0:
+        return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                "reason": "empty_output"}
+    return {"category": "", "action": "", "reason": ""}
+
+
+def _engine_diag_fields(source, **overrides) -> dict:
+    out = {}
+    if isinstance(source, dict):
+        for key in ("stdout_tail", "stderr_tail", "signal", "state_db_probe",
+                    "recent_tool_call", "engine_failure_category",
+                    "engine_failure_action"):
+            if key in source:
+                out[key] = source.get(key)
+    out.update(overrides)
+    return out
+
+
 def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
                           parsed_count=0, text_count=0, tool_count=0,
-                          stdout_tail: str = "", termination_attr=None,
-                          retry_attempt=None, retry_outcome: str = "",
-                          side_effects: str = "") -> dict:
+                          termination_attr=None, retry_attempt=None,
+                          retry_outcome: str = "", side_effects: str = "",
+                          diagnostics=None) -> dict:
+    diag = diagnostics if isinstance(diagnostics, dict) else {}
     record = {
         "error_code": ENGINE_ANOMALY_ERROR_CODE,
         "message": message,
@@ -128,20 +447,37 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
         "parsed_count": int(parsed_count or 0),
         "text_count": int(text_count or 0),
         "tool_count": int(tool_count or 0),
+        "stdout_tail": _bound_diag_text(
+            str(diag.get("stdout_tail") or ""),
+            limit=_engine_diag_stdout_tail_limit(), tail=True),
+        "stderr_tail": _bound_diag_text(
+            str(diag.get("stderr_tail") or ""),
+            limit=_engine_diag_tail_limit(), tail=True),
+        "signal": str(diag.get("signal") or ""),
     }
-    if stdout_tail:
-        record["stdout_tail"] = str(stdout_tail)[-500:]
     if isinstance(termination_attr, dict) and termination_attr:
         record["termination_signal"] = termination_attr.get("termination_signal") or ""
         record["termination_source"] = termination_attr.get("termination_source") or "unknown"
         record["recoverable"] = bool(termination_attr.get("recoverable"))
+    state_db_probe = diag.get("state_db_probe")
+    if isinstance(state_db_probe, dict) and state_db_probe:
+        record["state_db_probe"] = state_db_probe
+    recent_tool_call = diag.get("recent_tool_call")
+    if isinstance(recent_tool_call, dict) and recent_tool_call:
+        record["recent_tool_call"] = recent_tool_call
+    engine_failure_category = str(diag.get("engine_failure_category") or "")
+    if engine_failure_category:
+        record["engine_failure_category"] = engine_failure_category
+    engine_failure_action = str(diag.get("engine_failure_action") or "")
+    if engine_failure_action:
+        record["engine_failure_action"] = engine_failure_action
     if retry_attempt is not None:
         record["retry_attempt"] = int(retry_attempt)
     if retry_outcome:
         record["retry_outcome"] = retry_outcome
     if side_effects:
         record["side_effects"] = side_effects
-    return record
+    return _bound_diag_record(record)
 
 
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
@@ -3369,7 +3705,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 parsed_count=_first_session_run.get("parsed_count"),
                 text_count=_first_session_run.get("text_count"),
                 tool_count=_first_session_run.get("tool_count"),
-                stdout_tail=_first_session_run.get("stdout_tail", ""),
+                diagnostics=_engine_diag_fields(_first_session_run),
                 retry_attempt=1, retry_outcome=_session_outcome)
             done.setdefault("diagnostics", [])
             done["diagnostics"] = list(done["diagnostics"]) + [_session_rec]
@@ -3426,6 +3762,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         and not (done.get("stderr") or "").strip()
         and (done.get("parsed_count") or 0) >= 1
         and not session_missing
+        and str(done.get("engine_failure_category") or "") not in (
+            ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+            ENGINE_FAILURE_CATEGORY_ENGINE_CRASH)
     )
     if _abrupt_exit:
         _first_run = done
@@ -3455,7 +3794,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 parsed_count=_first_run.get("parsed_count"),
                 text_count=_first_run.get("text_count"),
                 tool_count=_first_run.get("tool_count"),
-                stdout_tail=_first_run.get("stdout_tail", ""),
+                diagnostics=_engine_diag_fields(
+                    _first_run,
+                    engine_failure_category=_first_run.get(
+                        "engine_failure_category", ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY),
+                    engine_failure_action=_first_run.get(
+                        "engine_failure_action", ENGINE_FAILURE_ACTION_RETRY_ONCE)),
                 termination_attr=_first_run.get("termination_attribution"),
                 retry_attempt=1, retry_outcome=_retry_outcome)
             done.setdefault("diagnostics", [])
@@ -3476,7 +3820,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
     if (model_retry_max > 0 and not session_missing and not _abrupt_exit
             and done.get("exit_code", 0) != 0
-            and not (done.get("text") or "").strip()):
+            and not (done.get("text") or "").strip()
+            and str(done.get("engine_failure_category") or "")
+            != ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR):
         try:
             from src.domains.runtime.engine.model_failure import (
                 RETRYABLE_CATEGORIES, classify_model_failure, log_failure)
@@ -3516,6 +3862,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     done["errors"] = list(done.get("errors") or []) + [
                         f"recovered after transient model retry {_ra}/{model_retry_max}"]
                     break
+                if str(done.get("engine_failure_category") or "") == \
+                        ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR:
+                    break
                 try:
                     _mf_retry = classify_model_failure(
                         " ".join(done.get("errors") or []) + " " + (done.get("stderr") or ""),
@@ -3542,7 +3891,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             parsed_count=first.get("parsed_count"),
             text_count=first.get("text_count"),
             tool_count=first.get("tool_count"),
-            stdout_tail=first.get("stdout_tail") or first.get("text") or "",
+            diagnostics=_engine_diag_fields(
+                first,
+                stdout_tail=(first.get("stdout_tail") or first.get("text") or ""),
+                engine_failure_category=ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                engine_failure_action=ENGINE_FAILURE_ACTION_RETRY_ONCE),
             retry_attempt=1, retry_outcome=retry_outcome,
             side_effects=side_effects)
         target.setdefault("diagnostics", [])
@@ -3582,6 +3935,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         "invalid completion: engine exited 0 with empty output after "
                         "one auto-retry (model stream anomaly)")
                     done3["exit_code"] = 1
+                    done3["engine_failure_category"] = ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY
+                    done3["engine_failure_action"] = ENGINE_FAILURE_ACTION_RETRY_ONCE
                     log_engine_anomaly(
                         f"{label}{backend.name} invalid completion retry still empty, "
                         f"marking terminal failure (side_effects={_side_effects})",
@@ -3597,7 +3952,10 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                          f"after {_tc} text/{_kc} tool events, no auto-retry"),
                 backend_name=backend.name, exit_code=0,
                 parsed_count=done.get("parsed_count"), text_count=_tc, tool_count=_kc,
-                stdout_tail=done.get("stdout_tail") or "",
+                diagnostics=_engine_diag_fields(
+                    done,
+                    engine_failure_category=ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                    engine_failure_action=ENGINE_FAILURE_ACTION_RETRY_ONCE),
                 retry_outcome="no-retry")
             done.setdefault("diagnostics", [])
             done["diagnostics"] = list(done["diagnostics"]) + [record]
@@ -3635,6 +3993,7 @@ _EXEC_CONTEXT_ANNOTATIONS = dict(
     label=str,
     new_session_id=str,
     prompt=str,
+    _recent_tool_call=object,
     step_count=int,
     use_session_id=str,
 )
@@ -3663,6 +4022,7 @@ class ExecutionContext:
         "_last_output",
         "_last_reasoning",
         "_last_tool_call",
+        "_recent_tool_call",
         "_line_queue",
         "_line_queue_lock",
         "_log_tail",
@@ -3865,7 +4225,7 @@ def _run_once_stream(ctx):
             if not isinstance(ctx.frame, dict):
                 ctx.frame = {"message": ctx.frame}
             ctx.frame["synthetic"] = True
-            ctx.diagnostics.append(ctx.frame)
+            ctx.diagnostics.append(_bound_diag_record(ctx.frame))
         else:
             ctx.error_frames.append(ctx.frame)
     ctx._terminal_seen = False
@@ -3886,6 +4246,7 @@ def _run_once_stream(ctx):
     except Exception:
         ctx._oom_kill_baseline = None
     ctx._last_tool_call = None
+    ctx._recent_tool_call = None
     ctx._last_reasoning = None
     _reader_total = 0
     ctx._text_count = 0
@@ -4019,9 +4380,19 @@ def _run_once_stream_2(ctx):
                 elif ctx.et == "tool_use":
                     ctx._tool_count += 1
                     ctx._last_tool_call = time.monotonic()
+                    _tool_input = _redact(
+                        json.dumps(ctx.parsed.get("input", {}), ensure_ascii=False,
+                                   default=str),
+                        ctx._tokens)
+                    ctx._recent_tool_call = {
+                        "tool": _truncate_head(str(ctx.parsed.get("tool") or ""),
+                                               _engine_diag_tool_name_limit()),
+                        "input": _truncate_head(_tool_input,
+                                                _engine_diag_tool_input_limit()),
+                    }
                     yield ("tool_use", {
                         "tool": ctx.parsed.get("tool", ""),
-                        "input": _redact(json.dumps(ctx.parsed.get("input", {}), ensure_ascii=False, default=str), ctx._tokens),
+                        "input": _tool_input,
                     })
                 elif ctx.et == "step_finish":
                     if ctx.backend.name == "atomcode" and ctx.parsed.get("usage"):
@@ -4169,9 +4540,10 @@ def _run_once_stream_2(ctx):
                     "oc_session_id": ctx.new_session_id,
                     "errors": ctx.error_events + ([ctx._timeout_txt] if ctx._timeout_txt else []),
                     "error_frames": list(ctx.error_frames),
-                    "diagnostics": list(ctx.diagnostics) + (
-                        [{"message": ctx._timeout_txt, "synthetic": True}]
-                        if ctx._timeout_txt else []),
+                    "diagnostics": _bound_diagnostics(
+                        list(ctx.diagnostics) + (
+                            [{"message": ctx._timeout_txt, "synthetic": True}]
+                            if ctx._timeout_txt else [])),
                     "stderr": _redact(ctx._stderr_tail.text(), ctx._tokens),
                     "backend": ctx.backend.name, "parsed_count": ctx._parsed_count,
                     "text_count": ctx._text_count, "tool_count": ctx._tool_count,
@@ -4212,6 +4584,119 @@ def _run_once_stream_2(ctx):
     ctx._stdout_reader = _stdout_reader
     ctx._tp = _tp
     ctx.timeout_error_text = timeout_error_text
+
+
+def _executor_obs_span(name: str, attrs: dict | None = None):
+    """A13: trace span; worker closure may lack otel -> no-op, never block."""
+    try:
+        from src.kernel.otel import feature_span
+    except ImportError as _e:
+        log.debug("executor otel span unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_span(name, attrs)
+
+
+def _executor_obs_profile(labels: dict):
+    """A13: profile tags; profiling unavailable -> no-op, never block."""
+    try:
+        from src.kernel.profiling import feature_profile
+    except ImportError as _e:
+        log.debug("executor profile unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_profile(labels)
+
+
+def _record_engine_failure_classified(category: str, action: str,
+                                      reason: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import (
+            record_engine_failure_classified,
+        )
+    except ImportError as _e:
+        log.debug("engine failure metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_failure_classified(category, action, reason)
+
+
+def _record_engine_anomaly_metric(backend: str, kind: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_engine_anomaly
+    except ImportError as _e:
+        log.debug("engine anomaly metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_anomaly(backend, kind)
+
+
+def _collect_engine_exit_diagnostics(ctx) -> dict:
+    backend_name = str(ctx.backend.name or "")
+    attrs = {"feature": "executor",
+             "operation": "engine_failure_diagnostics",
+             "backend": backend_name}
+    with _executor_obs_span("executor.engine_failure_diagnostics", attrs), \
+            _executor_obs_profile({"feature": "executor",
+                                   "operation": "engine_failure_diagnostics",
+                                   "backend": backend_name}):
+        out = _collect_engine_exit_diagnostics_impl(ctx)
+        _record_engine_failure_classified(
+            str(out.get("engine_failure_category") or ""),
+            str(out.get("engine_failure_action") or ""),
+            str(out.get("engine_failure_reason") or ""))
+        return out
+
+
+def _collect_engine_exit_diagnostics_impl(ctx) -> dict:
+    signal_name = ""
+    if isinstance(ctx._termination_attr, dict):
+        signal_name = str(ctx._termination_attr.get("termination_signal") or "")
+    if not signal_name:
+        signal_name = signal_name_for_exit(ctx._exit_code)
+    state_db_probe = (_probe_opencode_state_db()
+                      if ctx.backend.name == "opencode" else {})
+    tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
+    err_text = " ".join(str(e) for e in (ctx._final_errors or []))
+    cls = classify_engine_failure(
+        exit_code=ctx._exit_code, stderr=ctx.stderr_output,
+        errors=err_text, parsed_count=ctx._parsed_count,
+        text_count=ctx._text_count, state_db_probe=state_db_probe,
+        signal_name=signal_name)
+    return {
+        "stdout_tail": _bound_diag_text(tail_text,
+                                        limit=_engine_diag_stdout_tail_limit(),
+                                        tail=True),
+        "stderr_tail": _bound_diag_text(
+            _redact(ctx.stderr_output, ctx._tokens),
+            limit=_engine_diag_tail_limit(), tail=True),
+        "signal": signal_name,
+        "state_db_probe": state_db_probe,
+        "recent_tool_call": (ctx._recent_tool_call
+                             if isinstance(ctx._recent_tool_call, dict) else None),
+        "engine_failure_category": str(cls.get("category") or ""),
+        "engine_failure_action": str(cls.get("action") or ""),
+        "engine_failure_reason": str(cls.get("reason") or ""),
+    }
+
+
+def _append_engine_anomaly(ctx, meta: dict, *, message: str, kind: str) -> None:
+    backend_name = str(ctx.backend.name or "")
+    attrs = {"feature": "executor", "operation": "engine_anomaly",
+             "backend": backend_name, "kind": str(kind or "")}
+    with _executor_obs_span("executor.engine_anomaly", attrs), \
+            _executor_obs_profile({"feature": "executor",
+                                   "operation": "engine_anomaly",
+                                   "backend": backend_name}):
+        ctx.diagnostics.append(engine_anomaly_record(
+            message=message,
+            backend_name=ctx.backend.name, exit_code=ctx._exit_code,
+            parsed_count=ctx._parsed_count, text_count=ctx._text_count,
+            tool_count=ctx._tool_count,
+            termination_attr=ctx._termination_attr,
+            diagnostics=meta,
+            retry_outcome="no-retry"))
+        log_engine_anomaly(
+            f"{ctx.label}{ctx.backend.name} {message}",
+            backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind=kind)
+        _record_engine_anomaly_metric(backend_name, str(kind or ""))
+
 
 def _run_once_terminal(ctx):
     yield from ()
@@ -4320,7 +4805,19 @@ def _run_once_terminal(ctx):
 
     def _diag(text: str) -> None:
         ctx._final_errors.append(text)
-        ctx.diagnostics.append({"message": text, "synthetic": True})
+        ctx.diagnostics.append(_bound_diag_record(
+            {"message": text, "synthetic": True}))
+
+    _engine_diag_meta: dict = {
+        "stdout_tail": "",
+        "stderr_tail": "",
+        "signal": "",
+        "state_db_probe": {},
+        "recent_tool_call": (ctx._recent_tool_call
+                             if isinstance(ctx._recent_tool_call, dict) else None),
+        "engine_failure_category": "",
+        "engine_failure_action": "",
+    }
 
     if ctx.backend.name == "atomcode":
         if not ctx._terminal_seen:
@@ -4344,28 +4841,35 @@ def _run_once_terminal(ctx):
                         f"total={_oom_ev['oom_kill_total']})")
                 else:
                     _diag("killed by SIGKILL")
+            _engine_diag_meta.update(_bound_diag_record(
+                _collect_engine_exit_diagnostics(ctx)))
+            _diag_cat = str(_engine_diag_meta.get("engine_failure_category") or "")
+            _diag_act = str(_engine_diag_meta.get("engine_failure_action") or "")
+            _tail_text = str(_engine_diag_meta.get("stdout_tail") or "")
             if not ctx.stderr_output.strip():
-                _tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
                 if ctx._log_tail:
                     _diag(
                         "agent_logs tail (last 50 lines/4KB):\n" + _tail_text)
-                ctx.diagnostics.append(engine_anomaly_record(
-                    message=(f"{ctx.backend.name} exited rc={ctx._exit_code} with empty stderr "
-                             f"(no engine last words)"),
-                    backend_name=ctx.backend.name, exit_code=ctx._exit_code,
-                    parsed_count=ctx._parsed_count, text_count=ctx._text_count,
-                    tool_count=ctx._tool_count, stdout_tail=_tail_text,
-                    termination_attr=ctx._termination_attr,
-                    retry_outcome="no-retry"))
-                log_engine_anomaly(
-                    f"{ctx.label}{ctx.backend.name} abnormal exit={ctx._exit_code} with empty stderr, "
-                    f"parsed={ctx._parsed_count} text={ctx._text_count} tool={ctx._tool_count}, "
-                    f"supplemented errors from stdout tail ({len(ctx._log_tail)} lines)",
-                    backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind="empty_stderr")
+                _append_engine_anomaly(
+                    ctx, _engine_diag_meta,
+                    message=(f"abnormal exit={ctx._exit_code} with empty stderr "
+                             f"(no engine last words; parsed={ctx._parsed_count} "
+                             f"text={ctx._text_count} tool={ctx._tool_count}, "
+                             f"supplemented errors from stdout tail "
+                             f"({len(ctx._log_tail)} lines))"),
+                    kind="empty_stderr")
+            elif _diag_cat:
+                _append_engine_anomaly(
+                    ctx, _engine_diag_meta,
+                    message=(f"exited rc={ctx._exit_code} ({_diag_cat}) "
+                             f"action={_diag_act}"),
+                    kind="engine_failure")
             _diag(f"{ctx.backend.name} argv: {_argv_evidence(ctx._cmd or (), ctx.prompt or '', ctx._tokens)}")
     if ctx._completion_self_report:
         ctx._final_errors = []
         ctx.diagnostics.clear()
+        _engine_diag_meta["engine_failure_category"] = ""
+        _engine_diag_meta["engine_failure_action"] = ""
 
     if ctx.backend.name == "atomcode" and not ctx._usage_seen and ctx._usage_fallback:
         yield ("usage", ctx._usage_fallback)
@@ -4427,8 +4931,17 @@ def _run_once_terminal(ctx):
         "progress_snapshot": _redact_progress_snapshot(
             ctx._progress_snapshot, ctx._tokens),
         "error_frames": list(ctx.error_frames),
-        "diagnostics": list(ctx.diagnostics),
-        "stdout_tail": _redact("\n".join(ctx._log_tail), ctx._tokens),
+        "diagnostics": _bound_diagnostics(list(ctx.diagnostics)),
+        "stdout_tail": _bound_diag_text(
+            _redact("\n".join(ctx._log_tail), ctx._tokens),
+            limit=_engine_diag_stdout_tail_limit(), tail=True),
+        "stderr_tail": _engine_diag_meta["stderr_tail"],
+        "signal": _engine_diag_meta["signal"],
+        "state_db_probe": _bound_diag_record(_engine_diag_meta["state_db_probe"]),
+        "recent_tool_call": _bound_diag_record(
+            _engine_diag_meta["recent_tool_call"]),
+        "engine_failure_category": _engine_diag_meta["engine_failure_category"],
+        "engine_failure_action": _engine_diag_meta["engine_failure_action"],
         "termination_attribution": ctx._termination_attr,
         "backend": ctx.backend.name, "reader_total": _reader_total, "parsed_count": ctx._parsed_count,
         "text_count": ctx._text_count, "tool_count": ctx._tool_count,

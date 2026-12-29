@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "voice feedback (#8142) contract; sync dev (c6f0463524) into dev-ch (docs-only #8334)",
-  "source_commit": "c6f0463524"
+  "change_reason": "sync dev (e47f008bdf) into dev-ch; pulls get branch/sha normalization (#8177)",
+  "source_commit": "d468517dd8"
 }
