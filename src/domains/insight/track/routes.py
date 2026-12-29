@@ -7,7 +7,7 @@ from collections import deque
 from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import JSONResponse
 
-from src.api.contract_headers import (HEADER_APP_ID, normalize_app_id,
+from src.api.contract_headers import (current_contract_headers,
                                       parse_contract_headers)
 from src.api.deps import get_current_user_or_api_key
 from src.kernel.config import log
@@ -134,13 +134,20 @@ def _downgrade(events: list, pressure: float) -> tuple[list, int]:
     return kept, len(events) - len(kept)
 
 
+def _request_contract_headers(request: Request) -> dict:
+    parsed = current_contract_headers()
+    if any(parsed.values()):
+        return parsed
+    return parse_contract_headers(request.headers)
+
+
 def _app_id(request: Request, meta: dict) -> str:
-    return normalize_app_id(request.headers.get(HEADER_APP_ID)) or str(
-        meta.get("app_id") or "")[:32]
+    parsed = _request_contract_headers(request)
+    return parsed["app_id"] or str(meta.get("app_id") or "")[:32]
 
 
 def _apply_contract_headers(request: Request, meta: dict) -> None:
-    parsed = parse_contract_headers(request.headers)
+    parsed = _request_contract_headers(request)
     meta["contract_version"] = parsed["contract_version"]
     if parsed["app_version"]:
         meta["app_version"] = parsed["app_version"]

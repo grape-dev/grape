@@ -39,10 +39,16 @@ def _pageview(eid: str) -> dict:
             "ts": int(time.time() * 1000), "page": {"id": "panel"}}
 
 
-def _col(name: str) -> int:
-    cols = store._INSERT_SQL.split("(", 1)[1].split(")", 1)[0]
-    names = [c.strip() for c in cols.split(",")]
-    return names.index(name) - (1 if names and names[0] == "id" else 0)
+_ROW_FIELDS = (
+    "event_id", "day", "name", "type", "app_id", "app_version", "channel",
+    "user_id", "org_id", "device_id", "session_id", "page_id", "repo_dim_id",
+    "node_kind", "anon", "props_json", "sample_rate", "client_ts", "ip_hash",
+    "source", "contract_version",
+)
+
+
+def _captured(row) -> dict:
+    return dict(zip(_ROW_FIELDS, row))
 
 
 def test_check_payload_meta_has_contract_version_default():
@@ -68,9 +74,9 @@ def test_collect_persists_contract_version_and_header_wins_app_version(monkeypat
                  "x-grape-app-version": "9.9.9"})
     assert resp.status_code == 202, resp.text
     assert len(captured) == 1
-    row = captured[0]
-    assert row[_col("contract_version")] == "2.3.2-rc1"
-    assert row[_col("app_version")] == "9.9.9"
+    row = _captured(captured[0])
+    assert row["contract_version"] == "2.3.2-rc1"
+    assert row["app_version"] == "9.9.9"
 
 
 def test_collect_app_version_falls_back_to_payload_and_tolerates_bad_headers(monkeypatch):
@@ -86,9 +92,9 @@ def test_collect_app_version_falls_back_to_payload_and_tolerates_bad_headers(mon
                  "X-Grape-Contract-Version": "bad version!",
                  "x-grape-app-version": "bad value!"})
     assert resp.status_code == 202, resp.text
-    row = captured[0]
-    assert row[_col("contract_version")] == ""
-    assert row[_col("app_version")] == "1.2.3"
+    row = _captured(captured[0])
+    assert row["contract_version"] == ""
+    assert row["app_version"] == "1.2.3"
 
 
 def test_collect_legacy_version_header_still_parsed(monkeypatch):
@@ -102,7 +108,7 @@ def test_collect_legacy_version_header_still_parsed(monkeypatch):
         "/api/track/collect", json=payload,
         headers={"x-grape-app": APP_ID, "x-grape-version": "legacy-4"})
     assert resp.status_code == 202, resp.text
-    assert captured[0][_col("app_version")] == "legacy-4"
+    assert _captured(captured[0])["app_version"] == "legacy-4"
 
 
 def test_collect_anon_persists_contract_version(monkeypatch):
@@ -120,9 +126,9 @@ def test_collect_anon_persists_contract_version(monkeypatch):
                  "X-Grape-Contract-Version": "2.3.2rc1",
                  "x-grape-app-version": "8.8.8"})
     assert resp.status_code == 202, resp.text
-    row = captured[0]
-    assert row[_col("contract_version")] == "2.3.2rc1"
-    assert row[_col("app_version")] == "8.8.8"
+    row = _captured(captured[0])
+    assert row["contract_version"] == "2.3.2rc1"
+    assert row["app_version"] == "8.8.8"
 
 
 def test_migration_adds_contract_version_column_idempotently(tmp_path):

@@ -367,8 +367,11 @@ def install_request_middleware(app: FastAPI) -> None:
                 }
                 if error_code:
                     extra["error_code"] = error_code
-                for _field in ("grape_contract_version", "grape_app_id", "grape_app_version"):
-                    _value = _contract_headers.get(_field.replace("grape_", "", 1), "")
+                for _field, _value in (
+                    ("grape_contract_version", _contract_headers["contract_version"]),
+                    ("grape_app_id", _contract_headers["app_id"]),
+                    ("grape_app_version", _contract_headers["app_version"]),
+                ):
                     if _value:
                         extra[_field] = _value
                 msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"

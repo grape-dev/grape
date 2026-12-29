@@ -28,9 +28,7 @@ def add_track_event_contract_version_column(conn=None) -> None:
     target = conn if conn is not None else db
     with db_lock:
         c = target.cursor()
-        try:
-            c.execute(f"SELECT 1 FROM {TABLE} LIMIT 0")
-        except Exception:
+        if not ds._table_present(c, TABLE):
             log.info(f"{TABLE} 不在本库，跳过 {COLUMN} 补列")
             return
         ds._ensure_column(c, TABLE, COLUMN, COLUMN_DDL, allow_copy=True, strict=True)
