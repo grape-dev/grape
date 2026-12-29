@@ -490,3 +490,64 @@ def test_audit_operator_width_migration_sqlite(monkeypatch):
     stats = migrate_audit_operator_width(conn)
     assert stats["engine"] == "sqlite"
     assert stats["after"] == {"operator_id": 512}
+
+
+class _LockCursor:
+    def __init__(self, log):
+        self.log = log
+        self._row = None
+
+    def execute(self, sql, params=None):
+        self.log.append((sql, params))
+        if "GET_LOCK" in sql or "RELEASE_LOCK" in sql:
+            self._row = (1,)
+        else:
+            self._row = None
+
+    def fetchone(self):
+        return self._row
+
+    def fetchall(self):
+        return []
+
+    def close(self):
+        pass
+
+
+class _LockConn:
+    def __init__(self):
+        self.log = []
+
+    def cursor(self):
+        return _LockCursor(self.log)
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+
+def test_mysql_chain_lock_uses_single_reentrant_advisory_lock():
+    conn = _LockConn()
+    store = AuditStore(conn, dialect="mysql")
+    before = len(conn.log)
+    with store._chain_lock():
+        with store._chain_lock():
+            pass
+    entered = conn.log[before:]
+    gets = [(sql, params) for sql, params in entered if "GET_LOCK" in sql]
+    releases = [(sql, params) for sql, params in entered if "RELEASE_LOCK" in sql]
+    assert len(gets) == 1
+    assert len(releases) == 1
+    assert gets[0][1] == ("grape_audit_logs_chain", 30)
+    assert releases[0][1] == ("grape_audit_logs_chain",)
+
+
+def test_sqlite_chain_lock_is_noop(tmp_path):
+    conn = sqlite3.connect(str(tmp_path / "audit.db"), check_same_thread=False)
+    ensure_schema(conn, "sqlite")
+    store = AuditStore(conn, dialect="sqlite")
+    with store._chain_lock():
+        with store._chain_lock():
+            pass
