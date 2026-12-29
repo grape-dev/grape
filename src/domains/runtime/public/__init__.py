@@ -11628,3 +11628,12 @@ def issue_backfill_list_items(repo_key: str, batch_id: str):
 def issue_backfill_enqueue_hosting(repo_key: str):
     from src.domains.runtime.issue_backfill import enqueue_hosting_backfill as _impl
     return _impl(repo_key)
+
+
+__all__ += [
+    "apply_mirrored_grape_accounts",
+    "grape_accounts_mirror_status",
+    "mirror_grape_accounts",
+    "read_mirrored_account_email",
+    "revert_grape_accounts_mirror",
+]
