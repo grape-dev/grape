@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '535',
+        'all-views.css': '536',
         'api.js': '47',
         'app.css': '33',
-        'app.js': '407',
+        'app.js': '408',
         'auth.css': '3',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -172,7 +172,8 @@ def test_register_and_forgot_agree():
 # 2026-12-29（恢复 dev-cdd-protal 的 Loop 紧凑卡片头）：529→530，重算指纹。
 # 2026-12-29（同步 dev 并集）：dev 侧需求按钮 :disabled 与 PR 侧样式改动并集，533→534，重算指纹。
 # 2026-12-29（A 文案优化）：SettingsView.vue 改一键修复提示/错误码映射，视图源指纹变化，534→535。
-ALL_VIEWS = ('535', 'ac8eaaecc338e7f1')
+# 2026-12-29（#8358 登录/注册页 signup mode 共享模块与样式）：535→536，重算指纹。
+ALL_VIEWS = ('536', 'd3bed2d096f88337')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -204,7 +205,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('407', '5973c7a1c13d0f8e')
+APP_JS = ('408', 'a875309e5a0c83de')
 
 def _app_js_fingerprint() -> str:
     import hashlib
