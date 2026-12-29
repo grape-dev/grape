@@ -54116,8 +54116,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6101fbae95",
-  "x-generated-at": "2026-12-29T01:16:47.518588+00:00",
-  "change_reason": "voice feedback (#8142) contract; sync dev (6101fbae95) into dev-ch and resolve frontend ratchet/openapi conflicts",
-  "updated_at": "2026-12-29T01:17:05.316403+00:00"
+  "x-source-commit": "c6f0463524",
+  "x-generated-at": "2026-12-29T02:16:09.509219+00:00",
+  "change_reason": "voice feedback (#8142) contract; sync dev (c6f0463524) into dev-ch (docs-only #8334)",
+  "updated_at": "2026-12-29T02:16:40.416658+00:00"
 }
