@@ -112,7 +112,8 @@ case "$_skip_db_init" in
     1|true|yes|on) _skip_db_init=1 ;;
     *) _skip_db_init=0 ;;
 esac
-if [ "$_skip_db_init" = "0" ] && [ -n "${GRAPE_3DB_ENV:-}" ] && [ -f "${GRAPE_3DB_ENV}" ]; then
+_process_role="$(printf '%s' "${GRAPE_PROCESS_ROLE:-${GRAPE_SERVICE_NAME:-}}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+if [ "$_skip_db_init" = "0" ] && [ "$_process_role" != "worker" ] && [ -n "${GRAPE_3DB_ENV:-}" ] && [ -f "${GRAPE_3DB_ENV}" ]; then
     if "$PY" scripts/mirror_accounts.py --check; then
         echo "[restart] accounts mirror consistent"
     else

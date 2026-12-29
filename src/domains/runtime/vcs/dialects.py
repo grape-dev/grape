@@ -20,6 +20,47 @@ def _first(payload: dict, *keys, default=""):
     return default
 
 
+def _pick_str(obj, *keys):
+    if not isinstance(obj, dict):
+        return ""
+    for k in keys:
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def normalize_pull_identity(dialect: str, detail: dict) -> dict:
+    obj = detail if isinstance(detail, dict) else {}
+    head = obj.get("head") if isinstance(obj.get("head"), dict) else {}
+    base = obj.get("base") if isinstance(obj.get("base"), dict) else {}
+    if str(dialect or "").lower() == "gitlab":
+        diff_refs = obj.get("diff_refs") if isinstance(obj.get("diff_refs"), dict) else {}
+        source = (_pick_str(obj, "source_branch", "head_ref")
+                  or _pick_str(head, "ref", "label", "branch"))
+        target = (_pick_str(obj, "target_branch", "base_ref")
+                  or _pick_str(base, "ref", "label", "branch"))
+        sha = (_pick_str(head, "sha")
+               or _pick_str(obj, "sha", "head_sha")
+               or _pick_str(diff_refs, "head_sha"))
+        base_sha = (_pick_str(base, "sha") or _pick_str(obj, "base_sha")
+                    or _pick_str(diff_refs, "base_sha"))
+        web = _pick_str(obj, "web_url", "html_url")
+    else:
+        source = (_pick_str(head, "ref", "label", "branch")
+                  or _pick_str(obj, "source_branch", "head_ref", "head_branch"))
+        target = (_pick_str(base, "ref", "label", "branch")
+                  or _pick_str(obj, "target_branch", "base_ref"))
+        sha = _pick_str(head, "sha") or _pick_str(obj, "head_sha", "sha")
+        base_sha = _pick_str(base, "sha") or _pick_str(obj, "base_sha")
+        web = _pick_str(obj, "html_url", "web_url")
+    return {"source_branch": source or None,
+            "target_branch": target or None,
+            "sha": sha or None,
+            "base_sha": base_sha or None,
+            "web_url": web or None}
+
+
 class WebhookDialect:
 
     def normalize(self, payload: dict, event_header: str, source: str,

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from src.domains.contracts.account_mirror_ledger import LedgerRepository, reveal_email
-from src.domains.contracts.account_mirror_sql import ph_for
+from src.domains.contracts.account_mirror_sql import ph_for, select_by_ids
 from src.kernel.account_mirror_fields import format_error_detail
 from src.kernel.config import log
 
@@ -20,12 +20,16 @@ class StatusService:
         try:
             cur = target_db.cursor()
             try:
-                cur.execute(f"SELECT id FROM {self.account_table}")
-                target_ids = {str(r[0]) for r in cur.fetchall()}
-                missing = sorted(ids - target_ids)
+                cur.execute(f"SELECT COUNT(*) FROM {self.account_table}")
+                target_rows = int((cur.fetchone() or [0])[0] or 0)
+                present = {
+                    str(r[0])
+                    for r in select_by_ids(cur, self.account_table, "id", ids, ph)
+                }
+                missing = sorted(ids - present)
                 base = {
                     "source_rows": len(ids),
-                    "target_rows": len(target_ids),
+                    "target_rows": target_rows,
                     "missing": len(missing),
                 }
                 ledger = self.ledger.status(cur, ph, base)
@@ -42,7 +46,7 @@ class StatusService:
         out = {
             "status": status,
             "source_rows": len(ids),
-            "target_rows": len(target_ids),
+            "target_rows": target_rows,
             "missing": missing_count,
             "ledger_rows": int(ledger.get("ledger_rows") or 0),
             "pending_compensation": pending,

@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterator
 
 from src.domains.contracts.account_mirror_sql import (
     InsertPlan,
     UpdatePlan,
     execute_many,
     is_missing_table,
+    select_by_ids,
     utc_now,
 )
 from src.kernel.account_mirror_fields import bound_revert_reason, format_error_detail
+from src.kernel.bulk_read import SQL_IN_TERMS
 
 REVERT_PENDING = "pending_compensation"
 REVERT_REVERTED = "reverted"
@@ -20,13 +22,21 @@ class LedgerRepository:
         self.domain = domain
         self.ledger_table = ledger_table
 
-    def state(self, cur) -> dict[str, dict[str, str]]:
-        cur.execute(
-            f"SELECT id, action, pre_image, reverted_at, revert_status, revert_error "
-            f"FROM {self.ledger_table}"
-        )
+    def state(self, cur, ids=None, ph: str = "%s") -> dict[str, dict[str, str]]:
+        if ids is None:
+            cur.execute(
+                f"SELECT id, action, pre_image, reverted_at, revert_status, revert_error "
+                f"FROM {self.ledger_table}"
+            )
+            raw_rows = cur.fetchall()
+        else:
+            raw_rows = select_by_ids(
+                cur, self.ledger_table,
+                "id, action, pre_image, reverted_at, revert_status, revert_error",
+                ids, ph,
+            )
         out: dict[str, dict[str, str]] = {}
-        for row in cur.fetchall():
+        for row in raw_rows:
             rid = str(row[0])
             out[rid] = {
                 "action": str(row[1] or "insert"),
@@ -77,17 +87,28 @@ class LedgerRepository:
                 insert_rows,
             )
 
-    def load_revert_rows(self, cur, *, dry_run: bool) -> list[tuple]:
-        try:
-            cur.execute(
-                f"SELECT id, action, pre_image FROM {self.ledger_table} "
-                "WHERE COALESCE(reverted_at,'')=''"
-            )
-            return list(cur.fetchall())
-        except Exception as exc:
-            if dry_run and is_missing_table(exc):
-                return []
-            raise
+    def iter_revert_rows(self, cur, *, dry_run: bool, ph: str = "?") -> Iterator[list[tuple]]:
+        last_id = ""
+        page_size = int(SQL_IN_TERMS)
+        while True:
+            try:
+                cur.execute(
+                    f"SELECT id, action, pre_image FROM {self.ledger_table} "
+                    f"WHERE COALESCE(reverted_at,'')='' AND id>{ph} "
+                    f"ORDER BY id ASC LIMIT {page_size}",
+                    (last_id,),
+                )
+                batch = list(cur.fetchall())
+            except Exception as exc:
+                if dry_run and is_missing_table(exc):
+                    return
+                raise
+            if not batch:
+                return
+            yield batch
+            if len(batch) < page_size:
+                return
+            last_id = str(batch[-1][0])
 
     def finalize_revert(self, cur, ph: str, success_ids: list[str],
                         pending: list[tuple[str, str]]) -> None:
