@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import { fetchEffective, subjectRef } from '../../lib/authzProjection.js'
 import {
   capabilityKey,
@@ -8,6 +8,9 @@ import {
   filterGrantableCapabilities,
   keyRowScopes,
 } from './helpers.js'
+import {
+  CATALOG_LEVELS, capabilityDomainOf, catalogLabel, catalogLevelAllowed, catalogLevelLabel, catalogSelectedCount, catalogState, catalogSummaries, applyCatalogLevel, catalogsForDomain, PERMISSION_CATALOGS,
+} from './permissionCatalog.js'
 
 // 数值五源（架构守护 B2，Issue #7909，docs/issue-7909/pending-values.md）：/authz/effective
 // 页内并发上限；单位=同时在途请求数，边界=超出的请求在 limitedEffective() 内 FIFO 排队不丢弃。
@@ -26,6 +29,10 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   const keyEditorOpen = ref(false)
   const keyRows = ref([])
   const keyOrgRepos = ref({})
+  const activeKeyRowUid = ref('')
+  const activeKeyRow = computed(() => keyRows.value.find((r) => r.uid === activeKeyRowUid.value) || keyRows.value[0] || null)
+  const visibleKeyRows = computed(() => activeKeyRow.value ? [activeKeyRow.value] : [])
+  function keyRowSig(row) { return row ? [row.org_id, row.kind, row.kind === 'repo' ? row.repo : ''].join('|') : '' }
   const keyDetailId = ref('')
   const keyDetail = ref([])
   const keyDetailScope = ref('')
@@ -171,8 +178,36 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     }
     return scopeLabel(keyRowScope(row))
   }
+  function keyRowIsRepoScoped(row) {
+    return !!row && row.kind === 'repo'
+  }
+  function keyCatalogsFor(row) {
+    return keyRowIsRepoScoped(row) ? catalogsForDomain('repo') : PERMISSION_CATALOGS
+  }
   function keyCapsFor(row) {
-    return caps.value.filter((c) => c.domain === row.kind)
+    return caps.value.filter((c) => !keyRowIsRepoScoped(row) || c.domain === 'repo')
+  }
+  function keyCatalogRows(row) {
+    return keyCatalogsFor(row).map((catalog) => ({
+      catalog,
+      label: catalogLabel(catalog, t),
+      state: catalogState(row.capabilities, catalog),
+      selected: catalogSelectedCount(row.capabilities, catalog),
+      options: CATALOG_LEVELS.map((level) => ({
+        level,
+        label: catalogLevelLabel(level, t),
+        allowed: catalogLevelAllowed(catalog, level),
+      })),
+    }))
+  }
+  async function applyKeyCatalogLevel(row, catalogId, level) {
+    const catalog = keyCatalogsFor(row).find((item) => item.id === catalogId)
+    if (!catalog || !catalogLevelAllowed(catalog, level)) return
+    await ensureRowDecisions(row)
+    const allowedCodes = keyCapsFor(row)
+      .map((item) => item.code)
+      .filter((code) => keyCapState(row, code) === 'allowed')
+    row.capabilities = applyCatalogLevel(row.capabilities, catalog, level, allowedCodes)
   }
   function rowScopes(row) {
     const repos = row && row.kind === 'repo' && row.repo === '__all__'
@@ -272,6 +307,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
   function addKeyRow() {
     const row = keyNewRow(orgId.value, 'org')
     keyRows.value = [...keyRows.value, row]
+    activeKeyRowUid.value = row.uid
     return loadKeyOrgRepos(row.org_id).then(() => ensureRowDecisions(row))
   }
   async function selectAllKeyRow(row) {
@@ -292,12 +328,13 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       ? repos.map((repo) => `org:${row.org_id}/repo:${repo}`)
       : [`org:${row.org_id}`]
     const codes = keyCapsFor(row).map((c) => c.code)
-    const selected = row.capabilities || []
+    const selected = (row.capabilities || []).filter((code) => row.kind === 'org' || capabilityDomainOf(code) === 'repo')
     await ensureDecisionsFor(scopes, codes)
     if (capabilitiesUnverified(keyDecisions.value, scopes, selected)) {
       return G.app.showToast(t('capability_check_failed'))
     }
     const capabilities = filterGrantableCapabilities(keyDecisions.value, scopes, selected)
+      .filter((code) => row.kind === 'org' || capabilityDomainOf(code) === 'repo')
     try {
       for (const scope of scopes) {
         await call('PUT', '/authz/api-keys/' + encodeURIComponent(keyId.value) + '/grants', {
@@ -324,10 +361,31 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       })
     }
     keyRows.value = keyRows.value.filter((x) => x.uid !== row.uid)
+    if (activeKeyRowUid.value === row.uid) activeKeyRowUid.value = keyRows.value[0] ? keyRows.value[0].uid : ''
     await loadKeyScopes(tokens.value)
+  }
+  function keyCatalogSummary(id) {
+    const ref = `key:${id}`
+    const caps = new Set()
+    keyBindings.forEach((b) => {
+      if (b.subject_ref !== ref || b.status !== 'active') return
+      bindingCaps(b).forEach((x) => caps.add(x.code))
+    })
+    if (!caps.size) return []
+    return catalogSummaries([...caps]).map((item) => ({
+      id: item.catalog.id,
+      label: catalogLabel(item.catalog, t),
+      state: item.state,
+      level: catalogLevelLabel(item.state, t),
+      title: t('catalog_selected_of_total', {
+        n: item.selected,
+        total: item.catalog.read.length + item.catalog.write.length,
+      }),
+    }))
   }
   async function loadKeySelection() {
     if (!keyId.value) return
+    const previousScope = keyRowSig(activeKeyRow.value)
     const all = await fetchKeyBindings()
     const active = all.filter((b) => b.subject_ref === `key:${keyId.value}` && b.status === 'active')
     const rows = active.map((b) => {
@@ -339,6 +397,8 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       return { ...keyNewRow(org, repo ? 'repo' : 'org'), repo, capabilities, bundle_code: b.bundle_code }
     })
     keyRows.value = rows.length ? rows : [keyNewRow(orgId.value, 'org')]
+    const kept = previousScope ? keyRows.value.find((r) => keyRowSig(r) === previousScope) : null
+    activeKeyRowUid.value = kept ? kept.uid : (keyRows.value[0] ? keyRows.value[0].uid : '')
     await Promise.all(keyRows.value.map((row) => loadKeyOrgRepos(row.org_id)))
     await Promise.all(keyRows.value.map((row) => ensureRowDecisions(row)))
   }
@@ -360,11 +420,12 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     }
   }
   return {
-    keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyDetailLoading,
+    keyId, keyEditorOpen, keyRows, activeKeyRowUid, activeKeyRow, visibleKeyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyDetailLoading,
     keyScopes, keyEditorHighlight, keyEditSeq,
     fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
     keyCapsFor, loadKeyOrgRepos, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
     loadKeySelection, editKey, isKeyCapDisabled, keyCapHint,
     changeKeyRowOrg, changeKeyRowKind, changeKeyRowRepo,
+    keyCatalogRows, applyKeyCatalogLevel, keyCatalogSummary,
   }
 }

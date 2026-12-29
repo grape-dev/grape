@@ -6340,11 +6340,14 @@ function submitBetaApply() {
     var o = opts || {};
     var danger = !!o.danger;
     var hideActions = !!o.hideActions;
+    // 抽屉/浮层页内的确认框需要压过页面弹层（组件层 z-index 最高 2100）。
+    var CONFIRM_Z_TOP = 2200;
     var confirmText = o.confirmText || (_tSafe('common.confirm', null, '确认'));
     var cancelText = o.cancelText || (_tSafe('common.cancel', null, '取消'));
     var overlay = document.createElement('div');
     overlay.id = 'grapeConfirmOverlay';
     overlay.className = 'create-repo-overlay';
+    if (o.top) overlay.style.zIndex = String(CONFIRM_Z_TOP);
     var actionsHtml = hideActions ? '' :
       '<div class="confirm-modal-actions">' +
         '<button class="cr-btn cr-btn-ghost" id="grapeConfirmCancel">' + cancelText + '</button>' +
@@ -6376,7 +6379,7 @@ function submitBetaApply() {
       var o = opts || {};
       showConfirm(o.message || o.title || '', function () {
         if (typeof o.onConfirm === 'function') o.onConfirm();
-      }, { danger: !!o.danger, confirmText: o.confirmText, cancelText: o.cancelText });
+      }, { danger: !!o.danger, confirmText: o.confirmText, cancelText: o.cancelText, top: !!o.top });
     };
   }
 

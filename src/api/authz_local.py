@@ -79,6 +79,12 @@ def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None
                                             with_capabilities=with_capabilities)
 
 
+def effective_capabilities(*, subject: str, scope: str,
+                           credential_kind: str = "jwt", tier: str = "write") -> set[str]:
+    return facade.effective_capabilities(subject=subject, scope=scope,
+                                         credential_kind=credential_kind, tier=tier)
+
+
 def get_effective(*, subject: str, capability: str, scope: str,
                   actor: str = "", credential_kind: str = "jwt", tier: str = "write") -> dict:
     return facade.get_effective(subject=subject, capability=capability, scope=scope,
