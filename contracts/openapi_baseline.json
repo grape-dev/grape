@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312); sync dev 08159e3548 into dev-ch",
-  "source_commit": "08159e3548"
+  "change_reason": "Issue #6633: human-in-the-loop approval for agent Issue reopen",
+  "source_commit": "db1192c176"
 }

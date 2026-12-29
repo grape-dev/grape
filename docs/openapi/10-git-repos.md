@@ -36,16 +36,19 @@ agent 会话 token 的写权限按**动作**登记（`src/api/auth_caps.py::SCOP
 | 评论（建/改） | `POST/PATCH .../issues/{n}/comments`、`.../pulls/{n}/comments` | release guard |
 | 建 Issue | `POST /{owner}/{repo}/issues` | release guard |
 | **关本任务 Issue** | `POST /{owner}/{repo}/issues/{n}/close` | `n` 必须是本任务所属 Issue（release_guard `target` 判定，跨单需 `allow_cross_issue` 授权）；落 `git_repo_write` 审计 + INFO 日志 |
-| **改 Issue 元数据 / 追加正文** | `PATCH /{owner}/{repo}/issues/{n}` | 仅 `labels`/`assignee`/`milestone_id` + 正文**只追加**（新正文必须以现值正文为前缀，读回失败 fail-closed）；`state` 一律 403（关闭走上面的专用端点，reopen 属治理动作仍需用户级凭据） |
+| **改 Issue 元数据 / 追加正文** | `PATCH /{owner}/{repo}/issues/{n}` | 仅 `labels`/`assignee`/`milestone_id` + 正文**只追加**（新正文必须以现值正文为前缀，读回失败 fail-closed）；`state` 变更不走元数据直写 |
+| **发起 reopen 人工审批** | `PATCH /{owner}/{repo}/issues/{n}` `state=reopen` | 只对本任务 Issue 生效；登记审批单并返回 `202`（`request_id` / `status=pending_approval` / `approve_url` / `expires_at`），一次请求只接受 `state` 字段。该 Issue 归属人（或 admin）在 `approve_url` 批准后，平台以用户凭据一次性代执行 reopen，agent 不接触用户令牌；未批准/超时保持 closed。限频 1 次/分钟，短窗口超阈值拒绝并告警 |
 | **合并本链 PR** | `PUT /{owner}/{repo}/pulls/{n}/merge` | PR 关联 Issue 必须包含本任务（release_guard `related` 判定）；**同一任务不得合并自己创建的 PR**（`agent_self_merge_denied`，台账 `origin_task` 判定；存量/外部 PR 无台账记录时放行并告警）；仍然要过 QA 结论门禁 / merge readiness / 冲突标记扫描 |
 
 仍默认拒绝（需用户级凭据 `grape_` API Key 或 Web JWT，或维护者手动执行）：
-删评论、清 artifacts、PR/Issue 的 `state` 改（reopen）、labels/milestones 的独立创建/更新端点、
+删评论、清 artifacts、PR/Issue 的 `state` 改（close / 非本任务 reopen）、labels/milestones 的独立创建/更新端点、
 以及**关联仓（linked repo）**上除「建 Issue / 评论 / 读」之外的一切写操作。
 
 拒绝形状统一为 `403 + error_code`，便于 agent 直接收敛：
 `issue_state_denied` / `issue_body_append_only` / `issue_body_readback_required` /
 `agent_self_merge_denied`，其余治理写仍为 `takeover_governance_denied`。
+reopen 审批拒绝/限频另给 `reopen_rate_limited` / `reopen_threshold_exceeded`（429）与
+`reopen_approve_forbidden`（403），批准/代执行结果写 `issue_reopen_approval` 审计。
 
 ---
 

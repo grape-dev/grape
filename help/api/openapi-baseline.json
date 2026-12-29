@@ -6469,6 +6469,32 @@
             }
           }
         },
+        "x-session-token-write-fields": [
+          "assignee",
+          "body",
+          "labels",
+          "milestone_id"
+        ],
+        "x-session-token-user-only-fields": [
+          "state"
+        ],
+        "x-session-token-reopen-approval": {
+          "states": [
+            "reopen",
+            "open",
+            "opened"
+          ],
+          "status": "pending_approval",
+          "http_status": 202,
+          "response_fields": [
+            "request_id",
+            "status",
+            "approved",
+            "approve_url",
+            "expires_at"
+          ],
+          "approval": "Issue 归属人或 admin 在 approve_url 确认后，平台以该用户凭据一次性执行 reopen；未批准/超时保持 closed，agent 不接触用户令牌。"
+        },
         "security": [
           {
             "apiKey": []
@@ -54240,8 +54266,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "08159e3548",
-  "x-generated-at": "2026-12-29T13:52:09.702062+00:00",
-  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312); sync dev 08159e3548 into dev-ch",
-  "updated_at": "2026-12-29T13:52:28.066975+00:00"
+  "x-source-commit": "db1192c176",
+  "x-generated-at": "2026-12-29T14:25:35.432039+00:00",
+  "change_reason": "Issue #6633: human-in-the-loop approval for agent Issue reopen",
+  "updated_at": "2026-12-29T14:25:56.564884+00:00"
 }
