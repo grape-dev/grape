@@ -12433,7 +12433,8 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
 def _global_bot_identity_required(repo_key: str) -> bool:
     try:
         _raw = str(repo_key or "").strip()
-        _providers = ("gitcode", "github", "gitee", "gitlab")
+        from src.domains.platform.public import known_providers
+        _providers = tuple(known_providers() or ())
         if any(_raw.startswith(p + ":") for p in _providers):
             from src.kernel.token_resolver import global_bot_identity_required
             return bool(global_bot_identity_required(_raw))

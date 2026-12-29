@@ -119,8 +119,12 @@ def _env_nonneg_int(name: str) -> int:
         return 0
 
 
-BLOCKED_LIST_DEFAULT_LIMIT = _env_nonneg_int("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT")
-BLOCKED_LIST_MAX_LIMIT = _env_nonneg_int("GRAPE_BLOCKED_LIST_MAX_LIMIT")
+def _blocked_list_default_limit() -> int:
+    return _env_nonneg_int("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT")
+
+
+def _blocked_list_max_limit() -> int:
+    return _env_nonneg_int("GRAPE_BLOCKED_LIST_MAX_LIMIT")
 
 
 def _resolve_probe_stale_batch(raw=None) -> int:
@@ -4522,12 +4526,14 @@ def list_blocked_agent_identity_repos(provider: str = "",
                                       offset: int = Query(0, ge=0),
                                       limit: int | None = Query(None, ge=1),
                                       user: dict = Depends(require_org_member)):
-    if limit is None and BLOCKED_LIST_DEFAULT_LIMIT > 0:
-        limit = BLOCKED_LIST_DEFAULT_LIMIT
-    if limit is not None and BLOCKED_LIST_MAX_LIMIT > 0 and limit > BLOCKED_LIST_MAX_LIMIT:
+    _default_limit = _blocked_list_default_limit()
+    _max_limit = _blocked_list_max_limit()
+    if limit is None and _default_limit > 0:
+        limit = _default_limit
+    if limit is not None and _max_limit > 0 and limit > _max_limit:
         raise HTTPException(status_code=422, detail={
             "code": 422, "error_code": "BLOCKED_LIST_LIMIT_EXCEEDED",
-            "message": f"limit 超过配置上限 {BLOCKED_LIST_MAX_LIMIT}"})
+            "message": f"limit 超过配置上限 {_max_limit}"})
     _start = time.monotonic()
     _outcome = "error"
     try:

@@ -3368,8 +3368,6 @@ def get_task_token(task: dict) -> str:
     _preferred = False
     _required = False
     if repo_key:
-        # 硬阻断口径：先独立判定平台是否配置了全局 bot，判定失败按已配置处理（fail-closed），
-        # 不得因 token 解析异常把执行身份退回任务行/个人令牌。
         try:
             from src.kernel.token_resolver import global_bot_identity_required
             _required = bool(global_bot_identity_required(repo_key))

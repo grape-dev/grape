@@ -207,3 +207,103 @@ def test_execute_repair_returns_accepted_and_runs_in_background(monkeypatch):
         time.sleep(0.05)
     assert state["status"] == "completed"
     assert state["result"]["mode"] == "execute"
+
+def test_identity_tuning_env_defaults_overrides_and_invalid(monkeypatch):
+    import src.kernel.token_resolver as tr
+    import src.domains.mgmt.routes.repos as R
+    import src.domains.mgmt.user.db as udb
+    import src.domains.mgmt.user.repo_manager as rm
+    import src.kernel.agent_identity_metrics as aim
+
+    for name in (
+        "GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL",
+        "GRAPE_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL",
+        "GRAPE_GLOBAL_BOT_CONFIG_CACHE_MAX",
+        "GRAPE_USER_IDENTITY_AUDIT_TTL",
+        "GRAPE_USER_IDENTITY_AUDIT_MAX",
+        "GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS",
+        "GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS",
+        "GRAPE_AUTO_UPGRADE_SUCCESS_DELAY_SECONDS",
+        "GRAPE_BLOCKED_LIST_DEFAULT_LIMIT",
+        "GRAPE_BLOCKED_LIST_MAX_LIMIT",
+        "GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert tr._global_bot_config_cache_ttl(True) == tr._REPO_BOT_CACHE_DEFAULT_TTL
+    assert tr._global_bot_config_cache_ttl(False) == tr._REPO_BOT_CACHE_DEFAULT_TTL
+    assert tr._global_bot_config_cache_max() == tr._REPO_BOT_CACHE_MAX_ENTRIES
+    assert tr._user_identity_audit_ttl() == tr._REPO_BOT_CACHE_DEFAULT_TTL
+    assert tr._user_identity_audit_max() == tr._REPO_BOT_CACHE_MAX_ENTRIES
+    assert rm._repair_throttle_seconds() == 0.0
+    assert udb._auto_upgrade_block_delay() == 0.0
+    assert udb._auto_upgrade_success_delay() == 0.0
+    assert R._blocked_list_default_limit() == 0
+    assert R._blocked_list_max_limit() == 0
+    assert aim._norm_outcome("a" * 80) == "a" * aim._OUTCOME_LABEL_MAX_CHARS_DEFAULT
+
+    monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL", "7.5")
+    monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL", "2.5")
+    monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_MAX", "16")
+    monkeypatch.setenv("GRAPE_USER_IDENTITY_AUDIT_TTL", "3.5")
+    monkeypatch.setenv("GRAPE_USER_IDENTITY_AUDIT_MAX", "32")
+    monkeypatch.setenv("GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS", "0.3")
+    monkeypatch.setenv("GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS", "0.25")
+    monkeypatch.setenv("GRAPE_AUTO_UPGRADE_SUCCESS_DELAY_SECONDS", "1.5")
+    monkeypatch.setenv("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT", "123")
+    monkeypatch.setenv("GRAPE_BLOCKED_LIST_MAX_LIMIT", "456")
+    monkeypatch.setenv("GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS", "5")
+
+    assert tr._global_bot_config_cache_ttl(True) == 7.5
+    assert tr._global_bot_config_cache_ttl(False) == 2.5
+    assert tr._global_bot_config_cache_max() == 16
+    assert tr._user_identity_audit_ttl() == 3.5
+    assert tr._user_identity_audit_max() == 32
+    assert rm._repair_throttle_seconds() == 0.3
+    assert udb._auto_upgrade_block_delay() == 0.25
+    assert udb._auto_upgrade_success_delay() == 1.5
+    assert R._blocked_list_default_limit() == 123
+    assert R._blocked_list_max_limit() == 456
+    assert aim._norm_outcome("abcdefgh") == "abcde"
+
+    monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL", "abc")
+    monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_MAX", "-5")
+    monkeypatch.setenv("GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS", "-1")
+    monkeypatch.setenv("GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS", "nan")
+    monkeypatch.setenv("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT", "oops")
+    monkeypatch.setenv("GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS", "0")
+
+    assert tr._global_bot_config_cache_ttl(True) == tr._REPO_BOT_CACHE_DEFAULT_TTL
+    assert tr._global_bot_config_cache_max() == tr._REPO_BOT_CACHE_MAX_ENTRIES
+    assert rm._repair_throttle_seconds() == 0.0
+    assert udb._auto_upgrade_block_delay() == 0.0
+    assert R._blocked_list_default_limit() == 0
+    assert aim._norm_outcome("a" * 80) == "a" * aim._OUTCOME_LABEL_MAX_CHARS_DEFAULT
+
+
+def test_bare_repo_guard_providers_derived_from_known_providers(monkeypatch):
+    from src.domains.runtime.pipeline import event_pipeline as ep
+    import src.kernel.token_resolver as tr
+    import src.domains.platform.public as platform_public
+
+    monkeypatch.setattr(platform_public, "known_providers", lambda: {"gitlab"})
+    monkeypatch.setattr(tr, "global_bot_configured", lambda p: p == "github")
+    assert ep._global_bot_identity_required("owner/repo") is False
+
+    monkeypatch.setattr(tr, "global_bot_configured", lambda p: p == "gitlab")
+    assert ep._global_bot_identity_required("owner/repo") is True
+
+    monkeypatch.setattr(tr, "global_bot_identity_required", lambda rk: True)
+    assert ep._global_bot_identity_required("gitlab:owner/repo") is True
+
+
+def test_webhook_secret_mode_is_card_field_not_written_to_row(monkeypatch):
+    from types import SimpleNamespace
+    import src.kernel.persistence.repositories_platform_object as rpo
+
+    assert "webhook_secret_mode" in rpo._PROTECTED
+    row = SimpleNamespace(__tablename__="repo_platform", webhook_secret_mode="keep", other="")
+    monkeypatch.setattr(rpo, "_column_names", lambda model: {"other"})
+    rpo._apply_fields(row, {"webhook_secret_mode": "none", "other": "v"})
+    assert row.webhook_secret_mode == "keep"
+    assert row.other == "v"

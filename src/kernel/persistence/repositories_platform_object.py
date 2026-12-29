@@ -18,7 +18,6 @@ from src.kernel.persistence.models_platform_object import (
 
 _PROTECTED = {"enabled", "client_id_enc", "client_secret_enc", "created_at",
               "bot_token_enc", "bot_username", "bot_token_status", "bot_checked_at",
-              # Issue #8312：卡级字段，不落平台对象表列；配置文件保留由 card builder 读取
               "webhook_secret_mode"}
 _SEEDABLE_PROTECTED = {"bot_token_enc", "bot_username"}
 _SEED_ONCE_DEFINITION = frozenset({
