@@ -191,6 +191,9 @@ from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
 
 _install_vcs_token_metrics(registry)
 
+from src.kernel.qa_delta_metrics import install as _install_qa_delta_metrics
+
+_install_qa_delta_metrics(registry)
 from src.domains.insight.observability.process_memory import (
     install as _install_process_memory,
     collect_process_memory,
