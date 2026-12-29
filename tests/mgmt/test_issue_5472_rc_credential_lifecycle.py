@@ -377,9 +377,11 @@ def test_delete_repo_credential_invalidates_resolve_cache(monkeypatch):
     assert calls == [rk]
 
 
-def test_host_failure_probes_cross_platform_when_provider_omitted():
+def test_host_failure_probes_cross_platform_when_provider_omitted(monkeypatch):
     from src.domains.mgmt.routes.repos import get_repo_host_failure
     from src.domains.mgmt.user.db import upsert_host_status
+    import src.api.deps as _api_deps
+    monkeypatch.setattr(_api_deps, "check_repo_access", lambda *a, **k: None)
 
     upsert_host_status("github:i5472/unregistered", "failed", "resolve_token",
                        "TOKEN_MISSING")

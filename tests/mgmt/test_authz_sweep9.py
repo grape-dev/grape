@@ -161,8 +161,9 @@ class TestH4AdminEndpoints:
 
     def test_admin_200(self):
         from src.api.main import app
-        from src.api.deps import require_jwt_only
-        app.dependency_overrides[require_jwt_only] = lambda: {"id": 1, "username": "admin", "auth_type": "jwt"}
+        from src.api.deps import get_current_user_or_api_key
+        app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+            "id": 1, "username": "admin", "auth_type": "jwt", "is_platform_admin": True}
         try:
             with TestClient(app) as cli:
                 r = cli.get("/api/runtime/admin/machine-health")
@@ -170,7 +171,7 @@ class TestH4AdminEndpoints:
                 r2 = cli.get("/api/runtime/admin/event-bus")
                 assert r2.status_code == 200, r2.text
         finally:
-            app.dependency_overrides.pop(require_jwt_only, None)
+            app.dependency_overrides.pop(get_current_user_or_api_key, None)
 
 
 

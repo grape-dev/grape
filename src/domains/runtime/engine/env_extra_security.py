@@ -40,6 +40,10 @@ _SENSITIVE_ENV_SUBSTRINGS = (
     "authorization", "cookie",
 )
 
+ENV_BAG_KEYS = ("GRAPE_CUSTOM_ENV_ALLOW",)
+
+MAX_ENV_REDACT_JSON_DEPTH = 6
+
 
 def is_sensitive_env_key(name: str) -> bool:
     if is_env_secret_key(name):
@@ -50,44 +54,88 @@ def is_sensitive_env_key(name: str) -> bool:
     return any(s in n for s in _SENSITIVE_ENV_SUBSTRINGS)
 
 
-def _redact_embedded_json(text: str):
-    """Redact a JSON object/array string in place, or pass a plain string through.
+def _is_env_bag_key(name) -> bool:
+    return str(name or "").strip().upper() in ENV_BAG_KEYS
 
-    A component object can carry a secret under a non-sensitive-looking parent key
-    (``AI_MODELS`` → ``{"image": {"key": ...}}``); redacting only the top-level key
-    names would let the secret out. Non-JSON strings are ordinary values and are kept.
+
+def _is_json_container_prefix(value: str) -> bool:
+    """判断串是否以 JSON 容器形态起手，区分 `[code]` 说明文本与方括号数组。
+
+    仅凭 `[` 首字符会把 `[a2a_dispatch_failed] ...` 一类失败结果误判为 JSON 并在
+    解析失败时整段吞成占位；故 `[` 之后必须紧跟容器或值起始符才算 JSON 形态。
     """
-    stripped = text.strip()
-    if not stripped or stripped.startswith(ENVELOPE_PREFIX):
-        return text
-    if stripped[0] not in "{[":
-        return text
+    text = value.lstrip()
+    if text.startswith("{"):
+        return True
+    if not text.startswith("["):
+        return False
+    rest = text[1:].lstrip()
+    if not rest:
+        return True
+    return (rest[0] in '{["-0123456789'
+            or rest.startswith(("true", "false", "null"))
+            or rest[0] == "]")
+
+
+def _redact_env_json_string(value: str, depth: int) -> str:
+    """JSON 字符串值：解析为对象后按键名口径递归打码，回填仍是字符串。
+
+    只有 JSON 容器形态起手的串才可能承载嵌套凭据；其余是说明文字，原值返回——
+    整段打码会让读侧不可读。已判为 JSON 形态的串在解析、触顶或回填任一步
+    失败都返回占位：日志按字节截断、响应被裁剪都会留下半截 JSON，那里恰恰
+    还夹着明文凭据，回退原值等于把凭据送出网。
+    """
+    if not _is_json_container_prefix(value):
+        return value
+    if depth >= MAX_ENV_REDACT_JSON_DEPTH:
+        return REDACTED_PLACEHOLDER
     try:
-        parsed = json.loads(stripped)
-    except (TypeError, ValueError):
-        return text
-    if isinstance(parsed, (dict, list)):
-        return json.dumps(_redact_env_value(parsed), ensure_ascii=False)
-    return text
+        parsed = json.loads(value)
+        return json.dumps(_redact_env_value(parsed, depth + 1), ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        return REDACTED_PLACEHOLDER
 
 
-def _redact_env_value(value):
+def _redact_env_bag(value):
+    """env 值袋：dict 形态保留键名、值一律占位；名字列表形态只保留字符串项
+    （非字符串项不是名字，不进入读侧回显）。"""
     if isinstance(value, dict):
-        return _redact_env_mapping(value)
+        return {str(k): REDACTED_PLACEHOLDER for k in value}
     if isinstance(value, list):
-        return [_redact_env_value(v) for v in value]
+        return [v for v in value if isinstance(v, str)]
+    if not isinstance(value, str):
+        return REDACTED_PLACEHOLDER
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError, RecursionError):
+        return REDACTED_PLACEHOLDER
+    if isinstance(parsed, dict):
+        return json.dumps({str(k): REDACTED_PLACEHOLDER for k in parsed},
+                          ensure_ascii=False)
+    if isinstance(parsed, list):
+        return json.dumps([v for v in parsed if isinstance(v, str)], ensure_ascii=False)
+    return REDACTED_PLACEHOLDER
+
+
+def _redact_env_value(value, depth: int = 0):
+    if isinstance(value, dict):
+        return _redact_env_mapping(value, depth)
+    if isinstance(value, list):
+        return [_redact_env_value(v, depth) for v in value]
     if isinstance(value, str):
-        return _redact_embedded_json(value)
+        return _redact_env_json_string(value, depth)
     return value
 
 
-def _redact_env_mapping(env: dict) -> dict:
+def _redact_env_mapping(env: dict, depth: int = 0) -> dict:
     out = {}
     for k, v in env.items():
         if is_sensitive_env_key(k):
             out[k] = REDACTED_PLACEHOLDER
+        elif _is_env_bag_key(k):
+            out[k] = _redact_env_bag(v)
         else:
-            out[k] = _redact_env_value(v)
+            out[k] = _redact_env_value(v, depth)
     return out
 
 
@@ -111,6 +159,21 @@ def redact_env_extra(env):
         return REDACTED_PLACEHOLDER
     return env
 
+
+def redact_nested_secrets(value):
+    """读侧回显面脱敏：JSON 字符串值按 env 键名口径递归收口，dict/list 保形。
+
+    任何层级的 dict 键都不按键名打码：payload 的 `dispatch_receipt.idempotency_key`、
+    `_pr_review_dedupe_claim_token` 含 key/token 却非凭据，按名打码会让读侧消费方失据。
+    凭据只靠值侧收口——env 快照正是以 JSON 字符串内嵌在 payload/agent_logs/result 里。
+    """
+    if isinstance(value, str):
+        return _redact_env_json_string(value, 0)
+    if isinstance(value, dict):
+        return {k: redact_nested_secrets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_nested_secrets(v) for v in value]
+    return value
 
 def detect_static_ov_conf(home: str = "") -> str:
     home_dir = home or os.path.expanduser("~")

@@ -4139,11 +4139,18 @@ def get_repo_host_failure(owner: str, repo: str,
     if provider:
         _keys = [to_repo_key(f"{owner}/{repo}", provider=provider)]
     else:
-        
-        _keys = ([_rk] if _rk else []) + list(_cands or [])
-        for _k in repo_key_candidates(f"{owner}/{repo}"):
-            if _k not in _keys:
-                _keys.append(_k)
+        _raw_keys = ([_rk] if _rk else []) + list(_cands or [])
+        _raw_keys.extend(repo_key_candidates(f"{owner}/{repo}"))
+        _keys = []
+        _seen_keys = set()
+        for _k in _raw_keys:
+            if not _k:
+                continue
+            _norm_k = to_repo_key(_k)
+            if _norm_k in _seen_keys:
+                continue
+            _seen_keys.add(_norm_k)
+            _keys.append(_k)
 
     _managed_hits = [_k for _k in _keys if _managed_exists(_k)]
     if not provider and len(_managed_hits) > 1:
@@ -4155,6 +4162,8 @@ def get_repo_host_failure(owner: str, repo: str,
         })
     if _managed_hits:
         _k = _managed_hits[0]
+        from src.api.deps import check_repo_access
+        check_repo_access(user, _k)
         _d = _get_host_detail(_k)
         return {"repo_key": _k, "registered": True,
                 "host_status": _d.get("status", ""), "host_step": _d.get("step", ""),
@@ -4174,10 +4183,14 @@ def get_repo_host_failure(owner: str, repo: str,
         })
     if _failure_hits:
         _f = _failure_hits[0]
+        from src.api.deps import check_repo_access
+        check_repo_access(user, _f["repo_key"])
         return {"repo_key": _f["repo_key"], "registered": False,
                 "host_status": _f["status"], "host_step": _f["step"],
                 "host_error": _f["error"], "updated_at": _f["updated_at"]}
     _fallback = _keys[0] if _keys else to_repo_key(f"{owner}/{repo}", provider=provider)
+    from src.api.deps import check_repo_access
+    check_repo_access(user, _fallback)
     return {"repo_key": _fallback, "registered": False, "host_status": "",
             "host_step": "", "host_error": "", "updated_at": ""}
 
@@ -6041,7 +6054,9 @@ def get_deploy_url(owner: str, repo_name: str, user: dict = Depends(require_no_s
     
     
     from src.domains.mgmt.user.db import resolve_managed_repo_key
+    from src.api.deps import check_repo_access
     repo_key = resolve_managed_repo_key(_strip_provider_prefix(owner), repo_name)
+    check_repo_access(user, repo_key)
     with db_lock:
         c = db.cursor()
         c.execute("SELECT deploy_url FROM managed_repos WHERE repo_key=?", (repo_key,))
