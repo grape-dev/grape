@@ -1168,39 +1168,3 @@ def obs_sandbox_resource(window_sec: int = 300, repo: str = "",
         log.warning(f"obs/sandbox-resource failed user={user.get('id')} repo={repo!r}: {e}")
         raise HTTPException(status_code=500,
                             detail={"code": 500, "message": "sandbox resource metrics failed"})
-
-
-@router.get(
-    "/repo-pipeline",
-    operation_id="obs_repo_pipeline",
-    summary="Observability repo pipeline snapshot (delivery / non-delivery / review tables)",
-    description=(
-        "Read-only per-repository pipeline snapshot split into delivery, non-delivery and "
-        "PR review/guard tables. Visibility follows the observability overview: an empty "
-        "or out-of-scope ?repo returns 404. Data comes from the background snapshot store; "
-        "an expired snapshot triggers one asynchronous refresh while returning the previous "
-        "snapshot, and a VCS failure keeps the last successful snapshot marked stale."
-    ),
-)
-def obs_repo_pipeline(
-    repo: str = "",
-    force: bool = False,
-    user: dict = Depends(require_org_member),
-):
-    from src.domains.insight.observability import repo_pipeline as rp
-    from src.domains.insight.observability.overview import RepoNotVisible, _scope_keys
-    if not repo:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
-    try:
-        keys = _scope_keys(user, repo)
-    except RepoNotVisible:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
-    if not keys:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
-    try:
-        return rp.response_for_repo(keys[0], force=bool(force))
-    except LockAcquireTimeout:
-        raise
-    except Exception as e:
-        log.warning(f"obs/repo-pipeline failed user={user.get('id')} repo={repo!r}: {e}")
-        raise HTTPException(status_code=500, detail={"code": 500, "message": "repo pipeline failed"})

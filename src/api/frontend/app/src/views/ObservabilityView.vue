@@ -137,7 +137,6 @@
                 <div v-else :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
               </div>
             </div>
-            <ObsRepoPipeline :repo="repoFull()" />
           </template>
         </template>
 
@@ -2322,7 +2321,6 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } 
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import UserDashboards from '@/components/UserDashboards.vue'
-import ObsRepoPipeline from '@/components/ObsRepoPipeline.vue'
 
 const G = globalThis
 

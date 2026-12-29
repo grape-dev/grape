@@ -1324,7 +1324,7 @@ _EVENT_COLS = {
     "seq", "repo_key", "issue_id", "event_type", "agent_type", "title", "summary", "actor",
     "status", "created_at", "started_at", "completed_at", "runtime", "skill", "exit_code",
     "duration", "entity_type", "org_id", "source", "result", "scene_id", "payload",
-    "agent_logs", "structured_output", "idempotency_key", "failure_info", "pr_number",
+    "agent_logs", "structured_output", "idempotency_key", "failure_info",
 }
 
 
@@ -4314,8 +4314,6 @@ _ANY_QUERIES: dict[str, str] = {
     "issue_scene_set_cas": "UPDATE issue SET scene_id=? WHERE id=? AND scene_id=?",
     "issue_vcs_index_rows": (
         "SELECT id, issue_number, vcs_exists, vcs_checked_at FROM issue WHERE repo_key=?"),
-    "repo_issue_pool_rows": (
-        "SELECT issue_number, created_at, status, scene_id FROM issue WHERE repo_key=?"),
     "issue_vcs_backfill_repos": (
         "SELECT DISTINCT repo_key FROM issue "
         "WHERE vcs_checked_at IS NULL OR vcs_checked_at=''"),
@@ -4777,10 +4775,6 @@ def _issue_vcs_in_stmt(name: str, ids: list) -> tuple[str, tuple]:
 
 def issue_vcs_index_rows_any(repo_key: str) -> list[tuple]:
     return [tuple(r) for r in read_all_any("issue_vcs_index_rows", (repo_key,))]
-
-
-def repo_issue_pool_rows(repo_key: str) -> list[tuple]:
-    return [tuple(r) for r in read_all_any("repo_issue_pool_rows", (repo_key,))]
 
 
 def issue_vcs_backfill_repo_keys_any() -> list[str]:

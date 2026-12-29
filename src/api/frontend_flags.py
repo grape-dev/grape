@@ -20,10 +20,6 @@ env：
 - ``GRAPE_FE_SCENE_AI_POLL_INTERVAL_MS`` / ``GRAPE_FE_SCENE_AI_POLL_MAX_MS``：
   Loop「AI 快速编辑」的轮询节奏（PR #4659 B2）；未配置时下发占位，前端把该能力
   置为不可用，而不是按代码里的默认节奏硬跑未测量值。
-- ``GRAPE_FE_OBS_REPO_PIPELINE_POLL_MAX_COUNT`` / ``_POLL_INTERVAL_MS`` /
-  ``_GARBAGE_RATE_ALERT`` / ``_GARBAGE_RATE_WARN`` / ``_SUCCESS_RATE_GOOD`` /
-  ``_SUCCESS_RATE_WARN``：观测「本仓流水线」轮询与分级阈值（Issue #8338 B2）；
-  未配置或非法时下发 ``<undecided: ...>`` 占位，不在前端落未测量数值。
 """
 from __future__ import annotations
 
@@ -49,8 +45,7 @@ def plugins_enabled() -> bool:
 def feature_flags() -> dict:
     """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
     flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config(),
-             "ui": ui_config(), "scene_ai": scene_ai_config(),
-             "repo_pipeline": repo_pipeline_config()}
+             "ui": ui_config(), "scene_ai": scene_ai_config()}
     # [DevBox 第四卡 12-02] admin 配置了 devbox_relay_url 才开第四卡（门控判据：
     # meta 有值；见 routes/devbox.py devbox_auto_provision_enabled）。fail-open False
     # 不合适（会把未配置实例的用户引到 404），这里 meta 读失败=视为未配置。
@@ -120,50 +115,6 @@ def scene_ai_config() -> dict:
     out: dict = {}
     for key, env_name, placeholder in _SCENE_AI_ENV:
         value = _env_positive_int(env_name)
-        out[key] = value if value is not None else placeholder
-    return out
-
-
-_REPO_PIPELINE_POLL_PLACEHOLDER = "<undecided: 缺刷新耗时与前端等待体验要求>"
-_REPO_PIPELINE_GARBAGE_PLACEHOLDER = "<undecided: 缺垃圾率分级业务定义>"
-_REPO_PIPELINE_SUCCESS_PLACEHOLDER = "<undecided: 缺成功率分级业务定义>"
-_REPO_PIPELINE_INT_ENV = (
-    ("poll_max_count", "GRAPE_FE_OBS_REPO_PIPELINE_POLL_MAX_COUNT",
-     _REPO_PIPELINE_POLL_PLACEHOLDER),
-    ("poll_interval_ms", "GRAPE_FE_OBS_REPO_PIPELINE_POLL_INTERVAL_MS",
-     _REPO_PIPELINE_POLL_PLACEHOLDER),
-)
-_REPO_PIPELINE_RATIO_ENV = (
-    ("garbage_rate_alert", "GRAPE_FE_OBS_REPO_PIPELINE_GARBAGE_RATE_ALERT",
-     _REPO_PIPELINE_GARBAGE_PLACEHOLDER),
-    ("garbage_rate_warn", "GRAPE_FE_OBS_REPO_PIPELINE_GARBAGE_RATE_WARN",
-     _REPO_PIPELINE_GARBAGE_PLACEHOLDER),
-    ("success_rate_good", "GRAPE_FE_OBS_REPO_PIPELINE_SUCCESS_RATE_GOOD",
-     _REPO_PIPELINE_SUCCESS_PLACEHOLDER),
-    ("success_rate_warn", "GRAPE_FE_OBS_REPO_PIPELINE_SUCCESS_RATE_WARN",
-     _REPO_PIPELINE_SUCCESS_PLACEHOLDER),
-)
-
-
-def _env_ratio(env_name: str) -> float | None:
-    raw = str(os.environ.get(env_name, "")).strip()
-    if not raw:
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    return value if 0 <= value <= 1 else None
-
-
-def repo_pipeline_config() -> dict:
-    """本仓流水线轮询与分级阈值（env 覆盖；未配置/非法 → 占位串）。"""
-    out: dict = {}
-    for key, env_name, placeholder in _REPO_PIPELINE_INT_ENV:
-        value = _env_positive_int(env_name)
-        out[key] = value if value is not None else placeholder
-    for key, env_name, placeholder in _REPO_PIPELINE_RATIO_ENV:
-        value = _env_ratio(env_name)
         out[key] = value if value is not None else placeholder
     return out
 

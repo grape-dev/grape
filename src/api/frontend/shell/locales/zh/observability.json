@@ -696,50 +696,5 @@
   },
   "col_health_score": "健康分",
   "health_lost": " · 失联",
-  "health_failures": "连失{{n}}",
-  "rp": {
-    "title": "本仓流水线",
-    "snapshot_at": "快照时间：",
-    "refresh": "刷新",
-    "loading": "加载中…",
-    "error": "本仓流水线加载失败",
-    "unavailable": "暂无可用的仓库流水线快照",
-    "table_unavailable": "该表数据暂不可用，稍后刷新重试",
-    "empty": "本仓库暂无统计场景",
-    "empty_rows": "暂无数据",
-    "stale": "数据滞后 / 不可信",
-    "refreshing": "刷新中…",
-    "total": "合计",
-    "expand": "展开",
-    "collapse": "收起",
-    "count": "{{n}} 条",
-    "fold_empty_show": "需求池为空 {{n}} 条（点击展开）",
-    "fold_empty_hide": "收起 {{n}} 条空需求池流水线",
-    "table": {
-      "delivery": "交付型流水线",
-      "non_delivery": "非交付型流水线",
-      "review": "PR 审查 / 守护型流水线"
-    },
-    "col": {
-      "name": "流水线",
-      "today_assigned": "今日分配",
-      "open_issues": "累计issue未闭环",
-      "open_ge2d": "其中≥{{d}}天",
-      "open_ge7d": "其中≥{{d}}天",
-      "in_flight_pr": "在途PR",
-      "today_closed": "今日闭环",
-      "close_garbage": "闭环率 / 垃圾率",
-      "today_pr": "今日处理PR",
-      "today_reviews": "今日审查次数",
-      "success_failed": "成功·失败",
-      "success_rate": "成功率"
-    },
-    "failed_stage": {
-      "default": "刷新失败",
-      "scenes": "场景加载失败",
-      "review": "审查统计失败",
-      "vcs": "代码托管平台数据获取失败",
-      "aggregate": "聚合统计失败"
-    }
-  }
+  "health_failures": "连失{{n}}"
 }
