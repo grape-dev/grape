@@ -420,7 +420,7 @@ function resendCode() {
   const p = ($('regPassword') || {}).value.trim()
   API.post('/auth/register/send-code', { username: u, email: e, password: p })
     .then(() => {
-      Auth.showToast(t('app.login.toast_code_resent', '验证码已重新发送'))
+      Auth.showToast(t('app.login.toast_code_sent_hint', '验证码已发送'))
       Auth.startCountdown('regSendBtn')
     })
     .catch((err) => Auth.showToast((err && err.message) || t('app.login.toast_send_failed', '发送失败')))

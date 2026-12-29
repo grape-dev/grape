@@ -6116,8 +6116,13 @@ function submitBetaApply() {
       return;
     }
     var errorKey = 'app.login.oauth_error_' + decoded;
+    var errorFallback = decoded === 'email_not_allowed'
+      ? 'Current mailbox is not allowed for registration; an account cannot be created automatically'
+      : decoded === 'policy_unavailable'
+        ? 'Registration policy is temporarily unavailable; retry later or contact the administrator'
+        : '';
     var translated = _lt(errorKey);
-    showToast(translated && translated !== errorKey ? translated : decoded, 6000);
+    showToast(translated && translated !== errorKey ? translated : (errorFallback || decoded), 6000);
   }
 
   function _showWhitelistGuidance(platform, prefillTicket) {
