@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #8312: agent identity inventory/repair/blocked endpoints, sync dev",
-  "source_commit": "7adf1fdf0a"
+  "change_reason": "Issue #8312: sync latest dev and close QA round 3 findings",
+  "source_commit": "eef9a93b9f"
 }
