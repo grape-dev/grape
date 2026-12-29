@@ -2176,7 +2176,6 @@ def fetch_pr_state(repo_key: str, head_branch: str, token: str = "") -> dict:
 
 PR_QUERY_CACHE: dict = {}
 PR_QUERY_CACHE_LOCK = threading.Lock()
-PR_QUERY_CACHE_MAX_ENTRIES = 512
 
 
 def clear_pr_query_cache() -> None:
@@ -2198,11 +2197,12 @@ def _prune_pr_query_cache_locked(now: float) -> None:
             expired.append(key)
     for key in expired:
         PR_QUERY_CACHE.pop(key, None)
-    max_entries = max(1, int(PR_QUERY_CACHE_MAX_ENTRIES))
-    while len(PR_QUERY_CACHE) > max_entries:
-        oldest = min(PR_QUERY_CACHE,
-                     key=lambda k: float(PR_QUERY_CACHE[k].get("stored_at", 0.0)))
-        PR_QUERY_CACHE.pop(oldest, None)
+    max_entries = _deps.pr_query_cache_max_entries()
+    if max_entries is not None:
+        while len(PR_QUERY_CACHE) > max_entries:
+            oldest = min(PR_QUERY_CACHE,
+                         key=lambda k: float(PR_QUERY_CACHE[k].get("stored_at", 0.0)))
+            PR_QUERY_CACHE.pop(oldest, None)
 
 
 def _pr_query_cache_get(repo_key: str, head_branch: str, ttl, *,

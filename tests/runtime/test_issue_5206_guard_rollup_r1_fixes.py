@@ -76,6 +76,7 @@ def test_pr_query_cache_stops_serving_entry_past_ttl(monkeypatch):
 
 def test_pr_query_cache_is_bounded_on_put(monkeypatch):
     _wire_query_env(monkeypatch)
+    monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_CACHE_MAX_ENTRIES", "512")
     clock = {"now": 100.0}
     monkeypatch.setattr(bg.time, "monotonic", lambda: clock["now"])
     branches = [f"feat/b{i}" for i in range(600)]

@@ -11,6 +11,12 @@
 | `BRANCH_GUARD_PR_QUERY_BACKOFF_SECONDS` | `src/domains/runtime/engine/branch_guard_deps.py::pr_query_backoff` | `None`：重试之间不 `sleep`（且默认不重试时不使用） | `<undecided: 缺上游故障恢复时间与重试退避预算实测>` | 测量上游故障恢复时间与重试退避时延预算 |
 | `BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS` | `src/domains/runtime/engine/branch_guard_deps.py::pr_query_cache_ttl` | `None`：PR 查询缓存禁用（不读不写） | `<undecided: 缺 PR 状态变更频率与陈旧容忍度实测>` | 统计分支 PR 状态更新频率与可接受陈旧窗口 |
 | `BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS` | `src/domains/runtime/engine/branch_guard_deps.py::pr_query_cache_stale_ttl` | `None`：陈旧缓存回退禁用（仅新鲜缓存命中可用） | `<undecided: 缺陈旧结果容忍度实测>` | 结合缓存命中率与陈旧回退分布确定陈旧结果最大可复用窗口 |
+| `BRANCH_GUARD_PR_QUERY_CACHE_MAX_ENTRIES` | `src/domains/runtime/engine/branch_guard_deps.py::pr_query_cache_max_entries` | `None`：不设缓存条目上限，仅靠 `BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS` / 陈旧窗口 prune 淘汰（且请求结束清缓存语义不变） | `<undecided: 缺缓存工作集规模、常驻内存占用与条目上限淘汰命中率影响实测>` | 采集单进程并发 PR 查询的工作集条目数、每条缓存内存占用，以及不同上限下的命中率/淘汰率与内存增幅 |
+
+原 `PR_QUERY_CACHE_MAX_ENTRIES = 512` 硬编码上限已移除，改为上述显式配置；未配置时
+不施加条目上限（仅 TTL/陈旧窗口淘汰）。`VcsApiClient.list_prs(timeout=...)` 的默认值
+已移除：未显式传参（或传 `None`）时直接调用既有 `self._request("GET", path)`，沿用
+`_request` 存量默认超时（30s，非本 PR 新增数值）；显式传入则传递该值。
 
 原 `PR_QUERY_CACHE_STALE_FACTOR`（陈旧倍数系数）已移除，不再以隐式倍数放大缓存窗口；
 陈旧回退窗口改由 `BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS` 显式配置。

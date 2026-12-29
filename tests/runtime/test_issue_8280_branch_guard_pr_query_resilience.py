@@ -612,3 +612,21 @@ def test_fail_closed_db_unavailable_has_block_conclusion(
     assert "BLOCKED" in err
     assert "运行库连接" in err
     assert "本次推送默认阻断（fail-closed）" in err
+
+
+def test_pr_query_cache_max_entries_unset_unbounded_and_env_caps(monkeypatch):
+    from src.domains.runtime.engine import branch_guard_deps as deps
+    monkeypatch.delenv("BRANCH_GUARD_PR_QUERY_CACHE_MAX_ENTRIES", raising=False)
+    assert deps.pr_query_cache_max_entries() is None
+    monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_CACHE_MAX_ENTRIES", "-5")
+    assert deps.pr_query_cache_max_entries() is None
+    monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_CACHE_MAX_ENTRIES", "2")
+    monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS", "30")
+    monkeypatch.delenv("BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS", raising=False)
+    clock = {"now": 100.0}
+    monkeypatch.setattr(bg.time, "monotonic", lambda: clock["now"])
+    for i in range(3):
+        clock["now"] = 100.0 + i
+        bg._pr_query_cache_put(f"repo:{i}", "feat", {"i": i}, 30)
+    assert len(bg.PR_QUERY_CACHE) == 2
+    assert "repo:0" not in {k[0] for k in bg.PR_QUERY_CACHE}
