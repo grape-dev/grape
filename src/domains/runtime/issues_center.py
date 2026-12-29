@@ -3472,7 +3472,8 @@ def _fire_notify_coro(coro) -> None:
                 loop = _lp
                 break
         if loop is None:
-            from src.api import main as _api_main
+            import sys as _sys
+            _api_main = _sys.modules.get("src.api.main")
             _sup = getattr(getattr(_api_main, "im_engine", None), "supervisor", None)
             _lp = getattr(_sup, "_loop", None)
             if _lp is not None and _lp.is_running():
@@ -4047,8 +4048,9 @@ def _resolve_issue_notify_targets(repo_key: str, issue_number: int) -> dict:
         out["open_id"] = (_get_feishu_open_id_by_user_id(out["user_id"])
                           if _uid_ok else "") or _get_feishu_open_id(out["assignee"], repo_key)
         try:
-            from src.api import main as api_main
-            bm = api_main.bot_manager
+            import sys as _sys
+            api_main = _sys.modules.get("src.api.main")
+            bm = getattr(api_main, "bot_manager", None) if api_main is not None else None
             if bm:
                 out["ctx"] = _resolve_user_chat_bot(bm, out["user_id"])
                 out["api"] = bm.api
