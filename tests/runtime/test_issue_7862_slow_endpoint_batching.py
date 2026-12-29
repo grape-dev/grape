@@ -221,3 +221,21 @@ def test_local_probe_refresh_single_flight(monkeypatch):
     assert results[0] is not results[1]
     lr.probe_and_persist_local_runtimes()
     assert calls["n"] == 2
+
+
+def test_public_get_health_scores_preserves_allow_compute(monkeypatch):
+    """CS1-14 回归：public.get_health_scores 单一入口必须接受并透传 allow_compute。"""
+    import src.domains.runtime.public as rt_public
+    import src.domains.runtime.engine.health_scorer as hs
+
+    seen = {}
+
+    def _impl(ids, force_refresh=False, allow_compute=True):
+        seen.update(ids=list(ids), force_refresh=force_refresh,
+                    allow_compute=allow_compute)
+        return {int(i): None for i in ids}
+
+    monkeypatch.setattr(hs, "get_health_scores", _impl)
+    out = rt_public.get_health_scores([1, 2], force_refresh=False, allow_compute=False)
+    assert out == {1: None, 2: None}
+    assert seen == {"ids": [1, 2], "force_refresh": False, "allow_compute": False}

@@ -4862,8 +4862,10 @@ async def _refresh_session_token_before_execution(client, tid: str, task: dict,
                 task["env_extra"]["GRAPE_SESSION_TOKEN"] = token
         result = preflight_acp_session_token(env)
     if not result.get("ok"):
+        env.pop("GRAPE_SESSION_TOKEN", None)
+        env.pop("GRAPE_AUTH_FILE", None)
         log.warning(f"task {tid}: session token preflight still failing after refresh "
-                    f"retries: status={result.get('status')}")
+                    f"retries: status={result.get('status')}; token channels cleared")
     return result
 
 
@@ -5027,10 +5029,6 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                     task_id=str(tid))
     except Exception as e:
         log.warning(f"task {tid} session token normalize skipped: {e}")
-    try:
-        await _refresh_session_token_before_execution(client, tid, task, env)
-    except Exception as _tk_pf_err:
-        log.warning(f"task {tid} session token preflight refresh failed: {_tk_pf_err}")
     try:
         await _refresh_session_token_before_execution(
             client, tid, task, env, _fresh_env, _fresh_fetch_ok)

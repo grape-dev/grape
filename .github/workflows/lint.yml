@@ -1026,6 +1026,11 @@ jobs:
           (sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap) \
             || echo "bubblewrap unavailable; real isolated probe test will skip"
           python -m pytest -q tests/runtime/test_issue_7695_isolated_pidns.py
+      - name: "Install-worker bwrap tri-state probe regression (issue #7814)"
+        # Issue #7814：bwrap 探活三态（可用 / 未安装 / 宿主禁止非特权 userns）与
+        # 避免重复安装。lint.yml 逐文件白名单，无目录兜底，未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_install_worker_bwrap_tristate.py
       - name: "dash-leading prompt argv normalization (issue #7158)"
         # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
         # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退
@@ -2074,6 +2079,11 @@ jobs:
         # frame_paths[0] 反推目录——任一条被改坏都应在 CI 变红。
         run: |
           python -m pytest -q tests/runtime/test_issue_7988_tmp_dir_leak.py
+      - name: "Worker business API base degraded recovery and platform failure exclusion (issue #7717)"
+        # Issue #7717：degraded 任务在 worker 侧以 claim 实证地址恢复业务基址；
+        # 平台/环境失败不计入 worker 健康失败预算。lint.yml 逐文件白名单，未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7717_platform_base_recovery.py
       - name: "Hermes gateway disconnect attribution + redaction (issue #6741)"
         # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中。该 step 守护：
         # 断连由现场 error.data.details 载荷识别（不靠 gateway* 键名或文案）、断连只做一次
@@ -2261,6 +2271,11 @@ jobs:
         # 证据闸门任一回归都会静默。与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_6236_recoverable_stop.py
+      - name: "AtomCode empty completion retry and provider error evidence (issue #7621)"
+        # Issue #7621：无副作用空 completion 同会话重试一次、重试失败分类与副作用合并、
+        # 上游 ProviderError URL/状态码解析边界。lint.yml 逐文件白名单，未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7621_atomcode_empty_completion.py
 
       - name: "Writable pnpm store injection/probe regression (issue #7600)"
         # QA 复审 REQ-D15：本单新增套件此前只在本地跑过。本 workflow 逐文件列举 pytest

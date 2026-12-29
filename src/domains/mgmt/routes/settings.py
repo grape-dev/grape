@@ -1395,7 +1395,8 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
             from src.domains.mgmt.user.org_db import is_org_personal
             try:
                 _org_personal_cache[org_id] = bool(is_org_personal(org_id))
-            except Exception:
+            except Exception as _e_org:
+                log.warning(f"settings: is_org_personal({org_id}) failed: {_e_org}")
                 _org_personal_cache[org_id] = False
         return _org_personal_cache[org_id]
 
@@ -1421,8 +1422,7 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
     _org_id = user.get("org_id", "")
     _is_personal_org = False
     if _org_id:
-        from src.domains.mgmt.user.org_db import is_org_personal
-        _is_personal_org = is_org_personal(_org_id)
+        _is_personal_org = _org_is_personal(_org_id)
     _filter_org_id = "" if _is_personal_org else _org_id
     _org_self_key = _org_key(_org_id)
     _org_filter_key = _org_key(_filter_org_id)
@@ -1440,8 +1440,7 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
         if _is_personal_org and _k and _k != _org_self_key:
             if cscope == "user" and cowner_name == uname:
                 return True
-            from src.domains.mgmt.user.org_db import is_org_personal as _is_personal
-            return _is_personal(_k)
+            return _org_is_personal(_k)
         return True
     now = __import__("time").time()
     from src.domains.runtime.public import to_display as _to_display

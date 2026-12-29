@@ -10823,13 +10823,6 @@ def get_health_scores(runtime_ids: list[int], force_refresh: bool = False,
     return _impl(runtime_ids, force_refresh, allow_compute)
 
 
-def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> dict[int, dict]:
-    """批量读取高速路健康分（一次 IN 取档 + 批量 session 态）。"""
-    from src.domains.runtime.engine.health_scorer import get_health_scores as _impl
-
-    return _impl(runtime_ids, force_refresh=force_refresh)
-
-
 def reset_health(runtime_id: int) -> dict | None:
     from src.domains.runtime.engine.health_scorer import reset_health as _impl
 
