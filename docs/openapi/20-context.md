@@ -9,14 +9,22 @@
 
 ## 通用约定
 
-- scope 形如 `repo:gitcode:owner/repo`（仓库通过 scope 归一）；所有读写都带 `scope`。
+- scope 形如 `repo:gitcode:owner/repo`（仓库通过 scope 归一）或 `org:<org_id>`（组织 scope）；所有读写都带 `scope`。
 - 认证：`get_current_user_or_api_key`，`x-token-scope=dual`（用户 JWT / API Key / 会话 token）。
-- `clearance` 取 `priv` / `team` / `org`，缺省 `team`；服务端按主体身份与仓库关系收紧。
+- `clearance` 取 `priv` / `team` / `org`，缺省 `team`；服务端按主体身份、仓库/组织成员关系与仓库关联组织收紧。
 - 读操作未传 `version` 时先解析当前发布版本，再按同一读门读取。
 - 所有错误统一 `{"detail":{"code","error_code","message"}}`；权限或不可见一律返回同一
   NotFound / Denied，不泄露对象是否存在。
 - 写操作都带 `idem_key`：同键同载荷重放返回已记录版本；同键不同载荷返回 409
   `CONTEXT_CONFLICT`。`base` 是调用方观察到的版本，用于检测并发覆盖。
+
+## GET /api/context/scopes — 列出当前主体可读的已发布 scope（宿主发现接口，分页，operation_id=context_scopes）
+
+> scope：dual；不属于 ACI-C 标准操作，由宿主按请求者成员关系过滤。
+
+| 入参 | 查询参数：`kind?`（`repo`/`org`）、`cursor?`（不透明分页游标）、`limit?`（默认 50，最大 200） |
+| 出参 | `{items: [{scope, kind, current_version, ceiling}], next_cursor, has_more}`；只返回 `current_version` 非空的 scope，按 `scope` 升序键集分页 |
+| 返回 | 200；400 `INVALID_CURSOR` / `INVALID_SCOPE_KIND` / `IDENTITY_REQUIRED` |
 
 ## GET /api/context/capabilities — 引擎能力（operation_id=context_capabilities）
 

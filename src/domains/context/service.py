@@ -45,7 +45,7 @@ from .core.ports import (
     SourceAdapter,
     WorkQueue,
 )
-from .domain.scope import repo_key_from_scope, scope_for_repo
+from .domain.scope import is_valid_scope, repo_key_from_scope, scope_for_org, scope_for_repo
 
 
 class ContextService:
@@ -93,6 +93,9 @@ class ContextService:
 
     def scope_for_repo(self, repo_key: str) -> str:
         return scope_for_repo(repo_key)
+
+    def scope_for_org(self, org_id: str) -> str:
+        return scope_for_org(org_id)
 
     def repo_from_scope(self, scope: str) -> str:
         return repo_key_from_scope(scope)
@@ -293,7 +296,7 @@ class ContextService:
         return self.engine.verify(env, version)
 
     def enqueue_unit(self, scope: str, kind: str, unit_key: str, source_ref: str = "", force: bool = False) -> str:
-        if not scope.startswith("repo:") or not kind or kind not in self.kinds or not unit_key:
+        if not is_valid_scope(scope) or not kind or kind not in self.kinds or not unit_key:
             raise Invalid("invalid scope, kind, or unit key")
         return self.queue.job_enqueue(scope, kind, unit_key, source_ref or unit_key, force)
 
@@ -495,6 +498,9 @@ class ContextService:
         meta = self.store.get_scope_meta(scope)
         if meta is None or meta[1] is None:
             return ()
+        prefix = str(getattr(kind_impl, "unit_prefix", "") or "")
+        if prefix:
+            return tuple(self.store.artifact_unit_keys_for(scope, meta[1], prefix))
         units = {
             artifact.unit_key
             for artifact in self.store.artifacts_for(scope, meta[1])

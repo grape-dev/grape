@@ -637,6 +637,8 @@ class ContextEngine:
         redaction: RedactionRecord | None = None,
         reason: str = "",
         check_access: bool = True,
+        current_manifest: Manifest | None = None,
+        load_current_manifest: bool = True,
     ) -> WriteResult:
         if check_access and not self._can_write(env, op, env.scope):
             self._audit(env, op, AuditOutcome.REFUSED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
@@ -667,8 +669,10 @@ class ContextEngine:
             self._audit(env, op, AuditOutcome.INVALIDATED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
             return WriteResult(WriteOutcome.INVALID, detail="ceiling mismatch")
         if not env.principal.startswith("service:"):
-            current = self._current_manifest(
-                env.scope, version=state.current_version, ceiling=state.ceiling)
+            current = current_manifest
+            if current is None and load_current_manifest:
+                current = self._current_manifest(
+                    env.scope, version=state.current_version, ceiling=state.ceiling)
             current_artifacts = {
                 (a.unit_key, a.view.value): (a.visibility, a.content_hash)
                 for a in (current.artifacts if current is not None else ())
@@ -688,9 +692,6 @@ class ContextEngine:
         if redaction is not None and redaction.action == RedactionAction.RESTORE:
             active = active - {redaction.hash}
         final_manifest = redact_manifest_many(candidate, active, candidate.version)
-        if not well_formed(final_manifest):
-            self._audit(env, op, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
-            return WriteResult(WriteOutcome.CONFLICT, detail="ill formed")
         required_hashes = sorted({artifact.content_hash for artifact in final_manifest.artifacts})
         present = set(self.store.contents_present(required_hashes))
         if any(h not in present for h in required_hashes):
@@ -1335,7 +1336,7 @@ class ContextEngine:
         else:
             base = state.current_version
             current = (self._current_manifest(env.scope, version=base, ceiling=state.ceiling)
-                       if base is not None else None)
+                       if base is not None and base_manifest is None else None)
         if base_manifest is not None:
             if base_manifest.scope != env.scope or base_manifest.ceiling != state.ceiling:
                 self._audit(env, WriteOp.PUBLISH, AuditOutcome.INVALIDATED,
@@ -1382,4 +1383,6 @@ class ContextEngine:
             }),
             candidate=candidate,
             check_access=check_access,
+            current_manifest=current if base_manifest is None else None,
+            load_current_manifest=base_manifest is not None,
         )
