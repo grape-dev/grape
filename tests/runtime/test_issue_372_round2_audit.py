@@ -16,6 +16,19 @@ os.environ["DEVOPS_DB_PATH"] = "/tmp/test_issue_372_round2.db"
 if os.path.exists("/tmp/test_issue_372_round2.db"):
     os.remove("/tmp/test_issue_372_round2.db")
 
+
+@pytest.fixture(autouse=True)
+def _isolate_global_bot_identity(monkeypatch):
+    import src.kernel.token_resolver as tr
+
+    class _EmptyResolution:
+        token = ""
+        agent_identity = ""
+
+    monkeypatch.setattr(tr, "global_bot_identity_required", lambda repo_key: False)
+    monkeypatch.setattr(tr, "global_bot_identity_preferred", lambda repo_key: False)
+    monkeypatch.setattr(tr, "resolve_exec_token", lambda repo_key: _EmptyResolution())
+
 class TestR10ErrorsFormat:
 
     def test_t2_01_r10_errors_is_json_list(self):
