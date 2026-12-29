@@ -626,7 +626,6 @@ CREATE TABLE IF NOT EXISTS managed_repos (
     host_step TEXT DEFAULT '',       -- Issue #2126: 托管失败步骤（invite_bot / create_webhook / ...）
     host_error TEXT DEFAULT '',      -- Issue #2126: 托管失败可读原因（不含 token/内部 URL）
     host_updated_at TEXT DEFAULT '', -- Issue #2126: host_status 最近更新时间
-    agent_identity TEXT DEFAULT '',   -- Issue #8312: 托管 Agent 身份 bot / owner_fallback
     bot_gitcode_token TEXT DEFAULT '',
     gitcode_webhook_token TEXT DEFAULT '',
     bot_username TEXT DEFAULT '',
@@ -2424,7 +2423,7 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
             # Issue #4241：实际注册 hook 地址（webhook 三态判定基线）
             "COALESCE(m.webhook_url,''), "
             # 复审 CS1-17：探活要判「是否托管过」，必须投影托管人，否则该条件恒假
-            "COALESCE(m.host_user_id,''), COALESCE(m.agent_identity,'') "
+            "COALESCE(m.host_user_id,'') "
             "FROM managed_repos m "
             "LEFT JOIN user_repos u ON u.repo_key=m.repo_key AND u.user_id=? "
             "LEFT JOIN organization o ON o.id=m.org_id "
@@ -2445,7 +2444,7 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
                 "COALESCE(host_status,''), COALESCE(org_id,''), '', COALESCE(is_org_repo,0), "
                 "COALESCE(vcs_status,''), COALESCE(vcs_missing_since,''), "
                 "COALESCE(vcs_last_error_code,''), COALESCE(vcs_next_probe_at,''), "
-                "COALESCE(webhook_url,''), COALESCE(host_user_id,''), COALESCE(agent_identity,'') "
+                "COALESCE(webhook_url,''), COALESCE(host_user_id,'') "
                 "FROM managed_repos ORDER BY full_name")
         rows = c.fetchall()
     # Issue #4295：解密属于锁外工作（凭据解密可能触碰密钥环/日志外部 IO），
@@ -2474,7 +2473,6 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
         "webhook_url": (r[19] or "") if len(r) > 19 else "",
         # 复审 CS1-17：探活据此判「托管过」（缺列时降级为空，不误判为已托管）
         "host_user_id": (r[20] or "") if len(r) > 20 else "",
-        "agent_identity": (r[21] or "") if len(r) > 21 else "",
     } for r in rows]
 
 
@@ -2700,59 +2698,10 @@ def update_managed_repo_metadata(repo_key: str, repo_owner: str,
     return updated
 
 
-def get_managed_repo_agent_identity(repo_key: str) -> str:
-    """Issue #8312：读取托管 Agent 身份标记（bot / owner_fallback）。"""
-    from src.kernel.repo_key import to_repo_key
-    rk = to_repo_key(repo_key)
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute("SELECT agent_identity FROM managed_repos WHERE repo_key=? LIMIT 1", (rk,))
-            row = c.fetchone()
-        return str((row[0] if row else "") or "")
-    except Exception as e:
-        log.debug(f"get_managed_repo_agent_identity: {rk}: {e}")
-        return ""
-
-
-def set_managed_repo_agent_identity(repo_key: str, identity: str) -> bool:
-    """Issue #8312：写入托管 Agent 身份标记（bot / owner_fallback），幂等。"""
-    from src.kernel.repo_key import to_repo_key
-    rk = to_repo_key(repo_key)
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute("UPDATE managed_repos SET agent_identity=? WHERE repo_key=?",
-                      (str(identity or ""), rk))
-            _mg_db.commit()
-            return c.rowcount >= 0
-    except Exception as e:
-        log.warning(f"set_managed_repo_agent_identity: {rk}: {e}")
-        return False
-
-
-def set_managed_repo_agent_identities(updates: dict) -> bool:
-    """Issue #8312：批量写入 Agent 身份标记（单事务）。"""
-    from src.kernel.repo_key import to_repo_key
-    rows = [(str(identity or ""), to_repo_key(rk) or str(rk))
-            for rk, identity in (updates or {}).items()]
-    if not rows:
-        return True
-    try:
-        with db_lock:
-            _mg_db.cursor().executemany(
-                "UPDATE managed_repos SET agent_identity=? WHERE repo_key=?", rows)
-            _mg_db.commit()
-        return True
-    except Exception as e:
-        log.warning(f"set_managed_repo_agent_identities: {type(e).__name__}")
-        return False
-
-
 def get_path_b_blocked_repos(provider: str = "", *, user_id="", org_id: str = "",
                              personal_org: bool = False, offset: int = 0,
                              limit: int = 0) -> list[dict]:
-    """管理面查询：读取 path B 补齐阻断清单（meta + managed_repos.agent_identity）。"""
+    """管理面查询：读取 path B 补齐阻断清单（meta 单一真源）。"""
     import json as _json
     from src.kernel.repo_key import parse_repo_key, to_repo_key
     out: list[dict] = []
@@ -2819,34 +2768,6 @@ def get_path_b_blocked_repos(provider: str = "", *, user_id="", org_id: str = ""
                 "agent_identity": "blocked",
                 "source": "meta",
             })
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            sql = ("SELECT repo_key, repo_owner, repo_name, agent_identity "
-                   "FROM managed_repos WHERE agent_identity='blocked'")
-            params: tuple = ()
-            if provider:
-                sql += " AND repo_key LIKE ?"
-                params = (f"{provider}:%",)
-            for row in c.execute(sql, params).fetchall():
-                rk = str(row[0] or "")
-                if not rk:
-                    continue
-                _rk_norm = to_repo_key(rk) or rk
-                if accessible is not None and _rk_norm not in accessible:
-                    continue
-                if _rk_norm in seen:
-                    continue
-                seen.add(_rk_norm)
-                out.append({
-                    "repo_key": _rk_norm,
-                    "provider": parse_repo_key(_rk_norm)[0],
-                    "reason": "blocked",
-                    "agent_identity": "blocked",
-                    "source": "managed",
-                })
-    except Exception as e:
-        log.debug(f"get_path_b_blocked_repos read failed: {e}")
     if offset:
         out = out[max(0, int(offset or 0)):]
     if limit:
@@ -3430,7 +3351,7 @@ def get_task_token(task: dict) -> str:
     repo_key = task.get("repo_key") or ""
     _preferred = False
     if repo_key:
-        # Issue #8312：只要平台配置了全局 bot 或仓库有可用 bot 凭据，先解析 bot，
+        # 只要平台配置了全局 bot 或仓库有可用 bot 凭据，先解析 bot，
         # 不再让 task 行里的历史个人 token 先命中；硬阻断档下拿不到 bot 直接返回空。
         try:
             from src.kernel.token_resolver import (
@@ -4532,27 +4453,25 @@ def _query_path_b_repos(provider: str = "gitcode") -> list[dict]:
                 # （等价于原 NOT EXISTS 关联子查询：空值行视同无凭据）
                 _has_bot = _insight_public.repo_keys_with_nonempty_credential("bot")
                 c.execute(
-                    "SELECT repo_key, repo_owner, repo_name, host_user_id, agent_identity FROM managed_repos "
+                    "SELECT repo_key, repo_owner, repo_name, host_user_id FROM managed_repos "
                     f"WHERE (host_user_id IS NOT NULL AND host_user_id != '' AND host_user_id != '0') "
                     f"AND {_prefix_clause} "
                 )
                 rows = [r for r in (c.fetchall() or []) if r[0] not in _has_bot]
                 return [
                     {"repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
-                     "host_user_id": r[3],
-                     "agent_identity": (r[4] or "") if len(r) > 4 else ""}
+                     "host_user_id": r[3]}
                     for r in (rows or [])
                 ]
             c.execute(
-                "SELECT repo_key, repo_owner, repo_name, host_user_id, agent_identity FROM managed_repos "
+                "SELECT repo_key, repo_owner, repo_name, host_user_id FROM managed_repos "
                 f"WHERE ({_tok_col} IS NULL OR {_tok_col}='') "
                 f"AND (host_user_id IS NOT NULL AND host_user_id != '' AND host_user_id != '0') AND {_prefix_clause}"
             )
             rows = c.fetchall()
         return [
             {"repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
-             "host_user_id": r[3],
-             "agent_identity": (r[4] or "") if len(r) > 4 else ""}
+             "host_user_id": r[3]}
             for r in (rows or [])
         ]
     except Exception as e:
@@ -4714,9 +4633,6 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
     import time
     from src.domains.mgmt.auth.audit import log_audit
     from src.domains.mgmt.user.repo_manager import ensure_bot_maintainer
-    from src.kernel.token_resolver import agent_identity_enforcement_enabled
-    _enforce = agent_identity_enforcement_enabled()
-    _mode = "enforce" if _enforce else "observe"
     log.info(f"auto_upgrade_path_b_repos: starting for provider={provider}, repos to check")
     repos = _query_path_b_repos(provider)
     if not repos:
@@ -4730,15 +4646,12 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
     upgraded = 0
     blocked: list[dict] = []
 
-    _identity_updates: dict = {}
-
     def _block(_repo_key: str, _reason: str) -> None:
         blocked.append({"repo_key": _repo_key, "reason": _reason})
-        if _enforce:
-            _identity_updates[_repo_key] = "blocked"
         log_audit("path_b_blocked", detail={
             "repo_key": _repo_key, "provider": provider, "reason": _reason,
-            "mode": _mode, "credential_level": "none", "agent_identity": "blocked"})
+            "mode": "enforce", "credential_level": "none", "agent_identity": "blocked"})
+        time.sleep(0.5)
 
     for repo in repos:
         _rk = repo.get("repo_key") or ""
@@ -4774,7 +4687,6 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
                                    preserve_webhook_secret=True,
                                    webhook_url=_webhook_url_for_provider(get_webhook_url(), provider))
             upgraded += 1
-            _identity_updates[_rk] = "bot"
             try:
                 update_managed_repo_bot_username(_rk, bot_username)
             except Exception:
@@ -4784,11 +4696,6 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
             _block(_rk, f"upgrade_failed:{type(e).__name__}")
             log.warning(f"auto_upgrade_path_b_repos: upgrade failed for {_rk}: {type(e).__name__}")
             continue
-    if _identity_updates:
-        try:
-            set_managed_repo_agent_identities(_identity_updates)
-        except Exception:
-            pass
     log.info(f"auto_upgrade_path_b_repos: done for {provider}: upgraded={upgraded}, "
              f"blocked={len(blocked)}")
     if upgraded > 0:

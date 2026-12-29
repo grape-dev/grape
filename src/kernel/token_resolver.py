@@ -141,28 +141,6 @@ def _provider_status_meta_key(provider, name: str) -> str:
     return f"global_{name}_bot_token_status" if name else ""
 
 
-def _agent_credential_mode(provider) -> str:
-    if isinstance(provider, str):
-        try:
-            from src.kernel.ports import vcs_cards as _cards
-            card = _cards.get_platform_card(provider)
-            mode = str(getattr(card, "agent_credential_mode", "") or "").strip()
-            return mode or "bot_required"
-        except Exception:
-            return "bot_required"
-    try:
-        mode = provider.agent_credential_mode()
-        return str(mode or "bot_required").strip()
-    except Exception:
-        return "bot_required"
-
-
-def agent_identity_enforcement_enabled() -> bool:
-    """默认观测档；显式 GRAPE_AGENT_IDENTITY_ENFORCE=1/true/on 才启用硬阻断。"""
-    raw = str(os.environ.get("GRAPE_AGENT_IDENTITY_ENFORCE", "") or "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
-
-
 _GLOBAL_BOT_CONFIG_CACHE_TTL = 5.0
 _GLOBAL_BOT_CONFIG_CACHE_NEG_TTL = 1.0
 _GLOBAL_BOT_CONFIG_CACHE_MAX = 256
@@ -239,10 +217,6 @@ def global_bot_configured(provider) -> bool:
 
 
 def agent_credential_requires_bot(provider) -> bool:
-    if not agent_identity_enforcement_enabled():
-        return False
-    if _agent_credential_mode(provider) == "owner_allowed":
-        return False
     return global_bot_configured(provider)
 
 
@@ -259,13 +233,11 @@ def global_bot_identity_required(repo_key: str) -> bool:
 
 
 def global_bot_identity_preferred(repo_key: str) -> bool:
-    """平台已配置全局 bot 且模式非 owner_allowed 时，始终优先解析 bot（观测档也生效）。"""
+    """平台已配置全局 bot 时始终优先解析 bot。"""
     try:
         from src.kernel.repo_key import parse_repo_key
         _prov = parse_repo_key(repo_key or "")[0]
         if not _prov:
-            return False
-        if _agent_credential_mode(_prov) == "owner_allowed":
             return False
         return global_bot_configured(_prov)
     except Exception:
@@ -306,11 +278,11 @@ def _audit_identity_event(repo_key: str, provider_name: str,
         return
     _USER_IDENTITY_AUDIT_AT[_key] = _now
     try:
-        from src.domains.mgmt.auth.audit import log_audit
+        from src.kernel.security_audit import emit as _emit
         _evt = ("repo_agent_identity_fallback"
                 if agent_identity == AGENT_IDENTITY_OWNER
                 else "repo_agent_identity_resolved")
-        log_audit(_evt, detail={
+        _emit(_evt, {
             "repo_key": str(repo_key or ""),
             "provider": str(provider_name or ""),
             "credential_level": str(credential_level or ""),
@@ -369,10 +341,10 @@ class TokenResult:
     expired: bool = False         # 是否已标记过期（用户 token status=4 时 expired=True 但仍返回 token）
     issue_id: str = ""            # R20.6.1: 自循环检测用——is_self_loop_actor 需要查 running task
     config_level: str = ""        # FR-10.3: 配置级别（不受过期短路影响，供自循环检测读取）
-    stage: str = ""               # Issue #3713: 显式失败分类（empty/undecryptable/expired），
+    stage: str = ""               # 显式失败分类（empty/undecryptable/expired），
                                   # 空串 = 未失败。换券面渲染 424+stage，任务面渲染
                                   # credential_<stage>（分类统一、渲染分离）。
-    attribution: str = ""         # Issue #3923: 归因状态（CREDENTIAL_ATTRIBUTIONS）。
+    attribution: str = ""         # 归因状态（CREDENTIAL_ATTRIBUTIONS）。
                                   # resolved/no_credential 是「跑完了」，unavailable/unattributed
                                   # 是「跑不了/没跑完」——后者严禁当成「没配凭据」。
     attribution_detail: str = ""  # 归因不可用的原因（端口名/异常摘要），只用于日志与事实陈述。

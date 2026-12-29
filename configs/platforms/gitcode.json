@@ -35,7 +35,6 @@
   "webhook_verify": "hmac",
   "webhook_dialect": "gitee_v5",
   "webhook_secret_mode": "random_secret",
-  "agent_credential_mode": "bot_required",
   "pr_head_filter": "bare_ref",
   "clone_auth": "x_access_token",
   "branch_create_form": "form",

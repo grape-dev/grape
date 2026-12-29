@@ -16,7 +16,6 @@
     "bot_username": "该平台 bot 账号登录名（self-loop 判定 / 协作者邀请用；留空=该平台无 bot 身份）",
     "webhook_dialect": "托管 webhook 形态：gitlab_v4=/projects/{id}/hooks 家族（自建实例复用）",
     "webhook_secret_mode": "webhook 验签密钥模式：random_secret / token_compare",
-    "agent_credential_mode": "Agent 凭据身份形态：bot_required / owner_allowed",
     "ca_bundle": "自建实例 TLS CA：PEM 绝对路径，仅 git 传输注入 http.sslCAInfo；空=系统 CA"
   },
   "name": "GitLab",
@@ -39,7 +38,6 @@
   "issue_write_form": "repo_path",
   "webhook_dialect": "gitlab_v4",
   "webhook_secret_mode": "random_secret",
-  "agent_credential_mode": "bot_required",
   "ca_bundle": "",
   "pat_create_url": "https://gitlab.com/-/user_settings/personal_access_tokens",
   "webhook_action_map": {

@@ -24,8 +24,6 @@ def _isolate_ports_and_caches(monkeypatch):
     from issue_3713_fakes import restore_ports, snapshot_ports
     import src.kernel.token_resolver as tr
 
-    # 默认观测档下验证硬阻断契约的用例统一显式开启强制档；观测档行为单独覆盖。
-    monkeypatch.setenv("GRAPE_AGENT_IDENTITY_ENFORCE", "1")
     snap = snapshot_ports()
     if hasattr(tr, "clear_global_bot_config_cache"):
         tr.clear_global_bot_config_cache()
@@ -41,26 +39,24 @@ def _isolate_ports_and_caches(monkeypatch):
             tr.clear_user_identity_audit_state()
 
 
-def test_platform_card_splits_webhook_secret_and_agent_credential_modes():
+def test_platform_card_secret_mode_single_source_and_no_identity_switch():
     from src.domains.runtime.vcs.platform_card import build_platform_card
 
     card = build_platform_card("gitcode", _card_raw())
     assert card.webhook_secret_mode == "random_secret"
     assert card.webhook_path_b is True
-    assert card.agent_credential_mode == "bot_required"
+    assert not hasattr(card, "agent_credential_mode")
 
     for provider in ("github", "gitee", "gitlab"):
         other = build_platform_card(provider, _card_raw(provider))
-        assert other.agent_credential_mode == "bot_required"
         assert _card_raw(provider).get("webhook_secret_mode") in ("random_secret", "token_compare")
-        assert _card_raw(provider).get("agent_credential_mode") == "bot_required"
+        assert _card_raw(provider).get("agent_credential_mode") is None
+        assert other.webhook_path_b is (other.webhook_secret_mode == "random_secret")
 
-    raw = dict(_card_raw(), webhook_secret_mode="token_compare",
-               agent_credential_mode="owner_allowed")
+    raw = dict(_card_raw(), webhook_secret_mode="token_compare")
     split = build_platform_card("gitcode", raw)
     assert split.webhook_secret_mode == "token_compare"
     assert split.webhook_path_b is False
-    assert split.agent_credential_mode == "owner_allowed"
 
 
 def _install(monkeypatch, world):
@@ -122,11 +118,11 @@ def test_token_resolver_global_bot_expired_blocks_owner_fallback(monkeypatch):
 def test_token_resolver_no_global_bot_marks_user_owner_and_audits(monkeypatch):
     from issue_3713_fakes import CredWorld
     from src.kernel.token_resolver import resolve_exec_token
-    import src.domains.mgmt.auth.audit as audit
+    import src.kernel.security_audit as sa
 
     audit_calls = []
-    monkeypatch.setattr(audit, "log_audit",
-                        lambda _evt, **kw: audit_calls.append(kw.get("detail") or {}))
+    monkeypatch.setattr(sa, "emit",
+                        lambda _evt, detail=None, **_kw: audit_calls.append(detail or {}))
     world = CredWorld(rc_value=None, host_user_id="owner-1",
                       user_tokens={"owner-1": "OWNER_PAT"},
                       global_bot="", host_username="grape_bot")
@@ -271,8 +267,6 @@ def test_auto_upgrade_probe_failure_blocks_without_bot_write(monkeypatch):
                         lambda *a, **k: {"ok": False, "reason": "permission_probe_failed"})
     monkeypatch.setattr(udb, "_update_repo_bot_token",
                         lambda *a, **k: updates.append((a, k)))
-    monkeypatch.setattr(udb, "set_managed_repo_agent_identity",
-                        lambda rk, ident: True)
     monkeypatch.setattr(udb, "set_meta_value", lambda k, v: True)
     monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
                         lambda evt, **kw: audits.append((evt, kw.get("detail"))))
@@ -287,7 +281,7 @@ def test_auto_upgrade_webhook_failure_blocks_not_bot(monkeypatch):
     import src.domains.mgmt.user.db as udb
     from src.domains.mgmt.user import repo_manager as rm
 
-    identities, updates, audits = [], [], []
+    updates, audits = [], []
     monkeypatch.setattr(udb, "_query_path_b_repos",
                         lambda provider: [{"repo_key": "gitcode:o/r",
                                            "repo_owner": "o", "repo_name": "r",
@@ -300,10 +294,6 @@ def test_auto_upgrade_webhook_failure_blocks_not_bot(monkeypatch):
     monkeypatch.setattr(udb, "_rebuild_webhook_with_bot_token", lambda *a, **k: None)
     monkeypatch.setattr(udb, "_update_repo_bot_token",
                         lambda *a, **k: updates.append((a, k)))
-    monkeypatch.setattr(udb, "set_managed_repo_agent_identity",
-                        lambda rk, ident: identities.append(ident))
-    monkeypatch.setattr(udb, "set_managed_repo_agent_identities",
-                        lambda updates: identities.extend(updates.values()) or True)
     monkeypatch.setattr(udb, "set_meta_value", lambda k, v: True)
     monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
                         lambda evt, **kw: audits.append((evt, kw.get("detail"))))
@@ -311,7 +301,6 @@ def test_auto_upgrade_webhook_failure_blocks_not_bot(monkeypatch):
     assert out["upgraded"] == 0
     assert out["blocked"][0]["reason"] == "webhook_rebuild_failed"
     assert not updates
-    assert "bot" not in identities and "blocked" in identities
     assert any(e == "path_b_blocked" for e, _ in audits)
 
 
@@ -489,26 +478,18 @@ def test_owner_fallback_audit_structured(monkeypatch):
     assert audits[-1][1]["agent_identity"] == "owner"
 
 
-def test_enforcement_default_is_observe_until_explicitly_enabled(monkeypatch):
+def test_identity_flag_env_does_not_bypass_blocking(monkeypatch):
     import src.kernel.token_resolver as tr
     from issue_3713_fakes import CredWorld
 
-    monkeypatch.delenv("GRAPE_AGENT_IDENTITY_ENFORCE", raising=False)
-    assert tr.agent_identity_enforcement_enabled() is False
+    monkeypatch.setenv("GRAPE_AGENT_IDENTITY_ENFORCE", "0")
     world = CredWorld(rc_value=None, host_user_id="owner-1",
                       user_tokens={"owner-1": "OWNER_PAT"},
                       global_bot="GLOBAL_BOT", global_status="expired",
                       host_username="grape_bot")
     _install(monkeypatch, world)
     res = tr.resolve_exec_token("gitcode:acme/demo")
-    # 观测档不硬阻断，可回落 owner 并保留身份字段
-    assert res.token == "OWNER_PAT"
-    assert res.credential_level == "user" and res.agent_identity == "owner"
-
-    monkeypatch.setenv("GRAPE_AGENT_IDENTITY_ENFORCE", "1")
-    tr.clear_global_bot_config_cache()
-    res2 = tr.resolve_exec_token("gitcode:acme/demo")
-    assert res2.token == "" and res2.stage == "bot_permission_required"
+    assert res.token == "" and res.stage == "bot_permission_required"
 
 
 def test_get_task_token_prefers_bot_and_blocks_owner_bypass(monkeypatch):
@@ -532,12 +513,12 @@ def test_get_task_token_prefers_bot_and_blocks_owner_bypass(monkeypatch):
 
 def test_bot_resolution_audit_has_credential_level_and_identity(monkeypatch):
     from issue_3713_fakes import CredWorld
-    import src.domains.mgmt.auth.audit as audit
+    import src.kernel.security_audit as sa
     from src.kernel.token_resolver import resolve_exec_token
 
     audits = []
-    monkeypatch.setattr(audit, "log_audit",
-                        lambda evt, **kw: audits.append((evt, kw.get("detail") or {})))
+    monkeypatch.setattr(sa, "emit",
+                        lambda evt, detail=None, **_kw: audits.append((evt, detail or {})))
     world = CredWorld(rc_value=None, host_user_id="owner-1",
                       user_tokens={"owner-1": "OWNER_PAT"},
                       global_bot="GLOBAL_BOT", host_username="grape_bot")
@@ -561,7 +542,6 @@ def test_repair_owner_fallback_writes_blocked_meta(monkeypatch):
         "db_bot_token_field": "bot", "db_token_field": "webhook"})
     monkeypatch.setattr(rm, "ensure_bot_maintainer",
                         lambda *a, **k: {"ok": False, "reason": "permission_probe_failed"})
-    monkeypatch.setattr(udb, "set_managed_repo_agent_identities", lambda updates: True)
     monkeypatch.setattr(udb, "set_meta_value", lambda k, v: metas.append((k, v)))
     monkeypatch.setattr(audit, "log_audit",
                         lambda evt, **kw: audits.append((evt, kw.get("detail") or {})))

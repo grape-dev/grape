@@ -2664,9 +2664,14 @@ def _rc_bot_permission_state(provider: str, bot_token: str, owner: str, repo_nam
                 _level = int(_res.get("access_level") or 0)
             except (TypeError, ValueError):
                 _level = 0
-            _writer = (bool(_res.get("is_maintainer")) or _level >= 30
-                       or _role in ("push", "write", "maintain", "maintainer",
-                                    "admin", "developer"))
+            from src.domains.mgmt.user.repo_manager import (
+                _BOT_AGENT_WRITE_ACCESS_LEVEL,
+                _BOT_AGENT_WRITE_ROLES,
+            )
+            _writer = (bool(_res.get("is_maintainer"))
+                       or _level >= _BOT_AGENT_WRITE_ACCESS_LEVEL
+                       or _role in _BOT_AGENT_WRITE_ROLES
+                       or _role in ("write", "developer"))
         return "valid" if _writer else "invalid"
     return "unknown"
 
@@ -3386,7 +3391,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                              bot_username=(_gh_bot_username if not _gh_use_path_b else ""), org_id=_org_id,
                                              host_user_id=(user["id"] if _gh_use_path_b else 0), webhook_secret=_gh_webhook_secret,
                                              agent_identity=_gh_agent_identity,
-                                             # Issue #4241：落盘本次实际注册地址
                                              webhook_url=webhook_url)
                     if _gh_owner_webhook:
                         
@@ -3420,7 +3424,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                      bot_username=(_gh_bot_username if not _gh_use_path_b else ""), org_id=_org_id,
                                      host_user_id=(user["id"] if _gh_use_path_b else 0), webhook_secret=_gh_webhook_secret,
                                      agent_identity=_gh_agent_identity,
-                                     # Issue #4241：落盘本次实际注册地址
                                      webhook_url=webhook_url)
             if _gh_owner_webhook:
                 
@@ -3606,7 +3609,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 _vcs_source = ""
                 _bot_usable = False
                 _mark("partial", "rebind_bot", "仓库级机器人凭据已失效，已重新邀请机器人")
-        # rc 校验已前移到预检之前（Issue #5472 复审 minor），此处只消费结果。
         from src.kernel.token_resolver import agent_credential_requires_bot
         _global_bot_required = agent_credential_requires_bot(provider)
         _global_bot_ready = bool(global_bot_token and global_bot_username)
@@ -3715,8 +3717,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                      bot_username=_bot_db_fields(_hcfg, usable=_bot_usable)[1],
                                      org_id=_org_id,
                                      host_user_id=(user["id"] if (_use_path_b and _vcs_source != "rc") else 0), webhook_secret=_webhook_secret,
-                                     agent_identity=_agent_identity,
-                                     # Issue #4241：落盘本次实际注册地址
                                      webhook_url=webhook_url)
             return _apply_credential_gate(
                 repo_key, {"message": ("仓库已托管（已重建 webhook）" if _hook_rebuilt
@@ -3763,8 +3763,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                  bot_username=_bot_db_fields(_hcfg, usable=_bot_usable)[1],
                                  org_id=_org_id,
                                  host_user_id=(user["id"] if (_use_path_b and _vcs_source != "rc") else 0), webhook_secret=_webhook_secret,
-                                 agent_identity=_agent_identity,
-                                 # Issue #4241：落盘本次实际注册地址
                                  webhook_url=webhook_url)
         return _apply_credential_gate(
             repo_key, {"message": "仓库托管成功", "webhook_id": hook_id,
@@ -4426,7 +4424,6 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             "webhook_secret": _webhook_secret,
             
             "webhook_url": webhook_url,
-            "agent_identity": _repair_agent_identity,
             _cfg["db_token_field"]: _db_wh_token,
             _cfg["db_bot_token_field"]: _bot_tok_db,
         }
@@ -4511,7 +4508,7 @@ def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> No
 
 @router.get("/agent-identity/inventory", operation_id="repos_identity_inventory",
             summary="Inventory path B repos needing bot identity",
-            description="Issue #8312: inventory existing path B repos for batch bot-identity repair.")
+            description="Inventory existing path B repos for batch bot-identity repair.")
 def list_agent_identity_inventory(provider: str = "gitcode",
                                   user: dict = Depends(require_admin)):
     from src.domains.mgmt.user.repo_manager import inventory_owner_fallback_repos
@@ -4521,7 +4518,7 @@ def list_agent_identity_inventory(provider: str = "gitcode",
 
 @router.post("/agent-identity/repair", operation_id="repos_identity_repair",
              summary="Repair path B repos bot identity",
-             description="Issue #8312: batch repair existing path B repos; failures go to blocked list.")
+             description="Batch repair existing path B repos; failures go to blocked list.")
 def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
     from src.domains.mgmt.user.repo_manager import repair_owner_fallback_repos
     provider = str((body or {}).get("provider") or "gitcode")
@@ -4531,7 +4528,7 @@ def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
 
 @router.get("/agent-identity/blocked", operation_id="repos_blocked_identities",
             summary="List blocked agent identities",
-            description="Issue #8312: management visibility for path B upgrade blocked repos.")
+            description="Management visibility for path B upgrade blocked repos.")
 def list_blocked_agent_identity_repos(provider: str = "",
                                       offset: int = Query(0, ge=0),
                                       limit: int = Query(200, ge=1, le=500),
@@ -4549,6 +4546,22 @@ def list_blocked_agent_identity_repos(provider: str = "",
         personal_org=_personal_org, offset=offset, limit=limit)
     return {"provider": provider, "blocked_repos": rows,
             "count": len(rows)}
+
+
+def _derived_agent_identity(repo_key: str, has_bot: bool, hosted: bool,
+                            blocked_keys: set) -> str:
+    if repo_key in blocked_keys:
+        return "blocked"
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        from src.kernel.token_resolver import global_bot_configured
+        _prov = parse_repo_key(repo_key or "")[0]
+        if has_bot or (_prov and global_bot_configured(_prov)):
+            return "bot"
+    except Exception:
+        if has_bot:
+            return "bot"
+    return "owner" if hosted else ""
 
 
 @router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
@@ -4613,6 +4626,15 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         _bot_cred_map = user_db.repo_has_bot_credential_bulk(_repo_keys)
     except Exception as _bce:  
         log.warning(f"list_managed_repos bot credential bulk failed: {_bce}")
+    try:
+        _blocked_identity = {
+            b["repo_key"] for b in user_db.get_path_b_blocked_repos(
+                user_id=str(user.get("id") or ""), org_id=org_id,
+                personal_org=_personal_org)
+        }
+    except Exception as _bid:
+        log.warning(f"list_managed_repos blocked identity lookup failed: {_bid}")
+        _blocked_identity = set()
     for r in repos:
         _st = _cred_states.get(r["repo_key"])
         if _st is not None:
@@ -4675,8 +4697,9 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         
         "has_bot_token": bool(_bot_cred_map.get(r["repo_key"], False)),
         "host_status": _cred_flags[r["repo_key"]]["host_status"],
-        "agent_identity": r.get("agent_identity", "") or "",
-        # Issue #6677：推送凭据健康与到期登记/最近校验时间（只读投影）。
+        "agent_identity": _derived_agent_identity(
+            r["repo_key"], bool(_bot_cred_map.get(r["repo_key"], False)),
+            bool(r.get("host_user_id")), _blocked_identity),
         "push_credential_health": _cred_flags[r["repo_key"]].get("push_credential_health", ""),
         "expires_at": _cred_flags[r["repo_key"]].get("expires_at", ""),
         "checked_at": _cred_flags[r["repo_key"]].get("checked_at", ""),

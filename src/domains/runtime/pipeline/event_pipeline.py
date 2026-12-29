@@ -12147,7 +12147,7 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
     """
     if not repository or not issue_number:
         return
-    # Issue #8312：回帖身份一律优先 bot（仓库 bot → 全局 bot）。调用方传入的 token
+    # 回帖身份一律优先 bot（仓库 bot → 全局 bot）。调用方传入的 token
     # 可能是 task 行/执行链里的 owner 个人 token，不能让结论以 owner 发出。
     _rk_early = repo_key or repository
     _bot_tok_issue = ""

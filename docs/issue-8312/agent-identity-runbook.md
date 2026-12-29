@@ -12,9 +12,8 @@
 3. 评论作者显示为仓库所有者账号，而不是 `grape_bot`。
 
 ## 修复
-- 平台卡拆分独立能力位：`webhook_secret_mode`（random_secret/token_compare，仅 webhook 验签）与
-  `agent_credential_mode`（bot_required/owner_allowed，Agent 身份链）。
-- 四个平台统一契约：仓库级 bot 优先，否则已配置的全局 bot；`agent_identity=bot`。
+- 平台卡仅保留 `webhook_secret_mode`（random_secret/token_compare，仅 webhook 验签）作为配置项，不落 DB 列；`webhook_path_b` 只作为兼容读别名。
+- 四个平台统一固定契约：仓库级 bot 优先，否则已配置的全局 bot；`agent_identity=bot`，不提供平台级身份开关。
   机器人未入仓/权限不足时必须邀请/接受邀请并复核 Maintainer(access_level>=40)，
   补不上则显式阻断 `bot_permission_required` 并写审计，禁止回退个人 token。
 - 仅未配置全局 bot 时允许个人凭据，并显式标记 `credential_level=user`、
@@ -25,19 +24,18 @@
   `bot_identity_missing` 并阻断；A2A skipped_nodes 与 review_anchor 同口径。
 
 ## 门禁
-- 平台卡能力位跨表读链路校验（`webhook_secret_mode` / `agent_credential_mode` 列贯通）。
+- 平台卡 `webhook_secret_mode` 单向派生 `webhook_path_b`，不再互推。
 - TokenResolver / credential_resolver bot-first 单测与 owner fallback 断言。
 - 托管邀请接受不得再受 `_use_path_b` 门控。
 - #5374 随机密钥回归、#5993 provider 中立门禁回归保持通过。
 
 ## 排障检查项
-1. 查仓库 `managed_repos.agent_identity`：`bot` / `owner`（未配置全局 bot）/ `blocked`（补齐失败）。
+1. 身份按现有事实推导（仓库级 bot 凭据 / 全局 bot 配置）；阻断状态只读 `path_b_blocked_repos_<provider>` meta。
 2. 查审计 `bot_permission_required` / `path_b_blocked` / `repo_agent_identity_fallback` 的
    `repo_key`、`credential_level`、`agent_identity` 字段。
 3. 用全局 bot token 调 `collaborators/{bot}/permission` 复核管理档
    （GitHub maintain/admin；GitCode/Gitee/GitLab Maintainer，`access_level >= 40`）。
-4. 确认平台卡 `agent_credential_mode=bot_required`，GitCode/GitLab 为
-   `webhook_secret_mode=random_secret`。
+4. 确认平台卡 GitCode/GitLab 为 `webhook_secret_mode=random_secret`，且无平台级身份开关。
 5. 复核 `grape_t_repo_credentials` 存在该仓 `cred_type='bot'` 行。
 6. 权限门槛区分：Agent 写门槛（评论/建 PR/推送/执行写回）GitHub 接受
    push/maintain/admin，GitLab/Gitee/GitCode 接受 write/Developer 及以上；管理门槛

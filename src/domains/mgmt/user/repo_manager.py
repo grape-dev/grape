@@ -656,7 +656,7 @@ def accept_invite_for_repo(token: str, owner: str, repo: str, provider: str = ""
         return False
     if provider:
         try:
-            _wd = _dialect_of(provider)
+            _wd = _collab_family(provider)
             _name = _ACCEPT_NAMES.get(_wd)
         except Exception:
             _name = None
@@ -1693,7 +1693,6 @@ def get_hosting_provider_config(provider: str) -> dict:
         "bot_token": get_global_bot_token_for(provider),
         "webhook_path_b": bool(getattr(_pc, "webhook_path_b", False)),
         "webhook_secret_mode": str(getattr(_pc, "webhook_secret_mode", "") or ""),
-        "agent_credential_mode": str(getattr(_pc, "agent_credential_mode", "") or "bot_required"),
         # Issue #5993 能力位透传：gitee_v5 家族（gitcode/gitee）v5 hooks 查询
         # 401/404 需上报可操作 502 详情（卡派生，调用方不写方言分支）。
         "webhook_query_40x_detail": bool(getattr(_pc, "webhook_query_40x_detail", False)),
@@ -3151,8 +3150,21 @@ def _template_source_downloader(source_platform: str, ref: str = ""):
 _COLLAB_FUNC_NAMES = {
     "github_web": ("add_github_collaborator", "remove_github_collaborator"),
     "gitee_v5": ("add_collaborator", "remove_collaborator"),
+    "gitee_generic": ("add_gitee_collaborator", "remove_gitee_collaborator"),
     "gitlab_v4": ("add_gitlab_collaborator", "remove_gitlab_collaborator"),
 }
+
+
+def _collab_family(provider: str) -> str:
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        _ad = create_provider(provider)
+        _fam = str(getattr(_ad, "collaborator_family", "") or "")
+        if _fam:
+            return _fam
+    except Exception:
+        pass
+    return _dialect_of(provider)
 
 
 def get_collaborator_funcs(provider: str):
@@ -3162,10 +3174,11 @@ def get_collaborator_funcs(provider: str):
         raise ValueError(
             f"未知 VCS 平台 '{provider}'：未配置平台卡，无法派生协作者能力。")
     _wd = getattr(_pc, "webhook_dialect", "") or ""
-    _names = _COLLAB_FUNC_NAMES.get(_wd)
+    _key = _collab_family(provider)
+    _names = _COLLAB_FUNC_NAMES.get(_key)
     if _names is None:
         raise ValueError(
-            f"平台 '{provider}' 协作者形态未支持（webhook_dialect={_wd!r}）："
+            f"平台 '{provider}' 协作者形态未支持（webhook_dialect={_wd!r}, family={_key!r}）："
             f"请声明已实现的方言（{'/'.join(_COLLAB_FUNC_NAMES)}）")
     return tuple(globals()[n] for n in _names)
 
@@ -3235,8 +3248,26 @@ _REPO_TOKEN_GETTERS = {
 _ACCEPT_NAMES = {
     "github_web": "accept_github_invite",
     "gitee_v5": "accept_invite_for_repo",
+    "gitee_generic": "accept_gitee_invite",
     "gitlab_v4": "accept_gitlab_invite",
 }
+
+
+def add_gitee_collaborator(api_token, owner, repo, username, permission="maintainer"):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitee").add_collaborator(
+        api_token, owner, repo, username, permission)
+
+
+def remove_gitee_collaborator(api_token, owner, repo, username):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitee").remove_collaborator(api_token, owner, repo, username)
+
+
+def accept_gitee_invite(bot_token, owner, repo):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitee").accept_collaborator_invite(
+        bot_token, owner, repo)
 
 
 def add_gitlab_collaborator(api_token, owner, repo, username, permission="maintainer"):
@@ -3370,7 +3401,7 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
                                login: str) -> dict:
     """归一化某用户权限 **并保留三态**：``{"state", "is_maintainer", "is_writer", "role", "access_level"}``。
 
-    state（Issue #5464 复审 CS3-01）：
+    state：
     - ``ok``     上游 200，权限数据有效；
     - ``denied`` 上游明确 401/403/404（离仓、令牌失效、仓库不可见）；
     - ``unknown`` 网络错误/无限流状态/方言不支持——瞬时故障，调用方不得据此删凭据。
@@ -3441,11 +3472,7 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
 
 
 
-_BOT_WRITE_ROLES = ("admin", "maintain", "push")
-
-
-_BOT_WRITE_ACCESS_LEVEL = 40
-# ── Issue #5472：仓库级 bot 凭据有效性校验 / 失效清理 ──────────────────────
+# ── 仓库级 bot 凭据有效性校验 / 失效清理 ──────────────────────
 # Agent 写门槛（评论/建 PR/推送/执行写回）与管理门槛（托管/repair/存量邀请/
 # webhook）分开判定：validate_repo_bot_credential 只判 Agent 写可用性。
 
@@ -3458,7 +3485,7 @@ def _bot_cred_result(state: str, reason: str, http_code: int = 0,
 
 def validate_repo_bot_credential(provider: str, token: str, owner: str,
                                  repo: str, bot_username: str = "") -> dict:
-    """校验仓库级 bot 是否仍具备 Agent 写权限（Issue #5472 / #8312）。
+    """校验仓库级 bot 是否仍具备 Agent 写权限。
 
     返回 ``{"usable": bool, "state": "valid"|"invalid"|"unknown",
     "reason": str, "http_code": int, "permission": dict}``。
@@ -3701,6 +3728,13 @@ def _perm_adapter(provider, token, owner, repo, login):
 
 
 def _perm_gitee_v5(provider, token, owner, repo, login):
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        _ad = create_provider(provider)
+    except Exception:
+        _ad = None
+    if getattr(_ad, "permission_probe_returns_role_dict", False):
+        return _perm_adapter(provider, token, owner, repo, login)
     data = get_member_permission(token, owner, repo, login) or {}
     try:
         lvl = int(data.get("access_level", 0) or 0)
@@ -3812,8 +3846,10 @@ def ensure_bot_maintainer(provider: str, owner: str, repo: str,
 
 def inventory_owner_fallback_repos(provider: str = "gitcode") -> list[dict]:
     """盘点 host_user_id>0 且无仓库级 bot 凭据的存量托管仓。"""
-    from src.domains.mgmt.user.db import _query_path_b_repos
+    from src.domains.mgmt.user.db import _query_path_b_repos, get_path_b_blocked_repos
     rows = _query_path_b_repos(provider)
+    blocked = {str(b.get("repo_key") or "")
+               for b in get_path_b_blocked_repos(provider) or []}
     out = []
     for row in rows or []:
         _rk = str(row.get("repo_key") or "")
@@ -3823,23 +3859,21 @@ def inventory_owner_fallback_repos(provider: str = "gitcode") -> list[dict]:
             "repo_owner": str(row.get("repo_owner") or ""),
             "repo_name": str(row.get("repo_name") or ""),
             "host_user_id": row.get("host_user_id"),
-            "agent_identity": "blocked",
-            "marked": str(row.get("agent_identity") or ""),
+            "agent_identity": "blocked" if _rk in blocked else "owner",
         })
     return out
 
 
 def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = True,
                                 host_token_getter=None) -> dict:
-    """Issue #8312：存量个人托管仓批量补齐 bot 维护者；补不齐的落入 fallback 清单。"""
+    """存量个人托管仓批量补齐 bot 维护者；补不齐的落入 fallback 清单。"""
     from src.api.deps import get_user_token_for
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
-    from src.domains.mgmt.user.db import set_managed_repo_agent_identity
     rows = inventory_owner_fallback_repos(provider)
     result = {"mode": "dry-run" if dry_run else "execute", "provider": provider,
               "scanned": len(rows), "repaired": [], "fallback": []}
     cfg = {} if dry_run else get_hosting_provider_config(provider)
-    updates: dict = {}
+    import time as _time
     for row in rows:
         rk = row["repo_key"]
         owner = row["repo_owner"]
@@ -3847,6 +3881,7 @@ def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = Tr
         if dry_run:
             result["fallback"].append({"repo_key": rk, "reason": "pending"})
             continue
+        _time.sleep(0.2)
         try:
             bot_token = cfg.get("bot_token") or ""
             bot_username = cfg.get("bot_username") or ""
@@ -3865,23 +3900,14 @@ def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = Tr
                 add_managed_repo(
                     rk, owner, repo,
                     **{cfg.get("db_bot_token_field") or "bot": bot_token},
-                    bot_username=bot_username, agent_identity="bot")
-                updates[rk] = "bot"
+                    bot_username=bot_username)
                 result["repaired"].append({"repo_key": rk, "bot_status": "ok"})
             else:
-                updates[rk] = "blocked"
                 result["fallback"].append({
                     "repo_key": rk,
                     "reason": str(out.get("reason") or out.get("bot_status") or "")})
         except Exception as e:
-            updates[rk] = "blocked"
             result["fallback"].append({"repo_key": rk, "reason": type(e).__name__})
-    if updates:
-        try:
-            from src.domains.mgmt.user.db import set_managed_repo_agent_identities
-            set_managed_repo_agent_identities(updates)
-        except Exception:
-            pass
     if not dry_run:
         try:
             import json as _json
@@ -3908,7 +3934,7 @@ def accept_bot_invite(provider: str, bot_token: str, owner: str, repo: str) -> b
         _wd = _dialect_of(provider)
     except Exception:
         _wd = ""
-    _accept_name = _ACCEPT_NAMES.get(_wd)
+    _accept_name = _ACCEPT_NAMES.get(_collab_family(provider))
     if _accept_name is not None:
         try:
             return bool(globals()[_accept_name](bot_token, owner, repo))
@@ -3936,7 +3962,7 @@ def invite_bot_collaborator(provider: str, api_token: str, bot_token: str,
     ok = _res[0] if isinstance(_res, tuple) else bool(_res)
     if not ok:
         return False
-    _accept_name = _ACCEPT_NAMES.get(_wd)
+    _accept_name = _ACCEPT_NAMES.get(_collab_family(provider))
     if _accept_name is not None:
         try:
             globals()[_accept_name](bot_token, owner, repo)

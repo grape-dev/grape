@@ -57,10 +57,6 @@ class TokenCapability(ABC):
     def get_user_login(self, token: str) -> str:
         pass
 
-    def agent_credential_mode(self) -> str:
-        """Agent 凭据身份形态（bot_required/owner_allowed）。"""
-        return "bot_required"
-
     def token_expiry(self, token: str) -> dict:
         return {}
 
@@ -180,15 +176,14 @@ class VCSProvider(TokenCapability, RepoCapability, WebhookCapability, NamespaceC
 
 class GenericVcsProvider(VCSProvider):
 
+    collaborator_family = ""
+
     def __init__(self, card):
         self._card = card
 
     @property
     def provider_name(self) -> str:
         return self._card.provider
-
-    def agent_credential_mode(self) -> str:
-        return str(getattr(self._card, "agent_credential_mode", "") or "bot_required")
 
     def _http_with_headers(self, method: str, path: str, token: str,
                            data: dict | None = None, form: bool = False,

@@ -403,10 +403,6 @@ def log_audit(
         log.warning(f"Audit log failed: {e}")
 
 
-    "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
-    "event_header", "webhook_verify", "webhook_dialect", "webhook_secret_mode",
-    "agent_credential_mode", "pr_head_filter", "clone_auth",
-
 def mask_email(email: str) -> str:
     if not email or "@" not in email:
         return email
@@ -637,8 +633,6 @@ EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
     "security_plaintext_scrub",
     # Issue #6859：逐 PR 审查锚点 PUT 写入留痕（未登记的类型会被 log_audit 丢弃）。
     "pr_review_anchor_set",
-    # Issue #8312：凭据解析 result 身份审计（写 audit_logs.detail JSON，不新增字段）。
-    "repo_agent_identity_resolved",
 })
 
 
