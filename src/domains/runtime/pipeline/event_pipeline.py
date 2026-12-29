@@ -1,5 +1,5 @@
 """事件处理管道：归一化 → 路由 → 存储 → Agent 执行"""
-import hashlib, json, os, re, time, uuid, threading
+import hashlib, json, os, re, sqlite3, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR, env_int
@@ -3831,40 +3831,17 @@ def _mark_scene_recommend_work_branch_env(env: dict, evt, flag: bool = False) ->
     env.pop("GRAPE_WORK_BRANCH_MISSING", None)
 
 
+_A2A_BASELINE_EVENT_TYPES = ("a2a_event", "cross_scene_handoff")
+
+
 def _event_a2a_payload(evt: dict | None) -> dict:
     if not isinstance(evt, dict):
         return {}
     _event_type = str(evt.get("type") or evt.get("event_type") or "").strip().lower()
-    if _event_type not in ("a2a_event", "cross_scene_handoff"):
+    if _event_type not in _A2A_BASELINE_EVENT_TYPES:
         return {}
     _payload = evt.get("payload")
     return _payload if isinstance(_payload, dict) else {}
-
-
-def _event_payload_work_branch(evt: dict | None) -> str:
-    _payload = _event_a2a_payload(evt)
-    if not _payload:
-        return ""
-    _wb = str(_payload.get("work_branch") or "").strip()
-    if _wb:
-        return _wb
-    _cc = _payload.get("carried_context")
-    if isinstance(_cc, dict):
-        return str(_cc.get("work_branch") or "").strip()
-    return ""
-
-
-def _event_payload_source_scene(evt: dict | None) -> str:
-    _payload = _event_a2a_payload(evt)
-    if not _payload:
-        return ""
-    _sid = str(_payload.get("source_scene_id") or "").strip()
-    if _sid:
-        return _sid
-    _cc = _payload.get("carried_context")
-    if isinstance(_cc, dict):
-        return str(_cc.get("source_scene_id") or "").strip()
-    return ""
 
 
 def _persist_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
@@ -3889,10 +3866,15 @@ def _persist_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
     if _updates:
         try:
             from src.domains.runtime.event_store import merge_event_payload
-            merge_event_payload(int(seq), _updates)
-        except Exception as _pe:
-            log.warning(f"Pipeline: a2a baseline payload sync failed seq={seq} "
-                        f"repo={repo_key or '-'}: {_pe}")
+        except ImportError as _pe:
+            log.warning(f"Pipeline: a2a baseline payload sync skipped seq={seq} "
+                        f"repo={repo_key or '-'} exc={type(_pe).__name__}: {_pe}")
+        else:
+            try:
+                merge_event_payload(int(seq), _updates)
+            except (TypeError, ValueError, KeyError, sqlite3.Error) as _pe:
+                log.warning(f"Pipeline: a2a baseline payload sync failed seq={seq} "
+                            f"repo={repo_key or '-'} exc={type(_pe).__name__}: {_pe}")
 
 
 def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
