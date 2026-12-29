@@ -8622,13 +8622,10 @@ def _has_termination_attribution(task_errors) -> bool:
 def _merge_engine_anomaly_summary(failure_info, task_errors):
     if not isinstance(failure_info, dict):
         return failure_info
-    from src.domains.runtime.agents.executor import ENGINE_ANOMALY_ERROR_CODE
-    records = [e for e in (task_errors or [])
-               if isinstance(e, dict)
-               and str(e.get("error_code") or "") == ENGINE_ANOMALY_ERROR_CODE]
-    if not records:
+    from src.domains.runtime.agents.failure_info import engine_failure_record
+    last = engine_failure_record(task_errors)
+    if not last:
         return failure_info
-    last = records[-1]
     if not failure_info.get("error_code"):
         failure_info["error_code"] = last.get("error_code")
     if failure_info.get("exit_code") is None and last.get("exit_code") is not None:
@@ -10876,7 +10873,8 @@ def _fail_task_backend_session_sandbox_retry(state):
         from src.domains.runtime.engine import backend_failover as _bf
         _fo = _bf.handle_task_failure(
             state.task_id, state.task, state.error, state.exit_code,
-            error_kind=_bf.structured_empty_kind(state.task_errors))
+            error_kind=_bf.structured_empty_kind(state.task_errors),
+            task_errors=state.task_errors)
         if _fo in ("requeued", "already_requeued"):
             log.info(f"Task {state.task_id}: backend unavailable → failover {_fo}, "
                      f"skip fail_task (exit={state.exit_code})")
@@ -11331,6 +11329,17 @@ def _fail_task_errors_and_status_update(state):
         pass
     if isinstance(state.term_rd, dict) and state.term_rd.get("entry"):
         _term_extra.append(state.term_rd["entry"])
+    try:
+        from src.domains.runtime.agents.failure_info import engine_anomaly_task_entry
+        _engine_entry = engine_anomaly_task_entry(state.task_errors)
+        if _engine_entry:
+            _term_extra.append(_engine_entry)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as _eae:
+        log.debug(f"_fail_task_errors_and_status_update: engine anomaly entry skipped: {_eae}")
+    except Exception as _eae:
+        log.warning(
+            f"_fail_task_errors_and_status_update: engine anomaly entry unexpected "
+            f"failure type={_eae.__class__.__name__}: {_eae}")
     _fail_errors = json.dumps((_term_extra + ([_new_err] if _new_err else [])))
     try:
         _prior = _task_errors_json(state.task_id)

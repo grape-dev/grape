@@ -1418,16 +1418,20 @@ def get_skill_detail_by_id(skill_id: Annotated[str, Path(description="技能 id 
     """
     # Issue #630：name→sid 解析（复用 resolve_skill_id 的 user scope 逻辑）
     _raw = str(skill_id or "").strip()
+    if _raw.lower() in ("", "undefined", "null"):
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "invalid_skill_id"})
     if not _raw.isdigit():
         from src.domains.mgmt.user.db import resolve_skill_id
-        _repo_key = _resolve_repo_key(repo) if repo else ""
+        _repo_key = _resolve_repo_key(repo) if repo else bound_repo_key(user)
         # 用户自助按名查技能保留「本人 user 技能 > 可见 repo 技能 > official」语义
         # （接口文档即此口径），故显式 allow_user=True；resolve_skill_id 默认只看
         # repo→official，避免共享配置通道被同名个人档污染。
         _sid = resolve_skill_id(_raw, repo_key=_repo_key,
                                 user_id=str(user.get("id", "")), allow_user=True)
         if not _sid:
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+            raise HTTPException(status_code=404, detail={
+                "code": 404,
+                "message": "技能未找到，请补充 --repo <owner/repo> 指定仓库作用域，或改用数字 skill_id 查询"})
         skill_id = _sid
     else:
         skill_id = int(_raw)
