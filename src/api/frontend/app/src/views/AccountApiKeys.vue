@@ -43,6 +43,11 @@
       </select>
     </div>
 
+    <div v-if="bindingsError" class="keys-partial" role="alert">
+      <svg aria-hidden="true"><use href="#akis-warn"></use></svg>
+      <span>{{ bindingsError }}</span>
+    </div>
+
     <div v-if="loading" class="empty-state">
       <b>{{ t('loading') }}</b>
     </div>
@@ -281,6 +286,7 @@ const loading = ref(true)
 const error = ref('')
 const query = ref('')
 const statusFilter = ref('all')
+const bindingsError = ref('')
 // <undecided: 需要产品确认临期阈值> — 由 /settings/api-keys 的 expiring_soon_days 下发；缺失时不启用
 const expiringSoonDays = ref(null)
 function keyStatus(key) {
@@ -333,7 +339,7 @@ function expiryRelative(key) {
   if (!Number.isFinite(diff) || diff <= 0) return ''
   const days = Math.floor(diff / DAY_MS)
   if (days >= 1) return t('ux_key_days_left', { n: days })
-  return t('ux_key_hours_ago', { n: Math.max(1, Math.floor(diff / 3600000)) })
+  return t('ux_key_remaining_hours', { n: Math.max(1, Math.floor(diff / 3600000)) })
 }
 function expiryForecast(key) {
   if (!key.valid_until) return ''
@@ -381,17 +387,30 @@ const visibleKeys = computed(function () { return keys.value.filter(visibleFilte
 async function load() {
   loading.value = true
   error.value = ''
+  bindingsError.value = ''
   expiringSoonDays.value = null
   try {
-    const [kr, br] = await Promise.all([
+    const [kr, brResult] = await Promise.all([
       G.API.get('/settings/api-keys'),
-      G.API.get('/authz/key-bindings').catch(function () { return { items: [] } }),
+      G.API.get('/authz/key-bindings').then(
+        function (data) { return { ok: true, data: data } },
+        function (err) { return { ok: false, error: err } },
+      ),
     ])
     let list = (kr && kr.keys) || kr || []
     if (!Array.isArray(list)) list = []
     keys.value = list
     expiringSoonDays.value = kr && kr.expiring_soon_days != null ? kr.expiring_soon_days : null
-    bindings.value = (br && br.items) || []
+    if (brResult && brResult.ok) {
+      bindings.value = (brResult.data && brResult.data.items) || []
+    } else {
+      bindings.value = []
+      const err = brResult && brResult.error
+      const reason = (err && err.message) || t('load_failed')
+      bindingsError.value = t('ux_key_bindings_partial_failed', { reason: reason })
+      if (G.console && typeof G.console.warn === 'function') G.console.warn('key bindings load failed', err)
+      if (G.app && typeof G.app.showToast === 'function') G.app.showToast(bindingsError.value)
+    }
   } catch (e) {
     error.value = (e && e.message) || t('load_failed')
   } finally {
@@ -627,4 +646,7 @@ onBeforeUnmount(function () {
 .keys-redesign .drawer .edit-target .key-prefix { color: var(--t3); font-family: var(--mono); font-size: 10.5px; }
 .keys-redesign .drawer .field { margin-bottom: 12px; }
 .keys-redesign .drawer .field .select { width: 100%; }
+
+.keys-redesign .keys-partial { display: flex; align-items: center; gap: 6px; margin: 0 0 10px; color: var(--y); font-size: 12px; line-height: 1.4; }
+.keys-redesign .keys-partial svg { width: 14px; height: 14px; flex: none; }
 </style>

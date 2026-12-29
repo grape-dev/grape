@@ -778,6 +778,7 @@
     "ux_key_hours_ago": "{n} 小时前",
     "ux_key_days_ago": "{n} 天前",
     "ux_key_days_left": "还有 {n} 天",
+    "ux_key_remaining_hours": "剩余 {n} 小时",
     "ux_key_granted_scopes": "已授权 {n} 个范围",
     "ux_name": "名称",
     "ux_name_placeholder": "例如：ci-release",
@@ -927,6 +928,7 @@
     "ux_key_count": "{n} 个 API Key",
     "ux_key_count_active": "{n} 个有效",
     "ux_key_count_expiring": "{n} 个即将过期",
+    "ux_key_bindings_partial_failed": "授权信息加载失败，目录标签与授权状态可能不完整：{reason}",
     "ux_key_count_expired": "{n} 个已过期",
     "ux_key_count_ungranted": "{n} 个未授权"
   },

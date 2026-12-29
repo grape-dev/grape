@@ -35,7 +35,7 @@ LOCALES = SHELL / "locales"
 # 2026-12-29（同步 5271 权限中心整改）：permissions/app 词条更新，四页 cacheVer 再抬一档（index 314→315 / admin 20261228-17→-18 / register,forgot 268→269），重算指纹。
 # 2026-12-28（同步 dev 77d25e0f51）：dev 侧 permissions/dashboard/app 词条并入，语言包指纹变化，
 # 四页 cacheVer 再抬一档（index 296→297 / admin 20261226-2→20261228-1 / register,forgot 248→249），重算指纹。
-LOCALE_FINGERPRINT = 'f8d323d6d4880e01'
+LOCALE_FINGERPRINT = 'e1db3b20c45d3938'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -93,10 +93,10 @@ LOCALE_FINGERPRINT = 'f8d323d6d4880e01'
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-    'index.html': ('315', '53'),
-    'admin.html': ('20261228-18', '20261114-23'),
-    'register.html': ('269', '45'),
-    'forgot.html': ('269', '45'),
+    'index.html': ('316', '53'),
+    'admin.html': ('20261228-19', '20261114-23'),
+    'register.html': ('270', '45'),
+    'forgot.html': ('270', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

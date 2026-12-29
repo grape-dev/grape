@@ -327,6 +327,19 @@ function translator(prefix) {
     assert.ok(!viewSrc.includes('7 * DAY'));
   });
 
+  await check('key-bindings 失败不静默且剩余小时使用专用 locale key', async () => {
+    const viewSrc = fs.readFileSync(path.resolve(__dirname, '../../src/api/frontend/app/src/views/AccountApiKeys.vue'), 'utf8');
+    assert.ok(!viewSrc.includes("G.API.get('/authz/key-bindings').catch(function () { return { items: [] } })"));
+    assert.ok(viewSrc.includes('bindingsError'));
+    assert.ok(viewSrc.includes('ux_key_bindings_partial_failed'));
+    assert.ok(viewSrc.includes("t('ux_key_remaining_hours'"));
+    for (const lang of ['zh', 'en']) {
+      const locale = JSON.parse(fs.readFileSync(path.resolve(__dirname, `../../src/api/frontend/shell/locales/${lang}/app.json`), 'utf8'));
+      assert.ok(locale.account && locale.account.ux_key_remaining_hours);
+      assert.ok(locale.account && locale.account.ux_key_bindings_partial_failed);
+    }
+  });
+
   console.log('\n  ' + passed + ' passed');
 })().catch((err) => {
   console.error(err);

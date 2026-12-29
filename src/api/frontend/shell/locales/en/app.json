@@ -778,6 +778,7 @@
     "ux_key_hours_ago": "{n} h ago",
     "ux_key_days_ago": "{n} d ago",
     "ux_key_days_left": "{n} days left",
+    "ux_key_remaining_hours": "{n} h left",
     "ux_key_granted_scopes": "{n} scopes granted",
     "ux_name": "Name",
     "ux_name_placeholder": "e.g. ci-release",
@@ -927,6 +928,7 @@
     "ux_key_count": "{n} API keys",
     "ux_key_count_active": "{n} active",
     "ux_key_count_expiring": "{n} expiring soon",
+    "ux_key_bindings_partial_failed": "Failed to load permission bindings; directory tags and grant status may be incomplete: {reason}",
     "ux_key_count_expired": "{n} expired",
     "ux_key_count_ungranted": "{n} ungranted"
   },
