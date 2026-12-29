@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import os
 import re
+import shutil
 import socket
 import socketserver
 import struct
@@ -873,6 +874,7 @@ class NetworkProxy:
         self._server_thread: threading.Thread | None = None
         self._bridge: _UnixSocketBridge | None = None
         self._socket_path = ""
+        self._uds_dir = ""
         self._task_id = ""
 
     def start(self, task_id: str) -> None:
@@ -886,9 +888,15 @@ class NetworkProxy:
             log.warning(f"empty task_id in NetworkProxy, using generated: {task_id}")
         _safe = re.sub(r"[^a-zA-Z0-9_-]", "", task_id)[:16]
         _hash = hashlib.sha256(task_id.encode()).hexdigest()[:8]
-        _uds_dir = os.path.join(os.path.expanduser("~"), ".grape-sandbox-uds")
-        os.makedirs(_uds_dir, exist_ok=True)
-        self._socket_path = os.path.join(_uds_dir, f"sandbox-{_safe}-{_hash}.sock")
+        _uds_root = os.path.join(os.path.expanduser("~"), ".grape-sandbox-uds")
+        _uds_dir = os.path.join(_uds_root, f"sandbox-{_safe}-{_hash}")
+        os.makedirs(_uds_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(_uds_dir, 0o700)
+        except OSError as _e:
+            log.debug(f"chmod task uds dir failed {_uds_dir}: {_e}")
+        self._uds_dir = _uds_dir
+        self._socket_path = os.path.join(_uds_dir, "proxy.sock")
 
         wl = list(self._whitelist)
         server_url = os.environ.get("GRAPE_SERVER_URL", "") or os.environ.get("RUNTIME_SERVER_URL", "")
@@ -1000,8 +1008,15 @@ class NetworkProxy:
         if self._socket_path and os.path.exists(self._socket_path):
             try:
                 os.unlink(self._socket_path)
-            except Exception:
-                pass
+            except OSError as _e:
+                log.debug(f"remove sandbox socket failed {self._socket_path}: {_e}")
+        if self._uds_dir:
+            try:
+                if os.path.isdir(self._uds_dir):
+                    shutil.rmtree(self._uds_dir, ignore_errors=True)
+            except OSError as _e:
+                log.debug(f"remove task uds dir failed {self._uds_dir}: {_e}")
+            self._uds_dir = ""
         if self._task_id:
             log.info(f"sandbox proxy stopped: task={self._task_id}")
             self._task_id = ""
