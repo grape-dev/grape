@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync dev-ch 7509f70300 into feat/issue-6713",
-  "source_commit": "7509f70300"
+  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312); sync dev 08159e3548 into dev-ch",
+  "source_commit": "08159e3548"
 }
