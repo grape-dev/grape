@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '533',
+        'all-views.css': '534',
         'api.js': '47',
         'app.css': '33',
         'app.js': '407',
@@ -171,7 +171,8 @@ def test_register_and_forgot_agree():
 # 2026-12-29（移除 Loop 卡片重复描述 descrow）：528→529，重算指纹。
 # 2026-12-29（恢复 dev-cdd-protal 的 Loop 紧凑卡片头）：529→530，重算指纹。
 # 2026-12-29（恢复需求按钮加 :disabled 绑定 actionBusy）：532→533，重算指纹。
-ALL_VIEWS = ('533', '267a36b706fa5248')
+# 2026-12-29（同步 dev-ch 7509f70300 并集）：dev 侧 533 与本 PR 侧 526 各自改动 view 样式后并集，取 max+1 = 534，重算指纹。
+ALL_VIEWS = ('534', 'da780fc4e6840bbd')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
