@@ -8,6 +8,7 @@ from src.domains.contracts.account_mirror_sql import (
     columns_of,
     ph_for,
     safe_rollback,
+    select_by_ids,
     utc_now,
 )
 from src.kernel.account_mirror_fields import (
@@ -28,11 +29,10 @@ class ApplyService:
         self.ledger = ledger
         self.batch_write = batch_write
 
-    def _load_target_rows(self, cur) -> tuple[list[str], dict[str, dict]]:
+    def _load_target_rows(self, cur, ids: set[str], ph: str) -> tuple[list[str], dict[str, dict]]:
         target_cols = columns_of(cur, self.account_table)
-        cur.execute(f"SELECT * FROM {self.account_table}")
         rows: dict[str, dict] = {}
-        for raw in cur.fetchall():
+        for raw in select_by_ids(cur, self.account_table, "*", ids, ph):
             row = dict(zip(target_cols, raw))
             rid = str(row.get("id") or "")
             if rid:
@@ -53,9 +53,13 @@ class ApplyService:
             out["errors"] = list(pre_errors)[:MAX_REPORTED_ERRORS]
         return out
 
-    def _apply_dry_run(self, cur, rows: list[dict], out: dict) -> None:
-        cur.execute(f"SELECT id FROM {self.account_table}")
-        existing = {str(r[0]) for r in cur.fetchall()}
+    def _apply_dry_run(self, cur, rows: list[dict], out: dict, ph: str) -> None:
+        ids = {str((values or {}).get("id") or "") for values in rows}
+        ids.discard("")
+        existing = {
+            str(r[0])
+            for r in select_by_ids(cur, self.account_table, "id", ids, ph)
+        }
         for values in rows:
             rid = str((values or {}).get("id") or "")
             if not rid:
@@ -162,11 +166,13 @@ class ApplyService:
                 out["status"] = "error"
                 out["detail"] = f"{self.account_table}.id not readable"
                 return out
+            row_ids = {str((values or {}).get("id") or "") for values in rows}
+            row_ids.discard("")
             if dry_run:
-                self._apply_dry_run(cur, rows, out)
+                self._apply_dry_run(cur, rows, out, ph)
                 return out
-            ledger_state = self.ledger.state(cur)
-            target_cols, tgt_rows = self._load_target_rows(cur)
+            ledger_state = self.ledger.state(cur, row_ids, ph)
+            target_cols, tgt_rows = self._load_target_rows(cur, row_ids, ph)
             now = utc_now()
             updates, inserts, planning_failed = self._plan_rows(
                 rows, target_cols, tgt_rows, ledger_state

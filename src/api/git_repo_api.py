@@ -4904,10 +4904,20 @@ def _pull_base_ref(detail: dict) -> str:
 
 
 
+def _attach_pull_flat_refs(detail: dict, provider: str = "github") -> dict:
+    identity = _pull_branch_fields(detail, provider)
+    return {**detail, **identity,
+            "head_sha": str(identity.get("sha") or "").strip(),
+            "base_sha": str(identity.get("base_sha") or "").strip(),
+            "head_ref": str(identity.get("source_branch") or "").strip(),
+            "base_ref": str(identity.get("target_branch") or "").strip()}
 
 
 
 
+def _pull_branch_fields(detail: dict, provider: str = "github") -> dict:
+    from src.domains.runtime.vcs.providers import pull_identity_fields
+    return pull_identity_fields(provider, detail)
 
 
 
@@ -5059,7 +5069,8 @@ def _pr_read_note_recovery(rk: str, number, caller: str, operation: str) -> None
         log.debug(f"pulls read caller recovery skipped {rk}#{number}: {_rec_e}")
 
 
-@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.")
+
+@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7696: source_branch/target_branch/web_url are always present on the response, derived from the upstream PR object (head.ref/base.ref/html_url, with provider-native source_branch/target_branch/web_url fallback) so get is isomorphic with the three fields pulls create returns; each field is an explicit null (never an empty string) when upstream omits it. Issue #8177: sha is also always present on the response (head.sha/sha, with GitLab diff_refs.head_sha fallback), normalized together with source_branch/target_branch/web_url through the provider inbound mapping so get matches list/create; an omitted upstream value is an explicit null. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.")
 def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
              p: str = Depends(_provider)):
     _token = _repo_token(owner, repo, user, p)
@@ -5100,6 +5111,7 @@ def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_
         from src.api.merge_readiness import evaluate_merge_readiness
 
         _detail = {**_detail, "merge_readiness": evaluate_merge_readiness(_detail, p)}
+        _detail = _attach_pull_flat_refs(_detail, p)
     return _detail
 
 
