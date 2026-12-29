@@ -69,7 +69,7 @@ start_one() {  # name module port -> sets PID_<name>
     local name="$1" module="$2" port="$3"
     echo "[dev-four] starting ${name} (${module}) on :${port}"
     GRAPE_PROCESS_ROLE="${name}" GRAPE_PORT="${port}" \
-        python -m uvicorn "${module}:app" --host 127.0.0.1 --port "${port}" \
+        python -m uvicorn "${module}:app" --host 127.0.0.1 --port "${port}" --no-proxy-headers \
         >"${LOG_DIR}/${name}.log" 2>&1 &
     declare -g "PID_${name}=$!"
     PIDS+=("$!")

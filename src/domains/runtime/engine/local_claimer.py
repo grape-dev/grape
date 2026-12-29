@@ -263,7 +263,8 @@ def _obs_key_from_skill_files(skill_files, skill: str) -> str:
         return ""
     try:
         data = json.loads(skill_files) if isinstance(skill_files, str) else skill_files
-    except Exception:
+    except Exception as e:
+        log.warning(f"local_claimer: skill_files parse failed: {e}")
         return ""
     if not isinstance(data, dict):
         return ""

@@ -30,7 +30,7 @@ def _is_seen_expr(node: ast.AST) -> bool:
 def scan() -> Counter:
     counts: Counter = Counter()
     for path in sorted(ADAPTERS.glob("*/channel.py")):
-        rel = str(path.relative_to(ROOT))
+        rel = path.relative_to(ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

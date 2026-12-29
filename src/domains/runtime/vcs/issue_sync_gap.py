@@ -162,9 +162,40 @@ def sync_gap_detail(repo_key: str, issue_number) -> dict:
 
     _number = native_issue_number(issue_number)
     _owner_repo = _owner_repo_from_repo_key(repo_key)
+    from src.kernel.upstream_repo import (
+        FAILURE_CATEGORY_UPSTREAM_REPO,
+        FAILURE_LAYER_GIT_REPO_API,
+        UPSTREAM_REPO_UNAVAILABLE,
+        UPSTREAM_REPO_UNAVAILABLE_ERROR_TYPE,
+        VCS_ERROR_CODE_VCS_ISSUE_MISSING,
+        patch_delivery_plan,
+        recovery_guidance,
+    )
+    _repo_key = str(repo_key or "")
     return {
         "error_code": ERROR_CODE_VCS_ISSUE_MISSING,
+        "canonical_error_code": UPSTREAM_REPO_UNAVAILABLE,
+        "error_type": UPSTREAM_REPO_UNAVAILABLE_ERROR_TYPE,
+        "failure_category": FAILURE_CATEGORY_UPSTREAM_REPO,
+        "upstream_repo_unavailable": True,
         "reason": "vcs_issue_missing",
+        "repo_key": _repo_key,
+        "http_status": 404,
+        "vcs_error_code": VCS_ERROR_CODE_VCS_ISSUE_MISSING,
+        "ledger_vcs_mismatch": True,
+        "retryable": False,
+        "failure_layer": FAILURE_LAYER_GIT_REPO_API,
+        "recovery": recovery_guidance("vcs_issue_missing", _repo_key),
+        "patch_delivery": patch_delivery_plan(
+            repo_key=_repo_key, issue_number=_number),
+        "diagnostic": {
+            "error_code": UPSTREAM_REPO_UNAVAILABLE,
+            "repo_key": _repo_key,
+            "http_status": 404,
+            "vcs_error_code": VCS_ERROR_CODE_VCS_ISSUE_MISSING,
+            "ledger_vcs_mismatch": True,
+            "retryable": False,
+        },
         "vcs_check": "missing",
         "vcs_missing": True,
         "platform_issue": {

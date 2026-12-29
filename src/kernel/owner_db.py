@@ -175,7 +175,7 @@ def owner_lock(domain: str) -> "TrackedRLock":
         raise ValueError(f"unknown domain: {domain}")
     with _locks_guard:
         if dom not in _locks:
-            _locks[dom] = TrackedRLock()
+            _locks[dom] = TrackedRLock(name=f"domain:{dom}")
         return _locks[dom]
 
 

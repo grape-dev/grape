@@ -596,8 +596,8 @@ def _state_db_roots(roots: Optional[list[str]] = None) -> list[str]:
     if roots is not None:
         return [os.path.expanduser(r) for r in roots if r]
     out = []
-    hermes_home = os.environ.get("HERMES_HOME", "~/.hermes")
-    out.append(os.path.expanduser(hermes_home))
+    from src.kernel.hermes_home import hermes_home as _hermes_home
+    out.append(_hermes_home())
     out.append(os.path.join(os.path.expanduser("~"), ".cache", "hermes-acp-homes"))
     return out
 

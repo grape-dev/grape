@@ -367,6 +367,27 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
             log.warning(f"claim gate: capacity check failed for {runtime_id}: {_ce}")
             return _block("capacity_read_error",
                           detail="capacity check failed; claim denied (fail-closed)")
+        try:
+            from src.domains.runtime.public import (
+                capacity_device_key, device_capacity_snapshot)
+            _device_snap = (capacity_cache.get("__device_capacity__")
+                            if capacity_cache is not None else None)
+            if _device_snap is None:
+                _device_snap = device_capacity_snapshot(cursor) or {}
+                if capacity_cache is not None:
+                    capacity_cache["__device_capacity__"] = _device_snap
+            if _device_snap:
+                _drow = cursor.execute(
+                    "SELECT COALESCE(rc.device_name, ''), COALESCE(ar.credential_id, 0) "
+                    "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc "
+                    "ON rc.id=ar.credential_id WHERE ar.id=?", (int(runtime_id),)).fetchone()
+                _dkey = capacity_device_key(_drow[0], _drow[1]) if _drow else ""
+                _dinfo = _device_snap.get(_dkey)
+                if _dinfo is not None and not _dinfo.get("capacity_ok", True):
+                    return _block("device_capacity",
+                                  detail=str(_dinfo.get("capacity_reason") or ""))
+        except Exception as _dce:
+            log.debug(f"claim gate: device capacity check skipped for {runtime_id}: {_dce}")
     if include_worker and int(state.get("credential_id") or 0):
         try:
             from src.domains.runtime.engine.service import _worker_saturated

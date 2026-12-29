@@ -130,8 +130,13 @@ class TestManagedRepos:
         assert udb.add_managed_repo(rk, "org", repo_name, webhook_id=9, bot_gitcode_token="btok",
                                     gitcode_webhook_token="wtok", bot_username="grape_bot") is True
         assert udb.get_repo_scene(rk) == ""
+        from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
+        create_custom_scene(scene_id="skill-dev", name="skill-dev", description="",
+                            repo_key=rk, nodes=[])
         udb.set_repo_scene(rk, "skill-dev")
         assert udb.get_repo_scene(rk) == "skill-dev"
+        udb.set_repo_scene(rk, "skill-dev-not-in-repo")
+        assert udb.get_repo_scene(rk) == ""
         assert udb.get_repo_scene("gitcode:nope/nope") == ""
         assert udb.get_bot_token_by_repo("org", repo_name) == "btok"
         assert udb.get_repo_bot_token_no_global(rk) == "btok"
@@ -139,7 +144,9 @@ class TestManagedRepos:
         assert udb.get_all_managed_repos()
         with db_lock:
             db.cursor().execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+            db.cursor().execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (rk,))
             db.commit()
+        invalidate_scene_cache("skill-dev", rk)
 
     def test_update_and_remove(self):
         rk = self._rk_full()

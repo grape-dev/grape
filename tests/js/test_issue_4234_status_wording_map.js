@@ -23,6 +23,7 @@ const test = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 
 const ROOT = path.resolve(__dirname, '..', '..')
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8')
@@ -65,7 +66,6 @@ const stripTag = (v) => String(v || '').replace(/<[^>]*>/g, '')
 
 const STATUS_VIEW_MAP = new Function(`${mapSrc}; return STATUS_VIEW_MAP`)()
 const viewStatusLabel = new Function('t', 'stripTag', 'STATUS_VIEW_MAP', `${labelSrc}\nreturn viewStatusLabel`)(t, stripTag, STATUS_VIEW_MAP)
-const mapStatusL = new Function(`${mapStatusSrc}; return mapStatusL`)()
 
 test('T1 单一事实来源：api 集与展示名都定义在 STATUS_VIEW_MAP，消费方均由它派生', () => {
   assert.ok(STATUS_VIEW_MAP.pending, 'map 含 pending')
@@ -111,8 +111,9 @@ test('T2 行为不变：statuses= 下发口径与共享游标取值与修复前�
   )
 })
 
-test('T3 列名与卡片名一致：同一 status 落列后卡片取同一词条', () => {
-  // 列头词条：列 k 的头文案 = STATUS_VIEW_MAP[k].labelKey 的词条
+test('T3 列名与卡片名一致：同一 status 落列后卡片取同一词条', async () => {
+  const roles = await import(pathToFileURL(path.join(ROOT, 'src/api/frontend/app/src/lib/roles.js')).href)
+  const mapStatusL = new Function('ROLES', 'toRole', `${mapStatusSrc}; return mapStatusL`)(roles.ROLES, roles.toRole)
   assert.strictEqual(viewStatusLabel('pending'), '待处理')
   assert.strictEqual(viewStatusLabel('in_progress'), '处理中')
   // active + 流水线 stage：列 in_progress（处理中），卡片/详情同取「处理中」

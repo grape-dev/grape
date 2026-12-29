@@ -1,6 +1,6 @@
 ---
 name: iac-qa
-version: 2.2.0
+version: 2.2.1
 description: |
   IaC QA 审查（iac-qa）：IaC PR 的代码质量/功能/安全检查 + 资源规格交叉验证（华为云查询）→ 报告分级（P0-P3）→ 通过自动合并 PR → A2A 交办 SRE 部署 / 不通过 A2A 回 Coding 修复。
   Use when：IaC PR 审查、Terraform 代码审查、资源规格验证、安全检查、iac-qa。
@@ -23,6 +23,7 @@ tools:
 6. **华为云查询可选**：`HUAWEI_AK/SK` 有值（两个入口：①【项目场景 → 点击单个场景 → 场景详情页 → 高级选项 → 自定义配置】添加 name=HUAWEI_AK/HUAWEI_SK，name 严格用约定名——平台按 name 直注同名环境变量；② 通用设置配置华为云 AK/SK，注入 `HUAWEICLOUD_SDK_AK/SK` 自动兜底）→ 资源规格交叉验证；无值 → 报告中标注「资源规格未交叉验证」——**不寻找/不借用**，不阻塞。
 7. **terraform 边界**：只执行 `terraform plan` 审查（只读）——**禁止 terraform apply / destroy**（SRE 职责）。
 8. **长命令/常驻命令纪律**：terraform init/plan 长耗时 → 加 `timeout`；常驻命令严禁前台执行。
+9. **正文不改写**：结论只走 Issue/PR 评论（`grape git-repo issues comments create`），不改写 Issue 正文/原始描述，不对 `body` 调用 `issues update`。
 
 ## 二、环境变量表（平台注入，按 iac-qa Agent 类型）
 
@@ -31,11 +32,11 @@ tools:
 | `GRAPE_SERVER_URL` / `GRAPE_SESSION_TOKEN` | 服务端地址 / 会话 token（tk_）| grape CLI 自动读取 | 全部任务 |
 | `REPO_FULL_NAME` | 仓库全名（owner/repo） | A2A 交办 `repository`；repo_key 拼装 | 全部 |
 | `REPO_OWNER` | 仓库属主（owner，不含 /repo） | CLI 用 --owner | 全部 |
-| `REPO_NAME` | 仓库名 | CLI 用 --repo | 全部 |
 | `ACCOUNT` | 个人账号（触发人 actor，与仓库属主解耦） | A2A payload `account`（一般不用作 --owner） | 全部 |
 | `REPO_NAME` | 仓库名（派生：`${REPO_FULL_NAME#*/}`）| --repo 参数 | 全部 |
 | `ISSUE_NUMBER` | Issue 编号 | A2A payload | 全部 |
-| `PR_NUMBER` | PR 编号 | pulls get/files/merge | 全部 |
+| `GRAPE_SCENE_ID` | 当前 Issue 绑定的场景 ID（未选定=空串） | `grape scenes detail` 取场景节点——A2A 前断言目标节点 `resolvable≠false` + `scope_check.ok≠false`（见 runbook Step 5）| 场景任务 |
+| `PR_NUMBER` | PR 编号（**仅用于 CLI 定位**：pulls get/files/merge 的 `--number`）| **不进 A2A payload**——交办 `pr_number` 固定 `0`，PR 编号只写 `context`（非空实测触发平台 `KeyError('payload')`）| 全部 |
 | `GRAPE_WORK_BRANCH` | 工作基线（terraform plan 用）| plan 分支 | 场景任务 |
 | `HUAWEI_AK/SK` | 华为云凭据（资源交叉验证——可选；用户按本技能文档在【项目场景 → 点击单个场景 → 场景详情页 → 高级选项 → 自定义配置】配置 name=HUAWEI_AK/HUAWEI_SK 按 name 直注，`HUAWEICLOUD_SDK_AK/SK` 旧名兜底）| hcloud 查询 | 场景配置时 |
 
@@ -47,7 +48,6 @@ tools:
 HUAWEI_AK="${HUAWEI_AK:-${HUAWEICLOUD_SDK_AK:-}}"; HUAWEI_SK="${HUAWEI_SK:-${HUAWEICLOUD_SDK_SK:-}}"
 ```
 （凭据值只进 env 不进 prompt——不回显到日志/评论）
-
 
 ## 三、前置检查门（自愈 → 重试 → STOP）
 
@@ -126,14 +126,14 @@ HUAWEI_AK="${HUAWEI_AK:-${HUAWEICLOUD_SDK_AK:-}}"; HUAWEI_SK="${HUAWEI_SK:-${HUA
 | 命令失败（报错/字段错误）| — | **先看完整 stderr** → 按 runbook 错误排查速查处理 → 不反复盲试 |
 | 华为云查询失败 / 凭据缺失 | Optional | 报告标注「资源规格未交叉验证」——不阻塞不借用 |
 | terraform plan 失败（OBS backend 不通等）| Required | 看完整错误定位 → 修后重试 ≤2 次 → 仍失败：报告标注「plan 未执行」+ 原因 |
-| A2A 调用非 2xx / 超时 | Required | 自动重试 ≤3 次 → 仍失败：评论说明 + next_step 人工介入 |
+| A2A 调用非 2xx / 超时 | Required | 自动重试 ≤3 次 → 仍失败：评论说明「交办未成功」+ `next_step` 填 `reply_comment`（人工介入说明只写评论/conclusion，不进 `next_step`）|
 | merge 重复（已合并）| — | 检查 PR 状态（`pulls get`）——已合并则跳过 merge 直接 A2A sre |
 
 ### 4.6 输出格式（固定产物）
 
 1. **完整审查报告**（Issue 评论区——@file）：结论（✅ LGTM / ❌ Request Changes）+ 问题表（P0-P3 × 文件/行号/描述）+ 资源规格交叉验证结果 + 安全扫描 + plan 摘要
 2. **MR 评论**（结论摘要）：`[qa Agent] {结论}——审查通过（✅ LGTM）将自动合并并交办部署 / 发现问题待修复`
-3. **A2A 请求**：`{"agent":"sre"|"coding","payload":{"repository":"$ACCOUNT/$REPO_NAME","account":"$ACCOUNT","issue_number":{真实编号},"pr_number":{被审查 PR 编号},"context":"{分支 A:审查发现问题,请修复 / 分支 B:PR 已合并,审查通过,交办部署验证}"}}`
+3. **A2A 请求**：`{"agent":"sre"|"coding","payload":{"repository":"$ACCOUNT/$REPO_NAME","account":"$ACCOUNT","issue_number":{真实编号},"pr_number":0,"context":"{分支 A:PR #{n} 审查发现问题,请修复 / 分支 B:PR #{n} 已合并,审查通过,交办部署验证}"}}`（`pr_number` 固定 `0`，PR 编号只写 `context`——非空值实测触发平台 `KeyError('payload')`）
 4. **任务完成**（tasks complete）：结构见 4.8
 
 ### 4.7 写操作协议
@@ -157,11 +157,12 @@ grape tasks complete --json '{
   "conclusion":   "{LGTM/Request Changes}，{已合并并交办 sre / 已交办 coding / 待决策}",
   "artifacts":    ["PR #{pn} 审查报告", "A2A handoff（如有）", "plan 摘要（如执行）"],
   "issue_summary":"{审查结论摘要——结论/问题级别/去向 一句话}",
-  "next_step":    "a2a_sre（合并验证通过时）/ a2a_coding（有问题时）/ 等待人工决策"
+  "next_step":    "a2a_sre"
 }'
 ```
 
 ⚠️ **结构化字段必填**（结尾 = 下一节点的输入）：`actions[]`/`conclusion`/`artifacts[]`/`issue_summary` must 真实填充——只传 `result_text` 会丢结构化归档；下游/A2A 接收方以结构化字段为主消费。
+⚠️ **`next_step` 只取单一合法枚举值**（`done` / `reply_comment` / `a2a_{agent}` / `cross_scene_handoff`）：LGTM+已合并+已交办 sre 填 `a2a_sre`，交办 coding 填 `a2a_coding`，未合并或待人工决策填 `reply_comment`；禁止条件拼接与自由文本。
 
 **立即结束**，不继续思考或等待输入。
 

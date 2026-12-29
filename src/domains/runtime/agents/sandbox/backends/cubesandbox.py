@@ -688,7 +688,7 @@ class CubeSandboxProvider(CloudProviderBase):
             Path(__file__).resolve().parent.parent.parent.parent.parent / "configs" / "cubesandbox-config.json",
         ]:
             if p.is_file():
-                with open(p) as f:
+                with open(p, encoding="utf-8") as f:
                     log.info(f"[cubesandbox] config loaded from {p}")
                     return json.load(f)
         log.warning("[cubesandbox] config not found, using defaults")
@@ -867,7 +867,7 @@ class CubeSandboxAdapter(E2BAdapterBase):
             extra[key] = val
         if "ssl_cert_file" in extra:
             try:
-                with open(extra["ssl_cert_file"], "r") as f:
+                with open(extra["ssl_cert_file"], "r", encoding="utf-8") as f:
                     extra["ssl_cert_content"] = f.read()
                 del extra["ssl_cert_file"]
             except Exception:
@@ -915,7 +915,7 @@ class CubeSandboxAdapter(E2BAdapterBase):
             os.makedirs(workdir, exist_ok=True)
             old_umask = os.umask(0o077)
             try:
-                with open(cert_path, "w") as f:
+                with open(cert_path, "w", encoding="utf-8") as f:
                     f.write(cert_content)
                 os.chmod(cert_path, 0o600)
             finally:
@@ -1215,7 +1215,7 @@ class CubeSandboxTransport:
         from pathlib import Path as _Path
         _bridge_src = (_Path(__file__).resolve().parent.parent / "wrappers" / "bridge.py")
         try:
-            _bridge_code = _bridge_src.read_text()
+            _bridge_code = _bridge_src.read_text(encoding="utf-8")
         except Exception as e:
             raise RuntimeError(f"bridge.py not found: {e}")
         self.sandbox.write_file(self.bridge_path, _bridge_code)

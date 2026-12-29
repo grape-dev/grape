@@ -12,12 +12,14 @@ def _clean():
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE repo_key LIKE 'gitcode:test729/%'")
         c.execute("DELETE FROM events WHERE repo_key LIKE 'gitcode:test729/%'")
+        c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key LIKE 'gitcode:test729/%'")
         db.commit()
     yield
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE repo_key LIKE 'gitcode:test729/%'")
         c.execute("DELETE FROM events WHERE repo_key LIKE 'gitcode:test729/%'")
+        c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key LIKE 'gitcode:test729/%'")
         db.commit()
 
 
@@ -34,6 +36,18 @@ def _insert_event(seq, status="running", event_type="a2a_event", agent_type="cod
             (seq, REPO, event_type, status, agent_type, issue_id, scene_id,
              datetime.now(timezone.utc).isoformat()),
         )
+        db.commit()
+
+
+def _seed_default_scene():
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=? AND scene_id='default'",
+                  (REPO,))
+        c.execute(
+            "INSERT INTO devops_pipeline_scene (scene_id, name, repo_key, nodes_json, is_active) "
+            "VALUES ('default', 'default', ?, ?, 1)",
+            (REPO, json.dumps([{"id": "vod"}, {"id": "issue"}])))
         db.commit()
 
 
@@ -130,7 +144,8 @@ class TestCrossPipelineDedup:
 
     def test_duplicate_handoff_returns_original_event(self):
         from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
-        _insert_event(7306, status="running", agent_type="issue", scene_id="default")
+        _seed_default_scene()
+        _insert_event(7306, status="running", agent_type="vod", scene_id="default")
         _insert_task("task-729-cross", 7306, status="completed",
                      result_text=json.dumps({"conclusion": "Spec 已确认，交办 coding"}))
         res = _cross_pipeline_handoff(
@@ -138,15 +153,20 @@ class TestCrossPipelineDedup:
             {}, "", None, "ctx", "test729/repo", "actor")
         assert res["ok"] is False
         assert res["error"] == "duplicate_handoff"
+        assert res["existing_seq"] == 7306
+        assert res["existing_agent"] == "vod"
+        assert "issue" in res["checked_dimensions"]
+        assert "target_agent" in res["checked_dimensions"]
         oe = res["original_event"]
         assert oe["seq"] == 7306
-        assert oe["agent"] == "issue"
+        assert oe["agent"] == "vod"
         assert oe["task_ref"]["task_id"] == "task-729-cross"
         assert oe["result_ref"]["status"] == "available"
         assert "Spec" in oe["result_ref"]["summary"]
 
     def test_non_duplicate_handoff_unaffected(self):
         from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
+        _seed_default_scene()
         _insert_event(7307, status="completed", agent_type="issue", scene_id="default")
         res = _cross_pipeline_handoff(
             REPO, "729", "default", "vod",

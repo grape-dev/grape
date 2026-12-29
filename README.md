@@ -13,7 +13,7 @@
   <p>
     <a href="https://www.grapedev.cn/">▶ Try it live</a> ·
     <a href="#5-quick-start">Quick start</a> ·
-    <a href="docs/README.md">Documentation</a> ·
+    <a href="docs/README.en.md">Documentation</a> ·
     <a href="https://github.com/grape-dev/grape/issues">Issues</a> ·
     <a href="https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md">Contributing</a>
   </p>
@@ -182,7 +182,6 @@ Upgrade order: **configure keys → upgrade code (keep the derived-read gate off
 ## Community
 
 - **Website**: [grapedev.cn](https://www.grapedev.cn/)
-- **Scenes and cases**: [community and use cases](https://www.grapedev.cn/community.html)
 - **Feedback**: [Issues](https://github.com/grape-dev/grape/issues)
 - **Chat**: <a href="https://www.grapedev.cn/community.html?cat=join" title="Join the community"><img src="assets/community/feishu.svg" width="18" height="18" alt="Feishu">&nbsp;Feishu</a> · <a href="https://www.grapedev.cn/community.html?cat=join" title="Join the community"><img src="assets/community/wechat.svg" width="18" height="18" alt="WeChat">&nbsp;WeChat</a>
 - **Contributing**: bug fixes, feature requests and new Skills are all welcome — see [CONTRIBUTING.md](https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md)

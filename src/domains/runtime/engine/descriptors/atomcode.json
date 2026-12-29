@@ -9,7 +9,8 @@
   "display": {
     "name": "AtomCode",
     "dot_color": "#e05a33",
-    "device_types": true
+    "device_types": true,
+    "icon": "/static/img/engines/atomcode.png"
   },
   "probe": {
     "mode": "cli_run",

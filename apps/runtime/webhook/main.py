@@ -24,7 +24,8 @@ def main():
     except (TypeError, ValueError):
         grace = 15.0
     uvicorn.run(app, host=args.host, port=args.port, workers=args.workers,
-                log_level="info", timeout_graceful_shutdown=max(0.0, grace))
+                log_level="info", timeout_graceful_shutdown=max(0.0, grace),
+                proxy_headers=False)
 
 
 if __name__ == "__main__":

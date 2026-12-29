@@ -917,17 +917,23 @@ def _obs_key_assets(assets: dict, files: dict, name: str, warnings: list[str]) -
     obs_keys = [k for k in obs_keys if k]
     if not obs_keys:
         return {}
+    from src.domains.runtime.engine.agent import _select_obs_ref_key
+    obs_key = _select_obs_ref_key(files, name)
+    if not obs_key:
+        log.warning(f"takeover: no OBS skill key for bound skill={name}")
+        _warn_once(warnings, "skill_obs_unavailable")
+        return assets
     storage, url = None, ""
     try:
         from src.domains.runtime.storage import get_skill_storage
         storage = get_skill_storage()
-        url = storage.temporary_url(obs_keys[0]) if storage is not None else ""
+        url = storage.temporary_url(obs_key) if storage is not None else ""
     except (OSError, RuntimeError, ValueError, AttributeError) as e:
         log.warning(f"takeover: OBS skill url failed skill={name}: {e}")
     if len(obs_keys) > 1:
         log.warning(f"takeover: multiple OBS skill keys skill={name} count={len(obs_keys)}")
         _warn_once(warnings, "skill_obs_multiple_keys")
-    obs_files = _read_obs_skill(storage, obs_keys[0], name, warnings) if storage is not None else {}
+    obs_files = _read_obs_skill(storage, obs_key, name, warnings) if storage is not None else {}
     if not (url or obs_files):
         _warn_once(warnings, "skill_obs_unavailable")
         return assets
@@ -1459,8 +1465,11 @@ def render_takeover_prompt(*, repo: str, issue_number: str, agent_type: str, ski
         (f"3) 技能已物化到 `.grape-takeover-skills/{skill}/`（含 references/），直接读 SKILL.md 并遵守其中规则"
          f"（`.skills/` 是 worker 的目录，可能已过期或被清理，不要用；下文原始 prompt 里的 `.skills/` 路径请按此条替换）。"
          if (skill_ok and has_references) else
-         f"3) 技能主文件在 `.grape-takeover-skills/{skill}/SKILL.md`；需要 references/ 而目录里没有时，"
-         "用 `grape skills detail` 取回。"),
+         f"3) 技能主文件在 `.grape-takeover-skills/{skill}/SKILL.md`；需要 references/ 或 scripts/ "
+         "而目录里没有时，`grape skills detail` 在 `content` 返回 SKILL.md 正文、`files` 仅为清单"
+         "（不含脚本/references 正文），`--skill_id` 支持技能名或 id；需用响应里的 `zip_url` "
+         "整包下载解压恢复并保留 Unix 权限位（`grape skills search --q <skill>` -> "
+         "`grape skills detail --skill_id <skill> --json-out` -> 下载 `zip_url` 解压到技能目录）。"),
     ]
     _pf = [sanitize_untrusted_inline(str(x), DEFAULT_INLINE_FIELD_MAX_CHARS)
            for x in (project_files or []) if x]

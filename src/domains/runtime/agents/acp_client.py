@@ -13,7 +13,11 @@ from src.domains.runtime.agents.acp_tool_names import (
     resolve_tool_name,
     tool_name_from_call_id,
 )
-from src.domains.runtime.agents.file_bytes import read_text_exact, write_text_exact
+from src.domains.runtime.agents.file_bytes import (
+    FileByteMismatch,
+    read_text_exact,
+    write_text_exact,
+)
 from src.domains.runtime.agents.sandbox.backends.api import (
     TransportTimeout, TransportClosed, ACPTransport,
 )
@@ -425,6 +429,21 @@ class _ACPSimpleClient:
             return
         try:
             receipt = write_text_exact(path, content)
+        except FileByteMismatch as e:
+            self._write_response({"jsonrpc": "2.0", "id": req_id,
+                                  "error": {"code": -32000,
+                                            "message": f"write {path}: {e}",
+                                            "data": {
+                                                "path": e.path,
+                                                "expected_hash": e.expected_hash,
+                                                "actual_hash": e.actual_hash,
+                                                "expected_bytes": e.expected_bytes,
+                                                "actual_bytes": e.actual_bytes,
+                                                "foreign_event": e.foreign_event,
+                                                "rolled_back": e.rolled_back,
+                                                "rollback_error": e.rollback_error,
+                                            }}})
+            return
         except Exception as e:
             self._write_response({"jsonrpc": "2.0", "id": req_id,
                                   "error": {"code": -32000, "message": f"write {path}: {e}"}})
@@ -502,7 +521,9 @@ class _ACPSimpleClient:
                     finish.update(extra)
                 self.on_message("tool_finish", finish)
                 if output_text:
-                    self.on_message("tool_result", output_text)
+                    self.on_message("tool_result", {
+                        "text": output_text, "tool": tool_name,
+                        "tool_call_id": tool_call_id})
         elif update_type_norm == "turn_end":
             stop_reason = update.get("stopReason", "")
             self.on_prompt_done({"stopReason": stop_reason, "result": update})

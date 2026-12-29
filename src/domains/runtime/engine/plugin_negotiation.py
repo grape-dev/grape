@@ -163,16 +163,6 @@ def list_install_requests(runtime_id: int = 0, repo_key: str = "",
 
 def submit_install_request(request: dict, repo_key: str = "", agent_type: str = "",
                            runtime_id: int = 0, source: str = "agent_report") -> dict:
-    try:
-        from src.api.plugin_market import create_plugin_install_request
-        confirm_ref = create_plugin_install_request(request)
-        return {"submitted": True, "channel": "confirmation_card",
-                "confirm_ref": confirm_ref or {}, "request": request}
-    except ImportError:
-        pass
-    except Exception as exc:
-        logger.debug("plugin_market create_plugin_install_request failed, "
-                     "degrading to next source: %s", exc, exc_info=True)
     enq = _enqueue_unified_queue(request, repo_key=repo_key, agent_type=agent_type,
                                  runtime_id=runtime_id, source=source)
     if enq.get("ok"):

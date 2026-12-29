@@ -4,7 +4,6 @@ import json
 import threading
 import http.server
 from datetime import datetime, timezone, timedelta
-from unittest.mock import patch
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
@@ -531,10 +530,10 @@ class TestS5DeployEvidence:
         assert res["passed"] is True
         assert res.get("health_ok") is None
 
-    def test_evidence_health_non_200_fail(self):
-        from unittest.mock import patch
+    def test_evidence_health_non_200_fail(self, monkeypatch):
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
         from src.domains.runtime.engine.service import get_task
+        monkeypatch.setenv("EVIDENCE_ALLOW_PRIVATE_ENDPOINT", "1")
         srv = http.server.HTTPServer(("127.0.0.1", 0), _Stub503)
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -545,8 +544,7 @@ class TestS5DeployEvidence:
                        env_extra={"EXPECTED_VERSION": "202610301316",
                                   "HEALTH_URL": f"http://127.0.0.1:{port}/health"},
                        prompt="升级到目标版本 202610301316")
-            with patch("src.domains.runtime.engine.deploy_evidence._is_blocked_target", return_value=False):
-                res = check_deploy_evidence(get_task("t_i537_ev5"))
+            res = check_deploy_evidence(get_task("t_i537_ev5"))
             assert res["checked"] is True
             assert res["passed"] is False
             assert res.get("health_ok") is False
@@ -585,7 +583,7 @@ class TestS5DeployEvidence:
         _seed_task("t_i537_ev11", RT_REMOTE, 9543, status="completed", skill="upgrade-master",
                    env_extra={"EXPECTED_VERSION": "202610301316",
                               "HEALTH_URL": "http://127.0.0.1:8080/health"})
-        with patch("src.domains.runtime.engine.deploy_evidence.urllib.request.urlopen") as m:
+        with patch("src.domains.runtime.engine.deploy_evidence.open_pinned_connection") as m:
             res = check_deploy_evidence(get_task("t_i537_ev11"))
             m.assert_not_called()
         assert res["health_ok"] is None
@@ -599,7 +597,7 @@ class TestS5DeployEvidence:
         _seed_task("t_i537_ev15", RT_REMOTE, 9547, status="completed", skill="upgrade-master",
                    env_extra={"EXPECTED_VERSION": "202610301316",
                               "HEALTH_URL": "ftp://example.com/health"})
-        with patch("src.domains.runtime.engine.deploy_evidence.urllib.request.urlopen") as m:
+        with patch("src.domains.runtime.engine.deploy_evidence.open_pinned_connection") as m:
             res = check_deploy_evidence(get_task("t_i537_ev15"))
             m.assert_not_called()
         assert res["health_ok"] is None

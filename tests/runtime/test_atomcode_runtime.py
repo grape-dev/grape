@@ -71,8 +71,29 @@ def test_protocol(runtime):
     assert usage["usage"] == {"input": 6, "output": 3, "cache_read": 4}
     assert parse("turn.completed", exit_code=0, total_tokens=13)["type"] == "other"
     assert parse("turn.completed", exit_code=1, stop_reason="error")["type"] == "error"
+    assert parse("turn.completed", exit_code=1, stop_reason="error")["terminal"] is True
     assert parse("turn.completed", exit_code=0, snapshot_error="disk full")["type"] == "error"
     assert parse("run.failed", message="failed")["terminal"]
+
+
+@pytest.mark.parametrize("stop_reason", ["ToolLoopDetected", "NoProgress"])
+def test_recoverable_stop_reason_is_not_terminal(runtime, stop_reason):
+    """Issue #6236：可恢复 stop_reason 不再产出 terminal error，带可重试标记。"""
+    parsed = runtime.parse_output(json.dumps({
+        "type": "turn.completed", "exit_code": 1, "stop_reason": stop_reason,
+    }))
+    assert parsed["type"] == "error"
+    assert parsed["terminal"] is False
+    assert parsed["recoverable"] is True
+    assert parsed["stop_reason"] == stop_reason
+
+
+def test_real_error_stop_reason_stays_terminal(runtime):
+    parsed = runtime.parse_output(json.dumps({
+        "type": "turn.completed", "exit_code": 1, "stop_reason": "error",
+    }))
+    assert parsed["terminal"] is True
+    assert parsed["recoverable"] is False
 
 
 @pytest.fixture
@@ -122,6 +143,9 @@ if mode == 'no_usage':
 emit('message.delta', text='你')
 emit('message.delta', text='好\\n世界')
 emit('usage', prompt_tokens=10, completion_tokens=3, cached_tokens=4)
+if mode in ('ToolLoopDetected', 'NoProgress'):
+    emit('turn.completed', exit_code=1, stop_reason=mode)
+    sys.exit(1)
 if mode != 'truncated':
     emit('turn.completed', exit_code=1 if mode == 'failed' else 0, stop_reason=mode)
 ''', encoding="utf-8")
@@ -157,6 +181,19 @@ def test_executor(fake_cli, tmp_path, mode):
             {"input": 6, "output": 3, "cache_read": 4}]
     assert fake_cli._atomcode_test_paths
     assert all(not path.exists() for path in fake_cli._atomcode_test_paths)
+
+
+@pytest.mark.parametrize("stop_reason", ["ToolLoopDetected", "NoProgress"])
+def test_executor_recoverable_stop_reason_no_missing_terminal(fake_cli, tmp_path, stop_reason):
+    """Issue #6236：可恢复 stop_reason 是合法终态事件，不得再被判为缺失终止事件。"""
+    events = list(fake_cli.stream_agent(
+        "中文\nlong prompt\n", str(tmp_path), session_id="resume-this",
+        backend_name="atomcode", env_extra={"ATOMCODE_TEST_MODE": stop_reason},
+    ))
+    done = next(data for kind, data in events if kind == "done")
+    assert done["exit_code"] == 1
+    assert any(stop_reason in str(e) for e in done["errors"])
+    assert not any("ended without a terminal event" in str(e) for e in done["errors"])
 
 
 def test_spawn_failure_cleans_prompt(fake_cli, tmp_path, monkeypatch):

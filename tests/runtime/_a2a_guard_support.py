@@ -12,6 +12,7 @@ QA_HEAD = "708c1760aa11bb22cc33dd44ee55ff6677889900"
 
 def append_qa_event(result="QA 复审完成", head=QA_HEAD, status="completed",
                     key="", extra_payload=None, pr=QA_PR):
+    """落一条 completed QA a2a 事件，供同 head 判重门禁用例复用。"""
     from src.domains.runtime.event_store import append_event
 
     payload = {"issue_number": "5", "pr_number": pr, "context": result}
@@ -52,6 +53,24 @@ class A2AGuardTestBase:
                 "(SELECT id FROM runtime_credentials WHERE name LIKE 'guard-cred-%')")
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'guard-cred-%'")
             c.execute("DELETE FROM skill WHERE skill_name='implementation' AND scope='repo'")
+            # Issue #7007 引入的派发指纹台账（issue-sync 锚等）跨用例残留会
+            # 让后续文件的 /api/a2a 命中 duplicate 409（载荷无 existing_seq），
+            # 同 repo 一并清理保证夹具密闭（PR 1218-2 门禁发现）。
+            # 同上：7007 用例种的场景流水线（devops_pipeline_scene，nodes 仅
+            # ['issue']）残留会让后续 qa/coding 派发命中 A2A_AGENT_NOT_IN_SCENE
+            # 409（7018/7120 顺序污染实测），随 repo 一并清理。
+            try:
+                c.execute(
+                    "DELETE FROM devops_pipeline_scene "
+                    "WHERE repo_key LIKE 'gitcode:owner/repo%'")
+            except Exception:
+                pass
+            try:
+                c.execute(
+                    "DELETE FROM grape_t_a2a_dispatch_fingerprint "
+                    "WHERE repo_key LIKE 'gitcode:owner/repo%'")
+            except Exception:
+                pass
             try:
                 c.execute(
                     "DELETE FROM devops_pipeline_scene "
@@ -69,6 +88,18 @@ class A2AGuardTestBase:
             except Exception:
                 pass
             db.commit()
+        # 进程级场景缓存（TTL 60s）与本夹具的直插 SQL 不走写路径失效，
+        # 7007 种的场景会跨文件残留（A2A_AGENT_NOT_IN_SCENE 409），
+        # 清库时一并全量失效两个缓存实现。
+        try:
+            from src.domains.mgmt.pipeline_config import (
+                invalidate_scene_cache as _inv_cfg)
+            from src.domains.runtime.pipeline.scene_cache import (
+                invalidate_scene_cache as _inv_rt)
+            _inv_cfg()
+            _inv_rt()
+        except Exception:
+            pass
         try:
             from src.domains.mgmt.pipeline_config import (
                 invalidate_scene_cache as _inv_cfg)

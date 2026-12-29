@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 LEDGER = "grape_t_schema_migrations"
 REQUIRED_LEDGER_COLUMNS = {"version", "name", "kind", "applied_at"}
 
@@ -23,6 +25,21 @@ def load_env_file(path: str) -> dict:
         k, v = line.split("=", 1)
         env[k.strip()] = v.strip().strip("'\"")
     return env
+
+
+def _skip_db_init() -> bool:
+    return (os.environ.get("GRAPE_SKIP_DB_INIT") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _process_role() -> str:
+    return (os.environ.get("GRAPE_PROCESS_ROLE")
+            or os.environ.get("GRAPE_SERVICE_NAME") or "").strip().lower()
+
+
+def _startup_blocked() -> bool:
+    return _skip_db_init() or _process_role() == "worker"
 
 
 def _parse_dsn(dsn: str) -> dict:
@@ -137,9 +154,18 @@ def main(argv=None) -> int:
                     help="含 GRAPE_DSN_MGMT/RUNTIME/INSIGHT 的 env 文件（建议 600）")
     ap.add_argument("--check", action="store_true", help="只检查三个库状态，不建表")
     ap.add_argument("--dry-run", action="store_true", help="打印将做的事，不落库")
+    ap.add_argument("--mirror-accounts", action="store_true",
+                    help="把 mgmt 库 grape_accounts 镜像进 target 库（幂等，可 --revert 撤销）")
+    ap.add_argument("--revert-accounts", action="store_true",
+                    help="按账本撤销账号镜像（恢复原值/删除插入行；可配合 --dry-run）")
     args = ap.parse_args(argv)
 
     env = load_env_file(args.env_file)
+    if args.mirror_accounts or args.revert_accounts:
+        return _run_account_mirror(env, revert=args.revert_accounts, dry_run=args.dry_run)
+    if _startup_blocked():
+        print("[bootstrap] SKIP: GRAPE_SKIP_DB_INIT or worker role guard")
+        return 0
     rc = 0
     for key in ("GRAPE_DSN_MGMT", "GRAPE_DSN_RUNTIME", "GRAPE_DSN_INSIGHT"):
         r = bootstrap_one(env, key, args.check or args.dry_run) if args.check or args.dry_run \
@@ -148,6 +174,144 @@ def main(argv=None) -> int:
     if rc == 0:
         print("[bootstrap] 三个库就绪：按 GRAPE_DOMAIN_LIB=1 + 每进程 GRAPE_MIGRATION_OWNER "
               "起四进程即可（mgmt=mgmt / event=runtime / insight=insight / worker 留空）")
+    return rc
+
+
+
+def _target_public(domain: str):
+    if domain == "runtime":
+        from src.domains.runtime import public as _public
+        return _public
+    from src.domains.insight import public as _public
+    return _public
+
+
+def _mirror_health(env: dict) -> int:
+    from src.kernel.config import log
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+
+    with feature_span("account_mirror.health", {"entry": "bootstrap"}), \
+            feature_profile({"feature": "account_mirror", "operation": "status",
+                             "entry": "bootstrap"}):
+        rc = _mirror_health_impl(env)
+        log.info(f"account_mirror health entry=bootstrap rc={rc}")
+        if rc != 0:
+            log.warning(f"account_mirror health degraded entry=bootstrap rc={rc}")
+        return rc
+
+
+def _mirror_health_impl(env: dict) -> int:
+    import pymysql
+    from src.domains.mgmt.public import read_grape_accounts_mirror_source
+
+    if _startup_blocked():
+        print("[mirror] SKIP: GRAPE_SKIP_DB_INIT or worker role guard")
+        return 0
+    src_dsn = (env.get("GRAPE_DSN_MGMT") or "").strip()
+    targets = [(k, (env.get(k) or "").strip())
+               for k in ("GRAPE_DSN_RUNTIME", "GRAPE_DSN_INSIGHT")]
+    targets = [(k, v) for k, v in targets if v]
+    if not src_dsn or not targets:
+        print("[mirror] SKIP: missing GRAPE_DSN_MGMT or target DSN", file=sys.stderr)
+        return 1
+    rc = 0
+    src_conn = pymysql.connect(**_parse_dsn(src_dsn))
+    try:
+        snapshot = read_grape_accounts_mirror_source(src_conn.cursor)
+        for key, dsn in targets:
+            domain = "runtime" if "RUNTIME" in key else "insight"
+            tgt_conn = pymysql.connect(**_parse_dsn(dsn))
+            try:
+                st = _target_public(domain).grape_accounts_mirror_status(
+                    snapshot["ids"], tgt_conn)
+            finally:
+                tgt_conn.close()
+            print(f"[mirror] {key} -> {st}")
+            if st.get("status") != "ok":
+                rc = 1
+    finally:
+        src_conn.close()
+    return rc
+
+
+def _run_account_mirror(env: dict, *, revert: bool, dry_run: bool) -> int:
+    from src.kernel.config import log
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+
+    operation = "revert" if revert else "apply"
+    with feature_span(
+        "account_mirror.script",
+        {"operation": operation, "dry_run": bool(dry_run), "entry": "bootstrap"},
+    ), feature_profile(
+        {"feature": "account_mirror", "operation": operation, "entry": "bootstrap"}
+    ):
+        rc = _run_account_mirror_impl(env, revert=revert, dry_run=dry_run)
+        log.info(
+            f"account_mirror script operation={operation} entry=bootstrap "
+            f"dry_run={bool(dry_run)} rc={rc}"
+        )
+        if rc != 0:
+            log.warning(
+                f"account_mirror script non_ok operation={operation} "
+                f"entry=bootstrap rc={rc}"
+            )
+        return rc
+
+
+def _run_account_mirror_impl(env: dict, *, revert: bool, dry_run: bool) -> int:
+    import pymysql
+    from src.domains.mgmt.public import (
+        prepare_grape_accounts_mirror_rows,
+        read_grape_accounts_mirror_source,
+    )
+
+    if _startup_blocked():
+        print("[mirror] SKIP: GRAPE_SKIP_DB_INIT or worker role guard")
+        return 0
+    src_dsn = (env.get("GRAPE_DSN_MGMT") or "").strip()
+    if not src_dsn:
+        print("[mirror] SKIP: missing GRAPE_DSN_MGMT", file=sys.stderr)
+        return 1
+    targets = [(k, env.get(k, "").strip()) for k in ("GRAPE_DSN_RUNTIME", "GRAPE_DSN_INSIGHT")]
+    targets = [(k, v) for k, v in targets if v]
+    if not targets:
+        print("[mirror] SKIP: missing GRAPE_DSN_RUNTIME / GRAPE_DSN_INSIGHT", file=sys.stderr)
+        return 1
+    src_conn = pymysql.connect(**_parse_dsn(src_dsn))
+    rc = 0
+    try:
+        snapshot = None
+        for key, dsn in targets:
+            domain = "runtime" if "RUNTIME" in key else "insight"
+            tgt_conn = pymysql.connect(**_parse_dsn(dsn))
+            try:
+                pub = _target_public(domain)
+                if revert:
+                    out = pub.revert_grape_accounts_mirror(tgt_conn, dry_run=dry_run)
+                else:
+                    if snapshot is None:
+                        snapshot = read_grape_accounts_mirror_source(src_conn.cursor)
+                    prepared = prepare_grape_accounts_mirror_rows(
+                        snapshot["columns"], snapshot["rows"],
+                        domain=domain, protect=not dry_run)
+                    out = pub.apply_mirrored_grape_accounts(
+                        prepared["rows"], tgt_conn, dry_run=dry_run,
+                        read_count=len(snapshot["rows"]),
+                        pre_skipped=prepared["skipped"],
+                        pre_errors=prepared.get("errors"),
+                    )
+                    if prepared.get("status") not in ("ok", "dry_run") \
+                            and out.get("status") == "ok":
+                        out["status"] = prepared["status"]
+                print(f"[mirror] {key} -> {out}")
+                if out.get("status") not in ("ok", "dry_run"):
+                    rc = 2
+            finally:
+                tgt_conn.close()
+    finally:
+        src_conn.close()
     return rc
 
 

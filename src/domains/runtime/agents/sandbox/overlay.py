@@ -21,7 +21,7 @@ def build_overlay_home(iso_home: str, src_home: str):
                 if entry in _WRITABLE:
                     if not os.path.exists(dst):
                         try:
-                            os.makedirs(dst, exist_ok=True) if entry != "processes.json" else open(dst, "w").close()
+                            os.makedirs(dst, exist_ok=True) if entry != "processes.json" else open(dst, "w", encoding="utf-8").close()
                         except Exception:
                             pass
                     continue

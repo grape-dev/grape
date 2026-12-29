@@ -1,4 +1,29 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Park an issue at a human review point (awaiting_input / pending_review).
+
+Platform facts this encodes (verified against grape 0.3.x CLI help):
+
+* ``issues awaiting-input`` / ``pending-review`` / ``review-pass`` are
+  **session-token only** (``tk_``) - that is the token a pipeline station gets
+  (``GRAPE_SESSION_TOKEN`` / ``GRAPE_AUTH_FILE``), so a station can declare the
+  state semantically and the platform writes the clarification text into the
+  task conversation + a Feishu card.
+* With a user API key (``grape_`` / ``GRAPE_API_TOKEN``) those endpoints answer
+  403, so the fallback is ``issues status {"status": "awaiting_input"}``.
+* A **comment posted after the state change resets ``pending_review`` back to
+  ``active``** (documented in the official qa-cli). Therefore: comment first,
+  then park, then read back - and re-park once if the readback shows active.
+
+Usage:
+  park_for_review.py --issue-id {id} --repo owner/repo --number {n}
+                     --kind awaiting|pending --reason "..." \
+                     [--questions "..."] [--references "..."] [--review-points "..."]
+                     [--dry-run] [--json-out]
+
+Exit 0 = parked (or dry-run), 1 = not parked (403 on both paths, or readback
+drift after the retry).
+"""
 import argparse
 import json
 import os
@@ -122,6 +147,7 @@ def park(issue_id, repo, number, kind, reason, questions="", references="",
             return rec
         rec["retries"] = attempt + 1
         if attempt < retries:
+            # a comment event can flip pending_review back to active: re-park once
             if rec["path"] == "semantic":
                 semantic()
             else:

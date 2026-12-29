@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from datetime import datetime, timezone
@@ -7,7 +8,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from src.api.contract_versioning import CONTRACT_VERSION
-from src.api.startup_selfcheck import readiness_install_fields as _observability_readiness_fields
+from src.api.startup_selfcheck import (
+    git_proxy_readiness_check,
+    readiness_install_fields as _observability_readiness_fields,
+)
 
 _PROCESS_STARTED_AT = datetime.now(timezone.utc).isoformat()
 
@@ -75,15 +79,18 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
         if cached and now < _readiness_cache["expires_at"]:
             return cached
 
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.bulk_read import reader
         checks = {"db": "ok", "tables": "ok"}
         status = "ok"
         http_status = 200
-        try:
-            with db_lock:
-                c = db.cursor()
+
+        def _probe_db():
+            with reader() as c:
                 c.execute("SELECT 1")
                 c.fetchone()
+
+        try:
+            await asyncio.to_thread(_probe_db)
         except Exception as e:
             checks["db"] = f"error: {e}"
             checks["tables"] = "unknown"
@@ -97,6 +104,10 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
                 checks["tables"] = "error: agent_tasks missing"
                 status = "not_ready"
                 http_status = 503
+        from src.domains.runtime.routes.chat_files import chat_file_enc_status
+        checks["chat_file_enc"] = chat_file_enc_status()
+        if checks["chat_file_enc"] in ("missing", "invalid") and status == "ok":
+            status = "degraded"
         try:
             _sk_agg = _skill_consistency_agg_cached()
             checks["skill_consistency"] = _sk_agg.get("status", "unknown")
@@ -126,6 +137,7 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
         except Exception as _dhe:
             checks["db_status"] = "unknown"
             checks["wal_valid"] = True
+        status = git_proxy_readiness_check(checks, status)
         status, _observability_fields = _observability_readiness_fields(
             app, checks, status)
         resp = JSONResponse(

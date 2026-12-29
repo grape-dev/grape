@@ -38,7 +38,7 @@ srv.listen(5)
 
 ready_file = os.path.join(os.getcwd(), f'_grape_stage2_ready_{listen_port}')
 try:
-    with open(ready_file, 'w') as f:
+    with open(ready_file, 'w', encoding='utf-8') as f:
         f.write('ok')
 except OSError:
     pass

@@ -219,6 +219,80 @@ def _broken_serial_cursor_factory():
         yield _BrokenSerialCursor(db.cursor())
 
 
+class _RaisingCursor:
+    """按 SQL 子串选择性抛错的游标包装（模拟某一类语句瞬时失败）。"""
+
+    def __init__(self, cur, needle: str):
+        self._cur = cur
+        self._needle = needle
+
+    def execute(self, sql, params=()):
+        if self._needle in sql:
+            raise RuntimeError("database is locked")
+        return self._cur.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+
+def _raising_cursor_factory(needle: str):
+    @contextlib.contextmanager
+    def _factory():
+        with db_lock:
+            yield _RaisingCursor(db.cursor(), needle)
+    return _factory
+
+
+def test_serial_holders_batch_matches_single_probe():
+    """R1 批量取占槽兄弟与逐行探测同口径（空集合/单行/跨槽/回退 agent_session_id）。"""
+    _mk_task("t_4471_bh", status="running", seconds_ago=9000,
+             started_at=_iso(8000), issue_session_id="iss-b-4471")
+    _mk_task("t_4471_bw1", status="queued", seconds_ago=6000,
+             issue_session_id="iss-b-4471")
+    _mk_task("t_4471_bw2", status="queued", seconds_ago=5000,
+             issue_session_id="iss-b-4471")
+    _mk_task("t_4471_solo", status="queued", seconds_ago=4000)
+    _mk_task("t_4471_agh", status="running", seconds_ago=9000,
+             started_at=_iso(8000), agent_session_id="as-b-4471")
+    _mk_task("t_4471_agw", status="queued", seconds_ago=6000,
+             agent_session_id="as-b-4471")
+    ids = ["t_4471_bw1", "t_4471_bw2", "t_4471_solo", "t_4471_agw", "t_missing_4471"]
+    with db_lock:
+        c = db.cursor()
+        batch = wc.serial_holders(c, ids)
+        single = {t: wc.serial_holder(c, t) for t in ids}
+    assert batch == single
+    assert batch["t_4471_bw1"] == "t_4471_bh"
+    assert batch["t_4471_bw2"] == "t_4471_bh"
+    assert batch["t_4471_solo"] == ""
+    assert batch["t_4471_agw"] == "t_4471_agh"
+    assert batch["t_missing_4471"] == ""
+
+
+def test_converge_read_failure_skips_terminal_write():
+    """R2 回归②：读失败放弃本轮、不产终态写（不写 event_seq=0 的 failed）。"""
+    _mk_event(SEQ_BASE + 5, created_seconds_ago=1000)
+    _mk_task("t_4471_rf", status="queued", seconds_ago=1000, event_seq=SEQ_BASE + 5)
+    assert wc.sweep_waiting_claim_once(
+        task_ids=["t_4471_rf"], fail_enabled_override=True, min_age_seconds=120,
+        cursor_factory=_raising_cursor_factory(
+            "SELECT errors, event_seq FROM agent_tasks WHERE id=?")) == 0
+    row = _task_row("t_4471_rf")
+    assert row[0] == "queued"          # 未判死
+    assert row[2] is None              # 无 completed_at 终态写
+    assert _event_row(SEQ_BASE + 5)[0] == "running"   # 事件未被误收敛
+
+
+def test_column_probe_failure_does_not_abort_round_writes():
+    """R2 回归①：列探测失败被吸收为「缺列」，同轮写照常落库、不被中止。"""
+    _mk_task("t_4471_pb", status="queued", seconds_ago=1000)
+    assert wc.sweep_waiting_claim_once(
+        task_ids=["t_4471_pb"], min_age_seconds=120,
+        cursor_factory=_raising_cursor_factory(
+            "SELECT * FROM agent_tasks LIMIT 0")) == 1
+    assert wc.SIGNAL_MARKER in (_task_row("t_4471_pb")[1] or "")
+
+
 def test_serial_probe_error_skips_round_instead_of_failing_task():
     _mk_task("t_4471_dbdown", status="queued", seconds_ago=1000)
     assert wc.sweep_waiting_claim_once(

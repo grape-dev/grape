@@ -1,3 +1,9 @@
+"""Issue #7017：派发基线三元一致性解析（正常 / 冲突 / #7005 / #6874）。
+
+同一解析入口按显式优先级（需求目标交付分支 > 场景基线 > target_base_ref >
+仓库默认）给出确定性基线，冲突时保留三角原值并标注；未声明与 sha 不可解析
+分别输出可区分 reason，禁止静默择一/静默回落。
+"""
 from __future__ import annotations
 
 import pytest
@@ -6,6 +12,7 @@ RK = "gitcode:owner/repo"
 SHA = "a" * 40
 
 
+# ---------------------------------------------------------------- 纯解析入口
 
 
 def test_aligned_when_triad_point_to_same_branch():
@@ -25,6 +32,7 @@ def test_aligned_when_triad_point_to_same_branch():
 def test_conflict_resolves_by_priority_and_keeps_three_values():
     from src.kernel.baseline_resolution import resolve_dispatch_baseline
 
+    # 反馈现场：注入 main / target_base_ref ldw / 需求目标 dev-zrr。
     out = resolve_dispatch_baseline(
         delivery_ref="dev-zrr", work_branch="main", target_base_ref="ldw",
         resolved_sha=SHA)
@@ -44,6 +52,7 @@ def test_undeclared_is_explicit_not_silent_fallback_7005():
 
     out = resolve_dispatch_baseline(repo_default="weekly-mys")
 
+    # 场景未声明、未注入、无快照 → 只标注使用仓库默认，不假装已声明。
     assert out["target_base_ref"] == "weekly-mys"
     assert out["baseline_source"] == "repo_default"
     assert out["baseline_reason"] == "baseline_undeclared"
@@ -120,6 +129,7 @@ def test_env_contract_converges_and_annotates_conflict(monkeypatch):
 def test_conflict_without_sha_keeps_conflict_signature():
     from src.kernel.baseline_resolution import resolve_dispatch_baseline
 
+    # 冲突叠加 sha 不可解析：冲突签名优先，sha 缺失由 unresolved 单独表达。
     out = resolve_dispatch_baseline(
         delivery_ref="dev-zrr", work_branch="main", target_base_ref="ldw")
 
@@ -134,6 +144,8 @@ def test_env_contract_clears_missing_flags_when_baseline_resolves(monkeypatch):
     from src.domains.runtime.pipeline import event_pipeline as ep
     import src.domains.runtime.engine.repogit as repogit
 
+    # 场景未声明：_inject_work_branch_env 先留 MISSING，三元解析用 target_base_ref
+    # 收敛出基线，缺失/故障标记必须随写入同点清掉。
     monkeypatch.setattr(
         repogit, "_read_scene_work_branch",
         lambda repo_key, issue_id="", scene_id="": "")
@@ -164,6 +176,7 @@ def test_a2a_build_pr_card_without_triad_annotates_undeclared(monkeypatch):
     evt = {"payload": payload}
     fields = a2a_dispatch.apply_a2a_sha_authority(RK, 0, "coding", evt, payload)
 
+    # 跳过 sha 解析，但 #7005 未声明签名仍要落卡片供下游判断。
     assert fields == {}
     assert payload["baseline_reason"] == "baseline_undeclared"
     assert payload["baseline_conflict"] is False

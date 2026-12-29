@@ -109,6 +109,15 @@ window_s 60  qps_over_window 50.4  drain_s 8.5
 2. 事件目录新增多 props 事件 → 重算 `MAX_EVENT_BYTES` / `MAX_BODY`
 3. 部署形态从单进程变多副本 → `_GLOBAL_QPS` 换共享计数并重新压测
 4. 看板窗口超过 90 天 → 调整 `RETENTION_DAYS` 或把长周期查询切到 rollup
+
+## 六、客户端 app 行预算口径（kit / cli / dsh 埋点窗）
+
+| app | 形态 | 预算口径（每个数值附一句 rationale） | 复评条件 |
+|---|---|---|---|
+| `grape-kit` | 长驻 MCP | 每工具调用 1 事件（rationale：一次工具调用对应一条遥测，便于按调用次数对账）<br>60s 批量冲刷（rationale：与 SDK 上报间隔 30s 的 2 倍对齐，攒批减少请求数）<br>每设备每分钟 ≤1 请求多事件（rationale：整批事件压进单请求，远低于 device_min 60 事件/分钟的限流阈值）<br>单宿主小时级 10-100 次调用（rationale：按平均调用间隔 36s-6min 估算的常态上界，对应事件量远低于设备限）<br>突发折叠计数 0..200（rationale：`kit.tool.burst` 折叠上限，超出部分并入下一批，防止突发流量反噬） | 上报间隔改短 / 单宿主调用频次超 100 次/小时 |
+| `grape-dsh` | 长驻进程 | 每工具调用 1 事件（rationale：一次宿主工具调用对应一条遥测，便于按调用次数对账）<br>60s 批量冲刷（rationale：与 SDK 上报间隔 30s 的 2 倍对齐，攒批减少请求数）<br>每设备每分钟 ≤1 请求多事件（rationale：整批事件压进单请求，远低于 device_min 60 事件/分钟的限流阈值）<br>客户端队列 200 条（rationale：沿用 dsh core.js 既有队列基线，队满即丢并计入 local_tool_dropped）<br>突发折叠护栏在客户端侧（rationale：突发工具调用由客户端折叠计数，服务端只收汇总计数，不放大事件量） | 上报间隔改短 / 单宿主小时级调用超 100 次 / 队列基线上调 |
+| `grape-cli` | 短进程 | 每命令 1 事件单发（rationale：短进程无常驻批量，命令执行频次即事件量级）<br>失败不重试即丢（rationale：下界口径，丢弃一条即少一条，不引入重试放大） | 命令执行量级变化 / 引入离线重试队列 |
+
 ## 隐私字段口径（C1）
 
 统一出口 `src/domains/insight/track/privacy.py`：**PBKDF2-HMAC-SHA256**（迭代 120000，见 §三；

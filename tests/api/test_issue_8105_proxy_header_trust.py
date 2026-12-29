@@ -91,8 +91,18 @@ class TestInternalMiddleware:
 class TestClientIpResolution:
     def test_trusted_proxy_takes_rightmost_untrusted_hop(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_PROXY_IPS", "127.0.0.1")
-        req = _req("127.0.0.1", {"X-Forwarded-For": "1.1.1.1, 2.2.2.2"})
+        monkeypatch.setenv("TRUSTED_PROXY_MARK", "mark-test-8105")
+        req = _req(
+            "127.0.0.1",
+            {"X-Forwarded-For": "1.1.1.1, 2.2.2.2", "X-Grape-Proxy-Mark": "mark-test-8105"},
+        )
         assert get_client_ip(req) == "2.2.2.2"
+
+    def test_trusted_proxy_without_mark_ignores_forwarded_header(self, monkeypatch):
+        monkeypatch.setenv("TRUSTED_PROXY_IPS", "127.0.0.1")
+        monkeypatch.delenv("TRUSTED_PROXY_MARK", raising=False)
+        req = _req("127.0.0.1", {"X-Forwarded-For": "1.1.1.1, 2.2.2.2"})
+        assert get_client_ip(req) == "127.0.0.1"
 
     def test_untrusted_peer_ignores_forwarded_header(self, monkeypatch):
         monkeypatch.setenv("TRUSTED_PROXY_IPS", "127.0.0.1")
@@ -174,21 +184,20 @@ class TestComposeProxyTrustDefaults:
 
     def test_compose_fixes_subnet_and_nginx_address_outside_loopback(self):
         compose = self._compose()
-        subnet = compose["networks"]["grape"]["ipam"]["config"][0]["subnet"]
-        nginx_ip = compose["services"]["nginx"]["networks"]["grape"]["ipv4_address"]
+        subnet = compose["networks"]["grape-net"]["ipam"]["config"][0]["subnet"]
         network = ipaddress.ip_network(subnet)
-        assert ipaddress.ip_address(nginx_ip) in network
-        assert not ipaddress.ip_address(nginx_ip).is_loopback
+        assert not network.is_loopback
+        for svc in APP_SERVICES:
+            assert "grape-net" in compose["services"][svc]["networks"]
+        assert "grape-net" in compose["services"]["nginx"]["networks"]
 
-    def test_app_services_default_trust_only_fixed_nginx_proxy(self):
+    def test_app_services_disable_uvicorn_proxy_headers(self):
         compose = self._compose()
-        nginx_ip = compose["services"]["nginx"]["networks"]["grape"]["ipv4_address"]
         for svc in APP_SERVICES:
             service = compose["services"][svc]
-            assert "grape" in service["networks"]
             cmd = " ".join(service["command"])
-            assert f"--forwarded-allow-ips=${{GRAPE_FORWARDED_ALLOW_IPS:-{nginx_ip}}}" in cmd
-            assert "--forwarded-allow-ips=${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1}" not in cmd
+            assert "--no-proxy-headers" in cmd
+            assert "--forwarded-allow-ips" not in cmd
 
 
 class TestSingleContainerProxyTrustDefaults:
@@ -198,7 +207,7 @@ class TestSingleContainerProxyTrustDefaults:
     def test_dockerfile_has_no_wildcard_forwarded_allow_ips(self):
         text = self._dockerfile()
         cmd_line = next(line for line in text.splitlines() if line.startswith("CMD "))
-        assert "--proxy-headers" in cmd_line
+        assert "--no-proxy-headers" in cmd_line
         assert "--forwarded-allow-ips" not in cmd_line
         assert "--forwarded-allow-ips=*" not in text
 

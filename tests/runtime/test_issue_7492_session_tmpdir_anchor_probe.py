@@ -26,17 +26,21 @@ def _run_bash(env, script):
                           text=True, timeout=30, env=env)
 
 
-def _event_from_stderr(stderr):
-    for line in (stderr or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            payload = json.loads(line)
-        except ValueError:
-            continue
-        if str(payload.get("event", "")).startswith("session tmpdir"):
-            return payload
+def _event_from_sink(env):
+    path = st.session_tmpdir_events_path(env)
+    if not path or not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                continue
+            if str(payload.get("event", "")).startswith("session tmpdir"):
+                return payload
     return {}
 
 
@@ -54,7 +58,7 @@ def test_missing_anchor_writes_workspace_probe_and_stays_writable(tmp_path):
 
     assert os.path.isfile(os.path.join(persistent, st._PERSIST_PROBE_NAME))
     assert os.path.isfile(os.path.join(persistent, st._PERSIST_EXPECT_NAME))
-    event = _event_from_stderr(proc.stderr)
+    event = _event_from_sink(env)
     assert event.get("event") == "session tmpdir switched"
     assert event.get("task_id") == task_id
 
@@ -79,7 +83,7 @@ def test_anchor_probe_write_failure_reports_readonly_reason(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == declared
 
-    event = _event_from_stderr(proc.stderr)
+    event = _event_from_sink(env)
     assert event.get("event") == "session tmpdir anchor missing"
     assert event.get("class") == st.FAILURE_FALLBACK_FAILED
     assert event.get("reason") == st._REASON_ANCHOR_PROBE_FAILED

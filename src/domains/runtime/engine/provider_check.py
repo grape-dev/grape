@@ -30,8 +30,28 @@ def _engine_family(engine_name: str) -> str:
     return ""
 
 
+def normalize_runtime_type(runtime_type: str | None) -> str:
+    value = str(runtime_type or "").strip().lower()
+    if value in _MANAGED_RUNTIME_TYPES:
+        return "cloud"
+    return "local"
+
+
+def resolve_runtime_type(runtime_type: str | None = None,
+                          env: dict | None = None) -> str:
+    raw = str(runtime_type or "").strip().lower()
+    if raw:
+        return normalize_runtime_type(raw)
+    env = dict(os.environ) if env is None else env
+    if (env.get("GRAPE_RUNTIME_MODE", "") or "").strip().lower() == "cloud_worker":
+        return "cloud"
+    if (env.get("CLOUD_WORKER_PROVIDER", "") or "").strip():
+        return "cloud"
+    return "local"
+
+
 def _is_managed_runtime(runtime_type: str | None) -> bool:
-    return str(runtime_type or "").strip().lower() in _MANAGED_RUNTIME_TYPES
+    return normalize_runtime_type(runtime_type) == "cloud"
 
 
 def _env_key_present(env: dict, extra_names=()) -> str:
@@ -87,11 +107,12 @@ def validate_engine_llm_provider(engine_name: str, config_path: str | None = Non
     name = (engine_name or "").strip()
     family = _engine_family(name)
     env = dict(os.environ) if env is None else env
+    resolved_runtime_type = resolve_runtime_type(runtime_type, env)
     out = {"engine": name, "ok": True, "provider": "", "reason": "",
            "source": "unverified"}
-    if _is_managed_runtime(runtime_type):
+    if _is_managed_runtime(resolved_runtime_type):
         out["reason"] = (f"{family or name or 'unknown'} provider is managed by "
-                         f"runtime_type={str(runtime_type).strip()}; skipped")
+                         f"runtime_type={resolved_runtime_type}; skipped")
         return out
     if family not in _CONFIG_ENGINES:
         out["reason"] = f"{family or name or 'unknown'} provider is managed remotely; skipped"
@@ -137,6 +158,21 @@ def validate_engine_llm_provider(engine_name: str, config_path: str | None = Non
 def registration_state(engine_name: str, reported: dict | None = None,
                        config_path: str | None = None, env: dict | None = None,
                        runtime_type: str | None = None) -> dict:
+    resolved = resolve_runtime_type(runtime_type, env)
+    if resolved == "cloud":
+        if isinstance(reported, dict) and "ok" in reported:
+            name = (engine_name or "").strip()
+            family = _engine_family(name) or name or "unknown"
+            return {
+                "engine": name,
+                "ok": True,
+                "provider": str(reported.get("provider") or ""),
+                "reason": (f"{family} provider is managed by "
+                           f"runtime_type={resolved}; skipped"),
+                "source": "unverified",
+            }
+        return validate_engine_llm_provider(engine_name, config_path=config_path,
+                                            env=env, runtime_type=resolved)
     if isinstance(reported, dict) and "ok" in reported:
         return {
             "engine": (engine_name or "").strip(),
@@ -146,16 +182,18 @@ def registration_state(engine_name: str, reported: dict | None = None,
             "source": str(reported.get("source") or "worker_report"),
         }
     return validate_engine_llm_provider(engine_name, config_path=config_path, env=env,
-                                        runtime_type=runtime_type)
+                                        runtime_type=resolved)
 
 
 def apply_registration_state(c, runtime_id: int, engine_name: str,
-                             reported: dict | None = None) -> dict:
-    if not (isinstance(reported, dict) and "ok" in reported):
+                             reported: dict | None = None,
+                             runtime_type: str | None = None) -> dict:
+    resolved = resolve_runtime_type(runtime_type)
+    if not (isinstance(reported, dict) and "ok" in reported) and resolved != "cloud":
         return {"engine": (engine_name or "").strip(), "ok": True,
                 "provider": "", "reason": "worker did not report llm provider state",
                 "source": "not_reported"}
-    state = registration_state(engine_name, reported)
+    state = registration_state(engine_name, reported, runtime_type=resolved)
     try:
         from src.domains.runtime.engine import session_guard
         session_guard.mark_provider_state(

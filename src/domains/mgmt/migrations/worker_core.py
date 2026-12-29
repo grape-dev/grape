@@ -211,6 +211,14 @@ def _insert_ignore_prefix(conn) -> str:
     return "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
 
 
+def align_legacy_text(expr: str) -> str:
+    from src.kernel.mysql_compat import get_db_backend
+
+    if get_db_backend() == "mysql":
+        return f"{expr} COLLATE utf8mb4_unicode_ci"
+    return expr
+
+
 def provider_workers_backfill_sql(prefix: str = "INSERT OR IGNORE") -> str:
     return (
         f"{prefix} INTO {PROVIDER_WORKERS} "
@@ -275,7 +283,7 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
     changed = int(getattr(c, "rowcount", 0) or 0)
     c.execute(
         f"SELECT w.provider_id, w.credential_id FROM {PROVIDER_WORKERS} w "
-        f"JOIN {legacy_cfg} p ON p.id = w.provider_id "
+        f"JOIN {legacy_cfg} p ON {align_legacy_text('p.id')} = w.provider_id "
         "WHERE COALESCE(p.runtime_credential_id, 0) = w.credential_id "
         "AND w.role <> 'primary' AND NOT EXISTS ("
         f"SELECT 1 FROM {PROVIDER_WORKERS} w2 WHERE w2.provider_id = w.provider_id "
@@ -296,7 +304,7 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
     c.execute(
         f"SELECT p.id, COALESCE(p.runtime_credential_id, 0) FROM {legacy_cfg} p "
         "WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("
-        f"SELECT 1 FROM {PROVIDER_WORKERS} w WHERE w.provider_id = p.id "
+        f"SELECT 1 FROM {PROVIDER_WORKERS} w WHERE w.provider_id = {align_legacy_text('p.id')} "
         "AND w.credential_id = p.runtime_credential_id)")
     missing = [str(r[0]) for r in (c.fetchall() or [])
                if int(r[1] or 0) not in _shared_creds]
@@ -383,12 +391,12 @@ def _copy_rows(c, legacy: str, columns: str, select_exprs: str) -> dict:
         f"INSERT INTO {WORKER_JOBS} (id, {columns}) "
         f"SELECT l.id, {select_exprs} FROM {legacy} l "
         f"WHERE NOT EXISTS (SELECT 1 FROM {WORKER_JOBS} w "
-        f"WHERE w.source_table=? AND w.legacy_id=l.id)",
+        f"WHERE w.source_table=? AND w.legacy_id={align_legacy_text('l.id')})",
         (legacy,))
     copied = int(c.rowcount or 0)
     c.execute(f"SELECT l.id FROM {legacy} l WHERE NOT EXISTS "
               f"(SELECT 1 FROM {WORKER_JOBS} w "
-              f"WHERE w.source_table=? AND w.legacy_id=l.id)", (legacy,))
+              f"WHERE w.source_table=? AND w.legacy_id={align_legacy_text('l.id')})", (legacy,))
     leftovers = [str(r[0]) for r in (c.fetchall() or [])]
     for legacy_id in leftovers:
         c.execute(
@@ -468,7 +476,7 @@ def _backfill_events(c) -> dict:
     c.execute(
         f"INSERT INTO {WORKER_EVENTS} (id, job_id, provider_id, action, worker, "
         f"detail_json, created_at) SELECT {exprs} FROM {LEGACY_PROBE_EVENTS} l "
-        f"WHERE NOT EXISTS (SELECT 1 FROM {WORKER_EVENTS} n WHERE n.id=l.id)")
+        f"WHERE NOT EXISTS (SELECT 1 FROM {WORKER_EVENTS} n WHERE n.id={align_legacy_text('l.id')})")
     return {"source": LEGACY_PROBE_EVENTS, "copied": int(c.rowcount or 0), "present": True}
 
 
@@ -495,7 +503,7 @@ def _parity(c, legacy: str) -> list:
     if legacy_total:
         missing = _count(c,
                          f"SELECT COUNT(*) FROM {legacy} l WHERE NOT EXISTS (SELECT 1 FROM "
-                         f"{WORKER_JOBS} w WHERE w.source_table=? AND w.legacy_id=l.id)",
+                         f"{WORKER_JOBS} w WHERE w.source_table=? AND w.legacy_id={align_legacy_text('l.id')})",
                          (legacy,))
         if missing:
             problems.append(f"{legacy}: {missing} 行缺 legacy_id 映射")
@@ -545,9 +553,9 @@ def verify_legacy_job_data(conn=None) -> list:
     if _table_exists(c, LEGACY_PROBE_EVENTS):
         legacy_total = _count(c, f"SELECT COUNT(*) FROM {LEGACY_PROBE_EVENTS}")
         missing = _count(c, f"SELECT COUNT(*) FROM {LEGACY_PROBE_EVENTS} l WHERE NOT EXISTS ("
-                            f"SELECT 1 FROM {WORKER_EVENTS} e WHERE e.id=l.id)")
+                            f"SELECT 1 FROM {WORKER_EVENTS} e WHERE e.id={align_legacy_text('l.id')})")
         migrated = _count(c, f"SELECT COUNT(*) FROM {WORKER_EVENTS} e WHERE EXISTS ("
-                             f"SELECT 1 FROM {LEGACY_PROBE_EVENTS} l WHERE l.id=e.id)")
+                             f"SELECT 1 FROM {LEGACY_PROBE_EVENTS} l WHERE {align_legacy_text('l.id')}=e.id)")
         if missing or migrated != legacy_total:
             problems.append(f"{LEGACY_PROBE_EVENTS}: legacy={legacy_total} "
                             f"migrated={migrated} missing={missing}")

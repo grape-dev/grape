@@ -22,6 +22,7 @@ def test_collect_node_tmp_metrics_uses_best_row_per_host(monkeypatch):
 
 
 def test_collect_node_session_tmpdir_metrics(monkeypatch):
+    """Issue #7146：会话临时根空间预检累计量随心跳按 host 出节点序列。"""
     from src.domains.runtime import public as rt_public
 
     rows = [("nodeS", "worker", 50.0, 0, 0.0, None, 3, 2, 1)]

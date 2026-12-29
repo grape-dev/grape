@@ -31,6 +31,9 @@ case "$ROLE" in
     # uvicorn 多 worker 会让每个子进程各起一套认领器与线程池，同一任务被重复认领；
     # 并发调执行池，不调 uvicorn worker 数。
     WORKERS="${GRAPE_WORKERS:-1}"
+    export GRADLE_USER_HOME="${GRADLE_USER_HOME:-/opt/gradle-user-home}"
+    export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
+    export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
     ;;
   insight)
     APP="src.api.grape_insight_server:app"; PORT="${GRAPE_PORT:-38084}"
@@ -60,12 +63,6 @@ if [ "${DEVOPS_DB_BACKEND:-mysql}" = "mysql" ] && [ -z "${DEVOPS_DB_HOST:-}" ]; 
   echo "[entrypoint] DEVOPS_DB_BACKEND=mysql but DEVOPS_DB_HOST is empty; refusing to start" >&2
   exit 4
 fi
-
-# 跨域信任的代理来源：只信任负载均衡器/网关，不信任任意来源。
-# 应用侧 is_loopback() 会读 X-Forwarded-For 判定内网，代理地址放宽到任意来源
-# 等于让任何能直连容器的人伪造内网身份，绕过 /metrics 与内部端点。
-# 默认只信回环与 RFC1918，部署到别处时用 GRAPE_FORWARDED_ALLOW_IPS 显式覆盖。
-FORWARDED_IPS="${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
 
 # 运行期目录在启动时创建。这些目录是应用启动的前提，缺一个就起不来
 # （/app/src/api/data 是指向 /app/data 的软链，父目录在卷上、子目录不在就
@@ -105,14 +102,21 @@ if [ "$ROLE" = "mgmt" ] && [ -n "${PUBLIC_BASE_URL:-}" ] \
   echo "[entrypoint] server-config.json written from PUBLIC_BASE_URL" >&2
 fi
 
+_ANDROID_PREFLIGHT_SH="${GRAPE_APP_ROOT:-/app}/scripts/android_preflight.sh"
+if [ -f "$_ANDROID_PREFLIGHT_SH" ]; then
+  . "$_ANDROID_PREFLIGHT_SH"
+  android_toolchain_preflight "$ROLE"
+elif [ "$ROLE" = "worker" ]; then
+  echo "[entrypoint] warning: android toolchain preflight helper missing at $_ANDROID_PREFLIGHT_SH" >&2
+fi
+
 # shellcheck disable=SC2086
 if [ "$ROLE" = "worker" ]; then unset JWT_SECRET; fi
 exec uvicorn "$APP" \
   --host 0.0.0.0 \
   --port "$PORT" \
   --workers "$WORKERS" \
-  --proxy-headers \
-  --forwarded-allow-ips "$FORWARDED_IPS" \
+  --no-proxy-headers \
   --timeout-graceful-shutdown 30 \
   --no-server-header \
   ${GRAPE_EXTRA_ARGS:-}

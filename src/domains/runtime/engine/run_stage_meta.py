@@ -7,6 +7,8 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from src.kernel.keyed_lock import KeyedLockRegistry
+
 log = logging.getLogger("devops-bot")
 
 __all__ = [
@@ -46,8 +48,7 @@ FIELD_STATE = "state"
 PREV_FIELD_OUTPUT_HASH = "prev_output_hash"
 PREV_FIELD_UPDATED_AT = "prev_updated_at"
 
-_LOCK_REGISTRY_GUARD = threading.Lock()
-_LOCK_REGISTRY: dict[str, threading.Lock] = {}
+_LOCK_REGISTRY = KeyedLockRegistry()
 
 
 def _as_meta_dict(meta) -> dict:
@@ -178,19 +179,9 @@ def atomic_write_json(path, data) -> str:
     return path
 
 
-def _thread_lock_for(path: str) -> threading.Lock:
-    with _LOCK_REGISTRY_GUARD:
-        lock = _LOCK_REGISTRY.get(path)
-        if lock is None:
-            lock = threading.Lock()
-            _LOCK_REGISTRY[path] = lock
-    return lock
-
-
 @contextmanager
 def file_lock(path: str):
-    lock = _thread_lock_for(path)
-    with lock:
+    with _LOCK_REGISTRY.hold(path):
         lock_path = path + ".lock"
         directory = os.path.dirname(os.path.abspath(lock_path))
         os.makedirs(directory, exist_ok=True)

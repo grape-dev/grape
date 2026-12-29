@@ -12,6 +12,10 @@ from typing import Generator
 log = logging.getLogger(__name__)
 
 from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 from src.domains.runtime.agents.hwcloud_acp import (
     _done_result,
     _extract_session_id,
@@ -25,6 +29,8 @@ from src.domains.runtime.agents.acp_tool_names import (
     resolve_tool_name,
     tool_name_from_call_id,
 )
+
+from .sandbox import env_policy
 
 _TRIAL_MODEL_VALUE = '["aishell","trial"]'
 
@@ -122,7 +128,9 @@ class AishellDshACPBackend:
         if hasattr(os, "getpgid"):
             _popen_kwargs["start_new_session"] = True
 
-        proc = subprocess.Popen(
+        proc_env = env_policy.build_agent_env(proc_env)
+
+        proc = spawn_popen(
             [agent_cmd, "acp"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=cwd or ".", env=proc_env, bufsize=0, **_popen_kwargs,
@@ -493,6 +501,7 @@ class AishellDshACPBackend:
                 pass
             if proc.poll() is None:
                 _safe_terminate(proc, f"{label}aishell-dsh ACP")
+            release_popen(proc)
             _res.dispose(kill_procs=False)
 
 
@@ -630,7 +639,9 @@ class _AishellACPClient(_ACPSimpleClient):
                 })
                 output_text = _extract_tool_output(update)
                 if output_text:
-                    self.on_message("tool_result", output_text)
+                    self.on_message("tool_result", {
+                        "text": output_text, "tool": tool_name,
+                        "tool_call_id": tool_call_id})
 
 
 def _extract_tool_output(update: dict) -> str:

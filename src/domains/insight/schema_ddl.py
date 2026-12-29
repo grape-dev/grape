@@ -303,6 +303,26 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_incident_issues (
 """
 
 
+_OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_tombstones (
+    id                 VARCHAR(32) NOT NULL PRIMARY KEY,
+    credential_id      INTEGER NOT NULL DEFAULT 0,
+    token_hash         TEXT NOT NULL DEFAULT '',
+    token_fp           TEXT NOT NULL DEFAULT '',
+    name               TEXT NOT NULL DEFAULT '',
+    device_name        TEXT NOT NULL DEFAULT '',
+    owner_name         TEXT NOT NULL DEFAULT '',
+    org_id             TEXT NOT NULL DEFAULT '',
+    scope              TEXT NOT NULL DEFAULT '',
+    owner_id           TEXT NOT NULL DEFAULT '',
+    repo_key           TEXT NOT NULL DEFAULT '',
+    revoked_at         TEXT NOT NULL DEFAULT '',
+    last_burst_alarm_at TEXT NOT NULL DEFAULT '',
+    UNIQUE (token_hash)
+)
+"""
+
+
 _REPO_CREDENTIALS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_repo_credentials (
     id VARCHAR(256) NOT NULL PRIMARY KEY,
@@ -336,3 +356,41 @@ _OBS_BROKER_CTRL_TASK_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_grape_t_obs_broker_ctrl_task "
     "ON grape_t_obs_broker_ctrl (task_id, ts)"
 )
+
+# ===== 用户自定义看板 =====
+# layout_json 以 TEXT 存（SQLite/MySQL 双方言），读取走应用层 json.loads + 结构校验；
+# 约束（作用域内命名唯一 / 预置唯一 / 软删）由应用层 dashboard_store 保证，
+# 不用方言性部分索引。
+# A12：id 弃用自增主键，改 VARCHAR(36) + 应用侧
+# uuid 生成（与 grape_t_issue_review_point 同口径）；A6：表名 grape_t_ 前缀。
+_OBS_DASHBOARD_LAYOUTS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_dashboard_layouts (
+    id             VARCHAR(36)  NOT NULL PRIMARY KEY,
+    owner_user_id  VARCHAR(64)  NOT NULL DEFAULT '',
+    repo_key       VARCHAR(128) NOT NULL DEFAULT '',
+    name           VARCHAR(128) NOT NULL DEFAULT '',
+    layout_json    TEXT NOT NULL DEFAULT '{}',
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    is_default     INTEGER NOT NULL DEFAULT 0,
+    deleted_at     TEXT,
+    created_at     TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL DEFAULT ''
+)
+"""
+
+_OBS_LOG_SIGNATURES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
+    signature     VARCHAR(191) NOT NULL PRIMARY KEY,
+    issue_number  INTEGER NOT NULL DEFAULT 0,
+    first_seen    TEXT NOT NULL DEFAULT '',
+    last_seen     TEXT NOT NULL DEFAULT '',
+    recur_count   INTEGER NOT NULL DEFAULT 0,
+    baseline_rate REAL NOT NULL DEFAULT 0,
+    windows_seen  INTEGER NOT NULL DEFAULT 0,
+    last_count    INTEGER NOT NULL DEFAULT 0,
+    last_window   TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    updated_by    TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT ''
+)
+"""

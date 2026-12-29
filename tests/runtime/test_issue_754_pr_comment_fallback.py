@@ -84,6 +84,7 @@ def test_pull_comment_405_body_refs_never_fallback(monkeypatch, _client):
     assert r.status_code == 422
     detail = r.json()["detail"]
     assert detail["error_code"] == "pr_comment_no_linked_issue"
+    # Issue #7007：不可评论是判定明确的终态，对账侧应降级而不是重试 PR 评论。
     assert detail["error_class"] == "not_commentable"
     assert detail["not_commentable"] is True
     assert detail["retryable"] is False

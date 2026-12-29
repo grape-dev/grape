@@ -8,7 +8,8 @@
   },
   "display": {
     "name": "DSH",
-    "dot_color": ""
+    "dot_color": "",
+    "icon": "/static/img/engines/dsh.svg"
   },
   "probe": {
     "mode": "cli_run",
