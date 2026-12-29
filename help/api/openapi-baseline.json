@@ -54116,8 +54116,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6ab4fea50f",
-  "x-generated-at": "2026-12-29T07:04:03.181079+00:00",
-  "change_reason": "Remove unused agent-identity management HTTP endpoints",
-  "updated_at": "2026-12-29T07:04:29.970432+00:00"
+  "x-source-commit": "4be62cce10",
+  "x-generated-at": "2026-12-29T07:14:36.068556+00:00",
+  "change_reason": "Sync dev and test behavior assertion follow-up (Issue #8312)",
+  "updated_at": "2026-12-29T07:15:00.965225+00:00"
 }

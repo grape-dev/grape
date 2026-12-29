@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Remove unused agent-identity management HTTP endpoints",
-  "source_commit": "6ab4fea50f"
+  "change_reason": "Sync dev and test behavior assertion follow-up (Issue #8312)",
+  "source_commit": "4be62cce10"
 }
