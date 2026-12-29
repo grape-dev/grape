@@ -201,6 +201,20 @@ def test_admin_page_helper_injects_signup_mode(tmp_path, monkeypatch):
     assert 'window.__SIGNUP_MODE__="closed"' in response.body.decode("utf-8")
 
 
+def test_admin_route_without_static_dir_returns_404(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import src.api.frontend_assets as fa
+    from src.api.server_common import attach_frontend
+
+    monkeypatch.setattr(fa, "resolve_frontend_static_dirs",
+                        lambda _api_dir: (str(tmp_path / "missing"), None))
+    monkeypatch.setattr(fa, "vue_dist_dir", lambda _api_dir: str(tmp_path / "missing-vue"))
+    app = FastAPI()
+    attach_frontend(app)
+    assert TestClient(app).get("/admin").status_code == 404
+
+
 def test_oauth_auto_create_decision_reasons_and_whitelist_approval(monkeypatch):
     import src.kernel.config as kc
     from src.domains.mgmt.routes.grape_auth import _oauth_auto_create_decision
