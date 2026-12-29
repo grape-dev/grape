@@ -229,8 +229,8 @@
       transition: background .14s, border-color .14s, color .14s, opacity .14s;
     }
     .btn svg { width: 14px; height: 14px; flex: none; }
-    .btn-primary { background: var(--a); color: var(--on-accent); }
-    .btn-primary:hover { background: var(--ah); }
+    .btn-primary { background: var(--t); color: var(--c); }
+    .btn-primary:hover { background: color-mix(in srgb, var(--t), #000 14%); }
     .btn-primary:active { transform: translateY(.5px); }
     .btn-secondary { background: var(--c); border-color: var(--b-strong); color: var(--t); }
     .btn-secondary:hover { background: var(--hover-row); border-color: var(--b-strong); }
@@ -241,7 +241,7 @@
     .btn-danger-soft { color: var(--r); border-color: color-mix(in srgb, var(--r) 35%, transparent); background: color-mix(in srgb, var(--r) 12%, transparent); }
     .btn-danger-soft:hover { background: color-mix(in srgb, var(--r) 12%, transparent); border-color: color-mix(in srgb, var(--r) 35%, transparent); }
     .btn:disabled { opacity: .42; cursor: not-allowed; }
-    .btn:disabled:hover { background: var(--a); border-color: transparent; }
+    .btn:disabled:hover { background: var(--t); border-color: transparent; }
     .btn-secondary:disabled:hover { background: var(--c); border-color: var(--b-strong); }
     .inline-link {
       color: var(--a);

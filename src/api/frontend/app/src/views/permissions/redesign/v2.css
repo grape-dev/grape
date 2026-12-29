@@ -369,5 +369,5 @@ body { background: var(--bg); }
   .account-content { padding: 16px 14px 14px; }
   .settings-shell.perm-shell { padding: 16px 14px 18px; }
 }
-.catalog-row .seg-btn.is-active { background: var(--a) !important; color: var(--on-accent) !important; font-weight: 600; box-shadow: none !important; }
-.catalog-row .seg-btn.is-active:hover { color: var(--on-accent) !important; }
+.catalog-row .seg-btn.is-active { background: var(--t) !important; color: var(--c) !important; font-weight: 600; box-shadow: none !important; }
+.catalog-row .seg-btn.is-active:hover { color: var(--c) !important; }

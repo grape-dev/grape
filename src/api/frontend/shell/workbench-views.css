@@ -8221,8 +8221,8 @@ body .ac__modal .ac__err {
   transition: background .14s, border-color .14s, color .14s, opacity .14s !important;
 }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn svg { width: 14px; height: 14px; flex: none; }
-#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary { background: var(--a) !important; color: var(--on-accent) !important; }
-#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:not(:disabled):hover { background: var(--ah) !important; color: var(--on-accent) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary { background: var(--t) !important; color: var(--c) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:not(:disabled):hover { background: color-mix(in srgb, var(--t), #000 14%) !important; color: var(--c) !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary { background: var(--c) !important; border-color: var(--b-strong) !important; color: var(--t) !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary:not(:disabled):hover { background: var(--hover-row) !important; border-color: var(--b-strong) !important; color: var(--t) !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-ghost-danger { color: var(--r) !important; padding: 0 9px !important; background: transparent !important; border-color: transparent !important; }
@@ -8232,6 +8232,6 @@ body .ac__modal .ac__err {
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn:not(:disabled):active { transform: none; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:not(:disabled):active { transform: translateY(.5px); }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn:disabled { opacity: .42 !important; cursor: not-allowed !important; transform: none; }
-#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:disabled:hover { background: var(--a) !important; color: var(--on-accent) !important; border-color: transparent !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:disabled:hover { background: var(--t) !important; color: var(--c) !important; border-color: transparent !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary:disabled:hover { background: var(--c) !important; border-color: var(--b-strong) !important; color: var(--t) !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-ghost-danger:disabled:hover { background: transparent !important; color: var(--r) !important; border-color: transparent !important; }
