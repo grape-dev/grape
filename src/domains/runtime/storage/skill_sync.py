@@ -24,7 +24,6 @@ def _normalize_skill_dir_bom(skill_dir: str) -> int:
 
 def _compute_skill_hash(skill_dir: str, skip_refs=()) -> str:
     from src.domains.runtime.engine.skill_materialize import (
-        is_skill_text_file,
         normalize_skill_text_bytes,
     )
     if not os.path.isdir(skill_dir):
@@ -41,8 +40,7 @@ def _compute_skill_hash(skill_dir: str, skip_refs=()) -> str:
             try:
                 with open(os.path.join(root, f), "rb") as fp:
                     data = fp.read()
-                if is_skill_text_file(f):
-                    data = normalize_skill_text_bytes(data)
+                data = normalize_skill_text_bytes(data)
                 h.update(data)
             except Exception:
                 pass
@@ -105,13 +103,11 @@ def _backfilled_refs(skill_dir: str, repo_root: str, baseline_dir: str = "") -> 
         if not (os.path.isfile(local) and os.path.isfile(canon)):
             continue
         try:
-            is_text = is_skill_text_file(ref)
-            if not is_text and os.path.getsize(local) != os.path.getsize(canon):
-                continue
             with open(local, "rb") as a, open(canon, "rb") as b:
                 local_bytes = a.read()
                 canon_bytes = b.read()
-            if is_text:
+            if (is_skill_text_file(ref, local_bytes)
+                    and is_skill_text_file(ref, canon_bytes)):
                 local_bytes = normalize_skill_text_bytes(local_bytes)
                 canon_bytes = normalize_skill_text_bytes(canon_bytes)
             if local_bytes == canon_bytes:

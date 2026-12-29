@@ -8,16 +8,10 @@ import tempfile
 from src.domains.runtime.engine.skill_materialize import (
     FALLBACK_FILENAME,
     SKILL_MD_FILENAME,
-    SKILL_RECOVERY_HINT,
     _normalize_rel_path,
     classify_skill_entry,
     format_skill_materialize_failure,
-    normalize_skill_text,
-    parse_skill_md_references_text,
-    read_skill_version_text,
-    repull_registered_skill,
-    skill_entry_text_readable,
-    strip_utf8_bom_text,
+    is_skill_text_file,
     parse_skill_md_references_text,
     read_skill_version_text,
     repull_registered_skill,
@@ -313,11 +307,15 @@ class SkillMaterializer:
                     _full = os.path.join(_dirpath, _fn)
                     _rel = os.path.relpath(_full, _root).replace(os.sep, "/")
                     try:
-                        with open(_full, "r", encoding="utf-8", errors="ignore") as _fh:
-                            _entries.append((_rel, _fh.read()))
+                        with open(_full, "rb") as _fh:
+                            _raw = _fh.read()
                     except Exception as e:
                         log.warning(f"{self._log_tag}skill re-pull read failed: {_rel}: {e}")
                         return False
+                    if is_skill_text_file(_rel, _raw):
+                        _entries.append((_rel, strip_utf8_bom_text(_raw.decode("utf-8"))))
+                    else:
+                        _entries.append((_rel, _raw))
             if not _entries:
                 log.warning(f"{self._log_tag}skill re-pull produced no files for '{_name}'")
                 return False
@@ -433,7 +431,6 @@ class SkillMaterializer:
                 _missing[_safe_name] = _absent
         return _missing
 
-    @staticmethod
     @staticmethod
     def _skill_version(files: dict) -> str:
         for rel, content in (files or {}).items():

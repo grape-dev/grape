@@ -3734,13 +3734,268 @@ def _prepare_codearts_data_dir(tid: str, cwd: str) -> str:
     return _cli_data
 
 
+def _worker_skill_bound_id_hint(task: dict) -> str:
+    from src.domains.runtime.engine.skill_materialize import skill_detail_hint
+    return skill_detail_hint(task.get("skill_id") or 0)
+
+
+def _worker_skill_repull_after_empty(task: dict, env: dict, skill_dir: str,
+                                     stage: str = "") -> bool:
+    from src.domains.runtime.engine.skill_materialize import SKILL_MD_FILENAME
+    _rp = _repull_bound_skill(task, skill_dir, str(task.get("id") or ""),
+                              stage=stage)
+    if _rp.get("status") != "ok":
+        return False
+    task["_skill_repull"] = _rp
+    task["_skill_materialize"] = {
+        "status": "recovered",
+        "detail": (f"empty {SKILL_MD_FILENAME} recovered by re-pull from "
+                   f"{_rp.get('source') or 'registry'}"),
+        "skill_dir": skill_dir,
+        "skill_id": int(task.get("skill_id") or 0),
+    }
+    env["DEVOPS_SKILLS_DIR"] = skill_dir
+    log.warning(f"[skill] empty {SKILL_MD_FILENAME} recovered by re-pull: "
+                f"source={_rp.get('source') or '-'}")
+    return True
+
+
+def _worker_skill_failure_meta(skill_meta: dict, skill_name: str) -> dict:
+    _failures = (skill_meta or {}).get("failures") or {}
+    return _failures.get(skill_name) or next(iter(_failures.values()), {})
+
+
+def _worker_skill_fallback_official(skill_meta: dict, fb_source: dict,
+                                    skill_dir: str, task: dict, env: dict) -> dict:
+    _skill_name = task.get("skill") or ""
+    _fb_info = task.get("skill_fallback") or {}
+    _fb_name = str(_fb_info.get("skill_name") or "")
+    _fb_id = int(_fb_info.get("skill_id") or 0)
+    try:
+        from src.kernel.config import resolve_official_skill_path
+        _official = resolve_official_skill_path(_skill_name)
+    except Exception as _e:
+        log.warning(f"[skill] official resolve failed: {_e}")
+        _official = ""
+    if not _official and _fb_name:
+        try:
+            from src.kernel.config import resolve_official_skill_path as _resolve
+            _official = _resolve(_fb_name)
+        except Exception as _e:
+            log.warning(f"[skill] checker resolve failed: {_e}")
+            _official = ""
+    if _official and os.path.isfile(_official):
+        from src.domains.runtime.engine.skill_materialize import materialize_skill_dir_atomic
+        _dst_name = os.path.basename(os.path.dirname(_official)) or _skill_name
+        _ok, _r = materialize_skill_dir_atomic(
+            skill_dir, _dst_name, os.path.dirname(_official),
+            meta=skill_meta,
+            skill_id=(0 if _dst_name == _skill_name else _fb_id))
+        if _ok:
+            env["DEVOPS_SKILLS_DIR"] = skill_dir
+            fb_source["skill_name"] = _dst_name
+            fb_source["scope"] = "official"
+            fb_source["skill_id"] = 0 if _dst_name == _skill_name else _fb_id
+            if _dst_name != _skill_name:
+                try:
+                    task["skill_fallback"] = {
+                        "skill_name": _dst_name, "skill_id": _fb_id}
+                except Exception:
+                    pass
+                return {"status": "fallback", "detail": (
+                    f"skill '{_skill_name}' not found; materialized official checker "
+                    f"'{_dst_name}' (fetch via `grape skills detail --skill_id {_fb_id}`) "
+                    f"at DEVOPS_SKILLS_DIR/{_dst_name}")}
+            return {"status": "fallback", "detail": "official skill package materialized"}
+        return {"status": "degraded", "detail": f"official fallback failed: {_r}"}
+    return {"status": "degraded", "detail": (
+        "official skill package not found"
+        + (f"; checker '{_fb_name}' unavailable (fetch via "
+           f"`grape skills detail --skill_id {_fb_id}`)" if _fb_name else ""))}
+
+
+def _worker_skill_fetch_obs_zip(skill_obs_url: str, task: dict) -> str | None:
+    global _OBS_FAIL_STREAK, _OBS_OK_STREAK, _OBS_FALLBACK
+    raw = _fetch_skill_zip(skill_obs_url, task_id=task.get("id", ""))
+    if raw:
+        skill_zip_b64 = _b64.b64encode(raw).decode()
+        _OBS_FAIL_STREAK = 0
+        _OBS_OK_STREAK += 1
+        if _OBS_OK_STREAK >= _OBS_FALLBACK_THRESHOLD and _OBS_FALLBACK:
+            _OBS_FALLBACK = False
+            _OBS_OK_STREAK = 0
+            log.info("[skill] OBS 直连恢复（连续 3 次成功）")
+        return skill_zip_b64
+    log.warning(f"[skill] OBS 直连+代拉均失败, task={task.get('id')} url={skill_obs_url[:60]}...")
+    _OBS_FAIL_STREAK += 1
+    _OBS_OK_STREAK = 0
+    if _OBS_FAIL_STREAK >= _OBS_FALLBACK_THRESHOLD and not _OBS_FALLBACK:
+        _OBS_FALLBACK = True
+        _OBS_FAIL_STREAK = 0
+        log.warning("[skill] OBS 直连不稳定，降级为服务端代拉（prefer_fallback）")
+    return None
+
+
+def _worker_skill_write_fallback(skill_meta: dict, skill_dir: str,
+                                 skill_name: str, reason: str, stage: str,
+                                 skill_id: int) -> None:
+    from src.domains.runtime.engine.skill_materialize import write_skill_fallback
+    _fail_meta = _worker_skill_failure_meta(skill_meta, skill_name)
+    write_skill_fallback(skill_dir, skill_name, reason, stage=stage,
+                         skill_id=skill_id,
+                         version=_fail_meta.get("version") or "",
+                         missing=_fail_meta.get("missing") or [])
+
+
+def _worker_skill_materialize_zip(task: dict, env: dict, skill_dir: str,
+                                  skill_zip_b64: str, skill_scope: str,
+                                  skill_id: int, skill_meta: dict,
+                                  fb_source: dict, notes: list) -> None:
+    from src.domains.runtime.engine.skill_materialize import (
+        materialize_skill_zip_atomic, skill_entry_unreadable,
+        skill_recovery_hint_text)
+    raw = _b64.b64decode(skill_zip_b64)
+    _ok_zip, _skills_ok, _reason = materialize_skill_zip_atomic(
+        skill_dir, raw, baseline_dir="", scope=skill_scope, meta=skill_meta,
+        skill_id=skill_id)
+    _target_skill = task.get("skill") or ""
+    if _ok_zip and _target_skill and _target_skill not in _skills_ok:
+        _fb_info = task.get("skill_fallback") or {}
+        _fb_hit = str(_fb_info.get("skill_name") or "")
+        if _fb_hit and _fb_hit in _skills_ok:
+            log.info(f"[skill] target '{_target_skill}' miss, checker '{_fb_hit}' materialized")
+            fb_source["skill_name"] = _fb_hit
+            fb_source["scope"] = "official"
+            fb_source["skill_id"] = int(_fb_info.get("skill_id") or 0)
+            notes.append(
+                f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
+                f"(fallback): skill '{_target_skill}' not found; materialized official "
+                f"checker '{_fb_hit}' for agent_type '{task.get('agent_type', '')}' "
+                f"instead (fetch via `grape skills detail --skill_id "
+                f"{_fb_info.get('skill_id', 0)}`). Read "
+                f"DEVOPS_SKILLS_DIR/{_fb_hit}/SKILL.md instead.")
+        else:
+            _ok_zip = False
+            _reason = (f"target skill '{_target_skill}' not in materialized list "
+                       f"[{', '.join(_skills_ok)}]")
+            log.warning(f"[skill] zip partial success misses target: {_reason}")
+    if _ok_zip:
+        env["DEVOPS_SKILLS_DIR"] = skill_dir
+        if _reason:
+            log.warning(f"[skill] partial zip materialize: {_reason}")
+        return
+    log.warning(f"[skill] zip materialize failed: {_reason}")
+    if (skill_entry_unreadable(skill_meta, _target_skill)
+            and _worker_skill_repull_after_empty(task, env, skill_dir, "zip_b64")):
+        return
+    _fb_status = _worker_skill_fallback_official(
+        skill_meta, fb_source, skill_dir, task, env)
+    _sid_text = f" skill_id={skill_id}" if skill_id else ""
+    notes.append(
+        f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
+        f"{_sid_text} ({_fb_status.get('status')}): zip materialize failed "
+        f"({_reason}); {_fb_status.get('detail', '')}."
+        f"{_worker_skill_bound_id_hint(task)} If skill files under this path are missing, "
+        f"recover the full skill package using the steps below. "
+        f"{skill_recovery_hint_text(_target_skill, skill_dir)}")
+    if _fb_status.get("status") == "degraded":
+        _worker_skill_write_fallback(
+            skill_meta, skill_dir, _target_skill,
+            f"zip materialize failed: {_reason}", "zip_b64", skill_id)
+
+
+def _worker_skill_materialize_files(task: dict, env: dict, skill_dir: str,
+                                    skill_scope: str, skill_id: int,
+                                    skill_meta: dict, fb_source: dict,
+                                    notes: list) -> None:
+    from src.domains.runtime.engine.skill_materialize import (
+        materialize_skill_files_atomic, materialize_skill_zip_atomic,
+        skill_entry_unreadable, skill_recovery_hint_text)
+    skill_files = json.loads(task.get("skill_files") or "{}")
+    # 引用单写格式 {"<skill>": {"__obs_key__": ...}}：内容不内联 DB，
+    # 按对象键现拉原始 zip（含二进制，优于文本物化）。老 worker 不识别此
+    # 标记时（物化出一个 __obs_key__ 文件，无害），实际任务仍走
+    # skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
+    _ref_key = _select_obs_ref_key(skill_files, task.get("skill") or "")
+    _ref_zip_ok = False
+    if _ref_key:
+        raw = _fetch_skill_zip_by_key(_ref_key, task_id=task.get("id", ""))
+        if raw:
+            _ok_ref, _inst_ref, _reason_ref = materialize_skill_zip_atomic(
+                skill_dir, raw, baseline_dir="", scope=skill_scope,
+                meta=skill_meta, skill_id=skill_id)
+            _target_ref = task.get("skill") or ""
+            if _ok_ref and (not _target_ref or _target_ref in _inst_ref):
+                _ref_zip_ok = True
+                skill_files = {}
+                log.info(f"[skill] __obs_key__ zip 物化成功: skills={_inst_ref}")
+            else:
+                log.warning(f"[skill] __obs_key__ zip 物化未命中目标技能: "
+                            f"ok={_ok_ref} installed={_inst_ref} reason={_reason_ref[:120]}")
+        else:
+            log.warning(f"[skill] __obs_key__ 拉取失败, task={task.get('id')} key={_ref_key[:60]}")
+    _per_skill = []
+    for _sn, files in skill_files.items():
+        _ok_s, _r_s = materialize_skill_files_atomic(
+            skill_dir, _sn, files or {},
+            baseline_dir="", scope=skill_scope, meta=skill_meta,
+            skill_id=skill_id)
+        _per_skill.append((_sn, _ok_s, _r_s))
+        if not _ok_s:
+            log.warning(f"[skill] skill_files materialize failed for {_sn}: {_r_s}")
+    _failed = [(_sn, _r) for _sn, _ok_f, _r in _per_skill if not _ok_f]
+    _reason = "; ".join(f"{_sn}: {_r}" for _sn, _r in _failed)
+    _ok_files = not _failed
+    if (_ok_files and not skill_files and not _ref_zip_ok
+            and (task.get("skill") or "")):
+        _ok_files = False
+        _reason = "skill obs url fetch failed and skill_files empty"
+    if _ok_files:
+        env["DEVOPS_SKILLS_DIR"] = skill_dir
+        return
+    _skill_name = task.get("skill") or ""
+    if (skill_entry_unreadable(skill_meta, _skill_name)
+            and _worker_skill_repull_after_empty(task, env, skill_dir, "skill_files")):
+        return
+    _fb_status = _worker_skill_fallback_official(
+        skill_meta, fb_source, skill_dir, task, env)
+    _sid_text = f" skill_id={skill_id}" if skill_id else ""
+    notes.append(
+        f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
+        f"{_sid_text} ({_fb_status.get('status')}): skill_files materialize "
+        f"failed ({_reason}); {_fb_status.get('detail', '')}."
+        f"{_worker_skill_bound_id_hint(task)} If skill files under this path are missing, "
+        f"recover the full skill package using the steps below. "
+        f"{skill_recovery_hint_text(_skill_name, skill_dir)}")
+    if _fb_status.get("status") == "degraded":
+        _worker_skill_write_fallback(
+            skill_meta, skill_dir, _skill_name, _reason, "skill_files", skill_id)
+
+
+def _worker_skill_update_meta(task: dict, skill_dir: str, skill_meta: dict,
+                              fb_source: dict, skill_scope: str,
+                              skill_id: int) -> None:
+    _final_skill = (fb_source.get("skill_name") or task.get("skill") or "")
+    _final_id = fb_source.get("skill_id", skill_id) if fb_source else skill_id
+    _final_scope = (fb_source.get("scope", skill_scope)
+                    if fb_source else skill_scope)
+    if _final_skill and os.path.isfile(os.path.join(
+            skill_dir, _final_skill, "SKILL.md")):
+        try:
+            from src.domains.runtime.engine.skill_materialize import (
+                build_skill_drift_and_source, skill_entry_readable)
+            if skill_entry_readable(skill_dir, _final_skill):
+                skill_meta.update(build_skill_drift_and_source(
+                    skill_dir, _final_skill, _final_id, _final_scope,
+                    task.get("agent_type") or ""))
+        except Exception as _sme:
+            log.warning(f"[skill] drift/source build failed: {_sme}")
+
+
 def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str) -> str:
     from src.domains.runtime.engine.skill_materialize import (
-        SKILL_RECOVERY_HINT,
         emit_cli_card_pointer,
         is_soul_only_task,
-        SKILL_MD_FILENAME,
-        skill_entry_unreadable,
         write_skill_fallback,
     )
     if is_soul_only_task(task.get("skill") or "", env=env):
@@ -3754,31 +4009,10 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         task["_skill_materialize_meta"] = {}
         return prompt
     _skill_id = int(task.get("skill_id") or 0)
+    _final_skill = ""
     try:
         _skill_notes = []
-
-        def _bound_skill_id_hint() -> str:
-            from src.domains.runtime.engine.skill_materialize import skill_detail_hint
-            return skill_detail_hint(task.get("skill_id") or 0)
-
-        def _repull_after_empty_entry(stage: str = "") -> bool:
-            _rp = _repull_bound_skill(task, skill_dir, str(task.get("id") or ""),
-                                      stage=stage)
-            if _rp.get("status") != "ok":
-                return False
-            task["_skill_repull"] = _rp
-            task["_skill_materialize"] = {
-                "status": "recovered",
-                "detail": (f"empty {SKILL_MD_FILENAME} recovered by re-pull from "
-                           f"{_rp.get('source') or 'registry'}"),
-                "skill_dir": skill_dir,
-                "skill_id": int(task.get("skill_id") or 0),
-            }
-            env["DEVOPS_SKILLS_DIR"] = skill_dir
-            log.warning(f"[skill] empty {SKILL_MD_FILENAME} recovered by re-pull: "
-                        f"source={_rp.get('source') or '-'}")
-            return True
-        # Issue #1635：来源溯源 + 双向漂移校验（scope 由 skill_id 解析，失败则跳过）
+        # 来源溯源 + 双向漂移校验（scope 由 skill_id 解析，失败则跳过）
         _skill_scope = str(task.get("skill_scope") or task.get("scope") or "")
         _skill_path = str(task.get("skill_path") or "")
         try:
@@ -3792,212 +4026,23 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         _skill_meta: dict = {}
         _fb_source: dict = {}
 
-        def _failure_meta(skill_name):
-            _failures = _skill_meta.get("failures") or {}
-            return _failures.get(skill_name) or next(iter(_failures.values()), {})
-
-        def _fallback_official_skill(_skill_dir, _task, _env) -> dict:
-            _skill_name = _task.get("skill") or ""
-            _fb_info = _task.get("skill_fallback") or {}
-            _fb_name = str(_fb_info.get("skill_name") or "")
-            _fb_id = int(_fb_info.get("skill_id") or 0)
-            try:
-                from src.kernel.config import resolve_official_skill_path
-                _official = resolve_official_skill_path(_skill_name)
-            except Exception as _e:
-                log.warning(f"[skill] official resolve failed: {_e}")
-                _official = ""
-            if not _official and _fb_name:
-                try:
-                    from src.kernel.config import resolve_official_skill_path as _resolve
-                    _official = _resolve(_fb_name)
-                except Exception as _e:
-                    log.warning(f"[skill] checker resolve failed: {_e}")
-                    _official = ""
-            if _official and os.path.isfile(_official):
-                from src.domains.runtime.engine.skill_materialize import materialize_skill_dir_atomic
-                _dst_name = os.path.basename(os.path.dirname(_official)) or _skill_name
-                _ok, _r = materialize_skill_dir_atomic(
-                    _skill_dir, _dst_name, os.path.dirname(_official),
-                    meta=_skill_meta,
-                    skill_id=(0 if _dst_name == _skill_name else _fb_id))
-                if _ok:
-                    _env["DEVOPS_SKILLS_DIR"] = _skill_dir
-                    _fb_source["skill_name"] = _dst_name
-                    _fb_source["scope"] = "official"
-                    _fb_source["skill_id"] = 0 if _dst_name == _skill_name else _fb_id
-                    if _dst_name != _skill_name:
-                        try:
-                            _task["skill_fallback"] = {
-                                "skill_name": _dst_name, "skill_id": _fb_id}
-                        except Exception:
-                            pass
-                        return {"status": "fallback", "detail": (
-                            f"skill '{_skill_name}' not found; materialized official checker "
-                            f"'{_dst_name}' (fetch via `grape skills detail --skill_id {_fb_id}`) "
-                            f"at DEVOPS_SKILLS_DIR/{_dst_name}")}
-                    return {"status": "fallback", "detail": "official skill package materialized"}
-                return {"status": "degraded", "detail": f"official fallback failed: {_r}"}
-            return {"status": "degraded", "detail": (
-                f"official skill package not found"
-                + (f"; checker '{_fb_name}' unavailable (fetch via "
-                   f"`grape skills detail --skill_id {_fb_id}`)" if _fb_name else ""))}
-
         skill_obs_url = task.get("skill_obs_url") or ""
-        skill_zip_b64 = None
-        if skill_obs_url:
-            raw = _fetch_skill_zip(skill_obs_url, task_id=task.get("id", ""))
-            if raw:
-                skill_zip_b64 = _b64.b64encode(raw).decode()
-                global _OBS_FAIL_STREAK, _OBS_OK_STREAK, _OBS_FALLBACK
-                _OBS_FAIL_STREAK = 0
-                _OBS_OK_STREAK += 1
-                if _OBS_OK_STREAK >= _OBS_FALLBACK_THRESHOLD and _OBS_FALLBACK:
-                    _OBS_FALLBACK = False
-                    _OBS_OK_STREAK = 0
-                    log.info("[skill] OBS 直连恢复（连续 3 次成功）")
-            else:
-                log.warning(f"[skill] OBS 直连+代拉均失败, task={task.get('id')} url={skill_obs_url[:60]}...")
-                _OBS_FAIL_STREAK += 1
-                _OBS_OK_STREAK = 0
-                if _OBS_FAIL_STREAK >= _OBS_FALLBACK_THRESHOLD and not _OBS_FALLBACK:
-                    _OBS_FALLBACK = True
-                    _OBS_FAIL_STREAK = 0
-                    log.warning("[skill] OBS 直连不稳定，降级为服务端代拉（prefer_fallback）")
+        skill_zip_b64 = (_worker_skill_fetch_obs_zip(skill_obs_url, task)
+                         if skill_obs_url else None)
         if skill_zip_b64:
-            from src.domains.runtime.engine.skill_materialize import materialize_skill_zip_atomic
-            raw = _b64.b64decode(skill_zip_b64)
-            _ok_zip, _skills_ok, _reason = materialize_skill_zip_atomic(
-                skill_dir, raw, baseline_dir="", scope=_skill_scope, meta=_skill_meta,
-                skill_id=_skill_id)
-            _target_skill = task.get("skill") or ""
-            if _ok_zip and _target_skill and _target_skill not in _skills_ok:
-                _fb_info = task.get("skill_fallback") or {}
-                _fb_hit = str(_fb_info.get("skill_name") or "")
-                if _fb_hit and _fb_hit in _skills_ok:
-                    log.info(f"[skill] target '{_target_skill}' miss, checker '{_fb_hit}' materialized")
-                    _fb_source["skill_name"] = _fb_hit
-                    _fb_source["scope"] = "official"
-                    _fb_source["skill_id"] = int(_fb_info.get("skill_id") or 0)
-                    _skill_notes.append(
-                        f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
-                        f"(fallback): skill '{_target_skill}' not found; materialized official "
-                        f"checker '{_fb_hit}' for agent_type '{task.get('agent_type', '')}' "
-                        f"instead (fetch via `grape skills detail --skill_id "
-                        f"{_fb_info.get('skill_id', 0)}`). Read "
-                        f"DEVOPS_SKILLS_DIR/{_fb_hit}/SKILL.md instead.")
-                else:
-                    _ok_zip = False
-                    _reason = (f"target skill '{_target_skill}' not in materialized list "
-                               f"[{', '.join(_skills_ok)}]")
-                    log.warning(f"[skill] zip partial success misses target: {_reason}")
-            if _ok_zip:
-                env["DEVOPS_SKILLS_DIR"] = skill_dir
-                if _reason:
-                    log.warning(f"[skill] partial zip materialize: {_reason}")
-            else:
-                log.warning(f"[skill] zip materialize failed: {_reason}")
-                if skill_entry_unreadable(_skill_meta, _target_skill) \
-                        and _repull_after_empty_entry("zip_b64"):
-                    pass
-                else:
-                    _fb_status = _fallback_official_skill(skill_dir, task, env)
-                    _sid_text = f" skill_id={_skill_id}" if _skill_id else ""
-                    _skill_notes.append(
-                        f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
-                        f"{_sid_text} ({_fb_status.get('status')}): zip materialize failed "
-                        f"({_reason}); {_fb_status.get('detail', '')}."
-                        f"{_bound_skill_id_hint()} If skill files under this path are missing, "
-                        f"recover the full skill package using the steps below. "
-                        f"{skill_recovery_hint_text(_target_skill, skill_dir)}")
-                    if _fb_status.get("status") == "degraded":
-                        _fail_meta = _failure_meta(_target_skill)
-                        write_skill_fallback(skill_dir, _target_skill,
-                                             f"zip materialize failed: {_reason}",
-                                             stage="zip_b64", skill_id=_skill_id,
-                                             version=_fail_meta.get("version") or "",
-                                             missing=_fail_meta.get("missing") or [])
+            _worker_skill_materialize_zip(
+                task, env, skill_dir, skill_zip_b64, _skill_scope,
+                _skill_id, _skill_meta, _fb_source, _skill_notes)
         else:
-            from src.domains.runtime.engine.skill_materialize import materialize_skill_files_atomic
-            skill_files = json.loads(task.get("skill_files") or "{}")
-            # 引用单写格式 {"<skill>": {"__obs_key__": ...}}：内容不内联 DB，
-            # 按对象键现拉原始 zip（含二进制，优于文本物化）。老 worker 不识别此
-            # 标记时（物化出一个 __obs_key__ 文件，无害），实际任务仍走
-            # skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
-            _ref_key = _select_obs_ref_key(skill_files, task.get("skill") or "")
-            if _ref_key:
-                raw = _fetch_skill_zip_by_key(_ref_key, task_id=task.get("id", ""))
-                if raw:
-                    from src.domains.runtime.engine.skill_materialize import materialize_skill_zip_atomic
-                    _ok_ref, _inst_ref, _reason_ref = materialize_skill_zip_atomic(
-                        skill_dir, raw, baseline_dir="", scope=_skill_scope,
-                        meta=_skill_meta, skill_id=_skill_id)
-                    _target_ref = task.get("skill") or ""
-                    if _ok_ref and (not _target_ref or _target_ref in _inst_ref):
-                        skill_zip_b64 = _b64.b64encode(raw).decode()
-                        skill_files = {}
-                        log.info(f"[skill] __obs_key__ zip 物化成功: skills={_inst_ref}")
-                    else:
-                        log.warning(f"[skill] __obs_key__ zip 物化未命中目标技能: "
-                                    f"ok={_ok_ref} installed={_inst_ref} reason={_reason_ref[:120]}")
-                else:
-                    log.warning(f"[skill] __obs_key__ 拉取失败, task={task.get('id')} key={_ref_key[:60]}")
-            _per_skill = []
-            for _sn, files in skill_files.items():
-                _ok_s, _r_s = materialize_skill_files_atomic(
-                    skill_dir, _sn, files or {},
-                    baseline_dir="", scope=_skill_scope, meta=_skill_meta,
-                    skill_id=_skill_id)
-                _per_skill.append((_sn, _ok_s, _r_s))
-                if not _ok_s:
-                    log.warning(f"[skill] skill_files materialize failed for {_sn}: {_r_s}")
-            _failed = [(_sn, _r) for _sn, _ok_f, _r in _per_skill if not _ok_f]
-            _reason = "; ".join(f"{_sn}: {_r}" for _sn, _r in _failed)
-            _ok_files = not _failed
-            if _ok_files and not skill_files and not skill_zip_b64 and (task.get("skill") or ""):
-                _ok_files = False
-                _reason = "skill obs url fetch failed and skill_files empty"
-            if _ok_files:
-                env["DEVOPS_SKILLS_DIR"] = skill_dir
-            elif skill_entry_unreadable(_skill_meta, task.get("skill") or "") \
-                    and _repull_after_empty_entry("skill_files"):
-                pass
-            else:
-                _fb_status = _fallback_official_skill(skill_dir, task, env)
-                _sid_text = f" skill_id={_skill_id}" if _skill_id else ""
-                _skill_notes.append(
-                    f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
-                    f"{_sid_text} ({_fb_status.get('status')}): skill_files materialize "
-                    f"failed ({_reason}); {_fb_status.get('detail', '')}."
-                    f"{_bound_skill_id_hint()} If skill files under this path are missing, "
-                    f"recover the full skill package using the steps below. "
-                    f"{skill_recovery_hint_text(task.get('skill') or '', skill_dir)}")
-                if _fb_status.get("status") == "degraded":
-                    _fb_skill = task.get("skill") or ""
-                    _fail_meta = _failure_meta(_fb_skill)
-                    write_skill_fallback(skill_dir, _fb_skill,
-                                         _reason, stage="skill_files",
-                                         skill_id=_skill_id,
-                                         version=_fail_meta.get("version") or "",
-                                         missing=_fail_meta.get("missing") or [])
+            _worker_skill_materialize_files(
+                task, env, skill_dir, _skill_scope, _skill_id,
+                _skill_meta, _fb_source, _skill_notes)
         if _skill_notes:
             prompt += "".join(_skill_notes)
-        _final_skill = (_fb_source.get("skill_name") or task.get("skill") or "")
-        _final_id = _fb_source.get("skill_id", _skill_id) if _fb_source else _skill_id
-        _final_scope = (_fb_source.get("scope", _skill_scope)
-                        if _fb_source else _skill_scope)
-        if _final_skill and os.path.isfile(os.path.join(
-                skill_dir, _final_skill, "SKILL.md")):
-            try:
-                from src.domains.runtime.engine.skill_materialize import (
-                    build_skill_drift_and_source, skill_entry_readable)
-                if skill_entry_readable(skill_dir, _final_skill):
-                    _skill_meta.update(build_skill_drift_and_source(
-                        skill_dir, _final_skill, _final_id, _final_scope,
-                        task.get("agent_type") or ""))
-            except Exception as _sme:
-                log.warning(f"[skill] drift/source build failed: {_sme}")
+        _worker_skill_update_meta(
+            task, skill_dir, _skill_meta, _fb_source, _skill_scope, _skill_id)
         task["_skill_materialize_meta"] = _skill_meta
+        _final_skill = (_fb_source.get("skill_name") or task.get("skill") or "")
     except Exception as e:
         log.warning(f"skill materialize failed: {e}")
         write_skill_fallback(skill_dir, task.get("skill") or "",

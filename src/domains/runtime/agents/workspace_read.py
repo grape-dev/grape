@@ -12,6 +12,10 @@ _log = logging.getLogger(__name__)
 
 SKILLS_DIRNAME = ".skills"
 
+# 来源=五源登记：rationale=标准分块读取步长 64 KiB，与 safe_zip._READ_CHUNK /
+# source_fetch._READ_CHUNK_BYTES 同一惯例，流式读取避免一次性载入大文件内存。
+READ_CHUNK_BYTES = 64 * 1024
+
 _DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
@@ -78,7 +82,7 @@ def _read_text_from_fd(fd: int) -> str:
     os.lseek(fd, 0, os.SEEK_SET)
     chunks = []
     while True:
-        chunk = os.read(fd, 65536)
+        chunk = os.read(fd, READ_CHUNK_BYTES)
         if not chunk:
             break
         chunks.append(chunk)

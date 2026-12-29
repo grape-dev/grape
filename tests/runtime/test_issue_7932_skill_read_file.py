@@ -296,7 +296,7 @@ def test_skill_sync_crlf_remote_is_idempotent(tmp_path, monkeypatch):
     first = asyncio.run(ss.sync_official_skills())
     assert first["dirs_synced"] == 1, first
     assert first["dirs_skipped"] == 0, first
-    assert (skills_dir / "demo" / "SKILL.md").read_bytes() == b"---\nname: demo\n---\n\n# Body\n"
+    assert (skills_dir / "demo" / "SKILL.md").read_bytes() == b"---\r\nname: demo\r\n---\r\n\r\n# Body\r\n"
 
     second = asyncio.run(ss.sync_official_skills())
     assert second["dirs_synced"] == 0, second
@@ -364,7 +364,7 @@ def test_skill_sync_crlf_repo_shared_ref_backfill_is_idempotent(tmp_path, monkey
     assert first["dirs_synced"] == 1, first
     assert first["dirs_skipped"] == 0, first
     assert first["shared_refs_filled"] == 1, first
-    assert (skills_dir / "demo" / "references" / "shared.md").read_bytes() == b"# Shared\nstep\n"
+    assert (skills_dir / "demo" / "references" / "shared.md").read_bytes() == b"# Shared\r\nstep\r\n"
 
     second = asyncio.run(ss.sync_official_skills())
     assert second["dirs_synced"] == 0, second
@@ -373,3 +373,91 @@ def test_skill_sync_crlf_repo_shared_ref_backfill_is_idempotent(tmp_path, monkey
     third = asyncio.run(ss.sync_official_skills())
     assert third["dirs_synced"] == 0, third
     assert third["dirs_skipped"] == 1, third
+
+
+def test_cross_path_bom_strip_preserves_line_endings_for_non_markdown_text(tmp_path):
+    """Same skill bytes across zip, skill_files, local dir and sandbox sink."""
+    py_text = "#!/usr/bin/env python\r\nprint('x')\r\n"
+    sh_text = "#!/bin/sh\r\necho hi\r\n"
+    toml_text = 'title = "demo"\r\n'
+    expected = {
+        "scripts/run.py": py_text.encode("utf-8"),
+        "scripts/run.sh": sh_text.encode("utf-8"),
+        "config.toml": toml_text.encode("utf-8"),
+    }
+    skill_md = "# Demo\r\n\r\nSee `references/guide.md`.\r\n"
+    skill_md_bytes = skill_md.encode("utf-8")
+    files = {
+        "SKILL.md": "\ufeff" + skill_md,
+        "references/guide.md": "\ufeff# Guide\r\n",
+        "scripts/run.py": "\ufeff" + py_text,
+        "scripts/run.sh": "\ufeff" + sh_text,
+        "config.toml": "\ufeff" + toml_text,
+    }
+
+    zip_root = tmp_path / "zip-skills"
+    ok, installed, reason = sm.materialize_skill_zip_atomic(
+        str(zip_root), _zip_bytes(files, extra={"logo.bin": b"\x00\x01\xffbin"}))
+    assert ok and installed == ["demo"], reason
+    zip_dir = zip_root / "demo"
+    assert (zip_dir / "SKILL.md").read_bytes() == skill_md_bytes
+    assert (zip_dir / "scripts" / "run.py").read_bytes() == expected["scripts/run.py"]
+    assert (zip_dir / "scripts" / "run.sh").read_bytes() == expected["scripts/run.sh"]
+    assert (zip_dir / "config.toml").read_bytes() == expected["config.toml"]
+    assert (zip_dir / "logo.bin").read_bytes() == b"\x00\x01\xffbin"
+
+    files_root = tmp_path / "files-skills"
+    ok, reason = sm.materialize_skill_files_atomic(str(files_root), "demo", files)
+    assert ok, reason
+    files_dir = files_root / "demo"
+
+    src = tmp_path / "src" / "demo"
+    (src / "scripts").mkdir(parents=True)
+    (src / "references").mkdir(parents=True)
+    (src / "SKILL.md").write_bytes(BOM + skill_md_bytes)
+    (src / "references" / "guide.md").write_bytes(BOM + b"# Guide\r\n")
+    (src / "scripts" / "run.py").write_bytes(BOM + expected["scripts/run.py"])
+    (src / "scripts" / "run.sh").write_bytes(BOM + expected["scripts/run.sh"])
+    (src / "config.toml").write_bytes(BOM + expected["config.toml"])
+    dir_root = tmp_path / "dir-skills"
+    ok, reason = sm.materialize_skill_dir_atomic(str(dir_root), "demo", str(src))
+    assert ok, reason
+    dir_dir = dir_root / "demo"
+
+    for rel in ("scripts/run.py", "scripts/run.sh", "config.toml"):
+        got = {
+            "zip": (zip_dir / rel).read_bytes(),
+            "files": (files_dir / rel).read_bytes(),
+            "dir": (dir_dir / rel).read_bytes(),
+        }
+        assert got["zip"] == got["files"] == got["dir"] == expected[rel], (rel, got)
+
+    class _Sink:
+        repo_dir = "/workspace/repo"
+        skill_dir = "/workspace/.skills"
+        asset_dir = ""
+        project_info_dir = ""
+        knowledge_dir = ""
+
+        def __init__(self):
+            self.writes = []
+
+        def write_file(self, dest_dir, rel, content):
+            self.writes.append((dest_dir, rel, content))
+
+        def read_file(self, path):
+            for dest_dir, rel, content in self.writes:
+                if f"{dest_dir}/{rel}" == path:
+                    return content
+            return None
+
+        def upload_skill(self, obs_url):
+            pass
+
+    sink = _Sink()
+    task = {"skill": "demo", "skill_files": json.dumps({"demo": {
+        k: v for k, v in files.items() if not k.endswith(".bin")}})}
+    asyncio.run(SkillMaterializer(sink, env={}).materialize(task, "{{SKILL_DIR}}"))
+    written = {rel: content for _dest, rel, content in sink.writes}
+    for rel, raw in expected.items():
+        assert written[f"demo/{rel}"] == raw.decode("utf-8")

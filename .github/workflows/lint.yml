@@ -267,7 +267,7 @@ jobs:
         # yields structured failure with skill_id/version/missing, and degrade
         # keeps readable SKILL.md with recovery guidance aligned to skills detail.
         run: |
-          python -m pytest -q tests/mgmt/test_issue_7883_skill_materialize_references.py
+          python -m pytest -q tests/runtime/test_issue_7883_skill_materialize_references.py
       - name: "Issue #7041 runtime name canonicalization regression (pytest)"
         # QA REQ-D15：runtimes.name 归一（写侧/读侧/本机直连出口）套件此前只在本地跑，
         # 显式清单制 CI 无入口；本机行 canonical name 被设备视图还原为展示名、alias
@@ -1483,6 +1483,12 @@ jobs:
                             tests/runtime/test_hwcloud_acp.py \
                             --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
 
+      - name: "Issue #7892 skill materialize BOM normalization regression (pytest)"
+        # Guard: zip/skill_files/local-dir/sandbox sink strip only UTF-8 BOM and
+        # preserve original line endings; binary bytes stay untouched; workspace
+        # read channel normalizes BOM to identical text.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7892_skill_bom.py
       - name: "Issue #7932 skill read_file workspace boundary regression (pytest)"
         run: |
           python -m pytest -q tests/runtime/test_issue_7932_skill_read_file.py

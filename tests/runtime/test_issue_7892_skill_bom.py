@@ -10,14 +10,19 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import zipfile
 
 from src.domains.runtime.agents import file_bytes
 from src.domains.runtime.agents.materializer.skill import SkillMaterializer
 from src.domains.runtime.engine.skill_materialize import (
+    classify_skill_entry,
     materialize_skill_dir_atomic,
     materialize_skill_files_atomic,
     materialize_skill_zip_atomic,
+    skill_entry_text_readable,
+    skill_md_readable,
+    validate_skill_files,
 )
 
 BOM = b"\xef\xbb\xbf"
@@ -116,3 +121,64 @@ def test_read_channel_normalizes_bom_to_same_content(tmp_path):
     assert plain_text.splitlines()[0]
     assert marked_text.splitlines()[0]
     assert marked_text == plain_text == SKILL_MD
+
+
+def test_bom_only_skill_md_is_unreadable_across_shared_predicates(tmp_path):
+    bom_only = BOM_TEXT
+    assert not skill_entry_text_readable(bom_only)
+    assert classify_skill_entry({"SKILL.md": bom_only}) == "empty"
+    ok, missing = validate_skill_files({"SKILL.md": bom_only})
+    assert not ok and missing == ["SKILL.md"]
+
+    skill_md = tmp_path / "SKILL.md"
+    skill_md.write_bytes(BOM)
+    assert not skill_md_readable(str(skill_md))
+
+
+def test_repull_recovery_preserves_binary_and_crlf_text(tmp_path, monkeypatch):
+    from src.domains.runtime.agents.materializer import skill as skill_mod
+
+    class _Sink:
+        def __init__(self, root):
+            self.asset_dir = str(root)
+            self.repo_dir = ""
+            self.skill_dir = ""
+            self.files = {}
+
+        def write_file(self, dest_dir, rel, content):
+            self.files[rel] = content
+
+        def read_file(self, path):
+            for rel, content in self.files.items():
+                if path.endswith(f"/{rel}"):
+                    return content
+            return None
+
+        def upload_skill(self, obs_url):
+            pass
+
+    binary = b"\x89PNG\r\n\x1a\n\x00binary"
+    crlf_text = "#!/bin/sh\r\necho hi\r\n"
+
+    def _fake_repull(root, name, **kwargs):
+        d = os.path.join(root, name)
+        os.makedirs(os.path.join(d, "scripts"), exist_ok=True)
+        with open(os.path.join(d, "SKILL.md"), "wb") as f:
+            f.write((BOM_TEXT + "# Demo\r\n").encode("utf-8"))
+        with open(os.path.join(d, "scripts", "run.sh"), "wb") as f:
+            f.write((BOM_TEXT + crlf_text).encode("utf-8"))
+        with open(os.path.join(d, "logo.png"), "wb") as f:
+            f.write(binary)
+        return {"status": "ok", "source": "registry_dir"}
+
+    monkeypatch.setattr(skill_mod, "repull_registered_skill", _fake_repull)
+    sink = _Sink(tmp_path)
+    mat = skill_mod.SkillMaterializer(sink, env={})
+    mat._skill_dir = str(tmp_path / "skills")
+    task = {"skill": "demo", "skill_id": 7}
+    ok = asyncio.run(mat._repull_registered_skill(task))
+
+    assert ok
+    assert sink.files["demo/SKILL.md"] == "# Demo\r\n"
+    assert sink.files["demo/scripts/run.sh"] == crlf_text
+    assert sink.files["demo/logo.png"] == binary

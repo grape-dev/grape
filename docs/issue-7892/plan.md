@@ -5,8 +5,9 @@
 1. `src/domains/runtime/engine/skill_materialize.py`
    - 新增 `strip_utf8_bom_text` 文本入口，去除首部 UTF-8 BOM 字符。
    - `materialize_skill_files_atomic` 写文件前调用该入口。
-   - `materialize_skill_zip_atomic` 解压后复用 `storage/skill_sync.py` 的
-     `_normalize_skill_dir_bom` 归一化文本文件（SKILL.md / md / txt / yaml / json），
+   - `materialize_skill_zip_atomic` 解压后调用统一的 `normalize_skill_dir_text`
+     （`storage/skill_sync.py` 的 `_normalize_skill_dir_bom` 委托同一实现）归一化文本
+     文件（按 UTF-8 可解码判定，无扩展名白名单），仅剥离 BOM、保留原始行尾，
      二进制文件不动。
    - `materialize_skill_dir_atomic` 复制后同样归一化，保持三条落盘链路一致。
 2. `src/domains/runtime/agents/materializer/skill.py`

@@ -40,7 +40,7 @@ OBS_REF_KEY = "__obs_key__"
 
 _CROSS_SKILL_LOGGED: set = set()
 
-_SKILL_TEXT_EXTS = frozenset({".md", ".markdown", ".txt", ".yaml", ".yml", ".json"})
+_UTF8_BOM = b"\xef\xbb\xbf"
 
 
 class SkillWriteMismatch(RuntimeError):
@@ -55,18 +55,34 @@ def strip_utf8_bom_text(text: str) -> str:
 
 
 def normalize_skill_text(text: str) -> str:
-    text = strip_utf8_bom_text(text)
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    """Shared text contract: strip only a leading UTF-8 BOM, preserve line endings."""
+    return strip_utf8_bom_text(text)
 
 
-def is_skill_text_file(name: str) -> bool:
-    base = os.path.basename(name).lower()
-    return base == SKILL_MD_FILENAME.lower() or os.path.splitext(base)[1] in _SKILL_TEXT_EXTS
+def is_skill_text_file(name: str, data: bytes | None = None) -> bool:
+    """Unified text predicate shared by every materialization path.
+
+    There is no extension whitelist: any file whose bytes decode as UTF-8 is text.
+    A file that fails UTF-8 decoding is binary and must be left byte-for-byte
+    untouched. When ``data`` is omitted the name is only a candidate; callers
+    that touch bytes pass them in to decide.
+    """
+    if data is None:
+        return True
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def normalize_skill_text_bytes(raw: bytes) -> bytes:
-    text = raw.decode("utf-8", "surrogateescape")
-    return normalize_skill_text(text).encode("utf-8", "surrogateescape")
+    """Strip repeated UTF-8 BOM prefix from UTF-8 text; leave binary untouched."""
+    if not is_skill_text_file("", raw):
+        return raw
+    while raw.startswith(_UTF8_BOM):
+        raw = raw[len(_UTF8_BOM):]
+    return raw
 
 
 def write_skill_text_exact(dest: str, content: str) -> int:
@@ -91,8 +107,6 @@ def normalize_skill_dir_text(skill_dir: str) -> int:
     for root, dirs, files in os.walk(skill_dir):
         dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", "__MACOSX", ".git"))
         for name in sorted(files):
-            if not is_skill_text_file(name):
-                continue
             path = os.path.join(root, name)
             try:
                 with open(path, "rb") as fp:
@@ -114,29 +128,7 @@ def normalize_skill_dir_text(skill_dir: str) -> int:
 
 
 def strip_bom_skill_dir_text(skill_dir: str) -> int:
-    if not os.path.isdir(skill_dir):
-        return 0
-    changed = 0
-    for root, dirs, files in os.walk(skill_dir):
-        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", "__MACOSX", ".git"))
-        for name in sorted(files):
-            if not is_skill_text_file(name):
-                continue
-            path = os.path.join(root, name)
-            try:
-                with open(path, "rb") as fp:
-                    raw = fp.read()
-                data = raw
-                while data.startswith(b"\xef\xbb\xbf"):
-                    data = data[3:]
-                if data == raw:
-                    continue
-                with open(path, "wb") as fp:
-                    fp.write(data)
-                changed += 1
-            except OSError as exc:
-                _log.warning(f"[skill] strip BOM failed for {path}: {exc}")
-    return changed
+    return normalize_skill_dir_text(skill_dir)
 
 
 def split_obs_reference(files) -> tuple[dict, str]:
@@ -241,17 +233,23 @@ def classify_skill_entry(files) -> str:
 def validate_skill_files(files, skill_name: str = "") -> tuple:
     files = split_obs_reference(files)[0] if isinstance(files, dict) else {}
     skill_md = files.get("SKILL.md")
-    if isinstance(skill_md, str):
-        skill_md = strip_utf8_bom_text(skill_md)
     if not isinstance(skill_md, str) or not skill_entry_text_readable(skill_md):
         return False, ["SKILL.md"]
     missing = [ref for ref in parse_skill_md_references_text(skill_md, skill_name)
                if ref not in files]
     return (not missing), missing
 
+
 def skill_entry_text_readable(text) -> bool:
-    """入口正文是否可用：空串/纯空白一律不可用（文件侧与沙箱读回共用同一判据）。"""
-    return bool(str(text or "").strip())
+    """入口正文是否可用：空串/纯空白/仅 BOM 一律不可用（文件侧与沙箱读回共用同一判据）。"""
+    if isinstance(text, (bytes, bytearray)):
+        try:
+            text = bytes(text).decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    elif not isinstance(text, str):
+        return False
+    return bool(strip_utf8_bom_text(text).strip())
 
 def format_skill_materialize_failure(skill_name: str = "", missing=None, detail: str = "",
                                      *, skill_id: int = 0, version: str = "") -> str:
@@ -276,10 +274,11 @@ def format_skill_materialize_failure(skill_name: str = "", missing=None, detail:
 
 def skill_md_readable(skill_md_path: str) -> bool:
     try:
-        with open(skill_md_path, "r", encoding="utf-8", errors="ignore") as f:
-            return skill_entry_text_readable(f.read())
+        with open(skill_md_path, "rb") as f:
+            raw = f.read()
     except Exception:
         return False
+    return skill_entry_text_readable(raw)
 
 def skill_entry_readable(skills_root: str, skill_name: str) -> bool:
     """绑定技能的入口文档是否真的可用（存在且 strip 后非空）。"""
@@ -1064,7 +1063,8 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     result["missing"] = list(_fail_info.get("missing") or [])
     result["version"] = _fail_info.get("version") or ""
     result["source"] = {"skill_id": int(skill_id or 0), "scope": scope or "unknown",
-                        "type": skill_type or "", "version": "unknown", "digest": ""}
+                        "type": skill_type or "",
+                        "version": result.get("version") or "unknown", "digest": ""}
     result["drift"] = compute_skill_drift("", "")
     return result
 
@@ -1218,7 +1218,7 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
             "reason": (f"bound skill '{bound}' {SKILL_MD_FILENAME} is empty or "
                        f"unreadable; re-materialize before execution (Issue #7874)")})
         return _with_skill_diagnostics(result, skill_dir, bound)
-    # Issue #6862：绑定未落盘且无明示回退时，先在预算内等它落盘（物化在跑、判定先到）。
+    # 绑定未落盘且无明示回退时，先在预算内等它落盘（物化在跑、判定先到）。
     # 明示回退已成立的分支不等——那场景绑定技能本就不该出现，等待只会白拖。
     _wait = _wait_for_bound_skill(skill_dir, bound)
     result["retries"] = _wait["attempts"]
