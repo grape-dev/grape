@@ -240,7 +240,7 @@ def test_identity_tuning_env_defaults_overrides_and_invalid(monkeypatch):
     assert udb._auto_upgrade_success_delay() == 0.0
     assert R._blocked_list_default_limit() == 0
     assert R._blocked_list_max_limit() == 0
-    assert aim._norm_outcome("a" * 80) == "a" * aim._OUTCOME_LABEL_MAX_CHARS_DEFAULT
+    assert aim._norm_outcome("a" * 80) == "a" * 80
 
     monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL", "7.5")
     monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL", "2.5")
@@ -278,7 +278,7 @@ def test_identity_tuning_env_defaults_overrides_and_invalid(monkeypatch):
     assert rm._repair_throttle_seconds() == 0.0
     assert udb._auto_upgrade_block_delay() == 0.0
     assert R._blocked_list_default_limit() == 0
-    assert aim._norm_outcome("a" * 80) == "a" * aim._OUTCOME_LABEL_MAX_CHARS_DEFAULT
+    assert aim._norm_outcome("a" * 80) == "a" * 80
 
 
 def test_bare_repo_guard_providers_derived_from_known_providers(monkeypatch):

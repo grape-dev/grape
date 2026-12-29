@@ -54,9 +54,6 @@ def _norm_operation(value: Any) -> str:
     return raw if raw in _OPERATIONS else "other"
 
 
-_OUTCOME_LABEL_MAX_CHARS_DEFAULT = 40
-
-
 def _norm_outcome(value: Any) -> str:
     raw = str(value or "").strip().lower()
     if not raw:
@@ -68,7 +65,7 @@ def _norm_outcome(value: Any) -> str:
     except (TypeError, ValueError):
         max_chars = 0
     if max_chars <= 0:
-        max_chars = _OUTCOME_LABEL_MAX_CHARS_DEFAULT
+        return raw
     return raw[:max_chars]
 
 
