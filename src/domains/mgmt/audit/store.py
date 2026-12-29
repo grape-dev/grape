@@ -16,6 +16,8 @@ from src.kernel.ddl_safety import table_columns as _table_columns
 
 TABLE = "audit_logs"
 HASH_VERSION = 2
+_MAX_ROWS_PER_STATEMENT = 200
+_INSERT_BATCH_MAX_BYTES = 512 * 1024
 log = logging.getLogger("devops-bot")
 
 _LEGACY_COLUMNS = frozenset({
@@ -385,15 +387,14 @@ class AuditStore(_BaseStore):
                 if not pending:
                     return 0, duplicates
                 try:
-                    for _event, row, uid in pending:
-                        self._insert(self._rechain(row), commit=False)
-                        if uid:
-                            existing.add(uid)
-                    self._conn.commit()
-                    self._written += len(pending)
+                    chained = self._chain_rows([row for _event, row, _uid in pending])
+                    self._insert_rows(chained, commit=True)
+                    self._seq = int(chained[-1]["seq"])
+                    self._last_hash = str(chained[-1]["curr_hash"] or "")
+                    self._written += len(chained)
                     _inc("write", {"result": "ok"})
                     _observe("duration", time.perf_counter() - started, {"phase": "store_write_batch"})
-                    return len(pending), duplicates
+                    return len(chained), duplicates
                 except Exception:
                     self._rollback()
                     self._refresh_head()
@@ -417,6 +418,72 @@ class AuditStore(_BaseStore):
         row["prev_hash"] = self._last_hash
         row["curr_hash"] = compute_hash(version, row, self._last_hash)
         return row
+
+    def _chain_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """按当前链头一次性为整批行分配 seq/prev_hash/curr_hash（不落库）。"""
+        available = self._available_columns()
+        if not available:
+            raise RuntimeError("audit_logs columns unavailable")
+        version = HASH_VERSION if set(_V2_COLUMNS).issubset(available) else 1
+        seq = self._seq
+        last_hash = self._last_hash
+        chained: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            seq += 1
+            item["seq"] = seq
+            item["hash_version"] = version
+            item["prev_hash"] = last_hash
+            item["curr_hash"] = compute_hash(version, item, last_hash)
+            last_hash = item["curr_hash"]
+            chained.append(item)
+        return chained
+
+    def _insert_rows(self, rows: list[dict[str, Any]], *, commit: bool = True) -> None:
+        """多行 INSERT（按方言参数上限/包大小分片），把一批写入从 N 次往返压到 1~2 次。"""
+        if not rows:
+            return
+        available = self._available_columns()
+        if not available:
+            raise RuntimeError("audit_logs columns unavailable")
+        cols = [c for c in rows[0] if c in available]
+        if not cols:
+            raise RuntimeError("audit_logs columns unavailable")
+        max_params = 30000 if self._dialect == "mysql" else 900
+        rows_per_stmt = max(1, min(_MAX_ROWS_PER_STATEMENT, max_params // len(cols)))
+        row_placeholder = "(" + ",".join("?" for _ in cols) + ")"
+        cur = self._conn.cursor()
+        try:
+            with self._lock:
+                batch_rows: list[dict[str, Any]] = []
+                batch_params: list[Any] = []
+                batch_bytes = 0
+
+                def _flush() -> None:
+                    nonlocal batch_rows, batch_params, batch_bytes
+                    if not batch_rows:
+                        return
+                    sql = (f"INSERT INTO {TABLE} ({','.join(cols)}) VALUES "
+                           + ",".join(row_placeholder for _ in batch_rows))
+                    cur.execute(sql, tuple(batch_params))
+                    batch_rows = []
+                    batch_params = []
+                    batch_bytes = 0
+
+                for row in rows:
+                    params = [_encode(row[c]) for c in cols]
+                    size = sum(len(p) if isinstance(p, str) else 16 for p in params)
+                    if batch_rows and (len(batch_rows) >= rows_per_stmt
+                                       or batch_bytes + size > _INSERT_BATCH_MAX_BYTES):
+                        _flush()
+                    batch_rows.append(row)
+                    batch_params.extend(params)
+                    batch_bytes += size
+                _flush()
+                if commit:
+                    self._conn.commit()
+        finally:
+            cur.close()
 
     def _insert(self, row: dict[str, Any], *, commit: bool = True) -> None:
         available = self._available_columns()
@@ -513,13 +580,12 @@ class AuditStore(_BaseStore):
                     pending.append((text, event, row, uid))
                 if pending:
                     try:
-                        for _text, _event, row, uid in pending:
-                            self._insert(self._rechain(row), commit=False)
-                            if uid:
-                                existing.add(uid)
-                        self._conn.commit()
-                        self._written += len(pending)
-                        replayed += len(pending)
+                        chained = self._chain_rows([row for _text, _event, row, _uid in pending])
+                        self._insert_rows(chained, commit=True)
+                        self._seq = int(chained[-1]["seq"])
+                        self._last_hash = str(chained[-1]["curr_hash"] or "")
+                        self._written += len(chained)
+                        replayed += len(chained)
                     except Exception:
                         self._rollback()
                         self._refresh_head()

@@ -268,6 +268,42 @@ def test_write_batch_chain_and_duplicate(tmp_path):
     assert verify_chain(rows)["ok"]
 
 
+def test_write_batch_uses_multi_row_insert(tmp_path):
+    conn, store = _store(tmp_path)
+    sqls: list[str] = []
+    conn.set_trace_callback(sqls.append)
+    events = [AuditEvent(event_type="http_write", route=f"/api/batch-multi/{i}",
+                         method="POST", domain="mgmt", event_uid=uuid.uuid4().hex)
+              for i in range(60)]
+    assert store.write_batch(events) == (60, 0)
+    conn.set_trace_callback(None)
+    inserts = [s for s in sqls if s.lstrip().upper().startswith("INSERT INTO AUDIT_LOGS")]
+    assert inserts, "write_batch 没有发出 INSERT"
+    assert len(inserts) < len(events), "write_batch 退化成逐行长往返（每次持锁一整批往返）"
+    assert any("),(" in s.replace(" ", "") for s in inserts), "不是多行 VALUES 插入"
+    conn.row_factory = sqlite3.Row
+    rows = [dict(row) for row in conn.execute("SELECT * FROM audit_logs ORDER BY seq")]
+    assert len(rows) == 60
+    assert verify_chain(rows)["ok"]
+
+
+def test_write_batch_falls_back_to_per_row_and_keeps_chain(tmp_path, monkeypatch):
+    conn, store = _store(tmp_path)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("batch insert failed")
+
+    monkeypatch.setattr(store, "_insert_rows", boom)
+    events = [AuditEvent(event_type="http_write", route=f"/api/batch-fb/{i}",
+                         method="POST", domain="mgmt", event_uid=uuid.uuid4().hex)
+              for i in range(3)]
+    assert store.write_batch(events) == (3, 0)
+    conn.row_factory = sqlite3.Row
+    rows = [dict(row) for row in conn.execute("SELECT * FROM audit_logs ORDER BY seq")]
+    assert len(rows) == 3
+    assert verify_chain(rows)["ok"]
+
+
 def test_queue_retry_after_store_failure_next_round(tmp_path, monkeypatch):
     conn, store = _store(tmp_path)
     spool = tmp_path / "spool"
