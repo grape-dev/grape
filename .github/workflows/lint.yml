@@ -98,6 +98,9 @@ jobs:
           node tests/js/test_issue_8094_role_chain.js
           node tests/js/test_issue_8141_role_views.js
           node tests/js/test_issue8121_scene_naming.js
+          # Event history rows reuse the Loop node display-name resolver
+          # (custom display name → role label) instead of raw agent_type.
+          node tests/js/test_event_history_node_label.js
           # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
           node tests/js/test_issue_6693_event_back_issue_detail.js
           # System trace events (runtime_retry/stalled/blocked) are not execution
