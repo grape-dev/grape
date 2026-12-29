@@ -117,6 +117,7 @@ lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + du
 		tests/mgmt/test_webhook_single_source.py \
 		tests/mgmt/test_vcs_capabilities_probe.py \
 		tests/mgmt/test_issue6776_skill_overview_regeneration.py \
+		tests/api/test_issue_8216_skills_detail_name_repo_scope.py \
 		tests/scripts/test_check_change_size.py \
 		tests/scripts/test_check_read_path_lock.py \
 		tests/scripts/test_check_metric_collectable.py \
@@ -125,7 +126,10 @@ lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + du
 		tests/scripts/test_check_comment_hygiene.py \
 		tests/runtime/test_issue_8289_browser_cache_fallback.py \
 		tests/runtime/test_issue_7358_native_arch_preflight.py \
-		tests/runtime/test_issue_5176_workspace_cache.py
+		tests/runtime/test_issue_5176_workspace_cache.py \
+		tests/runtime/test_issue_8280_branch_guard_pr_query_resilience.py \
+		tests/runtime/test_issue_8330_engine_crash_diagnostics.py \
+		tests/runtime/test_issue_5206_guard_rollup_r1_fixes.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info

@@ -81,6 +81,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_8232_head_ref_terminal_marker.py \
             tests/runtime/test_issue_7475_head_ref_alignment.py
+      - name: Issue-loop rollup regression suites (issues #8216 #8280 #8330)
+        # PR #5206 QA dual-track r4 CS8-02: these four suites were unregistered,
+        # so they never ran in CI.
+        run: |
+          python -m pytest -q tests/api/test_issue_8216_skills_detail_name_repo_scope.py \
+            tests/runtime/test_issue_8280_branch_guard_pr_query_resilience.py \
+            tests/runtime/test_issue_8330_engine_crash_diagnostics.py \
+            tests/runtime/test_issue_5206_guard_rollup_r1_fixes.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
