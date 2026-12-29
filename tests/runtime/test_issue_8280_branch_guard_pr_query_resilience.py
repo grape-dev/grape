@@ -204,6 +204,7 @@ def test_pr_query_cache_hit_and_stale_fallback_on_timeout(monkeypatch):
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_RETRIES", "0")
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_BACKOFF_SECONDS", "0")
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS", "30")
+    monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS", "60")
     clock = {"now": 100.0}
     monkeypatch.setattr(bg.time, "monotonic", lambda: clock["now"])
     calls = []
@@ -377,16 +378,18 @@ def test_preflight_token_timeout_fail_open_audit_has_attribution(monkeypatch, ca
     assert detail["head_branch"] == BRANCH
 
 
-def test_pr_query_negative_env_falls_back_to_defaults(monkeypatch):
+def test_pr_query_negative_env_falls_back_to_disabled(monkeypatch):
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_TIMEOUT_SECONDS", "-2")
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_RETRIES", "-1")
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_BACKOFF_SECONDS", "-0.5")
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS", "-5")
+    monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS", "-5")
 
-    assert bg._deps.pr_query_timeout() == bg._deps.DEFAULT_PR_QUERY_TIMEOUT
-    assert bg._deps.pr_query_retries() == bg._deps.DEFAULT_PR_QUERY_RETRIES
-    assert bg._deps.pr_query_backoff() == bg._deps.DEFAULT_PR_QUERY_BACKOFF
-    assert bg._deps.pr_query_cache_ttl() == bg._deps.DEFAULT_PR_QUERY_CACHE_TTL
+    assert bg._deps.pr_query_timeout() is None
+    assert bg._deps.pr_query_retries() == 0
+    assert bg._deps.pr_query_backoff() is None
+    assert bg._deps.pr_query_cache_ttl() is None
+    assert bg._deps.pr_query_cache_stale_ttl() is None
 
 
 def test_pr_query_interface_log_records_success_and_cache_hit(monkeypatch):

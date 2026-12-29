@@ -16,14 +16,16 @@ PR_QUERY_TIMEOUT_ENV = "BRANCH_GUARD_PR_QUERY_TIMEOUT_SECONDS"
 PR_QUERY_RETRIES_ENV = "BRANCH_GUARD_PR_QUERY_RETRIES"
 PR_QUERY_BACKOFF_ENV = "BRANCH_GUARD_PR_QUERY_BACKOFF_SECONDS"
 PR_QUERY_CACHE_TTL_ENV = "BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS"
-# 来源=五源登记：<undecided: 缺 pulls list 延迟分布与推送时延预算实测>。
-DEFAULT_PR_QUERY_TIMEOUT = 30.0
-# 来源=五源登记：<undecided: 缺上游超时分布与可接受附加推送时延实测>。
-DEFAULT_PR_QUERY_RETRIES = 1
-# 来源=五源登记：<undecided: 缺上游故障恢复时间与重试退避预算实测>。
-DEFAULT_PR_QUERY_BACKOFF = 0.5
-# 来源=五源登记：<undecided: 缺 PR 状态变更频率与陈旧容忍度实测>。
-DEFAULT_PR_QUERY_CACHE_TTL = 15
+PR_QUERY_CACHE_STALE_TTL_ENV = "BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS"
+# Issue #8280 / PR #5206 B2: no numeric defaults enter runtime behaviour before
+# five-source evidence exists.  Unset or invalid environment variables disable
+# the corresponding resilience feature instead of imposing an unverified value:
+#   timeout unset -> no subprocess/API timeout imposed (subprocess timeout=None)
+#   retries unset -> 0 (single attempt, no retry)
+#   backoff unset -> no sleep between attempts
+#   cache ttl unset -> PR query cache disabled
+#   stale ttl unset -> stale-cache fallback disabled
+# Pending measurements: docs/issue-8280/pending-values.md.
 GUARD_DEP_UNAVAILABLE_REASON = "guard_dependency_unavailable"
 GUARD_TABLE_NAMES = ("distributed_locks", "branch_guard_state")
 
@@ -78,60 +80,62 @@ def lock_probe_ttl() -> "int | None":
     return value if value > 0 else None
 
 
-def _env_float(name: str, default: float, *, allow_zero: bool) -> float:
+def _env_optional_positive_float(name: str) -> "float | None":
     raw = (os.environ.get(name) or "").strip()
     if not raw:
-        return default
+        return None
     try:
         value = float(raw)
     except ValueError:
-        return default
-    if not math.isfinite(value):
-        return default
-    if value < 0 or (not allow_zero and value == 0):
-        return default
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
     return value
 
 
-def _env_positive_float(name: str, default: float) -> float:
-    return _env_float(name, default, allow_zero=False)
-
-
-def _env_nonnegative_float(name: str, default: float) -> float:
-    return _env_float(name, default, allow_zero=True)
-
-
-def _env_nonnegative_int(name: str, default: int) -> int:
+def _env_optional_nonnegative_float(name: str) -> "float | None":
     raw = (os.environ.get(name) or "").strip()
     if not raw:
-        return default
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _env_optional_positive_int(name: str) -> "int | None":
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
     try:
         value = int(raw)
     except ValueError:
-        value = None
-    if value is not None:
-        return value if value >= 0 else default
-    try:
-        from src.kernel.config import env_int
-    except ImportError:
-        return default
-    return env_int(name, default, minimum=0)
+        return None
+    return value if value > 0 else None
 
 
-def pr_query_timeout() -> float:
-    return _env_positive_float(PR_QUERY_TIMEOUT_ENV, DEFAULT_PR_QUERY_TIMEOUT)
+def pr_query_timeout() -> "float | None":
+    return _env_optional_positive_float(PR_QUERY_TIMEOUT_ENV)
 
 
 def pr_query_retries() -> int:
-    return _env_nonnegative_int(PR_QUERY_RETRIES_ENV, DEFAULT_PR_QUERY_RETRIES)
+    value = _env_optional_positive_int(PR_QUERY_RETRIES_ENV)
+    return 0 if value is None else value
 
 
-def pr_query_backoff() -> float:
-    return _env_nonnegative_float(PR_QUERY_BACKOFF_ENV, DEFAULT_PR_QUERY_BACKOFF)
+def pr_query_backoff() -> "float | None":
+    return _env_optional_nonnegative_float(PR_QUERY_BACKOFF_ENV)
 
 
-def pr_query_cache_ttl() -> int:
-    return _env_nonnegative_int(PR_QUERY_CACHE_TTL_ENV, DEFAULT_PR_QUERY_CACHE_TTL)
+def pr_query_cache_ttl() -> "int | None":
+    return _env_optional_positive_int(PR_QUERY_CACHE_TTL_ENV)
+
+
+def pr_query_cache_stale_ttl() -> "int | None":
+    return _env_optional_positive_int(PR_QUERY_CACHE_STALE_TTL_ENV)
 
 
 def _lock_probe_call_kwargs(holder: str) -> dict:

@@ -4,19 +4,19 @@
 - _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
 - _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值；
 - _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC 负责 atomcode 版本探针的 3s 上限：来源=厂商 CLI 行为+实测（版本探针为本地亚秒级调用，3s 为卡死兜底；超时即回退空版本，不阻断执行）。
-- ENGINE_DIAG_TAIL_CHARS（GRAPE_ENGINE_DIAG_TAIL_CHARS=800）：来源=五源登记：<undecided: 需测量崩溃现场 stderr/stdout 尾部所需诊断长度分布>；待决策占位；
-- ENGINE_DIAG_STDOUT_TAIL_CHARS（GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS=500）：来源=五源登记：<undecided: 需测量崩溃现场 stdout 尾部所需诊断长度分布>；待决策占位；
-- ENGINE_DIAG_TOOL_INPUT_CHARS（GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS=300）：来源=五源登记：<undecided: 需测量最近工具调用输入长度>；待决策占位；
-- ENGINE_DIAG_TOOL_NAME_CHARS（GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS=80）：来源=五源登记：<undecided: 需测量最近工具调用名称长度>；待决策占位；
-- ENGINE_DIAG_ERROR_CHARS（GRAPE_ENGINE_DIAG_ERROR_CHARS=300）：来源=五源登记：<undecided: 需确认诊断展示字段长度约束或测量实际错误文本长度>；待决策占位；
-- GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES 默认 33554432（32MiB）：来源=五源登记：<undecided: 需测量 opencode 状态库大小分布与探测耗时>；待决策占位；
-- GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS 默认 1.0s：来源=五源登记：<undecided: 需测量各部署盘型下状态库探测时延>；待决策占位。
+- ENGINE_DIAG_TAIL_CHARS（GRAPE_ENGINE_DIAG_TAIL_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需测量崩溃现场 stderr/stdout 尾部所需诊断长度分布>；待决策占位（docs/issue-8330/pending-values.md）；
+- ENGINE_DIAG_STDOUT_TAIL_CHARS（GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需测量崩溃现场 stdout 尾部所需诊断长度分布>；待决策占位；
+- ENGINE_DIAG_TOOL_INPUT_CHARS（GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需测量最近工具调用输入长度>；待决策占位；
+- ENGINE_DIAG_TOOL_NAME_CHARS（GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需测量最近工具调用名称长度>；待决策占位；
+- ENGINE_DIAG_ERROR_CHARS（GRAPE_ENGINE_DIAG_ERROR_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需确认诊断展示字段长度约束或测量实际错误文本长度>；待决策占位；
+- GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES：未配置=跳过状态库探测；来源=五源登记：<undecided: 需测量 opencode 状态库大小分布与探测耗时>；待决策占位；
+- GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS：未配置=不传 sqlite timeout（None）；来源=五源登记：<undecided: 需测量各部署盘型下状态库探测时延>；待决策占位。
 """
 from src.kernel.user_ids import has_user_id
 import os, subprocess, json, time, signal, contextlib, contextvars, re, shutil, tempfile, threading, uuid
 from typing import Any, Generator, AsyncGenerator
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
-from src.kernel.config import log, env_int
+from src.kernel.config import log
 from src.kernel.repo_key import (
     REPO_IDENTITY_ENV_KEYS as _REPO_IDENTITY_ENV,
     write_repo_identity_env,
@@ -93,15 +93,44 @@ def _note_bwrap_fail_once(message: str) -> None:
     log.warning(message)
 
 
-ENGINE_DIAG_TAIL_CHARS = env_int("GRAPE_ENGINE_DIAG_TAIL_CHARS", 800)
-ENGINE_DIAG_STDOUT_TAIL_CHARS = env_int("GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS", 500)
-ENGINE_DIAG_TOOL_INPUT_CHARS = env_int("GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS", 300)
-ENGINE_DIAG_TOOL_NAME_CHARS = env_int("GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS", 80)
-ENGINE_DIAG_ERROR_CHARS = env_int("GRAPE_ENGINE_DIAG_ERROR_CHARS", 300)
+def _env_int_optional(name: str) -> "int | None":
+    """Optional positive int env: unset/invalid = disabled (no numeric default).
+
+    Issue #8330 / PR #5206 B2: pending five-source evidence, see
+    docs/issue-8330/pending-values.md.  Unset means the corresponding
+    truncation/probe limit is not applied instead of imposing an unverified
+    value.
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("invalid %s %r, feature disabled (pending measurement)", name, raw)
+        return None
+    return value if value > 0 else None
+
+
+def _truncate_tail(text: str, limit: "int | None") -> str:
+    if not limit:
+        return text
+    return text[-limit:]
+
+
+def _truncate_head(text: str, limit: "int | None") -> str:
+    if not limit:
+        return text
+    return text[:limit]
+
+
+ENGINE_DIAG_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TAIL_CHARS")
+ENGINE_DIAG_STDOUT_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS")
+ENGINE_DIAG_TOOL_INPUT_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS")
+ENGINE_DIAG_TOOL_NAME_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS")
+ENGINE_DIAG_ERROR_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_ERROR_CHARS")
 _OPENCODE_STATE_PROBE_MAX_BYTES_ENV = "GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES"
 _OPENCODE_STATE_PROBE_TIMEOUT_ENV = "GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS"
-_OPENCODE_STATE_PROBE_MAX_BYTES_DEFAULT = 32 * 1024 * 1024
-_OPENCODE_STATE_PROBE_TIMEOUT_DEFAULT = 1.0
 _ENGINE_PROMPT_PARAM_RE = re.compile(
     r"(?:^|\n|\s)(?:error:\s*)?(?:unknown|invalid|unrecognized)\s+"
     r"(?:option|argument|parameter|flag|subcommand)"
@@ -148,30 +177,36 @@ def log_engine_anomaly(message: str, *, backend_name: str, exit_code,
     log.error(message)
 
 
-def _opencode_state_probe_max_bytes() -> int:
-    return env_int(_OPENCODE_STATE_PROBE_MAX_BYTES_ENV,
-                   _OPENCODE_STATE_PROBE_MAX_BYTES_DEFAULT)
+def _opencode_state_probe_max_bytes() -> "int | None":
+    return _env_int_optional(_OPENCODE_STATE_PROBE_MAX_BYTES_ENV)
 
 
-def _opencode_state_probe_timeout() -> float:
+def _opencode_state_probe_timeout() -> "float | None":
     raw = (os.environ.get(_OPENCODE_STATE_PROBE_TIMEOUT_ENV) or "").strip()
     if not raw:
-        return _OPENCODE_STATE_PROBE_TIMEOUT_DEFAULT
+        return None
     try:
         val = float(raw)
     except ValueError:
         log.warning(f"invalid {_OPENCODE_STATE_PROBE_TIMEOUT_ENV} {raw!r}, "
-                    f"fallback default {_OPENCODE_STATE_PROBE_TIMEOUT_DEFAULT}")
-        return _OPENCODE_STATE_PROBE_TIMEOUT_DEFAULT
+                    f"probe timeout disabled (pending measurement)")
+        return None
     if val <= 0:
         log.warning(f"{_OPENCODE_STATE_PROBE_TIMEOUT_ENV}={val} must be positive, "
-                    f"fallback default {_OPENCODE_STATE_PROBE_TIMEOUT_DEFAULT}")
-        return _OPENCODE_STATE_PROBE_TIMEOUT_DEFAULT
+                    f"probe timeout disabled (pending measurement)")
+        return None
     return val
 
 
 def _probe_opencode_state_db() -> dict:
     out: dict = {}
+    max_bytes = _opencode_state_probe_max_bytes()
+    if max_bytes is None:
+        log.debug(
+            "opencode state probe skipped: "
+            f"{_OPENCODE_STATE_PROBE_MAX_BYTES_ENV} unset "
+            "(pending measurement, docs/issue-8330/pending-values.md)")
+        return {"skipped": "unconfigured"}
     try:
         from src.domains.runtime.engine import opencode_state_maintenance as _oc
         db_path = _oc.opencode_db_path()
@@ -185,46 +220,51 @@ def _probe_opencode_state_db() -> dict:
     except OSError as e:
         out["db_exists"] = False
         out["db_bytes"] = 0
-        out["error"] = f"db probe failed: {e}"[:ENGINE_DIAG_ERROR_CHARS]
+        out["error"] = _truncate_head(f"db probe failed: {e}", ENGINE_DIAG_ERROR_CHARS)
     try:
         out["wal_bytes"] = int(os.path.getsize(db_path + "-wal"))
-    except OSError:
+    except OSError as e:
         out["wal_bytes"] = 0
+        log.debug(f"opencode state probe wal size failed: {type(e).__name__}: {e}")
     try:
         out["backup_exists"] = os.path.isdir(backup_dir)
     except OSError as e:
         out["backup_exists"] = False
         prev = str(out.get("error") or "")
-        out["error"] = (f"{prev} backup probe failed: {e}").strip()[:ENGINE_DIAG_ERROR_CHARS]
+        out["error"] = _truncate_head(
+            (f"{prev} backup probe failed: {e}").strip(), ENGINE_DIAG_ERROR_CHARS)
     if out.get("db_exists"):
-        if int(out.get("db_bytes") or 0) > _opencode_state_probe_max_bytes():
+        if int(out.get("db_bytes") or 0) > max_bytes:
             out["integrity"] = "skipped_large"
         else:
             try:
                 from urllib.parse import quote
                 import sqlite3
             except ImportError as e:
-                out["probe_error"] = (
-                    f"unavailable: {type(e).__name__}: {e}")[:ENGINE_DIAG_ERROR_CHARS]
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", ENGINE_DIAG_ERROR_CHARS)
                 return out
             try:
+                timeout_val = _opencode_state_probe_timeout()
+                connect_kwargs = {"uri": True}
+                if timeout_val is not None:
+                    connect_kwargs["timeout"] = timeout_val
                 conn = sqlite3.connect(
-                    f"file:{quote(db_path)}?mode=ro", uri=True,
-                    timeout=_opencode_state_probe_timeout())
+                    f"file:{quote(db_path)}?mode=ro", **connect_kwargs)
                 try:
                     conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                 finally:
                     conn.close()
                 out["integrity"] = "ok"
             except sqlite3.OperationalError as e:
-                out["probe_error"] = (
-                    f"unavailable: {type(e).__name__}: {e}")[:ENGINE_DIAG_ERROR_CHARS]
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", ENGINE_DIAG_ERROR_CHARS)
             except sqlite3.DatabaseError as e:
-                out["integrity"] = (
-                    f"error: {type(e).__name__}: {e}")[:ENGINE_DIAG_ERROR_CHARS]
+                out["integrity"] = _truncate_head(
+                    f"error: {type(e).__name__}: {e}", ENGINE_DIAG_ERROR_CHARS)
             except OSError as e:
-                out["probe_error"] = (
-                    f"unavailable: {type(e).__name__}: {e}")[:ENGINE_DIAG_ERROR_CHARS]
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", ENGINE_DIAG_ERROR_CHARS)
     return out
 
 
@@ -322,8 +362,10 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
         "parsed_count": int(parsed_count or 0),
         "text_count": int(text_count or 0),
         "tool_count": int(tool_count or 0),
-        "stdout_tail": str(diag.get("stdout_tail") or "")[-ENGINE_DIAG_STDOUT_TAIL_CHARS:],
-        "stderr_tail": str(diag.get("stderr_tail") or "")[-ENGINE_DIAG_TAIL_CHARS:],
+        "stdout_tail": _truncate_tail(str(diag.get("stdout_tail") or ""),
+                                      ENGINE_DIAG_STDOUT_TAIL_CHARS),
+        "stderr_tail": _truncate_tail(str(diag.get("stderr_tail") or ""),
+                                      ENGINE_DIAG_TAIL_CHARS),
         "signal": str(diag.get("signal") or ""),
     }
     if isinstance(termination_attr, dict) and termination_attr:
@@ -4256,8 +4298,9 @@ def _run_once_stream_2(ctx):
                                    default=str),
                         ctx._tokens)
                     ctx._recent_tool_call = {
-                        "tool": str(ctx.parsed.get("tool") or "")[:ENGINE_DIAG_TOOL_NAME_CHARS],
-                        "input": _tool_input[:ENGINE_DIAG_TOOL_INPUT_CHARS],
+                        "tool": _truncate_head(str(ctx.parsed.get("tool") or ""),
+                                               ENGINE_DIAG_TOOL_NAME_CHARS),
+                        "input": _truncate_head(_tool_input, ENGINE_DIAG_TOOL_INPUT_CHARS),
                     }
                     yield ("tool_use", {
                         "tool": ctx.parsed.get("tool", ""),
@@ -4454,7 +4497,65 @@ def _run_once_stream_2(ctx):
     ctx.timeout_error_text = timeout_error_text
 
 
+def _executor_obs_span(name: str, attrs: dict | None = None):
+    """A13: trace span; worker closure may lack otel -> no-op, never block."""
+    try:
+        from src.kernel.otel import feature_span
+    except ImportError as _e:
+        log.debug("executor otel span unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_span(name, attrs)
+
+
+def _executor_obs_profile(labels: dict):
+    """A13: profile tags; profiling unavailable -> no-op, never block."""
+    try:
+        from src.kernel.profiling import feature_profile
+    except ImportError as _e:
+        log.debug("executor profile unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_profile(labels)
+
+
+def _record_engine_failure_classified(category: str, action: str,
+                                      reason: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import (
+            record_engine_failure_classified,
+        )
+    except ImportError as _e:
+        log.debug("engine failure metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_failure_classified(category, action, reason)
+
+
+def _record_engine_anomaly_metric(backend: str, kind: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_engine_anomaly
+    except ImportError as _e:
+        log.debug("engine anomaly metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_anomaly(backend, kind)
+
+
 def _collect_engine_exit_diagnostics(ctx) -> dict:
+    backend_name = str(ctx.backend.name or "")
+    attrs = {"feature": "executor",
+             "operation": "engine_failure_diagnostics",
+             "backend": backend_name}
+    with _executor_obs_span("executor.engine_failure_diagnostics", attrs), \
+            _executor_obs_profile({"feature": "executor",
+                                   "operation": "engine_failure_diagnostics",
+                                   "backend": backend_name}):
+        out = _collect_engine_exit_diagnostics_impl(ctx)
+        _record_engine_failure_classified(
+            str(out.get("engine_failure_category") or ""),
+            str(out.get("engine_failure_action") or ""),
+            str(out.get("engine_failure_reason") or ""))
+        return out
+
+
+def _collect_engine_exit_diagnostics_impl(ctx) -> dict:
     signal_name = ""
     if isinstance(ctx._termination_attr, dict):
         signal_name = str(ctx._termination_attr.get("termination_signal") or "")
@@ -4471,28 +4572,38 @@ def _collect_engine_exit_diagnostics(ctx) -> dict:
         signal_name=signal_name)
     return {
         "stdout_tail": tail_text,
-        "stderr_tail": _redact(ctx.stderr_output, ctx._tokens)[-ENGINE_DIAG_TAIL_CHARS:],
+        "stderr_tail": _truncate_tail(
+            _redact(ctx.stderr_output, ctx._tokens), ENGINE_DIAG_TAIL_CHARS),
         "signal": signal_name,
         "state_db_probe": state_db_probe,
         "recent_tool_call": (ctx._recent_tool_call
                              if isinstance(ctx._recent_tool_call, dict) else None),
         "engine_failure_category": str(cls.get("category") or ""),
         "engine_failure_action": str(cls.get("action") or ""),
+        "engine_failure_reason": str(cls.get("reason") or ""),
     }
 
 
 def _append_engine_anomaly(ctx, meta: dict, *, message: str, kind: str) -> None:
-    ctx.diagnostics.append(engine_anomaly_record(
-        message=message,
-        backend_name=ctx.backend.name, exit_code=ctx._exit_code,
-        parsed_count=ctx._parsed_count, text_count=ctx._text_count,
-        tool_count=ctx._tool_count,
-        termination_attr=ctx._termination_attr,
-        diagnostics=meta,
-        retry_outcome="no-retry"))
-    log_engine_anomaly(
-        f"{ctx.label}{ctx.backend.name} {message}",
-        backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind=kind)
+    backend_name = str(ctx.backend.name or "")
+    attrs = {"feature": "executor", "operation": "engine_anomaly",
+             "backend": backend_name, "kind": str(kind or "")}
+    with _executor_obs_span("executor.engine_anomaly", attrs), \
+            _executor_obs_profile({"feature": "executor",
+                                   "operation": "engine_anomaly",
+                                   "backend": backend_name}):
+        ctx.diagnostics.append(engine_anomaly_record(
+            message=message,
+            backend_name=ctx.backend.name, exit_code=ctx._exit_code,
+            parsed_count=ctx._parsed_count, text_count=ctx._text_count,
+            tool_count=ctx._tool_count,
+            termination_attr=ctx._termination_attr,
+            diagnostics=meta,
+            retry_outcome="no-retry"))
+        log_engine_anomaly(
+            f"{ctx.label}{ctx.backend.name} {message}",
+            backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind=kind)
+        _record_engine_anomaly_metric(backend_name, str(kind or ""))
 
 
 def _run_once_terminal(ctx):

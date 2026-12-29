@@ -73,6 +73,37 @@ def _safe_debug(message: str) -> None:
         return
 
 
+def _guard_obs_span(name: str, attrs: dict | None = None):
+    """A13: trace span; worker hook closure may lack otel -> no-op, never block."""
+    try:
+        from src.kernel.otel import feature_span
+    except ImportError as _e:
+        _safe_debug(f"branch guard otel span unavailable: {type(_e).__name__}")
+        return contextlib.nullcontext()
+    return feature_span(name, attrs)
+
+
+def _guard_obs_profile(labels: dict):
+    """A13: profile tags; profiling unavailable -> no-op, never block."""
+    try:
+        from src.kernel.profiling import feature_profile
+    except ImportError as _e:
+        _safe_debug(f"branch guard profile unavailable: {type(_e).__name__}")
+        return contextlib.nullcontext()
+    return feature_profile(labels)
+
+
+def _record_pr_query_metric(outcome: str, reason_code: str = "",
+                            cache_hit: bool = False) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_branch_guard_pr_query
+    except ImportError as _e:
+        _safe_debug(f"branch guard metrics unavailable: {type(_e).__name__}")
+        return
+    record_branch_guard_pr_query(
+        outcome, reason_code=reason_code, cache_hit=cache_hit)
+
+
 def _guard_stage_failed(stage: str, message: str) -> None:
     _safe_debug(message)
     sink = _guard_issue_sink.get()
@@ -2133,6 +2164,8 @@ def _log_pr_query_interface(*, source: str, repo_key: str, head_branch: str,
                  json.dumps(payload, ensure_ascii=False, sort_keys=True))
     except Exception:
         _safe_debug("branch guard PR query interface log failed")
+    _record_pr_query_metric(
+        outcome=outcome, reason_code=reason_code, cache_hit=cache_hit)
 
 
 def fetch_pr_state(repo_key: str, head_branch: str, token: str = "") -> dict:
@@ -2143,7 +2176,6 @@ def fetch_pr_state(repo_key: str, head_branch: str, token: str = "") -> dict:
 
 PR_QUERY_CACHE: dict = {}
 PR_QUERY_CACHE_LOCK = threading.Lock()
-PR_QUERY_CACHE_STALE_FACTOR = 2
 PR_QUERY_CACHE_MAX_ENTRIES = 512
 
 
@@ -2152,12 +2184,17 @@ def clear_pr_query_cache() -> None:
         PR_QUERY_CACHE.clear()
 
 
+def _pr_query_cache_retention(ttl: int) -> int:
+    stale_ttl = _deps.pr_query_cache_stale_ttl() or 0
+    return max(int(ttl), int(stale_ttl))
+
+
 def _prune_pr_query_cache_locked(now: float) -> None:
     expired = []
     for key, entry in PR_QUERY_CACHE.items():
         stored_at = float(entry.get("stored_at", 0.0))
         ttl = int(entry.get("ttl", 0) or 0)
-        if ttl <= 0 or now - stored_at > ttl * PR_QUERY_CACHE_STALE_FACTOR:
+        if ttl <= 0 or now - stored_at > _pr_query_cache_retention(ttl):
             expired.append(key)
     for key in expired:
         PR_QUERY_CACHE.pop(key, None)
@@ -2168,9 +2205,9 @@ def _prune_pr_query_cache_locked(now: float) -> None:
         PR_QUERY_CACHE.pop(oldest, None)
 
 
-def _pr_query_cache_get(repo_key: str, head_branch: str, ttl: int, *,
+def _pr_query_cache_get(repo_key: str, head_branch: str, ttl, *,
                         stale: bool = False):
-    if ttl <= 0:
+    if not ttl:
         return None
     now = time.monotonic()
     with PR_QUERY_CACHE_LOCK:
@@ -2178,15 +2215,20 @@ def _pr_query_cache_get(repo_key: str, head_branch: str, ttl: int, *,
         entry = PR_QUERY_CACHE.get((repo_key, head_branch))
         if not entry:
             return None
-        limit = ttl * PR_QUERY_CACHE_STALE_FACTOR if stale else ttl
+        limit = int(ttl)
+        if stale:
+            stale_ttl = _deps.pr_query_cache_stale_ttl()
+            if not stale_ttl:
+                return None
+            limit = int(stale_ttl)
         if now - float(entry.get("stored_at", 0.0)) > limit:
             return None
         return dict(entry.get("value") or {})
 
 
 def _pr_query_cache_put(repo_key: str, head_branch: str, value: dict,
-                        ttl: int) -> None:
-    if ttl <= 0:
+                        ttl) -> None:
+    if not ttl:
         return
     now = time.monotonic()
     with PR_QUERY_CACHE_LOCK:
@@ -2296,7 +2338,20 @@ def _grape_pulls_list_page(repo_key: str, head_branch: str, owner: str,
 
 
 def _fetch_pr_state_resilient(repo_key: str, head_branch: str,
-                              fetch_items) -> dict:
+                              fetch_items, *, source: str = "") -> dict:
+    source_tag = source or "unknown"
+    attrs = {"feature": "branch_guard", "operation": "pr_query",
+             "source": source_tag}
+    with _guard_obs_span("branch_guard.pr_query", attrs), \
+            _guard_obs_profile({"feature": "branch_guard",
+                                "operation": "pr_query",
+                                "source": source_tag}):
+        return _fetch_pr_state_resilient_impl(
+            repo_key, head_branch, fetch_items, source=source_tag)
+
+
+def _fetch_pr_state_resilient_impl(repo_key: str, head_branch: str,
+                                   fetch_items, *, source: str = "") -> dict:
     ttl = _deps.pr_query_cache_ttl()
     cached = _pr_query_cache_get(repo_key, head_branch, ttl)
     if cached is not None:
@@ -2306,7 +2361,7 @@ def _fetch_pr_state_resilient(repo_key: str, head_branch: str,
         return cached
     retries = _deps.pr_query_retries()
     backoff = _deps.pr_query_backoff()
-    attempts = 1 + max(0, int(retries))
+    attempts = 1 + max(0, int(retries or 0))
     attempt = 0
     try:
         while True:
@@ -2322,7 +2377,9 @@ def _fetch_pr_state_resilient(repo_key: str, head_branch: str,
                 _safe_debug(
                     f"branch guard PR query retry {repo_key}:{head_branch} "
                     f"attempt={attempt}/{attempts} reason_code={e.reason_code}")
-                if backoff > 0:
+                _record_pr_query_metric(
+                    outcome="retry", reason_code=e.reason_code, cache_hit=False)
+                if backoff is not None and backoff > 0:
                     time.sleep(backoff * attempt)
             except Exception as e:
                 code = _pr_query_reason_code(exc=e, message=str(e))
@@ -2334,7 +2391,9 @@ def _fetch_pr_state_resilient(repo_key: str, head_branch: str,
                         REASON_CODE_DEPENDENCY_TIMEOUT,
                         REASON_CODE_DEPENDENCY_UNAVAILABLE) or attempt >= attempts:
                     raise wrapped from e
-                if backoff > 0:
+                _record_pr_query_metric(
+                    outcome="retry", reason_code=code, cache_hit=False)
+                if backoff is not None and backoff > 0:
                     time.sleep(backoff * attempt)
         result = _match_pr(items, head_branch)
     except BranchGuardStateError as e:
@@ -2369,7 +2428,8 @@ def _fetch_pr_state_via_grape(repo_key: str, head_branch: str) -> dict:
                 repo_key, head_branch, owner, repo, page, timeout,
                 attempt=attempt),
             page_size=100, max_pages=20)
-    return _fetch_pr_state_resilient(repo_key, head_branch, _fetch_items)
+    return _fetch_pr_state_resilient(
+        repo_key, head_branch, _fetch_items, source="grape")
 
 
 def _fetch_pr_state_via_api(repo_key: str, head_branch: str,
@@ -2409,7 +2469,8 @@ def _fetch_pr_state_via_api(repo_key: str, head_branch: str,
             page=1, attempt=attempt, outcome="ok",
             elapsed_ms=(time.monotonic() - started) * 1000.0)
         return items
-    return _fetch_pr_state_resilient(repo_key, head_branch, _fetch_items)
+    return _fetch_pr_state_resilient(
+        repo_key, head_branch, _fetch_items, source="api")
 
 def _hooks_dir(wt_dir: str) -> str:
     from src.domains.runtime.engine.repogit import _run_git

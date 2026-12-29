@@ -127,6 +127,8 @@ TEXT_EVENT = '{"type":"text","part":{"type":"text","text":"PARTIAL"}}\n'
 
 def test_rc1_empty_stderr_records_engine_crash_diagnostics(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES", "1024")
+    monkeypatch.setenv("GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS", "0.5")
     done, calls = _stream([
         {"returncode": 1, "stdout": "", "stderr": ""},
     ])
@@ -160,6 +162,8 @@ def test_rc1_empty_stderr_with_bad_state_db_records_probe_and_recent_tool(
     db_dir.mkdir(parents=True)
     (db_dir / "opencode.db").write_bytes(b"not a sqlite database file")
     monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    monkeypatch.setenv("GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES", "1024")
+    monkeypatch.setenv("GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS", "0.5")
 
     done, calls = _stream([
         {"returncode": 1, "stdout": TOOL_EVENT, "stderr": ""},
@@ -291,6 +295,8 @@ def test_probe_env_error_does_not_mark_db_corrupt(tmp_path, monkeypatch):
     import sqlite3
     from src.domains.runtime.agents import executor
     from src.domains.runtime.engine import opencode_state_maintenance as oc
+
+    monkeypatch.setenv("GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES", "1024")
 
     db_path = tmp_path / "opencode.db"
     db_path.write_bytes(b"placeholder")

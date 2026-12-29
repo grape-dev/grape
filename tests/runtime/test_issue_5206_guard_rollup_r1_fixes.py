@@ -193,3 +193,263 @@ def test_fail_task_engine_anomaly_warns_on_unexpected_error(monkeypatch):
     svc._fail_task_errors_and_status_update(state)
 
     assert any("KeyError" in w for w in capture.warnings)
+
+# --- A13 observability wiring + #8280/#8330 F2 unset-means-disabled ---
+
+from contextlib import contextmanager
+
+
+def _obs_capture():
+    class _Cap:
+        def __init__(self):
+            self.spans = []
+            self.profiles = []
+
+        def span(self, name, attrs=None, **kwargs):
+            cap = self
+
+            @contextmanager
+            def _cm():
+                cap.spans.append((name, dict(attrs or {})))
+                yield None
+
+            return _cm()
+
+        def profile(self, labels=None):
+            self.profiles.append(dict(labels or {}))
+            from contextlib import nullcontext
+            return nullcontext()
+
+    return _Cap()
+
+
+_OBS_GLOBALS = (
+    "_INSTALL_REGISTRY", "_UPSTREAM_PROBE", "_UPSTREAM_UNAVAILABLE",
+    "_INTAKE_MERGE", "_INTAKE_AUTOCLOSE", "_PR_BASE_REJECTED",
+    "_NPM_REGISTRY_PROBE", "_BRANCH_GUARD_PR_QUERY",
+    "_BROWSER_DEPENDENCY_PROBE", "_BROWSER_CACHE_RESOLVE",
+    "_ENGINE_FAILURE_CLASSIFIED", "_ENGINE_ANOMALY", "_ENGINE_FAILOVER",
+)
+
+
+@contextmanager
+def _obs_registry():
+    from prometheus_client import CollectorRegistry
+    from src.kernel import runtime_obs_metrics as rom
+
+    saved = {name: getattr(rom, name, None) for name in _OBS_GLOBALS}
+    registry = CollectorRegistry()
+    rom.install(registry)
+    try:
+        yield registry
+    finally:
+        for name, value in saved.items():
+            setattr(rom, name, value)
+
+
+def _patch_span_and_profile(monkeypatch, cap, *, module=None):
+    import src.kernel.otel as otel
+    import src.kernel.profiling as profiling
+
+    if module is None:
+        monkeypatch.setattr(otel, "feature_span", cap.span)
+        monkeypatch.setattr(profiling, "feature_profile", cap.profile)
+    else:
+        monkeypatch.setattr(module, "feature_span", cap.span)
+        monkeypatch.setattr(module, "feature_profile", cap.profile)
+
+
+def test_branch_guard_pr_query_observability_wiring(monkeypatch):
+    _wire_query_env(monkeypatch, ttl="30")
+    monkeypatch.setattr(
+        bg.subprocess, "run", lambda *a, **k: _Ran(stdout=_pulls_payload()))
+    cap = _obs_capture()
+    _patch_span_and_profile(monkeypatch, cap)
+    with _obs_registry() as reg:
+        bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
+        bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
+        names = [name for name, _attrs in cap.spans]
+        assert "branch_guard.pr_query" in names
+        assert any(p.get("feature") == "branch_guard"
+                   and p.get("operation") == "pr_query" for p in cap.profiles)
+        for _name, attrs in cap.spans:
+            assert set(attrs) <= {"feature", "operation", "source"}
+            assert REPO_KEY not in json.dumps(attrs)
+        assert reg.get_sample_value(
+            "grape_branch_guard_pr_query_total",
+            {"outcome": "ok", "reason_code": "none",
+             "cache_hit": "false"}) == 1.0
+        assert reg.get_sample_value(
+            "grape_branch_guard_pr_query_total",
+            {"outcome": "cache_hit", "reason_code": "none",
+             "cache_hit": "true"}) == 1.0
+
+
+def test_engine_anomaly_metric_records_bounded_labels(monkeypatch):
+    import src.domains.runtime.agents.executor as ex
+    cap = _obs_capture()
+    _patch_span_and_profile(monkeypatch, cap)
+    ctx = types.SimpleNamespace(
+        _termination_attr=None, _exit_code=1, _log_tail=[],
+        _tokens=[], _final_errors=[], stderr_output="", _parsed_count=0,
+        _text_count=0, backend=types.SimpleNamespace(name="opencode"),
+        _recent_tool_call=None)
+    with _obs_registry() as reg:
+        diag = ex._collect_engine_exit_diagnostics(ctx)
+        assert diag["engine_failure_category"] == ex.ENGINE_FAILURE_CATEGORY_ENGINE_CRASH
+        assert any(name == "executor.engine_failure_diagnostics"
+                   for name, _attrs in cap.spans)
+        assert any(p.get("feature") == "executor" for p in cap.profiles)
+        assert reg.get_sample_value(
+            "grape_engine_failure_classified_total",
+            {"category": "engine_crash",
+             "action": "redispatch_other_runtime",
+             "reason": "no_output_crash"}) == 1.0
+
+
+def test_engine_failover_observability_wiring(monkeypatch):
+    from src.domains.runtime.engine import backend_failover as bf
+    cap = _obs_capture()
+    _patch_span_and_profile(monkeypatch, cap)
+    with _obs_registry() as reg:
+        assert bf.handle_task_failure("t_obs", None, "boom") == "not_backend"
+        assert any(name == "engine_failover.handle_failure"
+                   for name, _attrs in cap.spans)
+        assert any(p.get("feature") == "engine_failover" for p in cap.profiles)
+        assert reg.get_sample_value(
+            "grape_engine_failover_total",
+            {"outcome": "not_backend", "engine_crash": "false"}) == 1.0
+
+
+def test_workspace_cache_browser_resolve_observability_wiring(monkeypatch):
+    from src.domains.runtime.engine import workspace_cache_env as wce
+    cap = _obs_capture()
+    _patch_span_and_profile(monkeypatch, cap, module=wce)
+    with _obs_registry() as reg:
+        assert wce.resolve_native_framework_dir({}, "playwright") == ("", "default")
+        assert any(name == "workspace_cache.browser_cache_resolve"
+                   for name, _attrs in cap.spans)
+        assert any(p.get("feature") == "workspace_cache"
+                   for p in cap.profiles)
+        assert reg.get_sample_value(
+            "grape_browser_cache_resolve_total",
+            {"framework": "playwright", "source": "default"}) == 1.0
+
+
+def test_browser_dependency_probe_observability_wiring(tmp_path, monkeypatch):
+    from src.domains.runtime.engine import dependency_check as dc
+    cap = _obs_capture()
+    _patch_span_and_profile(monkeypatch, cap, module=dc)
+    with _obs_registry() as reg:
+        out = dc.probe_browser_dependencies(str(tmp_path), {})
+        assert out["ok"] is False
+        assert any(name == "dependency_check.browser_probe"
+                   for name, _attrs in cap.spans)
+        assert any(p.get("feature") == "dependency_check"
+                   and p.get("operation") == "browser_probe"
+                   for p in cap.profiles)
+        assert reg.get_sample_value(
+            "grape_browser_dependency_probe_total",
+            {"node_modules": "missing", "playwright": "missing",
+             "browser_source": "default"}) == 1.0
+
+
+def test_pr_query_unset_env_disables_timeout_retry_and_cache(monkeypatch):
+    for name in ("BRANCH_GUARD_PR_QUERY_TIMEOUT_SECONDS",
+                 "BRANCH_GUARD_PR_QUERY_RETRIES",
+                 "BRANCH_GUARD_PR_QUERY_BACKOFF_SECONDS",
+                 "BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS",
+                 "BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    deps = bg._deps
+    assert deps.pr_query_timeout() is None
+    assert deps.pr_query_retries() == 0
+    assert deps.pr_query_backoff() is None
+    assert deps.pr_query_cache_ttl() is None
+    assert deps.pr_query_cache_stale_ttl() is None
+    calls = []
+
+    def _run(cmd, **kwargs):
+        calls.append(kwargs)
+        return _Ran(stdout=_pulls_payload())
+
+    monkeypatch.setattr(bg.subprocess, "run", _run)
+    bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
+    bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
+    assert len(calls) == 2
+    assert all(c.get("timeout") is None for c in calls)
+    assert not bg.PR_QUERY_CACHE
+
+
+def test_pr_query_stale_fallback_disabled_without_stale_env(monkeypatch):
+    monkeypatch.delenv("BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS", raising=False)
+    _wire_query_env(monkeypatch, ttl="30")
+    clock = {"now": 100.0}
+    monkeypatch.setattr(bg.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(
+        bg.subprocess, "run", lambda *a, **k: _Ran(stdout=_pulls_payload()))
+    bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
+    clock["now"] = 140.0
+    monkeypatch.setattr(
+        bg.subprocess, "run",
+        lambda cmd, **kw: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired(cmd, kw["timeout"])))
+    with pytest.raises(bg.BranchGuardStateError) as ei:
+        bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
+    assert ei.value.reason_code == bg.REASON_CODE_DEPENDENCY_TIMEOUT
+
+
+def test_engine_diag_constants_unset_mean_no_truncation(monkeypatch):
+    from src.domains.runtime.agents import executor as ex
+    for name in ("GRAPE_ENGINE_DIAG_TAIL_CHARS",
+                 "GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS",
+                 "GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS",
+                 "GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS",
+                 "GRAPE_ENGINE_DIAG_ERROR_CHARS"):
+        monkeypatch.delenv(name, raising=False)
+    assert ex._env_int_optional("GRAPE_ENGINE_DIAG_TAIL_CHARS") is None
+    monkeypatch.setattr(ex, "ENGINE_DIAG_TAIL_CHARS", None)
+    monkeypatch.setattr(ex, "ENGINE_DIAG_STDOUT_TAIL_CHARS", None)
+    rec = ex.engine_anomaly_record(
+        message="m", backend_name="opencode", exit_code=1,
+        diagnostics={"stderr_tail": "y" * 2000, "stdout_tail": "z" * 2000})
+    assert rec["stderr_tail"] == "y" * 2000
+    assert rec["stdout_tail"] == "z" * 2000
+    monkeypatch.setattr(ex, "ENGINE_DIAG_TAIL_CHARS", 4)
+    monkeypatch.setattr(ex, "ENGINE_DIAG_STDOUT_TAIL_CHARS", 4)
+    rec2 = ex.engine_anomaly_record(
+        message="m", backend_name="opencode", exit_code=1,
+        diagnostics={"stderr_tail": "y" * 2000, "stdout_tail": "z" * 2000})
+    assert rec2["stderr_tail"] == "yyyy"
+    assert rec2["stdout_tail"] == "zzzz"
+
+
+def test_opencode_state_probe_skipped_when_unconfigured(tmp_path, monkeypatch):
+    import sqlite3
+    from src.domains.runtime.agents import executor as ex
+    from src.domains.runtime.engine import opencode_state_maintenance as oc
+    monkeypatch.delenv("GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES", raising=False)
+    monkeypatch.delenv("GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS",
+                       raising=False)
+    db_path = tmp_path / "opencode.db"
+    db_path.write_bytes(b"placeholder")
+    monkeypatch.setattr(oc, "opencode_db_path", lambda: str(db_path))
+    monkeypatch.setattr(oc, "backup_dir_default", lambda: str(tmp_path / "bk"))
+    calls = []
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda *a, **k: calls.append(k) or (_ for _ in ()).throw(
+                            AssertionError("must not connect")))
+    assert ex._opencode_state_probe_max_bytes() is None
+    assert ex._opencode_state_probe_timeout() is None
+    probe = ex._probe_opencode_state_db()
+    assert probe == {"skipped": "unconfigured"}
+    assert not calls
+    monkeypatch.setenv("GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES", "1024")
+    monkeypatch.setenv("GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS", "0.5")
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda *a, **k: calls.append(k) or (_ for _ in ()).throw(
+                            sqlite3.DatabaseError("bad db")))
+    probe2 = ex._probe_opencode_state_db()
+    assert probe2["db_exists"] is True
+    assert probe2["integrity"].startswith("error:")
+    assert calls and calls[0].get("timeout") == 0.5

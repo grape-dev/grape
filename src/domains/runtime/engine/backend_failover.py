@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 
@@ -99,19 +100,67 @@ def _release_half_open(rid: int, text: str, exit_code) -> None:
         log.debug(f"backend_failover: release half-open failed (runtime={rid}): {e}")
 
 
+def _is_engine_crash_errors(task_errors) -> bool:
+    from src.domains.runtime.agents.failure_info import (
+        ENGINE_FAILURE_CATEGORY_ENGINE_CRASH, engine_failure_category)
+    return engine_failure_category(task_errors) == ENGINE_FAILURE_CATEGORY_ENGINE_CRASH
+
+
+def _obs_span(name: str, attrs: dict | None = None):
+    try:
+        from src.kernel.otel import feature_span
+    except ImportError as _e:
+        log.debug("backend failover otel unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_span(name, attrs)
+
+
+def _obs_profile(labels: dict):
+    try:
+        from src.kernel.profiling import feature_profile
+    except ImportError as _e:
+        log.debug("backend failover profile unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_profile(labels)
+
+
+def _record_failover_metric(outcome: str, engine_crash: bool) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_engine_failover
+    except ImportError as _e:
+        log.debug("backend failover metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_failover(outcome, engine_crash)
+
+
 def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1,
                         error_kind: str = "", task_errors=None) -> str:
+    engine_crash = _is_engine_crash_errors(task_errors)
+    attrs = {"feature": "engine_failover",
+             "operation": "handle_task_failure",
+             "engine_crash": "true" if engine_crash else "false"}
+    with _obs_span("engine_failover.handle_failure", attrs), \
+            _obs_profile({"feature": "engine_failover",
+                          "operation": "handle_task_failure",
+                          "engine_crash": "true" if engine_crash else "false"}):
+        outcome = _handle_task_failure_impl(
+            task_id, task, error, exit_code=exit_code,
+            error_kind=error_kind, task_errors=task_errors)
+        _record_failover_metric(outcome, engine_crash)
+        return outcome
+
+
+def _handle_task_failure_impl(task_id: str, task: dict | None, error,
+                              exit_code=-1, error_kind: str = "",
+                              task_errors=None) -> str:
     if not task:
         return "not_backend"
     rid = int(task.get("runtime_id") or 0)
     if not rid:
         return "not_backend"
 
-    from src.domains.runtime.agents.failure_info import (
-        ENGINE_FAILURE_CATEGORY_ENGINE_CRASH, engine_failure_category)
     text = str(error or "")
-    _engine_crash = (engine_failure_category(task_errors)
-                     == ENGINE_FAILURE_CATEGORY_ENGINE_CRASH)
+    _engine_crash = _is_engine_crash_errors(task_errors)
     if not _engine_crash and (
             is_retriable_finish_reason(error_kind)
             or classify_provider_response(text).get("kind")):

@@ -412,6 +412,36 @@ def probe_browser_dependencies(workdir: str, env: dict | None = None,
                                *, host: str | None = None,
                                platform_id: str | None = None) -> dict:
     env = env if isinstance(env, dict) else {}
+    with feature_span(
+            "dependency_check.browser_probe",
+            {"feature": "dependency_check", "operation": "browser_probe"}), \
+         feature_profile({"feature": "dependency_check",
+                          "operation": "browser_probe"}):
+        out = _probe_browser_dependencies_impl(
+            workdir, env, host=host, platform_id=platform_id)
+        _record_browser_probe_metric(out)
+        return out
+
+
+def _record_browser_probe_metric(out: dict) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import (
+            record_browser_dependency_probe,
+        )
+    except ImportError as _e:
+        log.debug("browser dependency probe metrics unavailable: %s",
+                  type(_e).__name__)
+        return
+    record_browser_dependency_probe(
+        str(out.get("node_modules") or ""),
+        str(out.get("playwright") or ""),
+        str(out.get("browser_source") or ""),
+    )
+
+
+def _probe_browser_dependencies_impl(workdir: str, env: dict,
+                                     *, host: str | None = None,
+                                     platform_id: str | None = None) -> dict:
     out = {
         "node_modules": "missing",
         "playwright": "missing",

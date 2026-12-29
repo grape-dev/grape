@@ -646,6 +646,35 @@ def resolve_native_framework_dir(env: dict, framework: str, *,
                                  host: str | None = None,
                                  platform_id: str | None = None,
                                  allow_local: bool = False) -> tuple[str, str]:
+    with feature_span(
+            "workspace_cache.browser_cache_resolve",
+            {"feature": "workspace_cache",
+             "operation": "browser_cache_resolve",
+             "framework": str(framework or "")}), \
+         feature_profile({"feature": "workspace_cache",
+                          "operation": "browser_cache_resolve",
+                          "framework": str(framework or "")}):
+        path, source = _resolve_native_framework_dir_impl(
+            env, framework, workdir=workdir, host=host,
+            platform_id=platform_id, allow_local=allow_local)
+        _record_browser_cache_resolve(framework, source)
+        return path, source
+
+
+def _record_browser_cache_resolve(framework: str, source: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_browser_cache_resolve
+    except ImportError as _e:
+        log.debug("browser cache resolve metrics unavailable: %s",
+                  type(_e).__name__)
+        return
+    record_browser_cache_resolve(str(framework or ""), str(source or ""))
+
+
+def _resolve_native_framework_dir_impl(
+        env: dict, framework: str, *, workdir: str = "",
+        host: str | None = None, platform_id: str | None = None,
+        allow_local: bool = False) -> tuple[str, str]:
     env_name = _NATIVE_FRAMEWORK_ENV_VARS[framework]
     expected = host or native_arch.host_arch()
     existing = str(env.get(env_name) or "").strip()

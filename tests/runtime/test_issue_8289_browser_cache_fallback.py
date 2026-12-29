@@ -396,3 +396,46 @@ class TestBrowserDependencyPreflight:
         assert probe["browser_path"] == injected["playwright"]
         assert probe["browser_source"] == "existing"
         assert env[wce.ENV_PLAYWRIGHT_BROWSERS_PATH] == injected["playwright"]
+
+
+class TestNativeArchStructuralBounds:
+    def test_fat_header_arch_count_bounded_by_file_size(self, tmp_path):
+        stride = 20
+        archs = [_MACHO_CPU["x86-64"]] * 65
+        header = bytearray(8 + stride * len(archs))
+        header[0:4] = b"\xca\xfe\xba\xbe"
+        struct.pack_into(">I", header, 4, len(archs))
+        for idx, cpu in enumerate(archs):
+            struct.pack_into(">I", header, 8 + idx * stride, cpu)
+        path = tmp_path / "fat65"
+        path.write_bytes(bytes(header))
+        assert native_arch.read_macho_archs(str(path)) == ["x86-64"]
+
+    def test_fat_header_truncated_table_rejected(self, tmp_path):
+        header = bytearray(8 + 20)
+        header[0:4] = b"\xca\xfe\xba\xbe"
+        struct.pack_into(">I", header, 4, 1000000)
+        path = tmp_path / "fat_truncated"
+        path.write_bytes(bytes(header))
+        assert native_arch.read_macho_archs(str(path)) == []
+
+    def test_pe_header_offset_allowed_beyond_legacy_magic_cap(self, tmp_path):
+        pe_offset = 17 * 1024 * 1024
+        path = tmp_path / "big_offset.exe"
+        with open(path, "wb") as fh:
+            head = bytearray(0x40)
+            head[0:2] = b"MZ"
+            struct.pack_into("<I", head, 0x3C, pe_offset)
+            fh.write(head)
+            fh.seek(pe_offset)
+            fh.write(b"PE\x00\x00")
+            fh.write(struct.pack("<H", 0x8664))
+        assert native_arch.read_pe_arch(str(path)) == "x86-64"
+
+    def test_pe_header_offset_past_file_rejected(self, tmp_path):
+        path = tmp_path / "past_eof.exe"
+        head = bytearray(0x40)
+        head[0:2] = b"MZ"
+        struct.pack_into("<I", head, 0x3C, 0x1000)
+        path.write_bytes(bytes(head))
+        assert native_arch.read_pe_arch(str(path)) == ""

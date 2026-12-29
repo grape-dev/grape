@@ -188,7 +188,14 @@ def read_macho_archs(path: str) -> list:
                 return []
             nfat = struct.unpack_from(">I", head, 4)[0]
             stride = _MACHO_FAT_MAGICS[magic]
-            if nfat <= 0 or nfat > 64:
+            if nfat <= 0:
+                return []
+            # Structural bound: the fat arch table must fit in the remaining
+            # file bytes; no fixed arch-count cap (docs/issue-8289/pending-values.md).
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            fh.seek(8)
+            if nfat * stride > max(0, file_size - 8):
                 return []
             payload = fh.read(nfat * stride)
     except OSError:
@@ -212,7 +219,11 @@ def read_pe_arch(path: str) -> str:
             if len(head) < 0x40 or head[:2] != b"MZ":
                 return ""
             pe_offset = struct.unpack_from("<I", head, 0x3C)[0]
-            if pe_offset < 0x40 or pe_offset > 16 * 1024 * 1024:
+            # Structural bound: e_lfanew must point inside the file with a
+            # full PE signature available (docs/issue-8289/pending-values.md).
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            if pe_offset < 0x40 or pe_offset + 6 > file_size:
                 return ""
             fh.seek(pe_offset)
             sig = fh.read(6)
