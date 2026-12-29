@@ -240,9 +240,13 @@ def test_oauth_register_maps_structured_decisions(monkeypatch, decision, mode, s
     monkeypatch.setattr(ga, "_check_whitelist", lambda provider, login: True)
     monkeypatch.setattr(sp, "evaluate_signup_policy", lambda email: {
         "decision": decision, "mode": mode})
-    body = ga.OAuthRegisterBody(
-        state, "i8358_oauth_" + uuid.uuid4().hex[:6],
-        "i8358_oauth@example.com", "Test" + "Pass123!", "")
+    body = ga.OAuthRegisterBody(**{
+        "state": state,
+        "username": "i8358_oauth_" + uuid.uuid4().hex[:6],
+        "email": "i8358_oauth@example.com",
+        "password": "Test" + "Pass123!",
+        "lang": "",
+    })
     import src.domains.mgmt.routes.grape_auth as ga_mod
     with pytest.raises(ga_mod.HTTPException) as ei:
         ga.oauth_register("gitcode", body, type("R", (), {
