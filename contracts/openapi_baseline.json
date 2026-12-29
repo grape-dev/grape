@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312)",
-  "source_commit": "41b04a7528"
+  "change_reason": "sync dev baseline after merge for issue 8358",
+  "source_commit": "7f4475516543"
 }
