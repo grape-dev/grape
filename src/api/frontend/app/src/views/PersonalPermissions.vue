@@ -223,11 +223,21 @@
 import { ref, computed, onMounted, reactive } from 'vue'
 import { createPermissionLabels } from './permissions/helpers.js'
 import { useKeyAdmin } from './permissions/useKeyAdmin.js'
-import { applyCatalogLevel, catalogLevelAllowed, catalogSummaries, catalogLabel, catalogLevelLabel, catalogState } from './permissions/permissionCatalog.js'
+import { applyCatalogLevel } from './permissions/permissionCatalog.js'
+import {
+  apiKeyStatusCode,
+  apiKeyStatusLabel,
+  apiKeySummaryText,
+  dateOnly as dateOnlyText,
+  fullTime as fullTimeText,
+  relativeTime as relativeTimeText,
+  expiryText as expiryTextOf,
+  expiryRelative as expiryRelativeOf,
+  expiryForecast as expiryForecastOf,
+} from './permissions/keyDisplay.js'
 
 const G = globalThis
 const API = G.API
-const props = defineProps({ initialTab: { type: String, default: 'personal' } })
 function t(key, params) {
   const full = 'permissions.' + key
   const v = G.I18N.t(full, params)
@@ -250,82 +260,18 @@ const isPersonalSpace = computed(function () {
 })
 const expanded = reactive({})
 
-function ac(key, params) { return G.I18N.t('app.account.' + key, params) }
-function tAny(key, params) {
-  const full = 'app.account.' + key
-  const v = G.I18N.t(full, params)
-  return v && v !== full ? v : t(key, params)
-}
-
-const DAY = 86400000
 function apiKeyStatus(key) {
-  if (!key || key.permission_status === undefined) return null
-  if (key.status === 'expired') return { code: 'expired', label: ac('expired') }
-  if (key.permission_status === 'ungranted') return { code: 'ungranted', label: ac('ux_key_ungranted') }
-  if (key.status === 'permanent') return { code: 'active', label: ac('ux_key_active') }
-  const left = new Date(key.valid_until).getTime() - Date.now()
-  if (Number.isFinite(left) && left > 0 && left <= 7 * DAY) return { code: 'expiring', label: ac('ux_key_expiring') }
-  return { code: 'active', label: ac('ux_key_active') }
+  const code = apiKeyStatusCode(key)
+  if (!code) return null
+  return { code: code, label: apiKeyStatusLabel(code, t) }
 }
-function fullTime(v) {
-  if (!v) return '—'
-  try { return (G.fmtLocalTime && G.fmtLocalTime(v)) || String(v) } catch (e) { return String(v) }
-}
-function expiryRelative(key) {
-  if (!key.valid_until || key.status === 'permanent' || key.status === 'expired' || key.permission_status === 'ungranted') return ''
-  const diff = new Date(key.valid_until).getTime() - Date.now()
-  if (!Number.isFinite(diff) || diff <= 0) return ''
-  const days = Math.floor(diff / DAY)
-  if (days >= 1) return ac('ux_key_days_left', { n: days })
-  return ac('ux_key_hours_ago', { n: Math.max(1, Math.floor(diff / 3600000)) })
-}
-function expiryForecast(key) {
-  if (!key.valid_until) return ''
-  const left = new Date(key.valid_until).getTime() - Date.now()
-  if (left <= 0) return 'danger'
-  return left <= 7 * DAY ? 'warn' : ''
-}
-function dateOnly(v) {
-  if (!v) return '—'
-  const d = new Date(v)
-  if (Number.isNaN(d.getTime())) return String(v)
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
-}
-function relativeTime(v) {
-  if (!v) return ac('ux_key_never_used')
-  const diff = Date.now() - new Date(v).getTime()
-  if (!Number.isFinite(diff) || diff <= 0) return ac('ux_key_just_now')
-  const mins = Math.floor(diff / 60000)
-  if (mins < 1) return ac('ux_key_just_now')
-  if (mins < 60) return ac('ux_key_minutes_ago', { n: mins })
-  const hours = Math.floor(mins / 60)
-  if (hours < 24) return ac('ux_key_hours_ago', { n: hours })
-  const days = Math.floor(hours / 24)
-  if (days < 30) return ac('ux_key_days_ago', { n: days })
-  return dateOnly(v)
-}
-function expiryText(key) {
-  if (key && key.status === 'permanent') return ac('validity_forever')
-  return key && key.valid_until ? dateOnly(key.valid_until) : '—'
-}
-function summaryText() {
-  const counts = { active: 0, expiring: 0, expired: 0, expired: 0, ungranted: 0 }
-  tokens.value.forEach(function (k) { const s = apiKeyStatus(k); if (s) counts[s.code] = (counts[s.code] || 0) + 1 })
-  if (isEn()) {
-    let text = tokens.value.length + ' API keys'
-    if (counts.active) text += ' · ' + counts.active + ' active'
-    if (counts.expiring) text += ' · ' + counts.expiring + ' expiring soon'
-    if (counts.expired) text += ' · ' + counts.expired + ' expired'
-    if (counts.ungranted) text += ' · ' + counts.ungranted + ' ungranted'
-    return text
-  }
-  let text = tokens.value.length + ' 个 API Key'
-  if (counts.active) text += ' · ' + counts.active + ' 个有效'
-  if (counts.expiring) text += ' · ' + counts.expiring + ' 个即将过期'
-  if (counts.expired) text += ' · ' + counts.expired + ' 个已过期'
-  if (counts.ungranted) text += ' · ' + counts.ungranted + ' 个未授权'
-  return text
-}
+const dateOnly = (v) => dateOnlyText(v)
+const fullTime = (v) => fullTimeText(v, G)
+const relativeTime = (v) => relativeTimeText(v, t, G)
+const expiryRelative = (key) => expiryRelativeOf(key, t)
+const expiryForecast = (key) => expiryForecastOf(key)
+const expiryText = (key) => expiryTextOf(key, t)
+function summaryText() { return apiKeySummaryText(tokens.value, t) }
 function scopeLabel(scope) {
   const s = String(scope || '')
   if (s.indexOf('/repo:') >= 0) {
@@ -367,10 +313,9 @@ function toggleDetail(row, catalogId) {
   expanded[key] = !expanded[key]
 }
 function resetRowCatalog(row) {
-  const defaultCode = { member: 'rw', orgAdmin: 'rw', audit: 'ro', codeReview: 'rw', automation: 'rw', repoConfig: 'rw', knowledgeScene: 'rw', danger: 'none' }
   const applicable = keyCatalogRows(row)
   applicable.forEach(function (item) {
-    const level = defaultCode[item.catalog.id] || 'none'
+    const level = item.catalog.defaultLevel || 'none'
     const allowed = item.catalog.read.concat(item.catalog.write).filter(function (code) {
       return !isKeyCapDisabled(row, code)
     })
@@ -393,10 +338,10 @@ async function load() {
   error.value = ''
   try {
     const [orgRes, capRes, tkRes, settingsRes] = await Promise.all([
-      API.get('/orgs').catch(function () { return { orgs: [] } }),
-      API.get('/authz/capabilities').catch(function () { return { items: [] } }),
-      API.get('/authz/api-tokens').catch(function () { return { items: [] } }),
-      API.get('/settings/api-keys').catch(function () { return { keys: [] } }),
+      API.get('/orgs'),
+      API.get('/authz/capabilities'),
+      API.get('/authz/api-tokens'),
+      API.get('/settings/api-keys'),
     ])
     const orgRaw = (orgRes && (orgRes.orgs || orgRes.items)) || orgRes
     orgs.value = Array.isArray(orgRaw) ? orgRaw : []
@@ -419,12 +364,6 @@ onMounted(load)
 <style scoped src="./permissions/redesign/v2.css"></style>
 <style scoped>
 .perm-v2 {
-  --surf: #fff; --bg: #f5f5f7; --bg-soft: #f7f7f8; --hov: #ececee; --line: #ececee; --line2: #e3e3e7;
-  --ink: #1d1d1f; --ink2: #6e6e73; --ink3: #86868b; --blue: #0071e3; --green: #32a852; --green-ink: #1f8a3b; --green-bg: #e6f6ec;
-  --orange: #d6870c; --orange-ink: #a65f00; --orange-bg: #fff4e3; --red: #e0392f; --red-ink: #c53030; --red-bg: #fdecec;
-  --purple-ink: #8b3fbf; --purple-bg: #f6ecfc; --info-ink: #1d5db3; --info-bg: #e8f1fd;
-  --font: -apple-system, "huaweisans", "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   color: var(--ink); font-family: var(--font); font-size: 14px; line-height: 1.55; width: 100%; max-width: 1400px; margin: 0 auto;
 }
 @media (min-width: 1200px) {
@@ -434,7 +373,7 @@ onMounted(load)
 .perm-v2.overlay { max-width: none; width: 100%; z-index: 2000; }
 .perm-v2.modal-overlay { max-width: none; width: 100%; z-index: 2100; }
 .perm-v2 .pp-symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
-.perm-v2 .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid #e7e7e7; border-radius: 14px; color: var(--ink3); }
+.perm-v2 .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid var(--line2); border-radius: 14px; color: var(--ink3); }
 .perm-v2 .empty-state b { color: var(--ink2); font-weight: 500; font-size: 12px; }
 .perm-v2 .empty-state svg { width: 22px; height: 22px; }
 .perm-v2 .api-key-card .key-catalog, .perm-v2 .api-key-card .catalog-empty { width: 100%; }

@@ -25,6 +25,58 @@
       --font: -apple-system, "huaweisans", "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", SimSun, sans-serif;
       --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
     }
+    .keys-redesign, .perm-v2 {
+      --surf: #fff;
+      --bg: #f5f5f7;
+      --bg-soft: #f7f7f8;
+      --hov: #ececee;
+      --line: #ececee;
+      --line2: #e3e3e7;
+      --ink: #1d1d1f;
+      --ink2: #6e6e73;
+      --ink3: #86868b;
+      --blue: #0071e3;
+      --green: #32a852;
+      --green-ink: #1f8a3b;
+      --green-bg: #e6f6ec;
+      --orange: #d6870c;
+      --orange-ink: #a65f00;
+      --orange-bg: #fff4e3;
+      --red: #e0392f;
+      --red-ink: #c53030;
+      --red-bg: #fdecec;
+      --purple-ink: #8b3fbf;
+      --purple-bg: #f6ecfc;
+      --info-ink: #1d5db3;
+      --info-bg: #e8f1fd;
+      color: var(--ink);
+    }
+    html[data-theme-mode="dark"] .keys-redesign,
+    html[data-theme-mode="dark"] .perm-v2 {
+      --surf: #1c1c1e;
+      --bg: #000;
+      --bg-soft: #232325;
+      --hov: #2c2c2e;
+      --line: #2c2c2e;
+      --line2: #3a3a3c;
+      --ink: #f5f5f7;
+      --ink2: #a1a1a6;
+      --ink3: #8e8e93;
+      --blue: #0a84ff;
+      --green: #30d158;
+      --green-ink: #4ade80;
+      --green-bg: rgba(48, 209, 88, .16);
+      --orange: #ff9f0a;
+      --orange-ink: #ffb340;
+      --orange-bg: rgba(255, 159, 10, .16);
+      --red: #ff453a;
+      --red-ink: #ff6961;
+      --red-bg: rgba(255, 69, 58, .16);
+      --purple-ink: #bf8ff5;
+      --purple-bg: rgba(139, 63, 191, .22);
+      --info-ink: #6cb4ff;
+      --info-bg: rgba(10, 132, 255, .16);
+    }
 
     * { box-sizing: border-box; }
     html, body { margin: 0; min-height: 100%; }

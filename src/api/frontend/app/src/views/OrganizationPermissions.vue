@@ -241,7 +241,7 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, watch, nextTick } from 'vue'
-import { PERMISSION_CATALOGS, capabilityDomainOf, catalogLabel, catalogState, catalogSelectedCount, catalogLevelAllowed, catalogLevelLabel, catalogsForDomain, applyCatalogLevel } from './permissions/permissionCatalog.js'
+import { PERMISSION_CATALOGS, capabilityDomainOf, catalogDesc, catalogLabel, catalogState, catalogSelectedCount, catalogLevelAllowed, catalogLevelLabel, catalogsForDomain, applyCatalogLevel } from './permissions/permissionCatalog.js'
 import {
   createPermissionLabels,
   scopeRepo as _scopeRepo,
@@ -523,18 +523,17 @@ function closeRoleDetail() {
 const roleDetailRows = computed(function () {
   const items = roleDetail.value ? (roleDetail.value.items || []) : []
   const codes = items.map(function (c) { return c.code })
-  const english = isEn()
   const list = roleDetailRole.value && roleDetailRole.value.role_domain === 'repo' ? roleCatalogs.value : PERMISSION_CATALOGS
   return list.map(function (catalog) {
     const accepted = new Set(catalog.read.concat(catalog.write))
     return {
       catalog: catalog,
-      label: catalogLabel(catalog, english),
-      desc: catalog.desc ? catalog.desc[english ? 1 : 0] : '',
+      label: catalogLabel(catalog, t),
+      desc: catalogDesc(catalog, t),
       state: catalogState(codes, catalog),
       selected: catalogSelectedCount(codes, catalog),
       options: ['rw', 'ro', 'none'].map(function (level) {
-        return { level: level, label: catalogLevelLabel(level, english), allowed: catalogLevelAllowed(catalog, level) }
+        return { level: level, label: catalogLevelLabel(level, t), allowed: catalogLevelAllowed(catalog, level) }
       }),
       caps: items.filter(function (c) { return c && accepted.has(c.code) }),
     }
@@ -580,16 +579,15 @@ const roleCatalogs = computed(function () {
   })
 })
 const moduleCatalogRows = computed(function () {
-  const english = isEn()
   return roleCatalogs.value.map(function (catalog) {
     return {
       catalog: catalog,
-      label: catalogLabel(catalog, english),
-      desc: catalog.desc ? catalog.desc[english ? 1 : 0] : '',
+      label: catalogLabel(catalog, t),
+      desc: catalogDesc(catalog, t),
       state: catalogState(picked.value, catalog),
       selected: catalogSelectedCount(picked.value, catalog),
       options: ['rw', 'ro', 'none'].map(function (level) {
-        return { level: level, label: catalogLevelLabel(level, english), allowed: catalogLevelAllowed(catalog, level) }
+        return { level: level, label: catalogLevelLabel(level, t), allowed: catalogLevelAllowed(catalog, level) }
       }),
     }
   })
@@ -771,12 +769,6 @@ function goBackToOrgMembers() { orgSub.value = 'members'; activeMemberId.value =
 <style scoped src="./permissions/redesign/v2.css"></style>
 <style scoped>
 .perm-v2 {
-  --surf: #fff; --bg: #f5f5f7; --bg-soft: #f7f7f8; --hov: #ececee; --line: #ececee; --line2: #e3e3e7;
-  --ink: #1d1d1f; --ink2: #6e6e73; --ink3: #86868b; --blue: #0071e3; --green: #32a852; --green-ink: #1f8a3b; --green-bg: #e6f6ec;
-  --orange: #d6870c; --orange-ink: #a65f00; --orange-bg: #fff4e3; --red: #e0392f; --red-ink: #c53030; --red-bg: #fdecec;
-  --purple-ink: #8b3fbf; --purple-bg: #f6ecfc; --info-ink: #1d5db3; --info-bg: #e8f1fd;
-  --font: -apple-system, "huaweisans", "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   color: var(--ink); font-family: var(--font); font-size: 14px; line-height: 1.55; width: 100%; max-width: none; margin: 0; padding: 24px 28px 40px; box-sizing: border-box;
 }
 .perm-v2.overlay { max-width: none; width: 100%; z-index: 2000; padding: 0; }
@@ -789,9 +781,9 @@ function goBackToOrgMembers() { orgSub.value = 'members'; activeMemberId.value =
 .perm-v2 .detail-status { margin-left: auto; }
 .perm-v2 .add-role-toggle { margin-top: 10px; height: 30px; padding: 0 11px; font-size: 12px; }
 .perm-v2 .add-role-toggle svg { width: 13px; height: 13px; }
-.perm-v2 .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid #e7e7e7; border-radius: 14px; color: var(--ink3); }
+.perm-v2 .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid var(--line2); border-radius: 14px; color: var(--ink3); }
 .perm-v2 .empty-state b { color: var(--ink2); font-weight: 500; font-size: 12px; }
-.perm-v2 .perm-member-box { padding: 0; border: 1px solid #e7e7e7; border-radius: 14px; background: #fff; overflow: hidden; }
+.perm-v2 .perm-member-box { padding: 0; border: 1px solid var(--line2); border-radius: 14px; background: var(--surf); overflow: hidden; }
 .perm-v2 .card-toolbar { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .perm-v2 .card-toolbar .search-box { width: 240px; }
 .perm-v2 .member-cell { display: flex; align-items: center; gap: 10px; }

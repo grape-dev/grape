@@ -131,7 +131,7 @@
               <div class="field-label"><span>{{ t('validity_label') }}</span><small>{{ t('ux_expiry_auto') }}</small></div>
               <div class="validity-row">
                 <div class="segmented" role="group" :aria-label="t('validity_label')">
-                  <button v-for="value in ['30','90','180','365']" :key="value" class="seg-btn" :class="{ 'is-active': builder.validity === value }"
+                  <button v-for="value in validityPresetDays" :key="value" class="seg-btn" :class="{ 'is-active': builder.validity === value }"
                     type="button" :aria-pressed="builder.validity === value" @click="builder.validity = value">{{ t('validity_' + value) }}</button>
                 </div>
                 <span class="validity-date">{{ t('ux_until') }} {{ dateOnly(builderExpiresAt) }}</span>
@@ -171,11 +171,11 @@
 
             <div class="catalog-head">
               <h3>{{ t('permission_directory') }}</h3>
-              <button class="text-btn" type="button" @click="resetCatalogs">{{ t('ux_restore_recommended') }}</button>
+              <button class="text-btn" type="button" @click="clearCatalogs">{{ t('clear_selection') }}</button>
             </div>
             <p class="catalog-hint">{{ t('ux_catalog_hint') }}</p>
             <div class="catalog-list">
-              <div v-for="catalog in applicableCatalogs" :key="catalog.id" class="catalog-row" :class="{ 'is-inactive': catalogLevel === 'none' }">
+              <div v-for="catalog in applicableCatalogs" :key="catalog.id" class="catalog-row" :class="{ 'is-inactive': catalogState(builder.caps, catalog) === 'none' }">
                 <div class="catalog-info">
                   <div class="catalog-name-line"><span class="catalog-name">{{ catalog.label }}</span></div>
                   <div v-if="catalog.desc" class="catalog-desc">{{ catalog.desc }}</div>
@@ -249,20 +249,29 @@ import {
   PERMISSION_CATALOGS,
   capabilityDomainOf,
   applyCatalogLevel,
+  catalogDesc,
   catalogLabel,
   catalogLevelAllowed,
+  catalogLevelLabel,
   catalogSummaries,
   catalogState,
   catalogSelectedCount,
-  catalogsForDomain,
 } from './permissions/permissionCatalog.js'
-import { useKeyAdmin } from './permissions/useKeyAdmin.js'
+import { DAY_MS, API_KEY_DEFAULT_TTL_DAYS, API_KEY_TTL_PRESET_DAYS } from './permissions/apiKeyPolicy.js'
+import {
+  apiKeyStatusCode,
+  apiKeyStatusLabel,
+  apiKeySummaryText,
+  dateOnly as dateOnlyText,
+  fullTime as fullTimeText,
+  relativeTime as relativeTimeText,
+  expiryText as expiryTextOf,
+  expiryRelative as expiryRelativeOf,
+  expiryForecast as expiryForecastOf,
+} from './permissions/keyDisplay.js'
 import { createPermissionLabels } from './permissions/helpers.js'
 
 const G = globalThis
-const _ = (key, params) => G.I18N.t('app.account.' + key, params)
-const en = () => (G.I18N && G.I18N.getLang && G.I18N.getLang()) === 'en'
-
 function t(key, params) {
   const full = 'app.account.' + key
   const v = G.I18N.t(full, params)
@@ -271,17 +280,14 @@ function t(key, params) {
   const p = G.I18N.t(permissionKey, params)
   return p && p !== permissionKey ? p : key
 }
-function catalogLabelText(catalog) { return catalogLabel(catalog, en()) }
-function levelLabel(level) {
-  if (en()) return level === 'rw' ? 'Read & write' : level === 'ro' ? 'Read-only' : 'No access'
-  return level === 'rw' ? '读写' : level === 'ro' ? '只读' : '禁止'
-}
+function levelLabel(level) { return catalogLevelLabel(level, t) }
 function levelAllowed(catalog, level) { return catalogLevelAllowed(catalog, level) }
 function capLabel(code) {
   const key = 'cap_label_' + String(code || '').replace(/\./g, '_')
   const value = t(key)
   return value && value !== key ? value : code
 }
+const validityPresetDays = API_KEY_TTL_PRESET_DAYS
 
 const keys = ref([])
 const bindings = ref([])
@@ -289,151 +295,17 @@ const loading = ref(true)
 const error = ref('')
 const query = ref('')
 const statusFilter = ref('all')
-const DAY = 86400000
-const editOrgs = ref([])
-const editCaps = ref([])
-const editOrgId = ref(String(G.window.localStorage.getItem('current_org_id') || ''))
-function editCall(method, url, body) {
-  if (method === 'GET') return G.API.get(url)
-  if (method === 'PUT') return G.API.put(url, body)
-  if (method === 'POST') return G.API.post(url, body)
-  if (method === 'PATCH') return G.API.patch(url, body)
-  if (method === 'DEL') return G.API.del(url)
-}
-function editOrgNameOf(id) {
-  const org = editOrgs.value.find(function (o) { return String(o.id) === String(id) })
-  return (org && (org.name || org.slug)) || String(id || '')
-}
-function editScopeLabel(scope) {
-  const value = String(scope || '')
-  if (value.indexOf('/repo:') >= 0) {
-    const left = value.split('/repo:')[0]
-    const repo = value.split('/repo:')[1]
-    const id = left.startsWith('org:') ? left.slice(4) : ''
-    return t('scope_repo_label', { repo: repo, org: editOrgNameOf(id) })
-  }
-  if (value.startsWith('org:')) return t('scope_org_label', { org: editOrgNameOf(value.slice(4)) })
-  if (value === 'platform') return t('scope_platform')
-  return value || t('unknown_scope')
-}
-const {
-  keyId: editKeyId, keyEditorOpen, keyRows, activeKeyRowUid, visibleKeyRows, keyOrgRepos,
-  keyRowLabel, keyCapsFor, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
-  loadKeySelection, editKey: openEditKeyState, isKeyCapDisabled, keyCapHint,
-  changeKeyRowOrg, changeKeyRowKind, changeKeyRowRepo, keyCatalogRows, applyKeyCatalogLevel,
-} = useKeyAdmin({
-  API: G.API, orgId: editOrgId, tokens: keys, caps: editCaps, call: editCall, t: t, G: G,
-  orgNameOf: editOrgNameOf, scopeLabel: editScopeLabel, setTab: function () {},
-})
-const { capName } = createPermissionLabels(en, t)
-const editExpanded = reactive({})
-const editingKey = computed(function () {
-  return keys.value.find(function (k) { return String(k.id) === String(editKeyId.value) }) || null
-})
-function editCatalogCaps(row, catalog) {
-  const codes = new Set(catalog.read.concat(catalog.write))
-  return keyCapsFor(row).filter(function (cap) { return codes.has(cap.code) })
-}
-function toggleEditDetail(row, catalogId) {
-  const k = row.uid + ':' + catalogId
-  editExpanded[k] = !editExpanded[k]
-}
-function resetEditRowCatalog(row) {
-  const defaults = { member: 'rw', orgAdmin: 'rw', audit: 'ro', codeReview: 'rw', automation: 'rw', repoConfig: 'rw', knowledgeScene: 'rw', danger: 'none' }
-  keyCatalogRows(row).forEach(function (item) {
-    const level = defaults[item.catalog.id] || 'none'
-    const allowed = item.catalog.read.concat(item.catalog.write).filter(function (code) { return !isKeyCapDisabled(row, code) })
-    row.capabilities = applyCatalogLevel(row.capabilities, item.catalog, level, allowed)
-  })
-}
-async function ensureEditMeta() {
-  if (editCaps.value.length && editOrgs.value.length) return
-  const res = await Promise.all([
-    G.API.get('/orgs').catch(function () { return { orgs: [] } }),
-    G.API.get('/authz/capabilities').catch(function () { return { items: [] } }),
-  ])
-  const raw = (res[0] && (res[0].orgs || res[0].items)) || res[0] || []
-  editOrgs.value = Array.isArray(raw) ? raw : []
-  editCaps.value = (res[1] && res[1].items) || []
-  if (!editOrgId.value && editOrgs.value.length) editOrgId.value = String(editOrgs.value[0].id)
-}
+const { capName } = createPermissionLabels(function () { return (G.I18N && G.I18N.getLang && G.I18N.getLang()) === 'en' }, t)
 
-function keyStatus(key) {
-  if (key.status === 'expired') return 'expired'
-  if (key.permission_status === 'ungranted') return 'ungranted'
-  if (key.status === 'permanent') return 'active'
-  const left = new Date(key.valid_until).getTime() - Date.now()
-  if (Number.isFinite(left) && left > 0 && left <= 7 * DAY) return 'expiring'
-  return 'active'
-}
-function statusLabel(code) {
-  if (en()) return code === 'expired' ? 'Expired' : code === 'ungranted' ? 'Ungranted' : code === 'expiring' ? 'Expiring soon' : 'Active'
-  return code === 'expired' ? '已过期' : code === 'ungranted' ? '未授权' : code === 'expiring' ? '即将过期' : '有效'
-}
-function dateParts(v) {
-  const d = new Date(v)
-  if (!v || Number.isNaN(d.getTime())) return { y: '', m: '', d: '' }
-  const p = String(d.getFullYear()) + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
-  return { y: d.getFullYear(), m: String(d.getMonth() + 1).padStart(2, '0'), d: String(d.getDate()).padStart(2, '0'), p }
-}
-function dateOnly(v) {
-  const p = dateParts(v)
-  return p.p || '—'
-}
-function fullTime(v) {
-  if (!v) return '—'
-  try { return (G.fmtLocalTime && G.fmtLocalTime(v)) || String(v) } catch (e) { return String(v) }
-}
-function relativeTime(v) {
-  if (!v) return t('ux_key_never_used')
-  const diff = Date.now() - new Date(v).getTime()
-  if (!Number.isFinite(diff) || diff <= 0) return t('ux_key_just_now')
-  const mins = Math.floor(diff / 60000)
-  if (mins < 1) return t('ux_key_just_now')
-  if (mins < 60) return t('ux_key_minutes_ago', { n: mins })
-  const hours = Math.floor(mins / 60)
-  if (hours < 24) return t('ux_key_hours_ago', { n: hours })
-  const days = Math.floor(hours / 24)
-  if (days < 30) return t('ux_key_days_ago', { n: days })
-  return dateOnly(v)
-}
-function expiryText(key) {
-  if (key.status === 'permanent' || !key.valid_until) return t('validity_forever')
-  return dateOnly(key.valid_until)
-}
-function expiryRelative(key) {
-  if (!key.valid_until || key.status === 'permanent' || key.status === 'expired' || key.permission_status === 'ungranted') return ''
-  const diff = new Date(key.valid_until).getTime() - Date.now()
-  if (!Number.isFinite(diff) || diff <= 0) return ''
-  const days = Math.floor(diff / DAY)
-  if (days >= 1) return t('ux_key_days_left', { n: days })
-  return t('ux_key_hours_ago', { n: Math.max(1, Math.floor(diff / 3600000)) })
-}
-function expiryForecast(key) {
-  if (!key.valid_until) return ''
-  const left = new Date(key.valid_until).getTime() - Date.now()
-  if (left <= 0) return 'danger'
-  return left <= 7 * DAY ? 'warn' : ''
-}
-
-function summaryText() {
-  const counts = { active: 0, expiring: 0, expired: 0, epxiring: 0, ungranted: 0 }
-  keys.value.forEach(function (k) { counts[keyStatus(k)] = (counts[keyStatus(k)] || 0) + 1 })
-  if (en()) {
-    let text = keys.value.length + ' API keys'
-    if (counts.active) text += ' · ' + counts.active + ' active'
-    if (counts.expiring) text += ' · ' + counts.expiring + ' expiring soon'
-    if (counts.expired) text += ' · ' + counts.expired + ' expired'
-    if (counts.ungranted) text += ' · ' + counts.ungranted + ' ungranted'
-    return text
-  }
-  let text = keys.value.length + ' 个 API Key'
-  if (counts.active) text += ' · ' + counts.active + ' 个有效'
-  if (counts.expiring) text += ' · ' + counts.expiring + ' 个即将过期'
-  if (counts.expired) text += ' · ' + counts.expired + ' 个已过期'
-  if (counts.ungranted) text += ' · ' + counts.ungranted + ' 个未授权'
-  return text
-}
+function keyStatus(key) { return apiKeyStatusCode(key) }
+function statusLabel(code) { return apiKeyStatusLabel(code, t) }
+const dateOnly = (v) => dateOnlyText(v)
+const fullTime = (v) => fullTimeText(v, G)
+const relativeTime = (v) => relativeTimeText(v, t, G)
+const expiryText = (key) => expiryTextOf(key, t)
+const expiryRelative = (key) => expiryRelativeOf(key, t)
+const expiryForecast = (key) => expiryForecastOf(key)
+function summaryText() { return apiKeySummaryText(keys.value, t) }
 function directoryTags(key) {
   const set = new Set()
   const ref = 'key:' + key.id
@@ -444,8 +316,13 @@ function directoryTags(key) {
   if (!set.size) return []
   return catalogSummaries(Array.from(set)).map(function (item) {
     const total = item.catalog.read.length + item.catalog.write.length
-    return { id: item.catalog.id, state: item.state, label: catalogLabel(item.catalog, en()), level: levelLabel(item.state),
-      title: en() ? item.selected + ' of ' + total + ' permissions' : item.selected + ' / ' + total + ' 个权限点' }
+    return {
+      id: item.catalog.id,
+      state: item.state,
+      label: catalogLabel(item.catalog, t),
+      level: levelLabel(item.state),
+      title: t('catalog_selected_total', { selected: item.selected, total: total }),
+    }
   })
 }
 function visibleFilter(key) {
@@ -465,7 +342,7 @@ async function load() {
   try {
     const [kr, br] = await Promise.all([
       G.API.get('/settings/api-keys'),
-      G.API.get('/authz/key-bindings').catch(function () { return { items: [] } }),
+      G.API.get('/authz/key-bindings'),
     ])
     let list = (kr && kr.keys) || kr || []
     if (!Array.isArray(list)) list = []
@@ -478,25 +355,6 @@ async function load() {
   }
 }
 
-async function editKey(key) {
-  if (!key || !key.id) return
-  try { await ensureEditMeta() } catch (e) {}
-  originalBodyOverflow = document.body.style.overflow
-  document.body.style.overflow = 'hidden'
-  openEditKeyState(key.id)
-}
-function closeKeyEditor() {
-  keyEditorOpen.value = false
-  document.body.style.overflow = originalBodyOverflow
-}
-async function saveEditRow(row) {
-  await saveKeyRow(row)
-  await load()
-}
-async function removeEditRow(row) {
-  await removeKeyRow(row)
-  await load()
-}
 function revokeKey(key) {
   G.app.showConfirm(
     t('revoke_key_confirm', { name: key.name }),
@@ -510,19 +368,11 @@ function revokeKey(key) {
   )
 }
 
-const builder = reactive({ open: false, name: '', validity: '90', orgId: '', repoRef: '', orgs: [], repos: [], loading: false, busy: false, error: '', caps: [], levels: {}, expanded: {} })
+const builder = reactive({ open: false, name: '', validity: String(API_KEY_DEFAULT_TTL_DAYS), orgId: '', repoRef: '', orgs: [], repos: [], loading: false, busy: false, error: '', caps: [], levels: {}, expanded: {} })
 const secret = reactive({ open: false, plaintext: '', name: '', granted: '' })
 let originalBodyOverflow = ''
 
-function recommendedCaps() {
-  const out = []
-  PERMISSION_CATALOGS.forEach(function (c) {
-    if (c.defaultLevel === 'rw') out.push(...c.read, ...c.write)
-    else if (c.defaultLevel === 'ro') out.push(...c.read)
-  })
-  return out
-}
-function resetCatalogs() { builder.caps = recommendedCaps(); builder.expanded = {} }
+function clearCatalogs() { builder.caps = []; builder.expanded = {} }
 function currentRepo() {
   if (!builder.repoRef) return null
   const p = builder.repoRef.split('|')
@@ -538,8 +388,8 @@ const applicableCatalogs = computed(function () {
   return PERMISSION_CATALOGS.filter(function (c) { return !builder.repoRef || c.domain === 'repo' }).map(function (c) {
     return {
       ...c,
-      label: catalogLabel(c, en()),
-      desc: c.desc ? c.desc[en() ? 1 : 0] : '',
+      label: catalogLabel(c, t),
+      desc: catalogDesc(c, t),
     }
   })
 })
@@ -580,14 +430,12 @@ async function loadBuilderScopes() {
     const orgs = Array.isArray(od) ? od : (od && (od.orgs || od.items)) || []
     const repos = []
     await Promise.all(orgs.map(async function (org) {
-      try {
-        const rd = await G.API.get('/authz/repos?org_id=' + encodeURIComponent(org.id))
-        const items = (rd && (rd.items || rd.repos)) || []
-        items.forEach(function (r) {
-          const name = r.name || r.repo_name || r.full_name || ''
-          if (name) repos.push({ orgId: String(org.id), name: name })
-        })
-      } catch (e) {}
+      const rd = await G.API.get('/authz/repos?org_id=' + encodeURIComponent(org.id))
+      const items = (rd && (rd.items || rd.repos)) || []
+      items.forEach(function (r) {
+        const name = r.name || r.repo_name || r.full_name || ''
+        if (name) repos.push({ orgId: String(org.id), name: name })
+      })
     }))
     builder.orgs = orgs.map(function (o) { return { id: String(o.id), name: o.name || o.slug || String(o.id) } })
     builder.repos = repos
@@ -599,14 +447,14 @@ async function loadBuilderScopes() {
 function openCreate() {
   builder.open = true
   builder.name = ''
-  builder.validity = '90'
+  builder.validity = String(API_KEY_DEFAULT_TTL_DAYS)
   builder.orgId = ''
   builder.repoRef = ''
   builder.orgs = []
   builder.repos = []
   builder.error = ''
   builder.busy = false
-  builder.caps = recommendedCaps()
+  builder.caps = []
   builder.expanded = {}
   originalBodyOverflow = document.body.style.overflow
   document.body.style.overflow = 'hidden'
@@ -645,7 +493,7 @@ const footerSummary = computed(function () {
   const picked = builder.caps.filter(function (c) { return allowed.includes(c) }).length
   return scopePreview() + ' · ' + active.length + ' ' + t('ux_dirs_unit') + ' / ' + picked + ' ' + t('ux_points_unit')
 })
-const builderExpiresAt = computed(function () { return new Date(Date.now() + Number(builder.validity) * DAY).toISOString() })
+const builderExpiresAt = computed(function () { return new Date(Date.now() + Number(builder.validity) * DAY_MS).toISOString() })
 
 function buildGrants() {
   const applicable = applicableCatalogs.value
@@ -708,7 +556,6 @@ function onKeydown(e) {
   if (e.key === 'Escape') {
     if (secret.open) secret.open = false
     else if (builder.open) closeBuilder()
-    else if (keyEditorOpen.value) closeKeyEditor()
   }
   if (builder.open && e.key === 'Enter' && e.target && e.target.id === 'akBuilderName' && canSubmit.value) submitBuilder()
 }
@@ -718,7 +565,7 @@ onMounted(function () {
 })
 onBeforeUnmount(function () {
   document.removeEventListener('keydown', onKeydown)
-  if (builder.open || keyEditorOpen.value) document.body.style.overflow = originalBodyOverflow
+  if (builder.open) document.body.style.overflow = originalBodyOverflow
 })
 </script>
 
@@ -726,31 +573,6 @@ onBeforeUnmount(function () {
 <style scoped src="./permissions/redesign/v2.css"></style>
 <style scoped>
 .keys-redesign {
-  --surf: #fff;
-  --bg: #f5f5f7;
-  --bg-soft: #f7f7f8;
-  --hov: #ececee;
-  --line: #ececee;
-  --line2: #e3e3e7;
-  --ink: #1d1d1f;
-  --ink2: #6e6e73;
-  --ink3: #86868b;
-  --blue: #0071e3;
-  --green: #32a852;
-  --green-ink: #1f8a3b;
-  --green-bg: #e6f6ec;
-  --orange: #d6870c;
-  --orange-ink: #a65f00;
-  --orange-bg: #fff4e3;
-  --red: #e0392f;
-  --red-ink: #c53030;
-  --red-bg: #fdecec;
-  --purple-ink: #8b3fbf;
-  --purple-bg: #f6ecfc;
-  --info-ink: #1d5db3;
-  --info-bg: #e8f1fd;
-  --font: -apple-system, "huaweisans", "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   color: var(--ink);
   font-family: var(--font);
   font-size: 14px;
@@ -776,7 +598,7 @@ onBeforeUnmount(function () {
 .keys-redesign .drawer .cap-option input { margin-top: 2px; }
 .keys-redesign .drawer .cap-option code { color: var(--ink3); font-family: var(--mono); font-size: 10.5px; }
 .keys-redesign .drawer .catalog-detail-btn { font-size: 11px; color: var(--ink2); padding: 3px 4px; }
-.keys-redesign .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid #e7e7e7; border-radius: 14px; color: var(--ink3); }
+.keys-redesign .empty-state { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 38px 20px; border: 1px solid var(--line2); border-radius: 14px; color: var(--ink3); }
 .keys-redesign .empty-state b { color: var(--ink2); font-weight: 500; font-size: 12px; }
 .keys-redesign .empty-state svg { width: 22px; height: 22px; }
 @media (max-width: 767px) {

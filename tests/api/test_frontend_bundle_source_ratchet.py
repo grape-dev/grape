@@ -7,7 +7,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 from frontend_bundle_source import ENTRIES, NO_PAGE, bundles, entries
 
 FROZEN = {
-    "account-view.js": ("fde2d03c", None, "5b7fc96d621fc172", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/authzProjection.js", "lib/onboard.js", "views/AccountApiKeys.vue", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js", "views/permissions/helpers.js", "views/permissions/permissionCatalog.js", "views/permissions/useKeyAdmin.js"]),
+    "account-view.js": ("73ed35aa", None, "3eeb857ff06100f3", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/authzProjection.js", "lib/onboard.js", "views/AccountApiKeys.vue", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js", "views/permissions/apiKeyPolicy.js", "views/permissions/helpers.js", "views/permissions/keyDisplay.js", "views/permissions/permissionCatalog.js"]),
     "admin-view.js": ("7478c4e9", None, "11649c89f3c4c1a0", ["components/GwIconSprite.vue", "components/ui/AGButton.vue", "components/ui/AGHelp.vue", "components/ui/AGModal.vue", "components/ui/AGPill.vue", "composables/useAdminApi.js", "composables/useGlobalWorkersActions.js", "composables/useGlobalWorkersApi.js", "composables/useGlobalWorkersData.js", "composables/useGlobalWorkersState.js", "composables/useI18n.js", "lib/bot-summary.js", "views/AdminAuthz.vue", "views/AdminChannels.vue", "views/AdminGlobalWorkersTabs.vue", "views/AdminPlatforms.vue", "views/AdminSystemLlm.vue", "views/AdminView.vue", "views/components/AdminGlobalWorkers/CommandModal.vue", "views/components/AdminGlobalWorkers/OverviewLanding.vue", "views/components/AdminGlobalWorkers/ProviderDetail.vue", "views/components/AdminGlobalWorkers/ProviderForm.vue", "views/components/AdminGlobalWorkers/ProviderList.vue", "views/components/AdminGlobalWorkers/ProviderOverview.vue", "views/components/AdminGlobalWorkers/RiskPopover.vue", "views/components/AdminGlobalWorkers/RowMenu.vue", "views/components/AdminGlobalWorkers/SandboxPanel.vue", "views/components/AdminGlobalWorkers/TemplatePanel.vue", "views/components/AdminGlobalWorkers/WorkerForm.vue", "views/components/AdminGlobalWorkers/WorkerList.vue", "views/components/AdminGlobalWorkers/display.js", "views/components/AdminGlobalWorkers/global-workers.css", "views/components/ProviderTable.vue", "views/components/ValidationBadge.vue", "views/components/WorkerTable.vue", "views/entries/admin-view.js"]),
     "agent-view.js": ("8034652c", None, "6c9e366c6d7e5e54", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/event-receipt-status.js", "lib/roles.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
     "autopilot-view.js": ("7ede6b6a", '6f0fd5e0', "30d3c7ae79079378", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/features.js", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
@@ -25,7 +25,7 @@ FROZEN = {
     "observability-view.js": ("0127be5f", None, "5eac905f936f4edd", ["components/UserDashboards.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "views/ObservabilityView.vue", "views/entries/observability-view.js"]),
     "onboarding-view.js": ("a10371f5", 'c8825c4a', "80b3b48377e39ce3", ["components/BindDialog.vue", "styles/bridge.css", "views/OnboardingView.vue", "views/entries/onboarding-view.js"]),
     "organizations.js": ("f730fd24", None, "be6c00e158846281", ["components/BindDialog.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/authzProjection.js", "views/Organizations.vue", "views/entries/organizations.js"]),
-    "permissions-view.js": ("4d113cf1", None, "82444b7507d8290b", ["components/ui/AGBreadcrumb.vue", "lib/authzProjection.js", "views/OrganizationPermissions.vue", "views/entries/permissions-view.js", "views/permissions/helpers.js", "views/permissions/permissionCatalog.js", "views/permissions/useKeyAdmin.js", "views/permissions/useRoleAdmin.js"]),
+    "permissions-view.js": ("2758d960", None, "f26fd879b2264cde", ["components/ui/AGBreadcrumb.vue", "lib/authzProjection.js", "views/OrganizationPermissions.vue", "views/PersonalPermissions.vue", "views/entries/permissions-view.js", "views/permissions/apiKeyPolicy.js", "views/permissions/helpers.js", "views/permissions/keyDisplay.js", "views/permissions/permissionCatalog.js", "views/permissions/useKeyAdmin.js", "views/permissions/useRoleAdmin.js"]),
     "pipeline.js": ("95a37273", None, "7e22b3e5132519d4", ["lib/repo-key.js", "lib/roles.js", "lib/stage-meta.js", "views/Pipeline.vue", "views/entries/pipeline.js"]),
     "plugins.js": ("3c078314", None, "27c063df06c4842d", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/features.js", "views/PluginMarketView.vue", "views/entries/plugins.js"]),
     "register-view.js": ("a78be266", None, "3358ffefb36ef8d4", ["views/RegisterView.vue", "views/entries/register-view.js"]),
@@ -37,7 +37,7 @@ FROZEN = {
 }
 
 SHIPPED = {
-    "account-view.js": ("fde2d03c", None, "5b7fc96d621fc172", None),
+    "account-view.js": ("73ed35aa", None, "3eeb857ff06100f3", None),
     "admin-view.js": ("7478c4e9", None, "11649c89f3c4c1a0", None),
     "agent-view.js": ("8034652c", None, "6c9e366c6d7e5e54", None),
     "autopilot-view.js": ("7ede6b6a", '6f0fd5e0', "30d3c7ae79079378", 'fd648839314c82d6'),
@@ -55,7 +55,7 @@ SHIPPED = {
     "observability-view.js": ("0127be5f", None, "5eac905f936f4edd", None),
     "onboarding-view.js": ("a10371f5", 'c8825c4a', "80b3b48377e39ce3", '760799611c06d751'),
     "organizations.js": ("f730fd24", None, "be6c00e158846281", None),
-    "permissions-view.js": ("4d113cf1", None, "82444b7507d8290b", None),
+    "permissions-view.js": ("2758d960", None, "f26fd879b2264cde", None),
     "pipeline.js": ("95a37273", None, "7e22b3e5132519d4", None),
     "plugins.js": ("3c078314", None, "27c063df06c4842d", None),
     "register-view.js": ("a78be266", None, "3358ffefb36ef8d4", None),

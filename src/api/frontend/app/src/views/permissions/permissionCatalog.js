@@ -1,41 +1,46 @@
 export const PERMISSION_CATALOGS = [
   {
-    id: 'member', label: ['成员与角色', 'Members & roles'], desc: ['查看、邀请及调整组织成员和角色', 'View, invite and adjust organization members and roles'], domain: 'org', defaultLevel: 'rw',
+    id: 'member', labelKey: 'catalog_member_label', descKey: 'catalog_member_desc', domain: 'org', defaultLevel: 'rw',
     read: ['org.member.read', 'org.role.read'],
     write: ['org.member.create', 'org.member.grant', 'org.member.update', 'org.role.grant'],
   },
   {
-    id: 'orgAdmin', label: ['组织管理', 'Organization management'], desc: ['修改组织设置、创建或调整组织下的仓库', 'Change organization settings, create or manage repositories'], domain: 'org', defaultLevel: 'rw',
+    id: 'orgAdmin', labelKey: 'catalog_org_admin_label', descKey: 'catalog_org_admin_desc', domain: 'org', defaultLevel: 'rw',
     read: [],
     write: ['org.settings.write', 'org.repo.create', 'org.repo.update'],
   },
   {
-    id: 'audit', label: ['审计与观测', 'Audit & observability'], desc: ['查看组织审计日志与运行驾驶舱', 'View organization audit logs and operations dashboards'], domain: 'org', defaultLevel: 'ro',
+    id: 'audit', labelKey: 'catalog_audit_label', descKey: 'catalog_audit_desc', domain: 'org', defaultLevel: 'ro',
     read: ['org.audit.read', 'org.observability.read'],
     write: [],
   },
   {
-    id: 'codeReview', label: ['代码与评审', 'Code & review'], desc: ['读取或推送代码，管理 Issue、PR 和评论', 'Read or push code; manage issues, PRs and comments'], domain: 'repo', defaultLevel: 'rw',
+    id: 'codeReview', labelKey: 'catalog_code_review_label', descKey: 'catalog_code_review_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.code.read', 'repo.issue.read', 'repo.pull_request.read', 'repo.comment.read'],
-    write: ['repo.code.push', 'repo.issue.create', 'repo.issue.update', 'repo.issue.close', 'repo.pull_request.create', 'repo.pull_request.update', 'repo.pull_request.merge', 'repo.comment.create', 'repo.comment.update'],
+    write: ['repo.code.push', 'repo.issue.create', 'repo.issue.update', 'repo.issue.close', 'repo.pull_request.create', 'repo.pull_request.update', 'repo.pull_request.merge', 'repo.comment.create', 'repo.comment.update', 'repo.label.write', 'repo.milestone.write'],
   },
   {
-    id: 'automation', label: ['流水线与自动化', 'Pipelines & automation'], desc: ['查看、运行及管理流水线和自动化任务', 'View, run and manage pipelines and automation tasks'], domain: 'repo', defaultLevel: 'rw',
+    id: 'context', labelKey: 'catalog_context_label', descKey: 'catalog_context_desc', domain: 'repo', defaultLevel: 'rw',
+    read: ['repo.context.read'],
+    write: ['repo.context.write', 'repo.context.review'],
+  },
+  {
+    id: 'automation', labelKey: 'catalog_automation_label', descKey: 'catalog_automation_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.task.read', 'repo.pipeline.read', 'repo.autopilot.read'],
     write: ['repo.task.cancel', 'repo.autopilot.create', 'repo.autopilot.update', 'repo.autopilot.trigger', 'repo.autopilot.subscribe'],
   },
   {
-    id: 'repoConfig', label: ['仓库设置', 'Repository settings'], desc: ['查看或修改仓库设置', 'View or change repository settings'], domain: 'repo', defaultLevel: 'rw',
+    id: 'repoConfig', labelKey: 'catalog_repo_config_label', descKey: 'catalog_repo_config_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.settings.read'],
     write: ['repo.settings.write'],
   },
   {
-    id: 'knowledgeScene', label: ['知识与场景', 'Knowledge & scenes'], desc: ['管理项目知识库与项目场景', 'Manage project knowledge and scenes'], domain: 'repo', defaultLevel: 'rw',
+    id: 'knowledgeScene', labelKey: 'catalog_knowledge_scene_label', descKey: 'catalog_knowledge_scene_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.knowledge.read', 'repo.scene.read'],
     write: ['repo.knowledge.create', 'repo.knowledge.update', 'repo.scene.create', 'repo.scene.update', 'repo.scene.copy', 'repo.scene.apply'],
   },
   {
-    id: 'danger', label: ['高风险操作', 'High-risk actions'], desc: ['删除代码、Issue、PR、成员或仓库配置，转移仓库', 'Delete code, issues, PRs, settings or transfer repositories'], domain: 'repo', defaultLevel: 'none',
+    id: 'danger', labelKey: 'catalog_danger_label', descKey: 'catalog_danger_desc', domain: 'repo', defaultLevel: 'none',
     read: [],
     write: ['repo.code.delete', 'repo.issue.delete', 'repo.pull_request.delete', 'repo.comment.delete', 'repo.autopilot.delete', 'repo.settings.delete', 'repo.knowledge.delete', 'repo.scene.delete', 'repo.scene.reveal', 'org.member.remove', 'org.member.delete', 'org.settings.delete', 'org.repo.delete', 'org.repo.transfer'],
   },
@@ -44,23 +49,35 @@ export const PERMISSION_CATALOGS = [
 export const CATALOG_LEVELS = ['rw', 'ro', 'none']
 export const CATALOG_CUSTOM = 'custom'
 
+function translateOrFallback(key, tOrEnglish) {
+  if (typeof tOrEnglish === 'function') {
+    const value = tOrEnglish(key)
+    return value && value !== key ? value : key
+  }
+  const i18n = globalThis.I18N
+  if (i18n && typeof i18n.t === 'function') {
+    const full = 'permissions.' + key
+    const value = i18n.t(full)
+    if (value && value !== full) return value
+  }
+  return key
+}
+
 export function catalogsForDomain(domain) {
   return PERMISSION_CATALOGS.filter((catalog) => catalog.domain === domain)
 }
 
-export function catalogLabel(catalog, english) {
-  return english ? catalog.label[1] : catalog.label[0]
+export function catalogLabel(catalog, tOrEnglish) {
+  return translateOrFallback(catalog.labelKey, tOrEnglish)
 }
 
-export function catalogLevelLabel(level, english) {
-  const labels = {
-    rw: ['读写', 'Read & write'],
-    ro: ['只读', 'Read-only'],
-    none: ['禁止', 'No access'],
-    custom: ['自定义', 'Custom'],
-  }
-  const pair = labels[level] || labels.none
-  return english ? pair[1] : pair[0]
+export function catalogDesc(catalog, tOrEnglish) {
+  return translateOrFallback(catalog.descKey, tOrEnglish)
+}
+
+export function catalogLevelLabel(level, tOrEnglish) {
+  const mapped = ['rw', 'ro', 'none', 'custom'].includes(level) ? level : 'none'
+  return translateOrFallback('catalog_level_' + mapped, tOrEnglish)
 }
 
 export function catalogState(caps, catalog, allowedCodes) {

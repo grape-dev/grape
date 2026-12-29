@@ -923,7 +923,13 @@
     "personal_space_org_title": "No permission configuration needed",
     "personal_space_org_hint": "This is a personal space. Members and roles only apply to organization spaces.",
     "personal_space_org_back": "View personal API key access",
-    "personal_space_org_note": "This personal space has no organization members or roles to configure."
+    "personal_space_org_note": "This personal space has no organization members or roles to configure.",
+    "ux_key_count": "{n} API keys",
+    "ux_key_active_count": "{n} active",
+    "ux_key_expiring_count": "{n} expiring soon",
+    "ux_key_expired_count": "{n} expired",
+    "ux_key_ungranted_count": "{n} ungranted",
+    "ux_key_remaining_hours": "{n} hours left"
   },
   "error": {
     "TOKEN_EXPIRED": "Your token has expired or been revoked. Please re-bind your token in Settings.",

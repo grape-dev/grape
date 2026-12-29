@@ -15,10 +15,10 @@ const { pathToFileURL } = require('url');
     console.log('  ✓ ' + name);
   }
 
-  check('目录映射覆盖全部 56 个 org/repo 权限点且互不重复', () => {
+  check('目录映射覆盖全部 org/repo 权限点且互不重复', () => {
     const codes = mod.PERMISSION_CATALOGS.flatMap((catalog) => [...catalog.read, ...catalog.write]);
-    assert.strictEqual(codes.length, 56);
-    assert.strictEqual(new Set(codes).size, 56);
+    assert.strictEqual(codes.length, 61);
+    assert.strictEqual(new Set(codes).size, 61);
   });
 
   check('高风险目录的 org/repo 权限点按实际域分类，不按目录 domain 混发', () => {

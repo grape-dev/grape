@@ -188,15 +188,14 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     return caps.value.filter((c) => !keyRowIsRepoScoped(row) || c.domain === 'repo')
   }
   function keyCatalogRows(row) {
-    const english = G.I18N && G.I18N.getLang && G.I18N.getLang() === 'en'
     return keyCatalogsFor(row).map((catalog) => ({
       catalog,
-      label: catalogLabel(catalog, english),
+      label: catalogLabel(catalog, t),
       state: catalogState(row.capabilities, catalog),
       selected: catalogSelectedCount(row.capabilities, catalog),
       options: CATALOG_LEVELS.map((level) => ({
         level,
-        label: catalogLevelLabel(level, english),
+        label: catalogLevelLabel(level, t),
         allowed: catalogLevelAllowed(catalog, level),
       })),
     }))
@@ -373,15 +372,15 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
       bindingCaps(b).forEach((x) => caps.add(x.code))
     })
     if (!caps.size) return []
-    const english = G.I18N && G.I18N.getLang && G.I18N.getLang() === 'en'
     return catalogSummaries([...caps]).map((item) => ({
       id: item.catalog.id,
-      label: catalogLabel(item.catalog, english),
+      label: catalogLabel(item.catalog, t),
       state: item.state,
-      level: catalogLevelLabel(item.state, english),
-      title: english
-        ? item.selected + ' of ' + (item.catalog.read.length + item.catalog.write.length) + ' permissions'
-        : item.selected + ' / ' + (item.catalog.read.length + item.catalog.write.length),
+      level: catalogLevelLabel(item.state, t),
+      title: t('catalog_selected_total', {
+        selected: item.selected,
+        total: item.catalog.read.length + item.catalog.write.length,
+      }),
     }))
   }
   async function loadKeySelection() {

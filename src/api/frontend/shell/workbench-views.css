@@ -8221,10 +8221,10 @@ body .ac__modal .ac__err {
   transition: background .14s, border-color .14s, color .14s, opacity .14s !important;
 }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn svg { width: 14px !important; height: 14px !important; flex: none !important; }
-#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary { background: var(--ink) !important; color: #fff !important; }
-#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:not(:disabled):hover { background: #000 !important; color: #fff !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary { background: var(--ink) !important; color: var(--bg) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:not(:disabled):hover { background: var(--ink2) !important; color: var(--bg) !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary { background: var(--surf) !important; border-color: var(--line2) !important; color: var(--ink) !important; }
-#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary:not(:disabled):hover { background: #fafafa !important; border-color: #d4d4d9 !important; color: var(--ink) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary:not(:disabled):hover { background: var(--bg-soft) !important; border-color: var(--line2) !important; color: var(--ink) !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-ghost-danger { color: var(--red-ink) !important; padding: 0 9px !important; background: transparent !important; border-color: transparent !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-ghost-danger:not(:disabled):hover { background: var(--red-bg) !important; color: var(--red-ink) !important; border-color: transparent !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-xs { height: 28px !important; min-height: 28px !important; padding: 0 10px !important; border-radius: 8px !important; font-size: 12px !important; gap: 4px !important; }
@@ -8232,7 +8232,7 @@ body .ac__modal .ac__err {
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn:not(:disabled):active { transform: none !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:not(:disabled):active { transform: translateY(.5px) !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn:disabled { opacity: .42 !important; cursor: not-allowed !important; transform: none !important; }
-#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:disabled:hover { background: var(--ink) !important; color: #fff !important; border-color: transparent !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:disabled:hover { background: var(--ink) !important; color: var(--bg) !important; border-color: transparent !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary:disabled:hover { background: var(--surf) !important; border-color: var(--line2) !important; color: var(--ink) !important; }
 #mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-ghost-danger:disabled:hover { background: transparent !important; color: var(--red-ink) !important; border-color: transparent !important; }
 

@@ -1,4 +1,4 @@
-body { background: #fff; }
+body { background: var(--bg); color: var(--ink); }
 
 .app-topbar {
   height: 54px;

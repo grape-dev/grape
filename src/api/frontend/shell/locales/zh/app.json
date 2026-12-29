@@ -923,7 +923,13 @@
     "personal_space_org_title": "个人空间无需权限配置",
     "personal_space_org_hint": "当前是个人空间，成员和角色只在组织空间生效。",
     "personal_space_org_back": "查看个人 API Key 授权",
-    "personal_space_org_note": "当前为个人空间，无需配置组织成员与角色。"
+    "personal_space_org_note": "当前为个人空间，无需配置组织成员与角色。",
+    "ux_key_count": "{n} 个 API Key",
+    "ux_key_active_count": "{n} 个有效",
+    "ux_key_expiring_count": "{n} 个即将过期",
+    "ux_key_expired_count": "{n} 个已过期",
+    "ux_key_ungranted_count": "{n} 个未授权",
+    "ux_key_remaining_hours": "剩余 {n} 小时"
   },
   "error": {
     "TOKEN_EXPIRED": "您的 Token 已过期或被撤销，请在设置页重新绑定 Token。",
