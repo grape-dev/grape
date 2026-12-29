@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import glob
 import io
 import os
@@ -101,17 +102,59 @@ def _detect_base() -> str:
     for env_name in ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GRAPE_WORK_BRANCH"):
         val = os.environ.get(env_name, "").strip()
         if val and val != "HEAD":
-            return val
-    rc, up = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-    if rc == 0 and up.strip() and up.strip() != "HEAD":
-        return up.strip()
-    return "main"
+            return val, "pr_metadata"
+    return _repo_default_branch(), "default_branch"
 
 
-def _resolve_base(argv) -> str:
-    if len(argv) > 1 and argv[1].strip():
-        return argv[1].strip()
+def _parse_args(argv):
+    """命令行解析：`--base` 优先，位置参数为旧写法。
+
+    用 argparse 而非手写扫描：手写扫描不跳过选项值（`--base-source pr_metadata`
+    的 `pr_metadata` 会被当成位置 base），选项缺值时也静默回退默认分支。argparse
+    对缺值/空值直接退出码 2，与「base 不可解析 → FAIL」一致。
+    """
+    parser = argparse.ArgumentParser(
+        prog="check-destructive-ddl",
+        description="检查 diff 新增的破坏性 DDL（DROP/RENAME/MODIFY COLUMN、"
+                    "DROP/RENAME/TRUNCATE TABLE）是否经 _destructive_ddl/cleanup 收口。")
+    parser.add_argument("base_ref", nargs="?", default="",
+                        help="diff 基线（旧位置参数写法，等价 --base）")
+    parser.add_argument("--base", default=None,
+                        help="diff 基线：分支名 / 远端引用 / SHA")
+    parser.add_argument("--base-source", default=None,
+                        help="基线来源标签（cli / pr_metadata / default_branch，回显用）")
+    args = parser.parse_args(argv[1:])
+    for flag, val in (("--base", args.base), ("--base-source", args.base_source)):
+        if val is not None and not val.strip():
+            parser.error(f"argument {flag}: 值为空")
+    return args
+
+
+def _resolve_base(argv):
+    """返回 (base, source)；显式入参优先，缺省自动探测。"""
+    args = _parse_args(argv)
+    base = (args.base or args.base_ref or "").strip()
+    if base:
+        return base, (args.base_source or "cli").strip()
     return _detect_base()
+
+
+def _diff_ref_candidates(base: str) -> list:
+    """`git diff` / `rev-list` 的引用候选：远端优先（origin/<base> 为审查基线最新 tip）。"""
+    if base.startswith("origin/"):
+        return [base, base[len("origin/"):]]
+    return [f"origin/{base}", base]
+
+
+def _diff_ref(base: str):
+    """返回实际可用的 diff 引用；全部候选不存在时返回 (None, error)。"""
+    candidates = _diff_ref_candidates(base)
+    for ref in candidates:
+        if _ref_exists(ref):
+            return ref, None
+    return None, (f"无法 diff base={base}（{' / '.join(candidates)} 均不存在）。"
+                  f"PR 门禁必须传入被审 PR 的 base（--base <base.sha|base.ref> / "
+                  f"GRAPE_PR_DIFF / CI 目标分支），base 不可解析按 FAIL 处理，不做 fail-open。")
 
 
 def _added_lines(base: str):
@@ -139,14 +182,41 @@ def _added_lines(base: str):
     return lines, None
 
 
+def _commit_count(base: str) -> int:
+    """`base...HEAD` 变更集（merge-base(base, HEAD)..HEAD）的提交数；不可计算返回 -1。
+
+    与 `_added_lines` 的 `base...HEAD` diff 口径一致：计入的是 merge-base 之后
+    HEAD 独有的提交，即 diff 实际覆盖的增量——不是 `base..HEAD`（base 非 HEAD 祖先
+    时会多算 base 侧提交），也不是 `base...HEAD`（对称差会算入 base 侧独有提交）。
+    """
+    ref, err = _diff_ref(base)
+    if err:
+        return -1
+    rc, mb = _git("merge-base", ref, "HEAD")
+    if rc != 0 or not mb.strip():
+        return -1
+    rc, out = _git("rev-list", "--count", f"{mb.strip()}..HEAD")
+    if rc == 0 and out.strip():
+        return int(out.strip())
+    return -1
+
+
 def main(argv):
-    base = _resolve_base(argv)
+    base, source = _resolve_base(argv)
+    if not base:
+        print("[check-destructive-ddl] FAIL：无法确定 diff 基线（未给 --base，"
+              "GRAPE_PR_DIFF / CI 目标分支 / 仓库默认分支均缺失）。"
+              "PR 门禁须以被审 PR 的 base 显式传入 --base。")
+        return 2
     added, err = _added_lines(base)
     if err:
         print(f"[check-destructive-ddl] FAIL：{err}")
         return 2
+    count = _commit_count(base)
+    print(f"[check-destructive-ddl] INFO：diff 基线 base={base}（来源 {source}），"
+          f"base...HEAD 变更集提交数={count if count >= 0 else '不可计算'}")
     if not added:
-        print(f"[check-destructive-ddl] PASS（base={base}，无新增行）")
+        print(f"[check-destructive-ddl] PASS（base={base}，来源 {source}，无新增行）")
         return 0
 
     norm = []
@@ -177,7 +247,7 @@ def main(argv):
         print("修复方式：改经 _destructive_ddl(c, <ddl>, kind_hint=\"cleanup\") 执行，"
               "或以 register_migration(..., kind=\"cleanup\", ...) 登记。")
         return 1
-    print(f"[check-destructive-ddl] PASS（base={base}，新增危险 DDL 均已收口）")
+    print(f"[check-destructive-ddl] PASS（base={base}，来源 {source}，新增危险 DDL 均已收口）")
     return 0
 
 

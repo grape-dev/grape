@@ -3,15 +3,24 @@ from src.kernel.audit.decorators import audited
 
 import asyncio
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 from pydantic import BaseModel
 
-from src.api.deps import require_no_session_token
+from src.api.deps import (get_user_or_none, require_admin as _require_admin,
+                          require_no_session_token)
 from src.api.patrol import PatrolScanInProgress, run_patrol_once
 from src.kernel.session_manager import db, db_lock
 
 router = APIRouter(prefix="/api/patrol", tags=["patrol"])
+
+def require_admin(
+    request: Request = None,
+    authorization: str = Header(None),
+    _contract_visibility: dict | None = Depends(get_user_or_none),
+) -> dict:
+    return _require_admin(request=request, authorization=authorization)
+
 
 
 @router.get("/findings", operation_id="grape_t_patrol_findings_list",
@@ -115,7 +124,7 @@ def dismiss_finding(finding_id: str, body: DismissBody = None, user: dict = Depe
              summary="Trigger one patrol scan round manually",
              description="Manually run one detection round (scan-only: detection + findings insert + terminal-findings retention cleanup; NO compensation and NO leader claim — compensation stays on the automatic leader-gated loop). The synchronous scan runs off the event loop via asyncio.to_thread. Single-flight: a scan already in progress returns 409 (the automatic leader-gated loop is the symmetric gate for automatic rounds).")
 @audited
-async def scan_run(user: dict = Depends(require_no_session_token)):
+async def scan_run(user: dict = Depends(require_admin)):
     global _scan_in_flight
     if _scan_in_flight:
         raise HTTPException(status_code=409, detail={"code": 409,
@@ -147,7 +156,7 @@ class PipelineAdvanceBody(BaseModel):
              description="Manually run the DB-driven convergence pass: completed tasks whose Issue stage is still the completed agent are advanced by scene next/handoff (idempotent, independent of skills or in-process completion hooks). Does not require an explicit agent handoff; safe to call repeatedly.")
 @audited
 async def pipeline_advance_run(body: PipelineAdvanceBody = None,
-                               user: dict = Depends(require_no_session_token)):
+                               user: dict = Depends(require_admin)):
     from src.domains.mgmt.auth.audit import log_audit
     from src.domains.runtime import public as _rt_public
     from src.domains.insight import public as _insight_public

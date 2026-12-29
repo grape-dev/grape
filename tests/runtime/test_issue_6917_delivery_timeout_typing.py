@@ -21,6 +21,7 @@ def _env_default(monkeypatch):
                  dv.ENV_DELIVERY_VERIFY_TOTAL_BUDGET,
                  dv.ENV_DELIVERY_VERIFY_SLOW_QUERY):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ENABLED, "1")
 
 
 def _pr(num, issue, state="open"):

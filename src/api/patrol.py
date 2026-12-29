@@ -483,8 +483,12 @@ def issue_terminal(repo_key: str, issue_id: str) -> str:
         status = (row[0] or "").strip() if row else ""
     else:
         status = str(_cached or "").strip()
-    if status in TERMINAL_TASK_STATUSES or status in PAUSED_ISSUE_STATUSES:
+    if status in TERMINAL_TASK_STATUSES:
         return status
+    if status in PAUSED_ISSUE_STATUSES:
+        from src.domains.runtime.awaiting_input import is_awaiting_input_exempt
+        if is_awaiting_input_exempt(repo_key, native):
+            return status
     return ""
 
 def issue_stage_value(repo_key: str, issue_id: str) -> str:
@@ -1009,23 +1013,21 @@ def _iter_completed_tasks(cutoff: str, chunk: int = 500):
         if cutoff:
             last_completed_at = rows[-1][4] or ""
 
-def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
-                         timings: dict = None, known_episodes: dict | None = None) -> list[dict]:
+def _prefilter_completed_tasks(lookback_cutoff_iso: str, known: set,
+                               known_episodes: dict | None = None,
+                               timings: dict | None = None,
+                               timing_key: str = "broken.prefilter") -> list:
     t_phase = time.time()
-    confirm_minutes = patrol_runtime_config()["confirm_minutes"]
-    findings = []
-    if known is None:
-        known = _known_task_ids()
-    rows = _iter_completed_tasks(lookback_cutoff_iso)
+    confirm_minutes = int(patrol_runtime_config().get("confirm_minutes")
+                          or _DEFAULTS["confirm_minutes"])
     prefiltered = []
-    for (tid, repo_key, issue_id, agent_type, completed_at) in rows:
+    for (tid, repo_key, issue_id, agent_type, completed_at) in _iter_completed_tasks(
+            lookback_cutoff_iso):
         try:
             if ("broken_chain", tid) in known and _episode_already_known(
                     "broken_chain", tid, completed_at or tid, known_episodes):
                 continue
-            if _is_pr_subscription_chain(issue_id or ""):
-                continue
-            if not repo_key or not issue_id:
+            if _is_pr_subscription_chain(issue_id or "") or not repo_key or not issue_id:
                 continue
             done_dt = _parse_dt(completed_at or "")
             age_min = _minutes_since(done_dt)
@@ -1034,17 +1036,36 @@ def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
             prefiltered.append((tid, repo_key, issue_id, agent_type,
                                 completed_at, age_min))
         except Exception as e:
-            log.warning(f"[patrol] broken-chain prefilter failed task={tid}: {e}")
+            log.warning(f"[patrol] prefilter failed task={tid}: {e}")
     if timings is not None:
-        timings["broken.prefilter"] = int((time.time() - t_phase) * 1000)
-    t_phase = time.time()
-    evidence = _build_evidence(prefiltered)
+        timings[timing_key] = int((time.time() - t_phase) * 1000)
+    return prefiltered
+
+def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
+                          timings: dict = None, known_episodes: dict | None = None,
+                          prefiltered: list | None = None,
+                          evidence: _ScanEvidence | None = None) -> list[dict]:
+    findings = []
+    if known is None:
+        known = _known_task_ids()
+    if prefiltered is None:
+        prefiltered = _prefilter_completed_tasks(
+            lookback_cutoff_iso, known, known_episodes, timings)
+    if not prefiltered:
+        if timings is not None:
+            timings["broken.candidates"] = 0
+        return findings
+    if evidence is None:
+        t_phase = time.time()
+        evidence = _build_evidence(prefiltered)
+        if timings is not None:
+            timings["broken.prefetch"] = int((time.time() - t_phase) * 1000)
     if timings is not None:
-        timings["broken.prefetch"] = int((time.time() - t_phase) * 1000)
         timings["broken.candidates"] = len(prefiltered)
     t_phase = time.time()
     global _EVIDENCE
     survived = []
+    _prev_evidence = _EVIDENCE
     _EVIDENCE = evidence
     try:
         for cand in prefiltered:
@@ -1111,7 +1132,7 @@ def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
         if timings is not None:
             timings["broken.judge"] = int((time.time() - t_phase) * 1000)
     finally:
-        _EVIDENCE = None
+        _EVIDENCE = _prev_evidence
     return findings
 
 def _engine_unreachable(runtime_id: int) -> bool:
@@ -1152,69 +1173,89 @@ def _scene_missing(repo_key: str, issue_id: str) -> bool:
 
 def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = None,
                             timings: dict | None = None,
-                            known_episodes: dict | None = None) -> list[dict]:
+                            known_episodes: dict | None = None,
+                            prefiltered: list | None = None,
+                            evidence: _ScanEvidence | None = None) -> list[dict]:
     findings: list[dict] = []
     if known is None:
         known = _known_task_ids()
-    confirm_minutes = int(patrol_runtime_config().get("confirm_minutes")
-                          or _DEFAULTS["confirm_minutes"])
-    for (tid, repo_key, issue_id, agent_type, completed_at) in _iter_completed_tasks(
-            lookback_cutoff_iso):
-        try:
-            if ("broken_chain", tid) in known and _episode_already_known(
-                    "broken_chain", tid, completed_at or tid, known_episodes):
-                continue
-            if _is_pr_subscription_chain(issue_id or "") or not repo_key or not issue_id:
-                continue
-            age_min = _minutes_since(_parse_dt(completed_at or ""))
-            if age_min < 0 or age_min < confirm_minutes:
-                continue
-            if issue_terminal(repo_key, issue_id):
-                continue
-            _row = _rt_patrol.read_one_any(
-                "issue_status_by_repo_number",
-                (repo_key, _native_issue_number(str(issue_id).lstrip("#"))))
-            _st = (str(_row[0]).strip() if _row and _row[0] else "")
-            if not _st:
-                continue
-            if structured_handoff_exists(repo_key, issue_id or "", tid):
-                continue
-            if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
-                continue
-            _reason = "no_handoff_evidence"
-            _question = ""
+    if prefiltered is None:
+        prefiltered = _prefilter_completed_tasks(
+            lookback_cutoff_iso, known, known_episodes, timings,
+            timing_key="no_handoff.prefilter")
+    if not prefiltered:
+        if timings is not None:
+            timings["no_handoff.candidates"] = 0
+        return findings
+    global _EVIDENCE
+    _prev_evidence = _EVIDENCE
+    if evidence is None:
+        evidence = _build_evidence(prefiltered)
+    _EVIDENCE = evidence
+    candidates: list = []
+    try:
+        for (tid, repo_key, issue_id, agent_type, completed_at, age_min) in prefiltered:
             try:
-                _rt = _fetch_result_texts([tid]).get(tid, "") or ""
-            except Exception:
-                _rt = ""
-            if _rt:
-                try:
-                    _is_question = bool(_rt_patrol.result_looks_like_question(_rt))
-                except Exception:
-                    _is_question = False
-                if _is_question:
-                    _reason = "question_unanswered"
-                    _question = _rt.strip()[:200]
-            _detail = {
-                "reason": _reason,
-                "agent_type": agent_type or "",
-                "completed_at": completed_at or "",
-                "age_minutes": round(max(age_min, 0), 1),
-            }
-            if _question:
-                _detail["question_text"] = _question
-            findings.append({
-                "kind": "broken_chain",
-                "task_id": tid,
-                "event_seq": 0,
-                "repo_key": repo_key,
-                "issue_id": issue_id,
-                "detail": json.dumps(_detail, ensure_ascii=False),
-                "suggestion": ("任务已结束且完成后再无任何流水线事件：agent 既没交下一棒、"
-                               "也没挂待审核/待澄清。核对是否漏交接；确需人处置则挂 pending-review"),
-            })
-        except Exception as e:
-            log.warning(f"[patrol] no-handoff judge failed task={tid}: {e}")
+                if issue_terminal(repo_key, issue_id):
+                    continue
+                _native = _native_issue_number(str(issue_id).lstrip("#"))
+                _cached = evidence.terminal_status(repo_key, str(_native))
+                if _cached is not _MISS:
+                    _st = str(_cached or "").strip()
+                else:
+                    _row = _rt_patrol.read_one_any(
+                        "issue_status_by_repo_number", (repo_key, _native))
+                    _st = (str(_row[0]).strip() if _row and _row[0] else "")
+                if not _st:
+                    continue
+                if structured_handoff_exists(repo_key, issue_id or "", tid):
+                    continue
+                if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
+                    continue
+                candidates.append((tid, repo_key, issue_id, agent_type, completed_at, age_min))
+            except Exception as e:
+                log.warning(f"[patrol] no-handoff judge failed task={tid}: {e}")
+        _result_texts: dict = {}
+        if candidates:
+            try:
+                _result_texts = _fetch_result_texts(list({row[0] for row in candidates}))
+            except Exception as e:
+                log.warning(f"[patrol] no-handoff result text batch fetch failed: {e}")
+        for (tid, repo_key, issue_id, agent_type, completed_at, age_min) in candidates:
+            try:
+                _reason = "no_handoff_evidence"
+                _question = ""
+                _rt = _result_texts.get(tid, "") or ""
+                if _rt:
+                    try:
+                        _is_question = bool(_rt_patrol.result_looks_like_question(_rt))
+                    except Exception:
+                        _is_question = False
+                    if _is_question:
+                        _reason = "question_unanswered"
+                        _question = _rt.strip()[:200]
+                _detail = {
+                    "reason": _reason,
+                    "agent_type": agent_type or "",
+                    "completed_at": completed_at or "",
+                    "age_minutes": round(max(age_min, 0), 1),
+                }
+                if _question:
+                    _detail["question_text"] = _question
+                findings.append({
+                    "kind": "broken_chain",
+                    "task_id": tid,
+                    "event_seq": 0,
+                    "repo_key": repo_key,
+                    "issue_id": issue_id,
+                    "detail": json.dumps(_detail, ensure_ascii=False),
+                    "suggestion": ("任务已结束且完成后再无任何流水线事件：agent 既没交下一棒、"
+                                   "也没挂待审核/待澄清。核对是否漏交接；确需人处置则挂 pending-review"),
+                })
+            except Exception as e:
+                log.warning(f"[patrol] no-handoff judge failed task={tid}: {e}")
+    finally:
+        _EVIDENCE = _prev_evidence
     if timings is not None:
         timings["no_handoff.candidates"] = len(findings)
     return findings
@@ -1612,12 +1653,17 @@ def _run_patrol_once_inner(mode: str) -> dict:
 
     known = _timed("known_set", _known_task_ids)
     known_episodes = _timed("known_episodes", _known_episodes)
+    prefiltered = _timed("broken.prefilter", _prefilter_completed_tasks,
+                         cutoff, known, known_episodes)
+    evidence = _timed("broken.prefetch", _build_evidence, prefiltered)
     broken = _timed("broken_chain", lambda: detect_broken_chains(
-        cutoff, known, timings=phase_timings, known_episodes=known_episodes))
+        cutoff, known, timings=phase_timings, known_episodes=known_episodes,
+        prefiltered=prefiltered, evidence=evidence))
     zombies = _timed("zombie", detect_zombies, known)
     dispatch_stalled = _timed("dispatch_stalled", detect_dispatch_stalled, cutoff, known)
     no_handoff = _timed("no_handoff", lambda: detect_no_handoff_tasks(
-        cutoff, known, timings=phase_timings, known_episodes=known_episodes))
+        cutoff, known, timings=phase_timings, known_episodes=known_episodes,
+        prefiltered=prefiltered, evidence=evidence))
     _delivery_cache: dict = {}
     broken = filter_delivered_findings(broken, cache=_delivery_cache)
     no_handoff = filter_delivered_findings(no_handoff, cache=_delivery_cache)

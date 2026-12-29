@@ -49,7 +49,7 @@ def snapshot_runtimes() -> Dict[str, int]:
     except Exception as e:
         log.warning(f"obs snapshot_runtimes failed: {e}")
         return {"inserted": inserted}
-    from src.api.time_utils import normalize_event_time
+    from src.kernel.time_utils import normalize_event_time
     prepared: List[tuple] = []
     for rid, device, cpu, mem, disk, bw, health, status, last_seen in rows:
         online = 0

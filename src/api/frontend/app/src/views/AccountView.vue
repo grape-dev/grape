@@ -458,6 +458,9 @@
                   <template v-if="k.last_used_at">
                     · {{ t('last_used') }}: {{ fmtKeyTime(k.last_used_at) }}</template
                   >
+                  <template v-else>
+                    · {{ t('last_used') }}: {{ t('last_used_never') }}</template
+                  >
                 </div>
                 <div class="ac__keymeta">
                   {{ t('valid_until') }}:
@@ -628,8 +631,15 @@
 // Issue #1477：API Key 时间统一走本地时区格式化（后端返回 UTC ISO 串）
 function fmtKeyTime(v) {
   if (!v) return '—'
+  if (G.fmtTimestamp8) {
+    try {
+      const s = G.fmtTimestamp8(v)
+      if (s) return s
+      if (typeof v === 'number' || /^-?\d+(\.\d+)?$/.test(String(v).trim())) return '—'
+    } catch (e) { /* fall through to fmtLocalTime */ }
+  }
   try {
-    return (G.fmtLocalTime && G.fmtLocalTime(v)) || String(v)
+    return (G.fmtLocalTime && G.fmtLocalTime(v)) || '—'
   } catch (e) {
     return String(v)
   }
@@ -731,6 +741,7 @@ im_tab: 'IM设置',
   no_api_keys_short: '暂无 API 密钥',
   created: '创建',
   last_used: '最近使用',
+  last_used_never: '从未使用',
   revoke: '吊销',
   api_key_created_modal: 'API 密钥已创建',
   api_key_copy_warning: '请立即复制保存，此密钥仅显示一次！',

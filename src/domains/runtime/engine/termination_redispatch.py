@@ -7,6 +7,7 @@ from src.kernel.config import log
 from src.domains.runtime.agents.termination_attribution import (
     RECOVERABLE_SOURCES,
     attribution_entry,
+    build_server_fallback_attribution,
     extract_attribution,
 )
 
@@ -95,7 +96,7 @@ def _requeue(task_id: str, *, source: str, attribution: "dict | None") -> "dict 
 
 
 def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
-                        task_errors=None) -> "dict | None":
+                        task_errors=None, result_text=None) -> "dict | None":
     try:
         code = int(exit_code)
     except (TypeError, ValueError):
@@ -105,9 +106,18 @@ def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
     if code >= 0:
         return None
     attribution = extract_attribution(task_errors)
-    if not attribution:
-        return None
     task = task or {}
+    fallback = False
+    if not attribution:
+        had_output = bool(
+            str(task.get("result_text") or "").strip()
+            or str(result_text or "").strip())
+        attribution = build_server_fallback_attribution(
+            code, started_at=task.get("started_at"),
+            had_output=had_output)
+        if not attribution:
+            return None
+        fallback = True
     status = str(task.get("status") or "")
     if status and status not in ("running", "dispatched", "queued"):
         return None
@@ -122,22 +132,14 @@ def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
         entry = _verdict_entry(action=ACTION_ALREADY, source=source, attempt=attempt,
                                source_event_seq=source_event_seq,
                                reason="task already queued", recoverable=recoverable)
-        return {"action": ACTION_ALREADY, "reason": "task already queued", "entry": entry}
-    ctx = attribution.get("worker_context") or {}
-    if ctx.get("upgrade_window"):
-        entry = _verdict_entry(action=ACTION_SKIPPED, source=source, attempt=attempt,
-                               source_event_seq=source_event_seq,
-                               reason="upgrade_window", recoverable=recoverable,
-                               upgrade_window=True)
-        log.info(f"termination_redispatch: task {task_id} skip redispatch "
-                 f"(upgrade_window, source={source})")
-        return {"action": ACTION_SKIPPED, "reason": "upgrade_window", "entry": entry}
+        return {"action": ACTION_ALREADY, "reason": "task already queued",
+                "entry": entry, "attribution": attribution, "fallback": fallback}
     if not recoverable:
         entry = _verdict_entry(action=ACTION_NOT_RECOVERABLE, source=source,
                                attempt=attempt, source_event_seq=source_event_seq,
                                reason=f"non_recoverable:{source}")
         return {"action": ACTION_NOT_RECOVERABLE, "reason": f"non_recoverable:{source}",
-                "entry": entry}
+                "entry": entry, "attribution": attribution, "fallback": fallback}
     if attempts >= retry_limit():
         entry = _verdict_entry(action=ACTION_EXHAUSTED, source=source, attempt=attempt,
                                source_event_seq=source_event_seq,
@@ -146,9 +148,10 @@ def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
         log.info(f"termination_redispatch: task {task_id} retry exhausted "
                  f"(attempts={attempts}, source={source})")
         return {"action": ACTION_EXHAUSTED, "reason": f"attempt_limit_reached:{attempts}",
-                "entry": entry}
+                "entry": entry, "attribution": attribution, "fallback": fallback}
     entry = _requeue(task_id, source=source, attribution=attribution)
     if entry is None:
         return None
     action = entry["action"]
-    return {"action": action, "reason": entry.get("reason", ""), "entry": entry}
+    return {"action": action, "reason": entry.get("reason", ""), "entry": entry,
+            "attribution": attribution, "fallback": fallback}

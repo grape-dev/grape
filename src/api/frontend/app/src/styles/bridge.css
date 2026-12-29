@@ -106,7 +106,7 @@
  * 前缀 #pageContent / #adminVueHost 是为了压过各视图 scoped 的 (0,2,0) 规则。 */
 :is(#pageContent, #adminVueHost) :where(.tsk-btn, .tsk-btn-primary, .tsk-btn-ghost, .ap-btn, .ap-btn-d, .btn, .btn-o,
 .btn-p, .btn-sm, .lang-btn, .rv-dd-btn, .project-new-btn, .project-refresh-btn,
-.project-card-btn, .project-card-btn-outline, .ev__fsbtn, .ev__dreambtn, .ev__clearbtn,
+.ev__fsbtn, .ev__dreambtn, .ev__clearbtn,
 .ev__tl-btn, .kb-page-btn, .pl__pbtn, .template-card-item-btn,
 .apv-logbtn, .fb-file-btn, .ac__modebtn, .isk-deploy-btn, .dbv-addbtn-sm, .ap-nd-engbtn,
 .msg-recall-btn, .chat-inpicker-btn, .tmpl-page-btn, .top1000-pager button, .project-pager button) {

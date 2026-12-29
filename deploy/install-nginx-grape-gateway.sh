@@ -34,6 +34,8 @@ NGINX_CMD="${NGINX_CMD:-nginx}"
 TEST_ARGS="${NGINX_TEST_ARGS:-}"
 RELOAD_ARGS="${NGINX_RELOAD_ARGS:-}"
 SKIP_RELOAD="${NGINX_SKIP_RELOAD:-0}"
+GRAPE_ENV_FILE="${GRAPE_ENV_FILE:-/etc/grape/grape.env}"
+TRUSTED_PROXY_IPS_DEFAULT="${TRUSTED_PROXY_IPS_DEFAULT:-127.0.0.0/8,::1}"
 SHUTDOWN_LINE="include nginx-worker-shutdown.inc;"
 OTEL_CONF="nginx-grape-otel.conf"
 OTEL_MODULE="${NGINX_OTEL_MODULE:-auto}"
@@ -63,7 +65,21 @@ trap cleanup EXIT
 
 fail() {
   echo "[gateway] $*" >&2
+  declare -F rollback_all >/dev/null 2>&1 && rollback_all
   exit 1
+}
+
+tighten_secret_file() {
+  local path="$1" mode
+  [ -f "$path" ] || fail "密钥文件不存在：$path"
+  chmod 0640 "$path" || fail "收紧权限失败：$path"
+  mode="$(stat -c '%a' "$path" 2>/dev/null || true)"
+  [ -n "$mode" ] || fail "无法读取权限，拒绝在未核验时继续：$path"
+  case "${mode: -1}" in
+    0) ;;
+    *) fail "密钥文件仍对其他用户可访问（$path mode=$mode），拒绝继续" ;;
+  esac
+  echo "[gateway] 已收紧权限：$path（mode=$mode）" >&2
 }
 
 # 记录备份（同一文件只备份一次）
@@ -143,6 +159,78 @@ ensure_main_include() {
   echo "[gateway] 已在 main 上下文插入：$SHUTDOWN_LINE"
 }
 
+PROXY_MARK_INC="nginx-grape-proxy-mark.inc"
+PROXY_MARK_ENV="TRUSTED_PROXY_MARK"
+generate_proxy_mark() {
+  python3 -c 'import secrets;print(secrets.token_urlsafe(32))' 2>/dev/null \
+    || head -c 32 /dev/urandom | base64 | tr -d '\n=+/'
+}
+env_proxy_mark() {
+  local raw
+  [ -f "$GRAPE_ENV_FILE" ] || return 1
+  raw="$(sed -n "s/^[[:space:]]*${PROXY_MARK_ENV}=//p" "$GRAPE_ENV_FILE" | head -1 | tr -d "\"'")"
+  [ -n "$raw" ] || return 1
+  printf '%s' "$raw"
+}
+existing_proxy_mark() {
+  local dst="$CONF_DIR/$PROXY_MARK_INC" mark=""
+  [ -f "$dst" ] || return 0
+  mark="$(sed -n 's/.*proxy_set_header X-Grape-Proxy-Mark "\(.*\)";.*/\1/p' "$dst" | head -1)"
+  case "$mark" in ""|CHANGE_ME) return 0 ;; esac
+  printf '%s' "$mark"
+}
+resolve_proxy_mark() {
+  local mark
+  mark="$(env_proxy_mark)" || mark=""
+  if [ -n "$mark" ]; then
+    echo "[gateway] 按 env 现值重建 $CONF_DIR/$PROXY_MARK_INC（env 为权威，片段不另行生成）" >&2
+  else
+    mark="$(existing_proxy_mark)"
+    [ -n "$mark" ] || mark="$(generate_proxy_mark)"
+  fi
+  printf '%s' "$mark"
+}
+
+write_proxy_mark_inc() {
+  local mark="$1" dst="$CONF_DIR/$PROXY_MARK_INC"
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] 写入 $dst（X-Grape-Proxy-Mark）" >&2
+    return 0
+  fi
+  if [ -f "$dst" ]; then backup_file "$dst"; else CREATED+=("$dst"); fi
+  cat > "$dst" <<NGINX
+proxy_set_header X-Grape-Proxy-Mark "$mark";
+NGINX
+  tighten_secret_file "$dst"
+  echo "[gateway] 已写入 $dst" >&2
+}
+
+ensure_env_entry() {
+  local key="$1" value="$2" dir tmp
+  if [ -f "$GRAPE_ENV_FILE" ] && grep -qE "^[[:space:]]*${key}=.+" "$GRAPE_ENV_FILE"; then
+    echo "[gateway] env 已有 $key，保留现值：$GRAPE_ENV_FILE"
+    return 0
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] 追加 $key 到 $GRAPE_ENV_FILE"
+    return 0
+  fi
+  dir="$(dirname "$GRAPE_ENV_FILE")"
+  mkdir -p "$dir" 2>/dev/null || fail "无法创建 $dir（需 root 写 $dir）"
+  [ -w "$dir" ] || fail "$dir 不可写（需 root 写 $dir）"
+  if [ -f "$GRAPE_ENV_FILE" ]; then
+    backup_file "$GRAPE_ENV_FILE"
+    tmp="$(mktemp "$BACKUP_DIR/env.XXXXXX")"
+    grep -vE "^[[:space:]]*${key}=[[:space:]]*$" "$GRAPE_ENV_FILE" > "$tmp" || true
+    cat "$tmp" > "$GRAPE_ENV_FILE" || fail "无法写入 $GRAPE_ENV_FILE（需 root 写 $dir）"
+    rm -f "$tmp"
+  else
+    CREATED+=("$GRAPE_ENV_FILE")
+  fi
+  printf '%s=%s\n' "$key" "$value" >> "$GRAPE_ENV_FILE" || fail "无法写入 $GRAPE_ENV_FILE（需 root 写 $dir）"
+  echo "[gateway] 已追加 $key → $GRAPE_ENV_FILE"
+}
+
 # ---- 前置检查 ----
 [ -f "$HERE/nginx-grape-upstream.inc" ] || fail "缺少 $HERE/nginx-grape-upstream.inc"
 [ -f "$HERE/nginx-grape-upstream-keepalive.inc" ] || fail "缺少 $HERE/nginx-grape-upstream-keepalive.inc"
@@ -164,6 +252,14 @@ if nginx_supports_otel; then
   install_file "$HERE/$OTEL_CONF" "$CONF_DIR/$OTEL_CONF"
 else
   echo "[gateway] 未检测到 ngx_otel_module（nginx -V / load_module），跳过 $OTEL_CONF；如需启用：NGINX_OTEL_MODULE=1 重新执行" >&2
+fi
+PROXY_MARK="$(resolve_proxy_mark)"
+[ -n "$PROXY_MARK" ] || fail "生成反代标记头密钥失败"
+write_proxy_mark_inc "$PROXY_MARK"
+ensure_env_entry TRUSTED_PROXY_IPS "$TRUSTED_PROXY_IPS_DEFAULT"
+ensure_env_entry TRUSTED_PROXY_MARK "$PROXY_MARK"
+if [ "$DRY_RUN" = "0" ]; then
+  tighten_secret_file "$GRAPE_ENV_FILE"
 fi
 ensure_main_include
 

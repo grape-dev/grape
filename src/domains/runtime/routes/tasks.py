@@ -414,13 +414,10 @@ def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str
 def _resolve_issue_task_id(repo_key: str, issue_number: str | int,
                            title: str = "") -> int:
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT id FROM issue WHERE repo_key=? AND issue_number=? "
-                      "ORDER BY id DESC LIMIT 1", (repo_key, issue_number))
-            row = c.fetchone()
-        if row and row[0]:
-            return int(row[0])
+        from src.domains.runtime.issues_center import resolve_issue_card_ids
+        _info = resolve_issue_card_ids(repo_key, issue_number)
+        if _info.get("issue_id") is not None and _info["issue_id"]:
+            return int(_info["issue_id"])
     except Exception as e:
         log.warning(f"external complete #2792: issue task lookup failed "
                     f"repo={repo_key} issue=#{issue_number}: {e}")
@@ -524,10 +521,10 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
         }
     dispatch_task = dict(task)
     try:
-        from src.kernel.repo_key import from_repo_key
+        from src.kernel.repo_key import account_from_repo_key, from_repo_key
         _repo = from_repo_key(repo_key) or ""
         if _repo and not dispatch_task.get("account"):
-            dispatch_task["account"] = _repo.split("/", 1)[0]
+            dispatch_task["account"] = account_from_repo_key(repo_key)
     except Exception:
         pass
     try:
@@ -555,6 +552,9 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
                 "superseded_old": _supersede_seqs}
     log.info(f"next_hop: lightweight handoff issue={issue_id} {task.get('agent_type')}"
              f"→{hop} seq={seq} source={source}")
+    if _supersede_seqs:
+        log.info(f"next_hop: superseded old events issue={issue_id} hop={hop} "
+                 f"seqs={_supersede_seqs} new_seq={seq}")
     return {"ok": True, "seq": int(seq), "next_hop": hop, "reason": "",
             "reused": False, "superseded_old": _supersede_seqs}
 

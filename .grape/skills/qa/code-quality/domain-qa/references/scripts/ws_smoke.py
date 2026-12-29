@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 import argparse
 import asyncio
 import json
@@ -84,7 +85,7 @@ async def run(args) -> int:
                     msg = f"{method} -> ok:false error={res.get('error') or res.get('code') or res}"
                     print(f"[FAIL] {msg}")
                     failures.append(msg)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"[FAIL] WS 连接/收包异常: {e}")
         return 1
 

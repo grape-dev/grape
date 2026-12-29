@@ -1,0 +1,47 @@
+{
+  "rules": [
+    {
+      "orgID": 1,
+      "ruleGroup": "grape-sre",
+      "title": "应用日志断流（beta/prod Loki 连续 10 分钟无新增行）",
+      "condition": "C",
+      "isPaused": false,
+      "data": [
+        {
+          "refId": "A",
+          "relativeTimeRange": { "from": 600, "to": 0 },
+          "datasourceUid": "loki",
+          "model": {
+            "expr": "absent_over_time({env=\"beta\", service_name=\"grape-mgmt\"}[10m]) or absent_over_time({env=\"beta\", service_name=\"grape-event\"}[10m]) or absent_over_time({env=\"beta\", service_name=\"grape-worker\"}[10m]) or absent_over_time({env=\"beta\", service_name=\"grape-insight\"}[10m]) or absent_over_time({env=\"prod\", service_name=\"grape-mgmt\"}[10m]) or absent_over_time({env=\"prod\", service_name=\"grape-event\"}[10m]) or absent_over_time({env=\"prod\", service_name=\"grape-worker\"}[10m]) or absent_over_time({env=\"prod\", service_name=\"grape-insight\"}[10m])",
+            "refId": "A",
+            "instant": true,
+            "intervalMs": 60000,
+            "maxDataPoints": 43200
+          }
+        },
+        {
+          "refId": "C",
+          "datasourceUid": "__expr__",
+          "model": {
+            "type": "math",
+            "expression": "$A > 0",
+            "refId": "C",
+            "intervalMs": 1000,
+            "maxDataPoints": 43200
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Alerting",
+      "for": "2m",
+      "annotations": {
+        "summary": "No new log lines for (env={{ $labels.env }}, service_name={{ $labels.service_name }}) in 10 minutes — the collection path may be broken (missing alloy, wrong labels, or stopped process).",
+        "runbook": "Issue #6680 beta 应用层曾在 Loki 静默 30 天。先按 deploy/README.md 的 Loki 自检命令查该 (env, service_name) 最近 1h 是否有流；compose 拓扑查 alloy 容器日志与 docker socket 挂载，四进程拓扑查 /tmp/grape-<role>.log 落盘与 alloy 服务状态。恢复采集后本告警自动转 OK。"
+      },
+      "labels": {
+        "severity": "P2",
+        "team": "sre"
+      }
+    }
+  ]
+}

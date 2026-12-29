@@ -536,7 +536,7 @@ def start_server():
     app.include_router(insight_router)
 
     config = uvicorn.Config(app, host="127.0.0.1", port=BENCH_PORT,
-                            log_level="warning", access_log=False)
+                            log_level="warning", access_log=False, proxy_headers=False)
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

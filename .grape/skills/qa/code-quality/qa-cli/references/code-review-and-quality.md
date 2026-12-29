@@ -201,7 +201,7 @@ Check the author's verification story:
 - Are there screenshots for UI changes?
 - Is there a before/after comparison?
 ```
-
+For rendered UI changes, follow `qa-runbook.md` Step 1 渲染级验证 for screenshots, console logs, and key route/CDP evidence.
 ## Multi-Model Review Pattern
 
 Use different models for different review perspectives:

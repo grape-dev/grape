@@ -53,6 +53,42 @@ async def get_scene_engine_ids(scene_id: str) -> list:
     return _get_local("mgmt").get_scene_pool_engine_ids(scene_id)
 
 
+@readonly_router.get("/scene-resolve/{scene_id}", operation_id="mgmt_scene_resolve")
+async def resolve_registered_scene_id(scene_id: str, repo_key: str = "") -> dict:
+    return {"scene_id": _get_local("mgmt").resolve_registered_scene_id(scene_id, repo_key)}
+
+
+@readonly_router.get("/repos/{repo_key:path}/scene-id", operation_id="mgmt_repo_scene_id")
+async def get_repo_scene_id(repo_key: str) -> dict:
+    mgmt_local = _get_local("mgmt")
+    return {"scene_id": mgmt_local.get_repo_scene(repo_key),
+            "fallback": mgmt_local.get_default_fallback_scene(repo_key)}
+
+
+@readonly_router.get("/trusted-proxies", operation_id="mgmt_trusted_proxies")
+async def get_trusted_proxies() -> dict:
+    return {"items": _get_local("mgmt").trusted_proxies()}
+
+
+@readonly_router.post("/client-ip", operation_id="mgmt_client_ip")
+async def resolve_client_ip(body: dict) -> dict:
+    data = body or {}
+    ip = _get_local("mgmt").resolve_client_ip(
+        str(data.get("peer") or ""), str(data.get("forwarded_for") or ""),
+        str(data.get("proxy_mark") or ""))
+    return {"ip": ip}
+
+
+@readonly_router.get("/repos/{repo_key:path}/org-id", operation_id="mgmt_repo_org_id")
+async def get_repo_org_id(repo_key: str) -> dict:
+    return {"org_id": _get_local("mgmt").repo_org_id(repo_key)}
+
+
+@readonly_router.get("/orgs/{org_id}/personal", operation_id="mgmt_org_personal")
+async def get_org_personal(org_id: int) -> dict:
+    return {"personal": bool(_get_local("mgmt").is_org_personal(org_id))}
+
+
 @readonly_router.post("/tokens/verify", operation_id="mgmt_token_verify")
 @audited
 async def verify_token(body: dict) -> dict:
@@ -117,6 +153,10 @@ def _xwrite_apply(action: str, payload: dict, idempotency_key: str) -> dict:
             str(p.get("channel_type", "")), str(p.get("channel_chat_id", "")),
             str(p.get("chat_type", "")), str(p.get("payload", "")),
             str(p.get("status", "pending")), str(p.get("last_error", "")))},
+        "context_webhook_ingest": lambda p: {"delivery_id": _mgmt_local().context_ingest_webhook(
+            str(p.get("repo_key", "")), str(p.get("provider", "")),
+            str(p.get("event_header", "")), dict(p.get("payload") or {}),
+            str(p.get("delivery_id", "")))},
         "scene_deploy_url_set": lambda p: {"updated": _mgmt_public.set_scene_deploy_url(
             str(p["deploy_url"]), scene_id=p.get("scene_id"), row_id=p.get("row_id"),
             repo_key=p.get("repo_key"))},
@@ -132,6 +172,20 @@ def _xwrite_apply(action: str, payload: dict, idempotency_key: str) -> dict:
 @xwrite_router.post("/xwrite/apply", operation_id="mgmt_xwrite_apply")
 @audited
 async def xwrite_apply_http(request: Request, body: dict) -> dict:
+    action = str((body or {}).get("action") or "")
+    if action == "context_webhook_ingest":
+        from src.kernel.auth_sdk import service_token as _service_token
+        caller = str(getattr(request.state, "service_caller", "") or "")
+        token = request.headers.get("X-Service-Token", "")
+        if not caller and not (token and _service_token.verify_service_token(token)):
+            from fastapi.responses import JSONResponse
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "code": "SERVICE_TOKEN_REQUIRED",
+                    "detail": "context_webhook_ingest requires a verified X-Service-Token",
+                },
+            )
     result = await xwrite_apply(body)
     _audit_xwrite(request, str((body or {}).get("action") or ""),
                   str((body or {}).get("idempotency_key") or ""),

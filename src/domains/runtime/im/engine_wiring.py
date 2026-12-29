@@ -91,6 +91,10 @@ _MIGRATION_005_PATH = os.path.join(
     _repo_root(__file__), "scripts", "migrations", "005_outbox_purge_index.py",
 )
 
+_MIGRATION_014_PATH = os.path.join(
+    _repo_root(__file__), "scripts", "migrations", "014_channel_health_owner_last_ok.py",
+)
+
 _CURRENT_ENGINE: "Optional[object]" = None
 
 
@@ -151,22 +155,12 @@ def _load_migration_module():
     return load_migration_module("001_channel_tables")
 
 
-def _load_migration_004():
-    spec = importlib.util.spec_from_file_location("migrations_004", _MIGRATION_004_PATH)
+def _load_migration_script(path: str, module_name: str):
+    spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         return None
     module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("migrations_004", module)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_migration_005():
-    spec = importlib.util.spec_from_file_location("migrations_005", _MIGRATION_005_PATH)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("migrations_005", module)
+    sys.modules.setdefault(module_name, module)
     spec.loader.exec_module(module)
     return module
 
@@ -186,20 +180,32 @@ def run_startup_migration(db_path: str) -> dict:
             from src.domains.runtime.schema_ddl import _CHANNEL_HEALTH_DDL
             conn.execute(_CHANNEL_HEALTH_DDL)
         try:
-            mig004 = _load_migration_004()
+            mig004 = _load_migration_script(_MIGRATION_004_PATH, "migrations_004")
             if mig004 is not None:
                 mig004.ensure_notify_outbox_columns(conn)
         except Exception as e:
             log.warning("[startup-migration] 004 notify outbox columns failed: %s", e)
         try:
-            mig005 = _load_migration_005()
+            mig005 = _load_migration_script(_MIGRATION_005_PATH, "migrations_005")
             if mig005 is not None:
                 mig005.ensure_purge_index(conn)
         except Exception as e:
             log.warning("[startup-migration] 005 purge index failed: %s", e)
+        mig_014 = {"added": [], "error": None}
+        try:
+            mig014 = _load_migration_script(_MIGRATION_014_PATH, "migrations_014")
+            if mig014 is not None:
+                added = mig014.ensure_owner_last_ok_columns(conn)
+                mig_014["added"] = added
+                if added:
+                    log.info("[startup-migration] 014 channel health columns added: %s", added)
+        except Exception as e:
+            mig_014["error"] = str(e)
+            log.warning("[startup-migration] 014 channel health columns failed: %s", e)
         conn.commit()
         return {"user": 0, "repo": 0, "installations": [],
-                "backfill": "moved-to-002_drop_legacy_im"}
+                "backfill": "moved-to-002_drop_legacy_im",
+                "migration_014": mig_014}
     finally:
         try:
             conn.close()
@@ -304,10 +310,10 @@ def ensure_channel_schema(conn) -> None:
 
 
 def ensure_notify_outbox_schema(conn) -> list:
-    mig004 = _load_migration_004()
+    mig004 = _load_migration_script(_MIGRATION_004_PATH, "migrations_004")
     added = mig004.ensure_notify_outbox_columns(conn) if mig004 is not None else []
     try:
-        mig005 = _load_migration_005()
+        mig005 = _load_migration_script(_MIGRATION_005_PATH, "migrations_005")
         if mig005 is not None:
             mig005.ensure_purge_index(conn)
     except Exception as e:
@@ -996,6 +1002,7 @@ class ImEngine:
         self._dedup = InboundDedup(SqliteDedupStore())
         self._bindings = SqliteBindingStore(db_path)
         self._metrics = EngineMetrics()
+        self.migration_014_error: Optional[str] = None
         from src.domains.runtime.im.channel_health import ChannelHealthStore, ChannelHealthTracker
         self.health_tracker = ChannelHealthTracker(
             store=ChannelHealthStore(),
@@ -1018,8 +1025,15 @@ class ImEngine:
         if self._running:
             return
         stats = await asyncio.to_thread(run_startup_migration, self.db_path)
-        log.info("IM engine: migration ok (user=%s repo=%s)",
-                 stats.get("user", 0), stats.get("repo", 0))
+        mig_014 = stats.get("migration_014") or {}
+        mig_014_error = mig_014.get("error")
+        if mig_014_error:
+            self.migration_014_error = str(mig_014_error)
+            log.error("IM engine: migration 014 failed: %s", mig_014_error)
+        else:
+            self.migration_014_error = None
+            log.info("IM engine: migration ok (user=%s repo=%s)",
+                     stats.get("user", 0), stats.get("repo", 0))
 
         registry = self._registry or default_registry()
         lease = self._lease_store
@@ -1560,6 +1574,9 @@ class ImEngine:
             ctx, api = engine._ctx_for(inst)
             if api is None:
                 return ""
+
+            _on_unreachable = engine._metrics.record_unreachable
+
             try:
                 if raw_card is not None:
                     if not msg_id:
@@ -1583,7 +1600,8 @@ class ImEngine:
                         _fallback = getattr(api, "send_card_to_chat", None)
                         if _fallback is not None:
                             return await _fallback(ctx, chat_id, text, fallback_open_id=target_user,
-                                                   title=title, template=template)
+                                                   title=title, template=template,
+                                                   on_unreachable=_on_unreachable)
                         return ""
                     return "ok" if await legacy_send_card_reply(ctx, api, msg_id, raw_card) else ""
                 if target_user and not chat_id:
@@ -1599,7 +1617,8 @@ class ImEngine:
                 _f = getattr(api, "send_card_to_chat", None)
                 if _f is not None:
                     return await _f(ctx, chat_id, text, fallback_open_id=target_user,
-                                    title=title, template=template)
+                                    title=title, template=template,
+                                    on_unreachable=_on_unreachable)
                 _inst_id2 = str((inst or {}).get("installation_id") or (inst or {}).get("id") or "")
                 _lookup2 = getattr(getattr(engine, "supervisor", None), "channel_for", None)
                 _channel2 = _lookup2(_inst_id2) if _lookup2 is not None else None

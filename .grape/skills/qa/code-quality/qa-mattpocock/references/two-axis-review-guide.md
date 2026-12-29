@@ -22,6 +22,21 @@
 - 工具已强制的跳过。
 - 报告每条：读出"是什么 → 怎么修"，对 diff 命中处引用 hunk。
 
+## 契约六面门（条件触发，Standards 轴子节）
+
+**触发**：diff 触及 plugin.json / manifest.json、CLI 子命令表、OpenAPI 或 JSON Schema、MCP 工具声明、SKILL.md frontmatter、版本号；或 Issue 带有契约类标签。未触发 → 报告标注「未涉及契约面」并跳过。
+
+| 面 | 检查项（简述） | 证据要求 | 规则编号（唯一事实源） |
+|---|---|---|---|
+| 字段契约 | 字段名、类型、必填/可空、默认值、错误码与 Spec/schema 一致；破坏性变更显式标注 | schema diff 或请求/响应样例 | plugin-tester C-1 / C-2 |
+| 参数校验 | 上下界、枚举、互斥、格式；失败返回码与错误信息；超时与幂等 | 用例输入输出 | plugin-tester C-3 / C-9 / T-1 / T-2 |
+| 命令行子命令 | 子命令注册、参数名、帮助文本、退出码、向后兼容别名 | `--help` 与执行记录 | plugin-tester C-7 / T-3 |
+| MCP 工具注册 | 工具名、schema、描述、transport、compat.engines、权限声明 | manifest 抽样 | plugin-tester C-8 |
+| 插件链路 | adapters ↔ commands ↔ credentials ↔ permissions 引用一致；无凭据明文；上传/安装/回滚/下架路径可执行 | manifest 抽样 + 链路执行记录 | plugin-tester L0-4 / C-1 / C-4 / C-5 / C-6 / C-10；plugin-publish 四步②③④ |
+| 技能市场一致性 | semver、manifest 与 SKILL 版本一致、发布回验 name/version/scope/id、下架指纹校验 | 发布回验记录 | plugin-tester L0-3 / L0-5；plugin-publish 四步③④ |
+
+**判定**：六面各有结论；未观察项标 `unobserved`，不得判通过；任一面失败 → 打回 coding。规则正文以 `plugin-tester/references/tester-checklist.md` 与 `plugin-publish` 发布四步为唯一事实源，本表只引用编号，不复制正文。
+
 ## Spec 轴
 
 **源**：originating issue / Spec（mattpocock 版，含用户故事/决策/Out of Scope）。
@@ -36,6 +51,18 @@
 
 ## Standards
 {分轴结果：per file/hunk，每条引规范或命名异味；<400 词}
+
+### Contract（契约六面，仅触发时）
+| 面 | 结论 | 证据 |
+|---|---|---|
+| 字段契约 | pass / fail / unobserved | {证据或未观察原因} |
+| 参数校验 | pass / fail / unobserved | {证据或未观察原因} |
+| 命令行子命令 | pass / fail / unobserved | {证据或未观察原因} |
+| MCP 工具注册 | pass / fail / unobserved | {证据或未观察原因} |
+| 插件链路 | pass / fail / unobserved | {证据或未观察原因} |
+| 技能市场一致性 | pass / fail / unobserved | {证据或未观察原因} |
+
+> 未触发契约面 → 写「未涉及契约面」并跳过；`unobserved` 不得判通过。
 
 ## Spec
 {分轴结果：缺失/越界/可疑；引 Spec 行；<400 词}

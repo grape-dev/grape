@@ -45,10 +45,18 @@ class PlatformCard:
     webhook_verify: str = "hmac"
     webhook_dialect: str = ""
     webhook_path_b: bool = False
+    # Issue #5993 能力位（唯一定义源，provider 中立门禁）：gitee_v5 家族
+    # （gitcode/gitee）的 v5 hooks 查询 401/404 上报可操作 502 详情，且支持
+    # 随机密钥轮换重建（hooks 列表回显 password 才有对账/轮换面）。调用方
+    # 只读能力位，不写 provider/dialect 二元分支。
     webhook_query_40x_detail: bool = False
     webhook_secret_rotation: bool = False
+    # Issue #5993 能力位续：hooks 列表回显 password（gitee_v5 家族，复用比对/
+    # 轮换对账面）与 ping 自愈复用校验（github_web 家族，GitHub 不回显 secret）。
     webhook_password_echo: bool = False
     webhook_ping_selfheal: bool = False
+    # D105-19：平台默认 workflows 写权限（三态回退位，替代 provider=="github" 硬分派）。
+    # github=False（App token 无 workflow scope，push 前删 .github/workflows）；其余平台 True。
     workflows_write: bool = True
     create_repo_options: bool = False
     clone_auth: str = "x_access_token"
@@ -651,6 +659,10 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         raise PlatformCardError(f"{provider}: webhook_dialect 必须是 {'/'.join(_VALID_WEBHOOK_DIALECTS)}: {webhook_dialect!r}")
     webhook_path_b = bool(raw.get("webhook_path_b", False)) or (webhook_dialect == "gitlab_v4") \
         or (provider == "gitcode")
+    # Issue #5993 能力位：gitee_v5 家族（gitcode/gitee）派生两项 webhook 能力——
+    # 查询 401/404 可操作 502 详情 + 支持随机密钥轮换重建（v5 hooks 回显
+    # password）。卡 raw 可显式覆盖（新平台复用 v5 家族时自动获得，非 v5 平台
+    # 默认关闭）。调用点只读能力位（provider 中立门禁 #5993）。
     webhook_query_40x_detail = bool(raw.get("webhook_query_40x_detail", False)) \
         or (webhook_dialect == "gitee_v5")
     webhook_secret_rotation = bool(raw.get("webhook_secret_rotation", False)) \

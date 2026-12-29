@@ -262,13 +262,14 @@ if pending_upgrade and not active_tasks:
 退避参数可通过环境变量调整：
 - `RUNTIME_UPGRADE_BACKOFF_BASE`：基础退避秒数（默认 60）
 - `RUNTIME_UPGRADE_BACKOFF_MAX`：最大退避秒数（默认 1800）
+- `RUNTIME_UPGRADE_INSTALL_TIMEOUT`：安装脚本执行超时秒数（默认 600，夹取区间 60–7200，非数字/越界告警后回落默认）。包体大或带宽低时调高——超时被 kill 时升级包只下到一半，自动升级在该网络下必然失败（Issue #8285）。
 
 ## 6. 风险评估
 
 | Risk | Impact | Probability | Mitigation |
 |------|--------|-------------|------------|
 | 升级过程中 worker 重启导致短暂不可用 | Med | High | 仅在无运行任务时执行；重启后自动恢复心跳（systemd/nohup 自动重启） |
-| install-worker.sh 执行时间过长阻塞主循环 | Med | Low | `asyncio.to_thread` 在线程中执行，不阻塞事件循环；设置 600s 超时 |
+| install-worker.sh 执行时间过长阻塞主循环 | Med | Low | `asyncio.to_thread` 在线程中执行，不阻塞事件循环；超时默认 600s，可用 `RUNTIME_UPGRADE_INSTALL_TIMEOUT` 调高（Issue #8285） |
 | 下载大文件失败 | Low | Med | install-worker.sh 内部有 curl 重试；失败后指数退避降频重试 |
 | 版本对比异常（格式不匹配） | Low | Low | 版本号为空时跳过升级判断；版本格式不一致即触发升级（幂等安装） |
 | 升级失败后无限重试 | Med | Low | 指数退避（最大 30 分钟），不放弃重试但降频 |

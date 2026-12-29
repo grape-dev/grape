@@ -63,7 +63,24 @@
                   :style="{ background: agentColor(node.id) + '22', color: agentColor(node.id) }"
                   >{{ i + 1 }}</span
                 >
-                <span class="ap-nd-name">{{ agentIcon(node.id) }} {{ agentLabel(node.id) }}</span>
+                <template v-if="nodeInlineEditing === node.id + ':display_name'">
+                  <span class="ap-nd-icon">{{ agentIcon(node.id) }}</span>
+                  <input
+                    v-model="nodeInlineVal"
+                    class="ap-nd-name-input"
+                    maxlength="50"
+                    @click.stop
+                    @keyup.enter="saveCreateNodeInline(node, 'display_name')"
+                    @blur="saveCreateNodeInline(node, 'display_name')"
+                  />
+                </template>
+                <span
+                  v-else
+                  class="ap-nd-name ap-nd-editable"
+                  title="点击编辑名称"
+                  @click.stop="enterNodeInline(node, 'display_name')"
+                  >{{ agentIcon(node.id) }} {{ nodeDisplayName(node) }}</span
+                >
                 <span v-if="nodeSoulActive(node)" class="dbv-soul-badge soul-badge-btn"
                   :title="nodeSoulTitle(node)" @click.stop="openSoulModal(node.id)"
                   >Soul</span
@@ -76,7 +93,25 @@
                   >{{ node.enabled === false ? '✓' : '✕' }}</span
                 >
               </div>
-              <div v-if="node.enabled !== false" class="ap-nd-desc">{{ agentDesc(node.id) }}</div>
+              <div v-if="node.enabled !== false" class="ap-nd-desc">
+                <textarea
+                  v-if="nodeInlineEditing === node.id + ':duty'"
+                  v-model="nodeInlineVal"
+                  class="ap-nd-duty-input"
+                  maxlength="200"
+                  rows="2"
+                  @click.stop
+                  @keyup.enter="saveCreateNodeInline(node, 'duty')"
+                  @blur="saveCreateNodeInline(node, 'duty')"
+                ></textarea>
+                <span
+                  v-else
+                  class="ap-nd-editable"
+                  title="点击编辑职责"
+                  @click.stop="enterNodeInline(node, 'duty')"
+                  >{{ nodeDuty(node) }}</span
+                >
+              </div>
               <div v-else class="ap-nd-off-lbl">{{ t('not_needed_in_scene') }}</div>
               <div class="ap-nd-hr"></div>
               <div class="ap-nd-skillbox">
@@ -329,6 +364,14 @@
                 </button>
               </template>
             </div>
+            <button
+              class="ap-btn"
+              style="margin-top: 4px"
+              :disabled="copyPersonal.busy"
+              @click="copyToPersonal()"
+            >
+              {{ t('copy_to_personal') }}
+            </button>
             <button class="ap-btn" style="margin-top: 4px" @click="copySceneFromDetail()">
               {{ t('copy_scene') }}
             </button>
@@ -360,6 +403,7 @@
               </button>
             </div>
           </div>
+          
           <div class="ap-grid">
             <template
               v-for="(node, i) in flowEditing ? editNodes : viewNodes"
@@ -385,9 +429,31 @@
                     }"
                     >{{ i + 1 }}</span
                   >
-                  <span class="ap-nd-name"
+                  <template v-if="nodeInlineEditing === node.id + ':display_name'">
+                    <span class="ap-nd-icon">{{ agentIcon(node.tag || node.id) }}</span>
+                    <input
+                      v-model="nodeInlineVal"
+                      class="ap-nd-name-input"
+                      maxlength="50"
+                      @click.stop
+                      @keyup.enter="saveNodeInline(node, 'display_name')"
+                      @blur="onNodeInlineBlur(node, 'display_name')"
+                    />
+                  </template>
+                  <span
+                    v-else
+                    class="ap-nd-name"
+                    :class="{ 'ap-nd-editable': flowEditing && node.enabled !== false }"
+                    :title="flowEditing ? '点击编辑名称' : ''"
+                    @click.stop="flowEditing && enterNodeInline(node, 'display_name')"
                     >{{ agentIcon(node.tag || node.id) }}
-                    {{ agentLabel(node.tag || node.id) }}</span
+                    {{ nodeDisplayName(node) }}</span
+                  >
+                  <span
+                    v-if="nodeRoleTag(node)"
+                    class="ap-nd-role"
+                    :style="{ color: agentColor(node.tag || node.id), borderColor: agentColor(node.tag || node.id) }"
+                    >{{ nodeRoleTag(node) }}</span
                   >
                   <span v-if="nodeSoulActive(node)" class="dbv-soul-badge"
                     :class="{ 'soul-badge-btn': flowEditing }" :title="nodeSoulTitle(node)"
@@ -402,9 +468,26 @@
                   >
                 </div>
                 <div v-if="node.enabled !== false" class="ap-nd-desc">
-                  {{ agentDesc(node.tag || node.id) }}
+                  <textarea
+                    v-if="nodeInlineEditing === node.id + ':duty'"
+                    v-model="nodeInlineVal"
+                    class="ap-nd-duty-input"
+                    maxlength="200"
+                    rows="2"
+                    @click.stop
+                    @keyup.enter="saveNodeInline(node, 'duty')"
+                    @blur="onNodeInlineBlur(node, 'duty')"
+                  ></textarea>
+                  <span
+                    v-else
+                    :class="{ 'ap-nd-editable': flowEditing && node.enabled !== false }"
+                    :title="flowEditing ? '点击编辑职责' : ''"
+                    @click.stop="flowEditing && enterNodeInline(node, 'duty')"
+                    >{{ nodeDuty(node) }}</span
+                  >
                 </div>
                 <div v-else class="ap-nd-off-lbl">{{ t('not_needed_in_scene') }}</div>
+                
                 <div v-if="scopeViolationOf(node)" class="ap-nd-violation">
                   {{ scopeViolationHint(scopeViolationOf(node)) }}
                 </div>
@@ -429,9 +512,6 @@
                       nodeSkill(node)
                     }}</span>
                     <span v-else class="ap-nd-none">none</span>
-                    <span v-if="node.is_user_skill" class="dbv-skill-badge">{{
-                      t('dv2.skill_user_badge', { owner: node.skill_owner || '-' })
-                    }}</span>
                   </template>
                   <span v-else class="ap-nd-none">{{
                     flowEditing ? t('agent_disabled') : 'none'
@@ -927,7 +1007,7 @@
             <div
               v-for="s in scenes"
               :key="s.id"
-              class="scn-row wb-loop-card"
+              :class="['scn-row', 'wb-loop-card', { 'is-default': devScene && s.id === devScene }]"
               @click="G.app.nav('scene-detail-local', s.id)"
             >
               <div class="wb-loop-head">
@@ -935,6 +1015,9 @@
                   <h3 class="wb-loop-title" :title="s.display_name || s.name">
                     {{ s.display_name || s.name }}
                   </h3>
+                  <span v-if="devScene && s.id === devScene" class="dbv-default-badge">
+                    {{ t('current_default') }}
+                  </span>
                 </div>
                 <button
                   class="scn-pin-toggle wb-loop-pin"
@@ -968,9 +1051,6 @@
                     >{{ loopStatById[s.id].rate }}<i>%</i></b
                   >
                 </div>
-                <span v-if="sceneUserSkillBadgeById[s.id]" class="dbv-skill-badge">{{
-                  sceneUserSkillBadgeById[s.id]
-                }}</span>
                 <span v-if="sceneHasSoulById[s.id]" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
                 <span
                   v-for="(n, ni) in loopExtraNodesById[s.id] || []"
@@ -1186,9 +1266,12 @@
       </template>
     </template>
 
-    <!-- ═══ 技能选择弹窗（2026-11-18 · 保时捷/香奈儿式排版：结构细线 + 字距 + 单一强调色） ═══ -->
+    <!-- ═══ 技能选择弹窗（2026-11-18 · 保时捷/香奈儿式排版：结构细线 + 字距 + 单一强调色；含来源筛选与右侧 SKILL.md 预览） ═══ -->
     <div v-if="skillPanel.open" class="rtv-modal-ov" @click.self="closeSkillModal()">
-      <div class="dbv-skillmodal">
+      <div
+        class="dbv-skillmodal"
+        :class="{ 'dbv-skillmodal--wide': skillPanel.mode === 'skills' }"
+      >
         <div class="skm-head">
           <div class="skm-kicker">{{ t('skill_kicker') }}</div>
           <h3 class="skm-title">{{ t('select_skill') }}</h3>
@@ -1196,19 +1279,36 @@
             <span class="skm-agent">{{ agentLabel(skillPanel.agentType) }}</span>
             <template v-if="skillPanel.mode === 'skills'">
               <span class="skm-dash">—</span>
-              <span class="skm-count">{{ skillPanel.skills.length }}</span>
+              <span class="skm-count">{{ skillFilteredCount }}</span>
               <span class="skm-unit">{{ t('skill_unit') }}</span>
             </template>
           </div>
         </div>
 
-        <div v-if="skillPanel.mode === 'skills'" class="skm-search">
-          <input
-            v-model="skillPanel.q"
-            class="skm-input"
-            :placeholder="t('skill_search_placeholder')"
-          />
-          <span v-if="skillPanel.q" class="skm-qclear" @click="skillPanel.q = ''">✕</span>
+        <div v-if="skillPanel.mode === 'skills'" class="skm-toolbar">
+          <div class="skm-search">
+            <input
+              v-model="skillPanel.q"
+              class="skm-input"
+              :placeholder="t('skill_search_placeholder')"
+            />
+            <span v-if="skillPanel.q" class="skm-qclear" @click="skillPanel.q = ''">✕</span>
+          </div>
+          <div class="skm-tabs" role="tablist" :aria-label="t('dv2.skill_scope_filter_aria')">
+            <button
+              v-for="tab in skillScopeTabs"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              class="skm-tab"
+              :class="{ on: skillPanel.scopeFilter === tab.key }"
+              :aria-selected="skillPanel.scopeFilter === tab.key"
+              @click="skillPanel.scopeFilter = tab.key"
+            >
+              <span>{{ tab.label }}</span>
+              <span class="skm-tab-count">{{ tab.count }}</span>
+            </button>
+          </div>
         </div>
 
         <div v-if="skillPanel.mode === 'soul'" class="skm-soul-editor">
@@ -1226,7 +1326,7 @@
           </div>
         </div>
 
-        <div v-if="skillPanel.mode === 'skills'" class="skm-well">
+        <div v-if="skillPanel.mode === 'skills'" class="skm-well skm-split">
           <div class="skm-list">
             <!-- Issue #6525 终版口径（2026-12-10）：「不绑定技能」与「自定义 Soul」
                  合并为一个选项；点击后弹窗内容区原地变输入框（可编辑可拖高）。 -->
@@ -1268,7 +1368,12 @@
                         class="skm-alias"
                         >{{ s.skill_name }}</span
                       >
-                      <span v-if="s.scope === 'user'" class="skm-badge">{{
+                      <span
+                        class="skm-scope-pill"
+                        :class="'skm-scope-pill--' + normalizedSkillScope(s)"
+                        >{{ skillScopeLabel(s.scope) }}</span
+                      >
+                      <span v-if="s.scope === 'user' && s.owner_id" class="skm-badge">{{
                         t('dv2.skill_user_badge', { owner: s.owner_id || '-' })
                       }}</span>
                     </span>
@@ -1280,6 +1385,77 @@
             </template>
             <div v-else class="skm-empty">{{ t('skill_no_match') }}</div>
           </div>
+
+          <aside class="skm-preview" :aria-label="t('dv2.skill_preview_aria')">
+            <template v-if="activePreviewSkill">
+              <div class="skm-pv-head">
+                <div class="skm-pv-title-row">
+                  <span class="skm-pv-title">{{
+                    activePreviewSkill.display_name || activePreviewSkill.skill_name
+                  }}</span>
+                  <span
+                    class="skm-scope-pill"
+                    :class="'skm-scope-pill--' + normalizedSkillScope(activePreviewSkill)"
+                    >{{ skillScopeLabel(activePreviewSkill.scope) }}</span
+                  >
+                </div>
+                <div class="skm-pv-id">{{ activePreviewSkill.skill_name }}</div>
+                <div class="skm-pv-meta">
+                  <span v-if="activePreviewSkill.agent_type" class="skm-pv-chip"
+                    >{{ activePreviewSkill.agent_type }}</span
+                  >
+                  <span
+                    v-if="skillPanel.previewDetail && skillPanel.previewDetail.version"
+                    class="skm-pv-chip"
+                    >v{{ skillPanel.previewDetail.version }}</span
+                  >
+                  <span
+                    v-if="
+                      skillPanel.previewDetail &&
+                      Array.isArray(skillPanel.previewDetail.scenes) &&
+                      skillPanel.previewDetail.scenes.length
+                    "
+                    class="skm-pv-chip"
+                    >{{
+                      t('dv2.skill_preview_scene_refs', {
+                        count: skillPanel.previewDetail.scenes.length,
+                      })
+                    }}</span
+                  >
+                  <span
+                    v-if="normalizedSkillScope(activePreviewSkill) === 'user' && activePreviewSkill.owner_id"
+                    class="skm-pv-chip"
+                    >{{
+                      t('dv2.skill_preview_owner', { owner: activePreviewSkill.owner_id })
+                    }}</span
+                  >
+                </div>
+                <p v-if="activePreviewSkill.description" class="skm-pv-desc">
+                  {{ activePreviewSkill.description }}
+                </p>
+              </div>
+              <div class="skm-pv-body">
+                <div class="skm-pv-section-label">{{ t('dv2.skill_preview_title') }}</div>
+                <div v-if="skillPanel.previewLoading" class="skm-pv-state">
+                  {{ t('dv2.skill_preview_loading') }}
+                </div>
+                <div v-else-if="skillPanel.previewDetail && skillPanel.previewDetail.content" class="skm-pv-md-wrap">
+                  <!-- eslint-disable-next-line vue/no-v-html — renderSkillPreviewHtml escapes frontmatter and delegates body to window.renderMarkdown (XSS-escaped before marked.parse) -->
+                  <div class="skm-pv-md skm-pv-md--rendered" v-html="renderedSkillPreviewHtml"></div>
+                </div>
+                <div v-else-if="skillPanel.previewError" class="skm-pv-state skm-pv-state--muted">
+                  {{ skillPanel.previewError }}
+                </div>
+                <div v-else class="skm-pv-state skm-pv-state--muted">
+                  {{ t('dv2.skill_preview_empty_md') }}
+                </div>
+              </div>
+            </template>
+            <div v-else class="skm-pv-empty">
+              <div class="skm-pv-empty-icon">✦</div>
+              <div class="skm-pv-empty-text">{{ t('dv2.skill_preview_placeholder') }}</div>
+            </div>
+          </aside>
         </div>
 
         <div class="skm-foot">
@@ -1830,6 +2006,14 @@
 
 <script setup>
 import { providerFromRepoKey } from '../lib/repo-provider.js'
+import {
+  SKILL_PREVIEW_CACHE_MAX_ENTRIES,
+  buildSkillPickerView,
+  createSkillPreviewCache,
+  createSkillPreviewLoader,
+  normalizedSkillScope,
+  renderSkillPreviewHtml,
+} from '../lib/skillPicker.js'
 import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
@@ -1838,6 +2022,15 @@ import { pluginsEnabled, uiConfig } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
+import { toLegacy, toRole, agentText } from '../lib/roles.js'
+import {
+  NAMING_PRESETS,
+  applyNamingPreset as applyNamingPresetToNodes,
+  getNamingPreset,
+  resolveNamingPresetAction,
+  resolveNodeDisplayName,
+  resolveNodeDuty,
+} from '../lib/naming-presets.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -1855,11 +2048,11 @@ const G = globalThis
 
 // ═══ 常量 ═══
 const AGENT_META = {
-  vod: { icon: '🔍', label: 'VOD', color: '#ff2d92' },
-  issue: { icon: '📋', label: 'Issue', color: 'var(--r)' },
-  coding: { icon: '💻', label: 'Coding', color: 'var(--a-text)' },
-  qa: { icon: '🧪', label: 'QA', color: '#af52de' },
-  sre: { icon: '⚙️', label: 'SRE', color: '#ff9f0a' },
+  vod: { icon: '🔍', label: 'Aligner', color: '#ff2d92' },
+  issue: { icon: '📋', label: 'Planner', color: 'var(--r)' },
+  coding: { icon: '💻', label: 'Generator', color: 'var(--a-text)' },
+  qa: { icon: '🧪', label: 'Validator', color: '#af52de' },
+  sre: { icon: '⚙️', label: 'Releaser', color: '#ff9f0a' },
   chat: { icon: '💬', label: 'Chat', color: 'var(--g)' },
 }
 const SCENE_ICONS = {
@@ -1930,6 +2123,9 @@ const loadError = ref('')
 // 主页
 const dashData = ref(null)
 const scenes = ref([])
+const devScene = computed(() =>
+  String((dashData.value || {}).dev_scene || '').trim()
+)
 // Issue #501：场景列表分页/检索（页码与检索词以 window._sceneList* 为准，app.js loadDash 读取）
 const sceneTotal = ref(0)
 const scenePage = ref(1)
@@ -2218,6 +2414,8 @@ const detailPrSub = ref(false)
 // 编辑/创建共用
 const editNodes = ref([])
 const flowEditing = ref(false)
+const namingPresetId = ref(NAMING_PRESETS[0].id)
+const editNaming = ref({})
 // 创建
 const createName = ref('')
 const createDesc = ref('')
@@ -2353,9 +2551,32 @@ const skillPanel = reactive({
   currentKey: '',
   nameCounts: {},
   q: '',
+  scopeFilter: 'all',
   skills: [],
+  previewLoading: false,
+  previewError: '',
+  previewDetail: null,
 })
 const skillPickCache = {}
+const renderedSkillPreviewHtml = computed(() =>
+  renderSkillPreviewHtml(
+    skillPanel.previewDetail && skillPanel.previewDetail.content,
+    G.window && G.window.renderMarkdown
+  )
+)
+const skillPreviewLoader = createSkillPreviewLoader({
+  cache: createSkillPreviewCache(SKILL_PREVIEW_CACHE_MAX_ENTRIES),
+  fetchDetail(skill, repoName) {
+    const qs = repoName ? '?repo=' + encodeURIComponent(repoName) : ''
+    return API().get('/skills/by-id/' + encodeURIComponent(String(skill.skill_id)) + qs)
+  },
+})
+function skillScopeLabel(scope) {
+  const s = normalizedSkillScope({ scope })
+  if (s === 'repo') return t('dv2.skill_scope_repo_short')
+  if (s === 'user') return t('dv2.skill_scope_user_short')
+  return t('dv2.skill_scope_official_short')
+}
 // Issue #978：下拉选择以唯一键（skill_id 优先，回退 scope:skill_name）为标识，
 // 官方/仓库/个人三档可同名，裸 skill_name 会互相覆盖显示名与勾选态
 function skillKeyOf(s) {
@@ -2785,6 +3006,8 @@ const engineDetachHint = ref('')
 const sceneTagsCache = ref(null)
 // 复制/删除/推荐弹窗
 const copyDlg = reactive({ open: false, name: '' })
+// 复制到个人 Loop 仓库：官方市场技能保持引用，非官方技能补同名个人技能（幂等）
+const copyPersonal = reactive({ busy: false })
 const deleteDlg = reactive({ open: false, id: '', name: '' })
 // Issue #4041：选中个人（user 档）技能落库前二次确认（全仓共享个人资产风险）
 const skillConfirm = reactive({ open: false, name: '', owner: '', key: '' })
@@ -3019,10 +3242,46 @@ function agentIcon(tag) {
   return (AGENT_META[tag] || {}).icon || '◈'
 }
 function agentLabel(tag) {
-  return (AGENT_META[tag] || {}).label || tag
+  // 2026-12-28 用户拍板：新建场景节点默认显示角色名（vod→Aligner），用户可改
+  const role = toRole(tag)
+  return role.charAt(0).toUpperCase() + role.slice(1)
 }
 function agentDesc(tag) {
-  return t('desc_' + tag)
+  const role = toRole(tag)
+  const localized = agentText(
+    function (key) {
+      return G.I18N.t(key)
+    },
+    role,
+    'desc'
+  )
+  return localized || t('desc_' + toLegacy(role))
+}
+function namingT(key, params) {
+  if (!G.I18N || typeof G.I18N.t !== 'function') return key
+  return G.I18N.t(key, params)
+}
+function namingPresetLabel(preset) {
+  const p = typeof preset === 'string' ? getNamingPreset(preset) : preset
+  if (!p) return ''
+  const text = namingT(p.labelKey)
+  return text && text !== p.labelKey ? text : p.id
+}
+function nodeDisplayName(node) {
+  const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
+  return resolveNodeDisplayName(node, namingT, function () {
+    return agentLabel(tag)
+  })
+}
+function nodeRoleTag(node) {
+  const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
+  return agentLabel(tag)
+}
+function nodeDuty(node) {
+  const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
+  return resolveNodeDuty(node, namingT, function () {
+    return agentDesc(tag)
+  })
 }
 function canToggle(tag) {
   // 2026-11-27：全放开——场景编辑/新建场景里所有角色（含 VOD、Issue）都可取消。
@@ -3702,7 +3961,7 @@ function loopRingHtml(nodes) {
   const stages = phases
     .map((p) => {
       const tags = p.nodes
-        .map((n) => `<span class="wb-lr-tag">${esc(loopNodeTag(n))}</span>`)
+        .map((n) => `<span class="wb-lr-tag">${esc(nodeDisplayName(n))}</span>`)
         .join('')
       return (
         `<div class="wb-lr-stage ${p.slot}${p.nodes.length ? '' : ' off'}">` +
@@ -3716,8 +3975,8 @@ function loopRingHtml(nodes) {
     const on = phases[i].nodes.length > 0
     return (
       `<linearGradient id="lp-ring-${ringUid}-${i}" gradientUnits="userSpaceOnUse" x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}">` +
-      `<stop offset="0" stop-color="${on ? 'var(--scope-user-1)' : 'var(--b)'}"/>` +
-      `<stop offset="1" stop-color="${on ? 'var(--pu)' : 'var(--b-strong)'}"/></linearGradient>`
+      `<stop offset="0" stop-color="${on ? 'var(--loop-ring-on-1)' : 'var(--loop-ring-off-1)'}"/>` +
+      `<stop offset="1" stop-color="${on ? 'var(--loop-ring-on-2)' : 'var(--loop-ring-off-2)'}"/></linearGradient>`
     )
   }).join('')
   const arcs = RING_ARCS.map(
@@ -4206,6 +4465,8 @@ function serializeNodes(nodes) {
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
       engine_priorities: n.engine_priorities || {},
+      display_name: n.display_name || '',
+      duty: n.duty || '',
     }
   })
 }
@@ -4231,6 +4492,8 @@ function applyDraftNodes(draft) {
       en.engine_runtime_uids = dn.engine_runtime_uids || []
       en.engine_selector = dn.engine_selector || {}
       en.engine_priorities = dn.engine_priorities || {}
+      en.display_name = dn.display_name || ''
+      en.duty = dn.duty || ''
     }
   })
   return true
@@ -4262,6 +4525,9 @@ function enterCreateMode() {
   editNodes.value = ALL_AGENTS.map((at) => ({
     id: at,
     tag: at,
+    // 2026-12-28 用户拍板：新建场景节点默认显示角色名（vod→Aligner），用户可改
+    display_name: toRole(at).charAt(0).toUpperCase() + toRole(at).slice(1),
+    duty: '',
     skill: '',
     skill_id: 0,
     soul: '',
@@ -4511,27 +4777,34 @@ function scopeViolationHint(v) {
 function buildNodesPayload(nodes) {
   return nodes
     .filter((n) => n.enabled && nodeConfigured(n))
-    .map((n, i, arr) => ({
-      id: n.id,
-      tag: n.tag,
-      skill: String(n.skill || '').trim(),
-      skill_id: n.skill_id || 0,
-      soul: soulText(n),
-      soul_name: String(n.soul_name || '').trim(),
-      mode: n.mode || 'emit',
-      next: i < arr.length - 1 ? arr[i + 1].id : 'done',
-      handoff: i < arr.length - 1 ? 'a2a' : 'complete',
-      skip: n.skip || [],
-      enabled: true,
-      plugins: n.plugins || [],
-      plugin_pending: n.plugin_pending || [],
-      plugin_user_confirmed: n.plugin_user_confirmed || [],
-      // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
-      engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
-      engine_runtime_uids: n.engine_runtime_uids || [],
-      engine_selector: n.engine_selector || {},
-      engine_priorities: n.engine_priorities || {},
-    }))
+    .map(function (n, i, arr) {
+      const row = {
+        id: n.id,
+        tag: n.tag,
+        skill: String(n.skill || '').trim(),
+        skill_id: n.skill_id || 0,
+        soul: soulText(n),
+        soul_name: String(n.soul_name || '').trim(),
+        mode: n.mode || 'emit',
+        next: i < arr.length - 1 ? arr[i + 1].id : 'done',
+        handoff: i < arr.length - 1 ? 'a2a' : 'complete',
+        skip: n.skip || [],
+        enabled: true,
+        plugins: n.plugins || [],
+        plugin_pending: n.plugin_pending || [],
+        plugin_user_confirmed: n.plugin_user_confirmed || [],
+        // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
+        engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
+        engine_runtime_uids: n.engine_runtime_uids || [],
+        engine_selector: n.engine_selector || {},
+        engine_priorities: n.engine_priorities || {},
+      }
+      const dn = String(n.display_name || '').trim()
+      const duty = String(n.duty || '').trim()
+      if (dn) row.display_name = dn
+      if (duty) row.duty = duty
+      return row
+    })
 }
 function collectLinkedRepos() {
   return linkedRepos.value
@@ -4653,8 +4926,8 @@ function toggleAgent(agentType) {
     // Issue #3564：禁用时同清孤儿优先级，防启用后未重开引擎弹窗带旧键保存触发 strict 400
     node.engine_priorities = {}
     // 停掉 VOD 时解除它给 SRE 打的「技能已内置」锁，避免 SRE 被永久留在关闭态
-    if ((node.tag || node.id) === 'vod') {
-      const sreNode = editNodes.value.find((n) => (n.tag || n.id) === 'sre')
+    if (toRole(node.tag || node.id) === 'aligner') {
+      const sreNode = editNodes.value.find((n) => toRole(n.tag || n.id) === 'releaser')
       if (sreNode) sreNode.lockedByVodSkill = false
     }
   }
@@ -4677,6 +4950,11 @@ function openSkillModal(agentType, initialMode) {
   skillPanel.currentId = node ? node.skill_id || 0 : 0
   skillPanel.currentKey = ''
   skillPanel.q = ''
+  skillPanel.scopeFilter = 'all'
+  skillPanel.previewLoading = false
+  skillPanel.previewError = ''
+  skillPanel.previewDetail = null
+  skillPreviewLoader.reset()
   skillPanel.skills = []
   skillPanel.open = true
   // 加载技能
@@ -4716,42 +4994,69 @@ function openSkillModal(agentType, initialMode) {
         picked = hits.length === 1 ? hits[0] : null
       }
       skillPanel.currentKey = picked ? skillKeyOf(picked) : ''
+      if (picked) loadSkillPreview(picked)
     })
     .catch(function () {
       skillPanel.skills = []
       app().showToast(t('skill_load_failed') || '技能列表加载失败')
     })
 }
-const skillGroups = computed(() => {
-  const q = skillPanel.q.toLowerCase().trim()
-  const list = q
-    ? skillPanel.skills.filter((s) =>
-        [s.skill_name, s.display_name, s.description].join(' ').toLowerCase().includes(q)
-      )
-    : skillPanel.skills.slice()
-  const groups = [
-    { key: 'official', label: t('dv2.skill_official') },
-    { key: 'repo', label: t('dv2.skill_repo') },
-    { key: 'user', label: t('dv2.skill_user') },
+const activePreviewSkill = computed(() => {
+  if (!skillPanel.skills.length) return null
+  if (skillPanel.currentKey) {
+    const exact = skillPanel.skills.find((s) => skillKeyOf(s) === skillPanel.currentKey)
+    if (exact) return exact
+  }
+  if (skillPanel.current) {
+    const hits = skillPanel.skills.filter((s) => s.skill_name === skillPanel.current)
+    if (hits.length === 1) return hits[0]
+  }
+  return null
+})
+function loadSkillPreview(skill) {
+  const repo = currentRepo()
+  const repoName = repo && repo.fullName ? repo.fullName : ''
+  return skillPreviewLoader.load(skill, repoName, {
+    onState({ loading, detail, errorKey }) {
+      skillPanel.previewLoading = loading
+      skillPanel.previewDetail = detail
+      skillPanel.previewError = errorKey ? t(errorKey) : ''
+    },
+  })
+}
+const skillPickerView = computed(() =>
+  buildSkillPickerView(skillPanel.skills, skillPanel.q, skillPanel.scopeFilter)
+)
+const skillScopeTabs = computed(() => {
+  const counts = skillPickerView.value.counts
+  return [
+    { key: 'all', label: t('dv2.skill_scope_all'), count: counts.all },
+    { key: 'official', label: t('dv2.skill_scope_official_short'), count: counts.official },
+    { key: 'repo', label: t('dv2.skill_scope_repo_short'), count: counts.repo },
+    { key: 'user', label: t('dv2.skill_scope_user_short'), count: counts.user },
   ]
-  return groups
-    .map(function (g) {
-      return {
-        key: g.key,
-        label: g.label,
-        items: list.filter((s) => (s.scope || 'official') === g.key),
-      }
-    })
-    .filter((g) => g.items.length)
+})
+const skillFilteredCount = computed(() => skillPickerView.value.filteredCount)
+const skillGroups = computed(() => {
+  const labels = {
+    official: t('dv2.skill_official'),
+    repo: t('dv2.skill_repo'),
+    user: t('dv2.skill_user'),
+  }
+  return skillPickerView.value.groups.map((g) => ({
+    key: g.key,
+    label: labels[g.key] || g.key,
+    items: g.items,
+  }))
 })
 // Issue #406：VOD 选「开发者声音分析（CLI 版）」这类技能时，SRE 能力已内置 →
 // 自动关闭 SRE 节点，避免 VOD 场景误配 SRE 引擎。
 const VOD_SKILL_LOCKS_SRE = /开发者声音分析|sound[-_ ]?analysis.*cli|cli.*sound[-_ ]?analysis/i
 function applySreLockForVodSkill(node, skillName) {
   const tag = node && (node.tag || node.id)
-  if (tag !== 'vod') return
+  if (toRole(tag) !== 'aligner') return
   const sre = editNodes.value.find(function (n) {
-    return (n.tag || n.id) === 'sre'
+    return toRole(n.tag || n.id) === 'releaser'
   })
   if (!sre) return
   const lock = VOD_SKILL_LOCKS_SRE.test(skillName || '')
@@ -4803,6 +5108,8 @@ function selectSkill(skillName, skillKey) {
   skillPanel.currentKey = skillKey || ''
   // 手工改选后旧 id 不再可信，交由 pickSkill 按唯一键从缓存重新解析
   skillPanel.currentId = 0
+  const hit = skillPanel.skills.find((s) => skillKeyOf(s) === skillKey) || null
+  loadSkillPreview(hit)
 }
 function confirmSkillPick() {
   // Issue #4041：选中个人（user 档）技能时先二次确认「全仓共享个人资产」风险。
@@ -4830,6 +5137,10 @@ function cancelPersonalSkill() {
 }
 function closeSkillModal() {
   skillPanel.open = false
+  skillPanel.previewLoading = false
+  skillPanel.previewDetail = null
+  skillPanel.previewError = ''
+  skillPreviewLoader.reset()
 }
 
 function closePluginModal() {
@@ -5035,6 +5346,7 @@ function stayEditing() {
 function discardUnsavedEdit() {
   flowEditing.value = false
   G.window._dashboardEditing = false
+  syncNamingPresetFromSaved()
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value ? detail.value.id : '')
   editBaseline.value = ''
@@ -5336,6 +5648,7 @@ function loadSceneDetail(sceneId) {
       const pipeline = scenePipeline ? scenePipeline.pipeline : scenePipelines.value[sceneId] || {}
       detail.value = scene
       viewNodes.value = (pipeline && pipeline.nodes) || []
+      syncNamingPresetFromSaved()
       agents.value = dashData2.agents || []
       agentEngines.value = dashData2.agent_engines || {}
       // Issue #3508：加载场景引擎健康双指标（独立兜底，失败不阻塞详情渲染）
@@ -5464,6 +5777,72 @@ function onInlineBlur(field) {
   }
   saveInlineEdit(field)
 }
+// ── 节点级原位编辑（仿场景名/描述模式）：点击变输入框，点外面/回车即保存 ──
+const nodeInlineEditing = ref('')
+
+// 退出编辑模式时，若节点内联编辑还开着（如 QA 标题正在编辑），一并关闭
+watch(flowEditing, function (on) {
+  if (!on) {
+    nodeInlineEditing.value = ''
+    nodeInlineVal.value = ''
+    nodeInlineNodeId.value = ''
+  }
+})
+const nodeInlineVal = ref('')
+const nodeInlineNodeId = ref('')
+
+// 新建场景模式：内联编辑只写回本地 editNodes（点创建时随 nodes payload 一次提交）
+function saveCreateNodeInline(node, field) {
+  if (nodeInlineEditing.value !== node.id + ':' + field) return
+  const trimmed = String(nodeInlineVal.value || '').trim()
+  nodeInlineEditing.value = ''
+  if (field === 'display_name' && !trimmed) return
+  const target = editNodes.value.find(function (n) { return n.id === node.id })
+  if (target) target[field] = trimmed
+}
+
+function enterNodeInline(node, field) {
+  nodeInlineEditing.value = node.id + ':' + field
+  nodeInlineNodeId.value = node.id
+  nodeInlineVal.value =
+    field === 'display_name'
+      ? node.display_name || nodeDisplayName(node) || ''
+      : node.duty || nodeDuty(node) || ''
+}
+
+function onNodeInlineBlur(node, field) {
+  if (nodeInlineEditing.value !== node.id + ':' + field) return
+  saveNodeInline(node, field)
+}
+
+function saveNodeInline(node, field) {
+  const trimmed = String(nodeInlineVal.value || '').trim()
+  const editing = nodeInlineEditing.value
+  nodeInlineEditing.value = ''
+  if (editing !== node.id + ':' + field) return
+  if (field === 'display_name' && !trimmed) return
+  // 写回本地节点对象
+  const target = (flowEditing.value ? editNodes.value : viewNodes.value).find(
+    function (n) { return n.id === node.id }
+  )
+  if (target) target[field] = trimmed
+  // 走既有场景更新（不新增端点）：把改后的 display_name/duty 放进 nodes payload 提交
+  API()
+    .put(
+      '/scenes/' +
+        encodeURIComponent(detail.value.id) +
+        '?repo=' +
+        encodeURIComponent(dashOwner.value + '/' + dashName.value),
+      { nodes: buildNodesPayload(flowEditing.value ? editNodes.value : viewNodes.value) }
+    )
+    .then(function () {
+      app().showToast(t('saved_ok') || '已保存')
+    })
+    .catch(function (e) {
+      app().showToast(e.detail?.message || e.message || (t('save_failed') || '保存失败'))
+    })
+}
+
 function enterInlineEdit(field) {
   if (field === 'name') {
     inlineName.value = detail.value.display_name || detail.value.name || ''
@@ -5564,6 +5943,7 @@ function enterFlowEdit() {
           })
           const originalNodes = (sc && sc.pipeline && sc.pipeline.nodes) || []
           buildEditNodes(originalNodes, agents.value)
+          editNaming.value = normalizeNamingMeta(detail.value && detail.value.naming)
           // 基线 = 服务端当前形态；若随后恢复了草稿，diff 自然为「有未保存改动」
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
@@ -5577,6 +5957,7 @@ function enterFlowEdit() {
           // 流程数据取不到仍允许进编辑态（用空节点兜底），但要留痕
           console.warn('[enterFlowEdit] 流程节点加载失败，进入空编辑态', e2)
           buildEditNodes(null, agents.value)
+          editNaming.value = normalizeNamingMeta(detail.value && detail.value.naming)
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
           G.window._dashboardEditing = true
@@ -5622,6 +6003,8 @@ function buildEditNodes(originalNodes, ags) {
         engine_runtime_uids: node.engine_runtime_uids || a.engine_runtime_uids || [],
         engine_selector: node.engine_selector || a.engine_selector || {},
         engine_priorities: node.engine_priorities || {},
+        display_name: node.display_name || '',
+        duty: node.duty || '',
       }
     }
     return {
@@ -5644,8 +6027,65 @@ function buildEditNodes(originalNodes, ags) {
       engine_runtime_uids: [],
       engine_selector: {},
       engine_priorities: {},
+      display_name: '',
+      duty: '',
     }
   })
+}
+function persistSceneNaming(nodes, naming, onSuccess) {
+  const sceneId = detail.value && detail.value.id
+  if (!sceneId) return
+  API()
+    .put(
+      '/scenes/' +
+        encodeURIComponent(sceneId) +
+        '?repo=' +
+        encodeURIComponent(dashOwner.value + '/' + dashName.value),
+      { nodes: nodes, naming: naming }
+    )
+    .then(function () {
+      if (detail.value) detail.value.naming = naming
+      if (typeof onSuccess === 'function') onSuccess()
+      app().showToast(t('scene_saved'))
+    })
+    .catch(function (e) {
+      app().showToast(t('save_failed', { msg: (e.detail && e.detail.message) || e.message }))
+    })
+}
+function normalizeNamingMeta(naming) {
+  return naming && typeof naming === 'object' && !Array.isArray(naming) ? naming : {}
+}
+function syncNamingPresetFromSaved() {
+  const saved =
+    detail.value && detail.value.naming && typeof detail.value.naming === 'object'
+      ? detail.value.naming.preset
+      : ''
+  namingPresetId.value = NAMING_PRESETS.some((p) => p.id === saved)
+    ? saved
+    : NAMING_PRESETS[0].id
+  editNaming.value = {}
+}
+function applyNamingPresetToSelection(presetId, restoreDefault) {
+  const action = resolveNamingPresetAction(presetId, restoreDefault)
+  namingPresetId.value = action.presetId
+  if (flowEditing.value) {
+    editNodes.value = applyNamingPresetToNodes(editNodes.value, action.presetId, namingT)
+    editNaming.value = restoreDefault ? {} : action.meta
+    return
+  }
+  const current = (detail.value && detail.value.nodes) || viewNodes.value || []
+  const next = applyNamingPresetToNodes(current, action.presetId, namingT)
+  const meta = restoreDefault ? {} : action.meta
+  persistSceneNaming(next, meta, function () {
+    viewNodes.value = next
+    if (detail.value) detail.value.nodes = next
+  })
+}
+function applySceneNaming(presetId) {
+  applyNamingPresetToSelection(presetId, false)
+}
+function restoreDefaultNaming() {
+  applyNamingPresetToSelection(NAMING_PRESETS[0].id, true)
 }
 function saveSceneEdit() {
   // Issue #5999：保存前 trim；启用节点必须 skill 或 Soul 至少其一
@@ -5654,13 +6094,14 @@ function saveSceneEdit() {
     app().showToast(soulErr)
     return
   }
+  const namingMeta = normalizeNamingMeta(editNaming.value)
   API()
     .put(
       '/scenes/' +
         encodeURIComponent(detail.value.id) +
         '?repo=' +
         encodeURIComponent(dashOwner.value + '/' + dashName.value),
-      { nodes: buildNodesPayload(editNodes.value) }
+      { nodes: buildNodesPayload(editNodes.value), naming: namingMeta }
     )
     .then(function () {
       G.window._dashboardEditing = false
@@ -5696,10 +6137,42 @@ function cancelSceneEdit() {
   G.window._dashboardEditing = false
   flowEditing.value = false
   editBaseline.value = ''
+  syncNamingPresetFromSaved()
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
 }
 // 复制场景（Issue #402）
+function copyToPersonal() {
+  const d = detail.value || {}
+  if (!d.id || copyPersonal.busy) return
+  const rk = (currentRepo() || {}).repoKey || ''
+  const repo = rk.indexOf(':') >= 0 ? rk.split(':').slice(1).join('/') : rk
+  copyPersonal.busy = true
+  G.API.post('/scenes/' + encodeURIComponent(d.id) + '/copy-to-personal', { repo: repo })
+    .then(function (r) {
+      const sk = (r && r.skills) || {}
+      // 重名时后端返回 renamed + suffix_key，后缀由当前语言拼装（不落中文进展示名）
+      let copiedName = (r && r.display_name) || ''
+      if (r && r.renamed) {
+        const sfx = G.I18N.t('skills.apply_scene_copy_suffix')
+        if (sfx && sfx.indexOf('skills.') !== 0) copiedName += sfx
+      }
+      G.app.showToast(
+        t('copy_to_personal_ok', {
+          name: copiedName,
+          copied: (sk.copied || []).length,
+          skipped: (sk.skipped || []).length,
+          official: (sk.official || []).length,
+        })
+      )
+    })
+    .catch(function (e) {
+      G.app.showToast((e && e.message) || t('copy_to_personal_failed'))
+    })
+    .finally(function () {
+      copyPersonal.busy = false
+    })
+}
 function copySceneFromDetail() {
   const sn = detail.value.display_name || detail.value.name || ''
   copyDlg.name = (sn + '-copy').slice(0, 40)
@@ -5939,7 +6412,7 @@ function loadScenePipePage(sceneId, page) {
     })
 }
 function stageLabel(stage) {
-  const map = { vod: 'VOD', issue: 'Issue', coding: 'Coding', qa: 'QA', sre: 'SRE', done: t('dv2.stage_done') }
+  const map = { vod: 'Aligner', issue: 'Planner', coding: 'Generator', qa: 'Validator', sre: 'Releaser', done: t('dv2.stage_done') }
   return map[stage] || stage
 }
 function pipeDuration(p) {
@@ -6017,7 +6490,8 @@ function openSceneRecommendModal() {
     .then(function (cfg) {
       if (!cfg) cfg = { fallback_scene: '', rules: [] }
       if (cfg.fallback_scene) recDlg.fallback = cfg.fallback_scene
-      else if (recDlg.scenes.length) recDlg.fallback = recDlg.scenes[0].id
+      else if (devScene.value && recDlg.scenes.some((s) => s.id === devScene.value))
+        recDlg.fallback = devScene.value
       recDlg.rules = (cfg.rules || []).map(function (r) {
         return { scene_id: r.scene_id, condition: r.condition }
       })
@@ -6477,6 +6951,19 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--c) 82%, transparent);
   box-shadow: 0 3px 16px rgba(0, 0, 0, 0.08);
 }
+.scn-row.is-default {
+  box-shadow: inset 3px 0 0 var(--a), 0 1px 4px rgba(0, 0, 0, 0.05);
+}
+.dbv-default-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--a) 12%, transparent);
+  color: var(--a-text);
+  border: 1px solid color-mix(in srgb, var(--a) 35%, transparent);
+  white-space: nowrap;
+}
 .scn-row-icon {
   width: 36px;
   height: 36px;
@@ -6881,7 +7368,7 @@ onBeforeUnmount(function () {
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin-top: 8px;
+  margin-bottom: 8px;
 }
 .ap-nd-plugtags {
   display: flex;
@@ -7015,6 +7502,17 @@ onBeforeUnmount(function () {
 }
 .dbv-soul-error {
   font-size: 10px;
+}
+.ap-nd-role {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+  vertical-align: middle;
+  flex-shrink: 0;
 }
 .dbv-soul-badge {
   display: inline-block;
@@ -7669,6 +8167,299 @@ onBeforeUnmount(function () {
     0 2px 10px rgba(0, 0, 0, 0.14);
   overflow: hidden;
 }
+.dbv-skillmodal--wide {
+  width: min(980px, calc(100vw - 32px));
+}
+.skm-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.skm-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 32px;
+  flex-wrap: wrap;
+}
+.skm-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--t3);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.skm-tab:hover {
+  color: var(--t);
+  border-color: color-mix(in srgb, var(--a) 35%, var(--hairline));
+}
+.skm-tab.on {
+  color: var(--a-text);
+  border-color: color-mix(in srgb, var(--a) 55%, transparent);
+  background: color-mix(in srgb, var(--a) 10%, var(--c));
+  font-weight: 600;
+}
+.skm-tab-count {
+  font-size: 10.5px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+.skm-well.skm-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 0;
+  min-height: 0;
+}
+.skm-well.skm-split > .skm-list,
+.skm-well.skm-split > .skm-preview {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  box-sizing: border-box;
+}
+.skm-preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--t) 2.5%, var(--c));
+  padding: 18px 22px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.skm-pv-head {
+  flex-shrink: 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+.skm-pv-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.skm-pv-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--t);
+}
+.skm-pv-id {
+  margin-top: 3px;
+  font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--t3);
+}
+.skm-pv-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.skm-pv-chip {
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--t) 6%, transparent);
+  color: var(--t2, var(--t));
+}
+.skm-pv-desc {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--t2, var(--t));
+}
+.skm-pv-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  margin-top: 12px;
+}
+.skm-pv-section-label {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--t3);
+  margin-bottom: 8px;
+}
+.skm-pv-md-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--c);
+  padding: 12px;
+}
+.skm-pv-md {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--t);
+  word-break: break-word;
+}
+.skm-pv-md--rendered :deep(h1),
+.skm-pv-md--rendered :deep(h2),
+.skm-pv-md--rendered :deep(h3),
+.skm-pv-md--rendered :deep(h4) {
+  margin: 12px 0 6px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--t);
+}
+.skm-pv-md--rendered :deep(h1) {
+  font-size: 14px;
+}
+.skm-pv-md--rendered :deep(h2) {
+  font-size: 13px;
+}
+.skm-pv-md--rendered :deep(h3),
+.skm-pv-md--rendered :deep(h4) {
+  font-size: 12px;
+}
+.skm-pv-md--rendered :deep(p) {
+  margin: 6px 0;
+}
+.skm-pv-md--rendered :deep(ul),
+.skm-pv-md--rendered :deep(ol) {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+.skm-pv-md--rendered :deep(li) {
+  margin: 3px 0;
+}
+.skm-pv-md--rendered :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--t) 7%, transparent);
+}
+.skm-pv-md--rendered :deep(pre) {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--t) 4%, var(--c));
+  overflow-x: auto;
+}
+.skm-pv-md--rendered :deep(pre code) {
+  padding: 0;
+  background: transparent;
+}
+.skm-pv-md--rendered :deep(blockquote) {
+  margin: 8px 0;
+  padding: 4px 10px;
+  border-left: 2px solid var(--hairline);
+  color: var(--t2, var(--t));
+}
+.skm-pv-md--rendered :deep(a) {
+  color: var(--a-text);
+}
+.skm-pv-md--rendered :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 11.5px;
+}
+.skm-pv-md--rendered :deep(th),
+.skm-pv-md--rendered :deep(td) {
+  border: 1px solid var(--hairline);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.skm-pv-md--rendered :deep(th) {
+  background: color-mix(in srgb, var(--t) 5%, transparent);
+  color: var(--t2, var(--t));
+  font-weight: 600;
+}
+.skm-pv-md--rendered :deep(.skm-pv-fm th) {
+  width: 110px;
+  white-space: nowrap;
+}
+.skm-pv-md-raw {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.skm-pv-state {
+  font-size: 12px;
+  color: var(--t3);
+  padding: 16px 0;
+}
+.skm-pv-state--muted {
+  opacity: 0.85;
+}
+.skm-pv-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--t3);
+  text-align: center;
+  padding: 20px;
+}
+.skm-pv-empty-icon {
+  font-size: 20px;
+  opacity: 0.45;
+}
+.skm-pv-empty-text {
+  font-size: 12px;
+  line-height: 1.5;
+  max-width: 220px;
+}
+.skm-scope-pill {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+.skm-scope-pill--official {
+  color: var(--t2, var(--t));
+  background: color-mix(in srgb, var(--t) 6%, transparent);
+  border-color: var(--hairline);
+}
+.skm-scope-pill--repo {
+  color: var(--a-text);
+  background: color-mix(in srgb, var(--a) 10%, transparent);
+  border-color: color-mix(in srgb, var(--a) 30%, transparent);
+}
+.skm-scope-pill--user {
+  color: var(--chart-warn);
+  background: var(--chart-warn-soft);
+  border-color: color-mix(in srgb, var(--chart-warn) 35%, transparent);
+}
+@media (max-width: 820px) {
+  .skm-well.skm-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(180px, 38%);
+  }
+  .skm-preview {
+    border-left: none;
+    border-top: 1px solid var(--hairline);
+  }
+}
 .skm-head {
   padding: 30px 32px 0;
   flex-shrink: 0;
@@ -7860,8 +8651,9 @@ onBeforeUnmount(function () {
 }
 .skm-line1 {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   min-width: 0;
 }
 .skm-name {
@@ -9402,4 +10194,83 @@ onBeforeUnmount(function () {
   margin-top: 12px;
   padding-top: 16px;
 }
+.dbv-namingbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+.dbv-namingbar-t {
+  font-size: 12px;
+  color: var(--t2);
+}
+.dbv-naming-select,
+.dbv-naming-input {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg2);
+  color: var(--t1);
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+/* 原位编辑：节点名/职责（编辑模式点击即改） */
+
+/* 节点原位点击编辑（编辑模式下） */
+.ap-nd-editable {
+  cursor: text;
+  padding: 1px 5px;
+  margin: -1px -5px;
+  border-radius: 6px;
+  transition: background 0.15s;
+}
+.ap-nd-editable:hover {
+  background: var(--bg2, rgba(0, 0, 0, 0.04));
+}
+.ap-nd-name-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border: 1px solid var(--line, rgba(127,127,127,.3));
+  border-radius: 6px;
+  background: var(--bg2, rgba(127,127,127,.08));
+  color: inherit;
+  outline: none;
+}
+.ap-nd-name-input:focus {
+  border-color: var(--a-text, #4c7ef1);
+  background: var(--bg2, rgba(127,127,127,.14));
+}
+.ap-nd-icon { flex: none; }
+.ap-nd-duty-input {
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 4px 6px;
+  border: 1px solid var(--line, rgba(127,127,127,.3));
+  border-radius: 6px;
+  background: var(--bg2, rgba(127,127,127,.08));
+  color: inherit;
+  outline: none;
+  resize: vertical;
+  font-family: inherit;
+}
+.ap-nd-duty-input:focus {
+  border-color: var(--a-text, #4c7ef1);
+  background: var(--bg2, rgba(127,127,127,.14));
+}
+.ap-nd-naming {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.dbv-naming-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 </style>

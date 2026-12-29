@@ -2,7 +2,7 @@
 from src.kernel.user_ids import has_user_id, norm_uid
 import re, os, asyncio, time, json, uuid
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from typing import TYPE_CHECKING
 
@@ -27,6 +27,7 @@ from src.api.chat_session_env import chat_session_env_extra
 
 from src.kernel.token_service import is_auth_401_error
 from src.kernel.owner_db import db_pair
+from src.kernel.agent_roles import agent_display_name
 
 db, db_lock = db_pair("runtime")
 
@@ -1874,7 +1875,7 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                         async for event_type, data in consume_stream_async(prompt, wsd, oc_sid, "chat",
                                                                            backend_name=backend, account=exec_account,
                                                                            user_token=user_token, user_id=user_id,
-                                                                           agent_name="Chat Agent",
+                                                                           agent_name=agent_display_name("chat"),
                                                                            agent_label=f"[Agent:chat|repo:{repository}]",
                                                                            env_extra=_direct_env):
                             _mu.feed(event_type, data)
@@ -1942,7 +1943,7 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                     _mu.finish(session_id=new_oc_session_id)
 
         record = {
-            "type": "chat", "time": datetime.utcnow().isoformat(),
+            "type": "chat", "time": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
             "success": exit_code == 0, "exit_code": exit_code,
             "actor": parsed.get("sender_id", ""),
             "account": exec_account,
@@ -2033,7 +2034,7 @@ def _bind_target_allowed(uid, repo_key: str) -> bool:
         return False
 
 def _bind_rejected_card(repo_key: str, unknown_user: bool = False) -> Card:
-    _hint = ("没识别到你的平台身份：先在 Chat Agent 页把这个飞书机器人关联到你的平台账号，"
+    _hint = (f"没识别到你的平台身份：先在 {agent_display_name('chat')} 页把这个飞书机器人关联到你的平台账号，"
              "再回来发 `/repo`。"
              if unknown_user else
              "发送 `/repo` 从已托管仓库里选一个。")

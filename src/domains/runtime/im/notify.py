@@ -5,14 +5,24 @@ import json
 import logging
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Iterable, Optional
 
 from src.kernel.issue_ident import native_issue_number, is_actionable_issue_number
 from src.kernel.owner_db import db_pair
+from src.kernel.agent_roles import agent_display_name
 
 db, db_lock = db_pair("runtime")
 
 from src.kernel.user_ids import norm_uid
+from src.domains.insight.observability.notify_degraded import (
+    REASON_NO_IM_TARGET,
+    REASON_NO_USER,
+    REASON_SEND_FAILED,
+    REASON_TARGET_RESOLUTION_ERROR,
+    record_notify_outcome,
+)
 
 log = logging.getLogger(__name__)
 
@@ -215,7 +225,7 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         if _k and _v and all(_k != k for k, _ in pairs):
             pairs.append((_k, _v))
     if _clip(stage):
-        pairs.append(("🧭 阶段", _clip(stage)))
+        pairs.append(("🧭 阶段", _clip(agent_display_name(stage))))
     if stalled_minutes and float(stalled_minutes) > 0:
         pairs.append(("⏱ 停滞时长", f"{int(round(float(stalled_minutes)))} 分钟"))
     if _clip(reason):
@@ -272,6 +282,8 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
                                        style=ButtonStyle.PRIMARY, url=retry_url)))
         if numbered:
             blocks.append(text_block(f"🔁 重派本阶段：{retry_url}"))
+
+    blocks.append(row_block(Action(id="help", label="❓ 帮助")))
 
     tone = {"awaiting": Tone.WARNING, "pending_review": Tone.WARNING,
             "done": Tone.SUCCESS, "error": Tone.DANGER, "handoff_alert": Tone.DANGER,
@@ -337,6 +349,7 @@ def _db_cursor():
 
 
 def active_targets(user_id: int | str) -> list[dict]:
+    """返回用户可用的 IM 目标；解析失败时记录告警并抛出，由调用方决定降级口径。"""
     from src.domains.mgmt import public as mgmt_public
     out: list[dict] = []
     seen: set[str] = set()
@@ -345,7 +358,7 @@ def active_targets(user_id: int | str) -> list[dict]:
             rows = mgmt_public.installation_user_active_rows_any(user_id, cursor=_cur)
     except Exception as e:
         log.warning("[im-notify] list installations failed user=%s: %s", user_id, e)
-        return out
+        raise
     for inst_id, ctype, _raw in rows or []:
         ct = str(ctype or "").strip().lower()
         if not ct or ct in seen:
@@ -804,7 +817,13 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
     eng = engine if engine is not None else _engine()
     note = f"发送时间：{time.strftime('%Y-%m-%d %H:%M')}"
 
-    pick = list(targets) if targets is not None else await asyncio.to_thread(active_targets, uid)
+    if targets is not None:
+        pick = list(targets)
+    else:
+        try:
+            pick = await asyncio.to_thread(active_targets, uid)
+        except Exception:
+            pick = []
 
     if kind in _STALL_KINDS:
         pick = _order_targets_by_mru(uid, pick)
@@ -896,29 +915,59 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
     return {"sent": sent, "failed": failed, "skipped": skipped}
 
 
-def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
-                        repo_key: str = "", issue_number: int = 0, conv_id: str = "",
-                        issue_title: str = "", pr_titles=None, event_url: str = "",
-                        event_key: str = "", card_fields: Iterable | None = None,
-                        attempt: int = 0, stage: str = "",
-                        stalled_minutes: float = 0, reason: str = "",
-                        question_text: str = "", retry_url: str = "") -> bool:
+NOTIFY_KIND_AWAITING = "awaiting"
+
+
+class NotifyOutcomeState(str, Enum):
+    QUEUED = "queued"
+    NO_TARGET = "no_target"
+    NO_USER = "no_user"
+    SEND_FAILED = "send_failed"
+
+
+@dataclass(frozen=True)
+class NotifyOutcome:
+    state: NotifyOutcomeState
+    reason: str = ""
+    targets: int = 0
+    deliverable: int = 0
+    handled: bool = False
+
+
+def enqueue_user_notify_outcome(user_id, kind: str, text: str, *, dedupe: bool = True,
+                                repo_key: str = "", issue_number: int = 0, conv_id: str = "",
+                                issue_title: str = "", pr_titles=None, event_url: str = "",
+                                event_key: str = "", card_fields: Iterable | None = None,
+                                attempt: int = 0, stage: str = "",
+                                stalled_minutes: float = 0, reason: str = "",
+                                question_text: str = "", retry_url: str = "") -> NotifyOutcome:
+    """同步入队并返回「已入队 / 无用户 / 无目标 / 发送失败」出口。
+
+    ``state`` 与 ``reason`` 供调用方判定是否降级；``handled`` 保持布尔入口语义，
+    任一目标被处理即为 True（含绑定缺失落 failed 行）。落库行为与
+    ``enqueue_user_notify`` 一致。
+    """
     from src.domains.runtime.im import outbox as OB
 
     uid = norm_uid(user_id or 0)
     if not uid:
-        return False
-    if pref_denied(uid, repo_key, kind):
-        return False
+        record_notify_outcome(NotifyOutcomeState.NO_USER.value, kind)
+        return NotifyOutcome(state=NotifyOutcomeState.NO_USER, reason=REASON_NO_USER)
     try:
         targets = active_targets(uid)
-    except Exception as e:
-        log.warning("[im-notify] enqueue_user_notify targets failed user=%s: %s", uid, e)
-        return False
+    except Exception:  # noqa: BLE001
+        record_notify_outcome(NotifyOutcomeState.SEND_FAILED.value, kind)
+        return NotifyOutcome(state=NotifyOutcomeState.SEND_FAILED,
+                             reason=REASON_TARGET_RESOLUTION_ERROR)
     if not targets:
-        return False
+        record_notify_outcome(NotifyOutcomeState.NO_TARGET.value, kind)
+        return NotifyOutcome(state=NotifyOutcomeState.NO_TARGET,
+                             reason=REASON_NO_IM_TARGET)
+    target_count = len(targets)
+    handled = False
+    deliverable = 0
 
-    queued = False
+    # Issue #5453：MRU/降级注明只用于停滞类；其余 kind 保持既有顺序与文案。
     _paused_types: list[str] = []
     _paused_insts: set[str] = set()
     if kind in _STALL_KINDS:
@@ -948,24 +997,49 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
                                     stalled_minutes=stalled_minutes, reason=reason,
                                     question_text=question_text, retry_url=retry_url)
             _ev_key = event_key or (_event_bucket() if kind == "handoff_alert" else "")
-            track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst,
-                                    event_key=_ev_key)
+            track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst, _ev_key)
             if not cid:
                 OB.enqueue(out_track_id=track, installation_id=inst,
                            channel_type=ctype, channel_chat_id="", payload=payload,
                            expires_at=OB.new_expiry(), status="failed",
                            last_error="no_binding", replace=not dedupe)
-                queued = True
+                handled = True
                 continue
             if OB.enqueue(out_track_id=track, installation_id=inst,
                           channel_type=ctype, channel_chat_id=cid, payload=payload,
                           expires_at=OB.new_expiry(), replace=not dedupe):
-                queued = True
+                handled = True
+                deliverable += 1
             else:
-                queued = True
-        except Exception as e:
+                # 已有同 track 行（去重）：命中即视为已入队，不再重复投递
+                handled = True
+                deliverable += 1
+        except Exception as e:  # noqa: BLE001
             log.warning("[im-notify] enqueue failed inst=%s: %s", inst, e)
-    return queued
+    if not deliverable:
+        record_notify_outcome(NotifyOutcomeState.SEND_FAILED.value, kind, deliverable)
+        return NotifyOutcome(state=NotifyOutcomeState.SEND_FAILED,
+                             reason=REASON_SEND_FAILED, targets=target_count,
+                             deliverable=deliverable, handled=handled)
+    record_notify_outcome(NotifyOutcomeState.QUEUED.value, kind, deliverable)
+    return NotifyOutcome(state=NotifyOutcomeState.QUEUED, reason="",
+                         targets=target_count, deliverable=deliverable, handled=handled)
+
+
+def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
+                        repo_key: str = "", issue_number: int = 0, conv_id: str = "",
+                        issue_title: str = "", pr_titles=None, event_url: str = "",
+                        event_key: str = "", card_fields: Iterable | None = None,
+                        attempt: int = 0, stage: str = "",
+                        stalled_minutes: float = 0, reason: str = "",
+                        question_text: str = "", retry_url: str = "") -> bool:
+    return enqueue_user_notify_outcome(
+        user_id, kind, text, dedupe=dedupe, repo_key=repo_key,
+        issue_number=issue_number, conv_id=conv_id, issue_title=issue_title,
+        pr_titles=pr_titles, event_url=event_url, event_key=event_key,
+        card_fields=card_fields, attempt=attempt, stage=stage,
+        stalled_minutes=stalled_minutes, reason=reason,
+        question_text=question_text, retry_url=retry_url).handled
 
 
 def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
@@ -1184,7 +1258,8 @@ def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int 
 
 
 __all__ = ["notify_user", "notify_issue_event", "notify_issue_event_async",
-           "notify_repo_group", "schedule_notify",
+           "notify_repo_group", "schedule_notify", "enqueue_user_notify",
+           "enqueue_user_notify_outcome", "NotifyOutcome", "NotifyOutcomeState",
            "build_card", "build_cards_from_payload", "active_targets", "p2p_chat_id",
            "stats", "issue_url", "resolve_engine", "set_running_app", "pref_denied",
            "pref_denied_many"]
