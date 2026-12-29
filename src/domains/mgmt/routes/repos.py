@@ -119,14 +119,6 @@ def _env_nonneg_int(name: str) -> int:
         return 0
 
 
-def _blocked_list_default_limit() -> int:
-    return _env_nonneg_int("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT")
-
-
-def _blocked_list_max_limit() -> int:
-    return _env_nonneg_int("GRAPE_BLOCKED_LIST_MAX_LIMIT")
-
-
 def _resolve_probe_stale_batch(raw=None) -> int:
     if raw is None:
         raw = os.environ.get("PROBE_STALE_BATCH")
@@ -4496,77 +4488,6 @@ def _wait_managed_meta_refresh(timeout: float = 0) -> bool:
 def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> None:
     _managed_meta_refresh_mod.schedule(user, repos)
 
-
-@router.get("/agent-identity/inventory", operation_id="repos_identity_inventory",
-            summary="Inventory path B repos needing bot identity",
-            description="Inventory existing path B repos for batch bot-identity repair.")
-def list_agent_identity_inventory(provider: str = "gitcode",
-                                  user: dict = Depends(require_admin)):
-    from src.domains.mgmt.user.repo_manager import (
-        inventory_owner_fallback_repos, get_repair_batch_state)
-    rows = inventory_owner_fallback_repos(provider)
-    return {"provider": provider, "repos": rows, "count": len(rows),
-            "repair": get_repair_batch_state(provider)}
-
-
-@router.post("/agent-identity/repair", operation_id="repos_identity_repair",
-             summary="Repair path B repos bot identity",
-             description="Batch repair existing path B repos; failures go to blocked list.")
-def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
-    from src.domains.mgmt.user.repo_manager import (
-        repair_owner_fallback_repos, start_repair_owner_fallback_repos)
-    provider = str((body or {}).get("provider") or "gitcode")
-    dry_run = bool((body or {}).get("dry_run", True))
-    if dry_run:
-        return repair_owner_fallback_repos(provider, dry_run=True)
-    _state = start_repair_owner_fallback_repos(
-        provider, actor_user_id=str(user.get("id") or ""))
-    return {"mode": "execute", "provider": provider, "accepted": True,
-            "started": bool(_state.get("started")),
-            "batch_id": _state.get("batch_id", "")}
-
-
-@router.get("/agent-identity/blocked", operation_id="repos_blocked_identities",
-            summary="List blocked agent identities",
-            description="Management visibility for path B upgrade blocked repos.")
-def list_blocked_agent_identity_repos(provider: str = "",
-                                      offset: int = Query(0, ge=0),
-                                      limit: int | None = Query(None, ge=1),
-                                      user: dict = Depends(require_org_member)):
-    _default_limit = _blocked_list_default_limit()
-    _max_limit = _blocked_list_max_limit()
-    if limit is None and _default_limit > 0:
-        limit = _default_limit
-    if limit is not None and _max_limit > 0 and limit > _max_limit:
-        raise HTTPException(status_code=422, detail={
-            "code": 422, "error_code": "BLOCKED_LIST_LIMIT_EXCEEDED",
-            "message": f"limit 超过配置上限 {_max_limit}"})
-    if not str((user or {}).get("id") or "").strip():
-        return {"provider": provider, "blocked_repos": [], "count": 0}
-    _start = time.monotonic()
-    _outcome = "error"
-    try:
-        with feature_span("repo.agent_identity.blocked", {"provider": provider}), \
-                feature_profile({"feature": "repo_agent_identity",
-                                 "operation": "blocked",
-                                 "provider": provider}):
-            org_id = str(user.get("org_id", "") or "")
-            _personal_org = False
-            if org_id:
-                try:
-                    from src.domains.mgmt.user.org_db import is_org_personal
-                    _personal_org = bool(is_org_personal(org_id))
-                except Exception:
-                    _personal_org = False
-            rows = user_db.get_path_b_blocked_repos(
-                provider, user_id=str(user.get("id") or ""), org_id=org_id,
-                personal_org=_personal_org, offset=offset, limit=int(limit or 0))
-            _outcome = "ok"
-            return {"provider": provider, "blocked_repos": rows,
-                    "count": len(rows)}
-    finally:
-        _observe_agent_identity("blocked", outcome=_outcome, provider=provider,
-                                elapsed=time.monotonic() - _start)
 
 def _derived_agent_identity(repo_key: str, has_bot: bool, hosted: bool,
                             blocked_keys: set) -> str:

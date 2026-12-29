@@ -174,7 +174,6 @@ def test_cross_platform_comment_guard_uses_canonical_repo_key(monkeypatch):
 
 
 def test_execute_repair_returns_accepted_and_runs_in_background(monkeypatch):
-    from src.domains.mgmt.routes import repos as R
     from src.domains.mgmt.user import repo_manager as rm
 
     started = threading.Event()
@@ -188,14 +187,13 @@ def test_execute_repair_returns_accepted_and_runs_in_background(monkeypatch):
         return {"mode": "execute", "provider": provider, "repaired": [], "fallback": []}
 
     monkeypatch.setattr(rm, "repair_owner_fallback_repos", _fake)
-    out = R.run_agent_identity_repair(
-        {"provider": "gitcode", "dry_run": False}, user={"id": "admin"})
-    assert out["mode"] == "execute" and out["provider"] == "gitcode"
+    out = rm.start_repair_owner_fallback_repos(
+        "gitcode", actor_user_id="admin")
     assert out["accepted"] is True and out["started"] is True
     assert out["batch_id"].startswith("repair-gitcode-")
     assert started.wait(2.0)
-    out2 = R.run_agent_identity_repair(
-        {"provider": "gitcode", "dry_run": False}, user={"id": "admin"})
+    out2 = rm.start_repair_owner_fallback_repos(
+        "gitcode", actor_user_id="admin")
     assert out2["started"] is False and out2["batch_id"] == out["batch_id"]
     assert seen == [("gitcode", False, "admin")]
     release.set()
@@ -224,8 +222,6 @@ def test_identity_tuning_env_defaults_overrides_and_invalid(monkeypatch):
         "GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS",
         "GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS",
         "GRAPE_AUTO_UPGRADE_SUCCESS_DELAY_SECONDS",
-        "GRAPE_BLOCKED_LIST_DEFAULT_LIMIT",
-        "GRAPE_BLOCKED_LIST_MAX_LIMIT",
         "GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -238,8 +234,6 @@ def test_identity_tuning_env_defaults_overrides_and_invalid(monkeypatch):
     assert rm._repair_throttle_seconds() == 0.0
     assert udb._auto_upgrade_block_delay() == 0.0
     assert udb._auto_upgrade_success_delay() == 0.0
-    assert R._blocked_list_default_limit() == 0
-    assert R._blocked_list_max_limit() == 0
     assert aim._norm_outcome("a" * 80) == "a" * 80
 
     monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL", "7.5")
@@ -250,8 +244,6 @@ def test_identity_tuning_env_defaults_overrides_and_invalid(monkeypatch):
     monkeypatch.setenv("GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS", "0.3")
     monkeypatch.setenv("GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS", "0.25")
     monkeypatch.setenv("GRAPE_AUTO_UPGRADE_SUCCESS_DELAY_SECONDS", "1.5")
-    monkeypatch.setenv("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT", "123")
-    monkeypatch.setenv("GRAPE_BLOCKED_LIST_MAX_LIMIT", "456")
     monkeypatch.setenv("GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS", "5")
 
     assert tr._global_bot_config_cache_ttl(True) == 7.5
@@ -262,22 +254,18 @@ def test_identity_tuning_env_defaults_overrides_and_invalid(monkeypatch):
     assert rm._repair_throttle_seconds() == 0.3
     assert udb._auto_upgrade_block_delay() == 0.25
     assert udb._auto_upgrade_success_delay() == 1.5
-    assert R._blocked_list_default_limit() == 123
-    assert R._blocked_list_max_limit() == 456
     assert aim._norm_outcome("abcdefgh") == "abcde"
 
     monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL", "abc")
     monkeypatch.setenv("GRAPE_GLOBAL_BOT_CONFIG_CACHE_MAX", "-5")
     monkeypatch.setenv("GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS", "-1")
     monkeypatch.setenv("GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS", "nan")
-    monkeypatch.setenv("GRAPE_BLOCKED_LIST_DEFAULT_LIMIT", "oops")
     monkeypatch.setenv("GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS", "0")
 
     assert tr._global_bot_config_cache_ttl(True) == tr._REPO_BOT_CACHE_DEFAULT_TTL
     assert tr._global_bot_config_cache_max() == tr._REPO_BOT_CACHE_MAX_ENTRIES
     assert rm._repair_throttle_seconds() == 0.0
     assert udb._auto_upgrade_block_delay() == 0.0
-    assert R._blocked_list_default_limit() == 0
     assert aim._norm_outcome("a" * 80) == "a" * 80
 
 

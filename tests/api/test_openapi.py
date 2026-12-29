@@ -733,7 +733,6 @@ EXPECTED_PUBLIC = {
     "context_verify": ("get", "/api/context/verify"),
     "latency_report": ("post", "/api/latency/report"),
     "obs_alert_serial_pr_release": ("post", "/api/obs/alerts/serial-pr/release"),
-    "repos_blocked_identities": ("get", "/api/repos/agent-identity/blocked"),
 }
 
 NOT_IN_CONTRACT = [
