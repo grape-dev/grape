@@ -450,8 +450,8 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
 | Path | `{issue_id}` int |
-| 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
-| 返回 | 200；400 仅已取消可恢复；403；404 |
+| 出参 | 可恢复状态：`{"ok": true, "issue_id": ..., "status": "processing", "resumed": true}`（回到取消前 stage 继续流转）；已处于 `processing` 时幂等返回 `{"ok": true, "issue_id": ..., "status": "processing", "resumed": false, "dispatch": "skipped"}`，不重复派发 |
+| 返回 | 200（可恢复状态 `cancelled`/`failed`/`awaiting_input` 重新进入处理；已处于 `processing` 幂等返回 `resumed=false`）；400 其他状态不可恢复，`detail.message` 携带当前状态；403；404 |
 
 ### POST /api/issues/{issue_id}/reactivate — 回迁中转/失败态（Agent）
 
@@ -1220,8 +1220,8 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
 | Path | `{issue_id}` int |
-| 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
-| 返回 | 200；400 仅已取消可恢复；403；404 |
+| 出参 | 可恢复状态：`{"ok": true, "issue_id": ..., "status": "processing", "resumed": true}`（回到取消前 stage 继续流转）；已处于 `processing` 时幂等返回 `{"ok": true, "issue_id": ..., "status": "processing", "resumed": false, "dispatch": "skipped"}`，不重复派发 |
+| 返回 | 200（可恢复状态 `cancelled`/`failed`/`awaiting_input` 重新进入处理；已处于 `processing` 幂等返回 `resumed=false`）；400 其他状态不可恢复，`detail.message` 携带当前状态；403；404 |
 
 ### POST /api/issues/{issue_id}/reactivate — 回迁中转/失败态（Agent）
 

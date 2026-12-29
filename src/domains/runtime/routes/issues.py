@@ -3780,8 +3780,13 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         if not row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
         status, repo_key, issue_number = row[0], row[1], row[2]
+        if status == "processing":
+            return {"ok": True, "issue_id": issue_id, "resumed": False,
+                    "dispatch": "skipped", "status": status}
         if status not in RESUME_SOURCE_STATUSES:
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消、失败或等待输入的需求可恢复"})
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": f"仅已取消、失败或等待输入的需求可恢复（当前状态：{status}）"})
 
     out = await asyncio.to_thread(issue_resume_core, repo_key, issue_number, issue_id=issue_id)
     if out.get("dispatch") == "failed":
