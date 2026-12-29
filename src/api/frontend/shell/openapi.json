@@ -12798,7 +12798,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/agent-runtimes/{rid}": {
@@ -45068,10 +45068,44 @@
             "type": "string",
             "title": "Valid Until",
             "default": ""
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/CreateApiKeyGrant"
+            },
+            "type": "array",
+            "title": "Grants",
+            "default": []
           }
         },
         "type": "object",
         "title": "CreateApiKeyBody"
+      },
+      "CreateApiKeyGrant": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Capabilities",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "scope"
+        ],
+        "title": "CreateApiKeyGrant"
       },
       "CreateBranchRequest": {
         "properties": {
@@ -54190,6 +54224,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "712f196e54",
-  "x-generated-at": "2026-12-29T09:19:26.669048+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-29T14:39:29.053413+00:00"
 }
