@@ -98,6 +98,9 @@ jobs:
           node tests/js/test_issue_8094_role_chain.js
           node tests/js/test_issue_8141_role_views.js
           node tests/js/test_issue8121_scene_naming.js
+          # Event history rows reuse the Loop node display-name resolver
+          # (custom display name → role label) instead of raw agent_type.
+          node tests/js/test_event_history_node_label.js
           # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
           node tests/js/test_issue_6693_event_back_issue_detail.js
           # System trace events (runtime_retry/stalled/blocked) are not execution
@@ -2137,6 +2140,11 @@ jobs:
       - name: "Hermes session task env refresh regression (issue #8048)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8048_hermes_session_task_env_refresh.py
+      - name: "A2A baseline payload restore regression (issue #8345)"
+        # PR #5177 QA CS8-02: new suite must be registered here or CI stays green
+        # if _persist_event_a2a_baseline_payload (or either call site) is dropped again.
+        run: |
+          python -m pytest -q tests/runtime/test_direct_executor_a2a_baseline_payload.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest

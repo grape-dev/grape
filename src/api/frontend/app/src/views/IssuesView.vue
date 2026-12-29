@@ -1451,6 +1451,30 @@ function receiptLabel(key) {
   const v = G.I18N.t(full)
   return v && v !== full ? v : key
 }
+function nodeDisplayName(n) {
+  if (!n) return ''
+  const custom = typeof n.display_name === 'string' ? n.display_name.trim() : ''
+  if (custom) return custom
+  const role = toRole(n.tag || n.id || '')
+  if (role) return role.charAt(0).toUpperCase() + role.slice(1)
+  return n.name || n.id || ''
+}
+function eventNodeLabel(e, nodes) {
+  const at = e && e.agent_type ? String(e.agent_type) : ''
+  if (!at) return (e && e.event_type) || ''
+  const role = toRole(at)
+  const list = Array.isArray(nodes) ? nodes : []
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i] || {}
+    const nid = n.id || ''
+    const ntag = n.tag || ''
+    if (nid === at || ntag === at || toRole(ntag || nid) === role) {
+      const nm = nodeDisplayName(n)
+      if (nm) return nm
+    }
+  }
+  return role ? role.charAt(0).toUpperCase() + role.slice(1) : at
+}
 // 原事件行尾的留痕徽标：按种类分别计数（重派/停滞/阻塞），不再一律写成「已重派」。
 function traceBadges(e) {
   const marks = e && e.trace_marks
@@ -2709,7 +2733,7 @@ const pipelineCardHtml = computed(() => {
                   : i + 1
         html += `<div class="isk-fnode"${clickAttr} style="cursor:${jumpable ? 'pointer' : 'default'}">`
         html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
-        html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc((typeof n.display_name === 'string' && n.display_name.trim()) || (toRole(n.tag || n.id || '').charAt(0).toUpperCase() + toRole(n.tag || n.id || '').slice(1)) || n.name || n.id || '')}`
+        html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(nodeDisplayName(n))}`
         if (isPassedFail) {
           html += `<span style="font-size:10px;color:var(--chart-warn);margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
         }
@@ -2794,7 +2818,7 @@ const pipelineCardHtml = computed(() => {
     const typeLabel = isTrace
       ? (ds.isReceipt ? receiptLabel(ds.labelKey) : traceKindLabel(e.trace_kind)) +
         (originSeq > 0 ? ' → #' + originSeq : '')
-      : e.agent_type || e.event_type || ''
+      : eventNodeLabel(e, nodes)
     html += `<tr class="isk-evtr"${evAttr}>`
     html +=
       '<td class="isk-evt-node">' +
