@@ -6339,12 +6339,6 @@ def list_repo_issues(owner: str, repo: str,
         for _pit in pr_items:
             _pit.setdefault("attachments", [])
             _pit.setdefault("creator", "")
-    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys, cache=True),
-                                q, _pr_status_filter, scene_id)
-    for _pit in pr_items:
-        _pit.setdefault("attachments", [])
-        # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
-        _pit.setdefault("creator", "")
     if per_page > 0:
         _offset = (page - 1) * per_page
         if _offset > 20000:

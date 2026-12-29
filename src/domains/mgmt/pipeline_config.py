@@ -2,6 +2,7 @@ import json
 import os
 import time
 import threading
+from contextlib import contextmanager
 from typing import Optional
 
 from src.kernel.config import CONFIG_DIR, log
@@ -170,6 +171,13 @@ def _db():
     return db, db_lock
 
 
+@contextmanager
+def _read_cursor():
+    from src.kernel.db_registry import cursor_for
+    with cursor_for("mgmt", hold_process_lock=False) as c:
+        yield c
+
+
 def _load_pipelines_file() -> dict:
     try:
         with open(_PIPELINES_PATH, "r", encoding="utf-8") as f:
@@ -335,7 +343,6 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
     Issue #501 增量（C 方案）：minimal=True 时 nodes 字段固定返回空列表，
     nodes_json 仍轻量解析用于计算 node_count（不把节点列表放进响应）。
     """
-    db, lock = _db()
     rows = []
     _has_dn = False
     _has_ao = False
@@ -349,8 +356,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
     _has_pin = False
     _has_pinat = False
     _cols = _get_scene_columns() if repo_key else set()
-    with lock:
-        c = db.cursor()
+    with _read_cursor() as c:
         try:
             if repo_key:
                 _has_dn = "display_name" in _cols
@@ -565,13 +571,11 @@ def count_scene_scopes(repo_key: str = "", q: str = "", created_by: str = "",
                        mine: str = "") -> dict:
     if not repo_key:
         return {"total": 0}
-    db, lock = _db()
     cols = _get_scene_columns()
     q_where, q_params = _scene_search_where(q, cols, "")
     has_cb = "created_by" in cols
     scope_user = created_by or mine
-    with lock:
-        c = db.cursor()
+    with _read_cursor() as c:
         try:
             if has_cb and scope_user:
                 c.execute(
@@ -637,10 +641,8 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
     ) if name in cols]
     select = ["scene_id", "repo_key", "name", "description", "nodes_json",
               "onboarding", *extra]
-    db, lock = _db()
     rows = []
-    with lock:
-        c = db.cursor()
+    with _read_cursor() as c:
         placeholders = ",".join("?" * len(keys))
         try:
             c.execute(
