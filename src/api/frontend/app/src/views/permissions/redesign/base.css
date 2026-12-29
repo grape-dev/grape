@@ -180,12 +180,12 @@
       text-align: center;
       line-height: 18px;
     }
-    .nav-item.is-active .nav-count { background: rgba(255, 255, 255, .8); }
+    .nav-item.is-active .nav-count { background: var(--c); }
     .nav-note {
       margin: 24px 6px 0;
       padding: 12px 12px 11px;
       border-radius: 12px;
-      background: rgba(255, 255, 255, .6);
+      background: var(--c);
       border: 1px solid var(--hairline);
       color: var(--t2);
       font-size: 11.5px;

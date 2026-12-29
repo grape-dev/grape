@@ -3005,8 +3005,8 @@ onMounted(function () {
 
 .ac__content--keys {
   box-sizing: border-box;
-  background: #fff;
-  border: 1px solid #e7e7e7;
+  background: var(--c);
+  border: 1px solid var(--b);
   border-radius: 16px;
   padding: 18px 22px 16px;
 }
