@@ -32,6 +32,8 @@ OBS_ALERT_ENABLED_ENV = "GRAPE_OBS_ALERT_ENABLED"
 OBS_ROLLUP_ENABLED_ENV = "GRAPE_OBS_ROLLUP_ENABLED"
 
 _METRICS = None
+_METRICS_RETRY_SEC = 60.0
+_METRICS_RETRY_AT = 0.0
 
 
 class LeaseLostError(RuntimeError):
@@ -39,40 +41,44 @@ class LeaseLostError(RuntimeError):
 
 
 def _metrics():
-    global _METRICS
-    if _METRICS is None:
-        try:
-            from prometheus_client import Counter, Gauge
-            from src.domains.insight.observability import registry
-            _METRICS = {
-                "is_leader": Gauge(
-                    "grape_obs_loop_leader_is_leader",
-                    "Whether this instance currently holds the observability loop lease",
-                    ["loop"], registry=registry),
-                "lease_lost": Counter(
-                    "grape_obs_loop_leader_lease_lost_total",
-                    "Observability loop leader lease lost events",
-                    ["loop"], registry=registry),
-                "renew_failures": Counter(
-                    "grape_obs_loop_leader_renew_failures_total",
-                    "Observability loop leader lease renew failures",
-                    ["loop"], registry=registry),
-                "kill_switch": Gauge(
-                    "grape_obs_loop_leader_kill_switch",
-                    "Observability loop kill switch state (1=enabled, 0=disabled)",
-                    ["loop"], registry=registry),
-                "state_since": Gauge(
-                    "grape_obs_loop_leader_state_since_unixtime",
-                    "Observability loop leader state last transition unix timestamp (no-leader duration = now - value)",
-                    ["loop"], registry=registry),
-                "ticks": Counter(
-                    "grape_obs_loop_leader_ticks_total",
-                    "Observability loop leader ticks executed",
-                    ["loop"], registry=registry),
-            }
-        except Exception as e:
-            log.debug(f"obs loop leader metrics wiring skipped: {e}")
-            _METRICS = {}
+    global _METRICS, _METRICS_RETRY_AT
+    if _METRICS is not None:
+        return _METRICS
+    if _METRICS_RETRY_AT and time.time() < _METRICS_RETRY_AT:
+        return None
+    try:
+        from prometheus_client import Counter, Gauge
+        from src.domains.insight.observability import registry
+        _METRICS = {
+            "is_leader": Gauge(
+                "grape_obs_loop_leader_is_leader",
+                "Whether this instance currently holds the observability loop lease",
+                ["loop"], registry=registry),
+            "lease_lost": Counter(
+                "grape_obs_loop_leader_lease_lost_total",
+                "Observability loop leader lease lost events",
+                ["loop"], registry=registry),
+            "renew_failures": Counter(
+                "grape_obs_loop_leader_renew_failures_total",
+                "Observability loop leader lease renew failures",
+                ["loop"], registry=registry),
+            "kill_switch": Gauge(
+                "grape_obs_loop_leader_kill_switch",
+                "Observability loop kill switch state (1=enabled, 0=disabled)",
+                ["loop"], registry=registry),
+            "state_since": Gauge(
+                "grape_obs_loop_leader_state_since_unixtime",
+                "Observability loop leader state last transition unix timestamp (no-leader duration = now - value)",
+                ["loop"], registry=registry),
+            "ticks": Counter(
+                "grape_obs_loop_leader_ticks_total",
+                "Observability loop leader ticks executed",
+                ["loop"], registry=registry),
+        }
+    except Exception as e:
+        log.warning(f"obs loop leader metrics wiring failed: {e}")
+        _METRICS = None
+        _METRICS_RETRY_AT = time.time() + _METRICS_RETRY_SEC
     return _METRICS
 
 
@@ -87,7 +93,7 @@ def _metric(name: str, loop: str, op: str, value: float = 1) -> None:
         elif op == "set":
             m.set(value)
     except Exception as e:
-        log.debug(f"obs loop leader metric update failed: name={name} loop={loop} {e}")
+        log.warning(f"obs loop leader metric update failed: name={name} loop={loop} {e}")
 
 
 def _env_enabled(name: str) -> bool:
