@@ -31,6 +31,10 @@ class FileSink(Protocol):
     def upload_skill(self, obs_url: str) -> None:
         ...
 
+    def read_file(self, path: str):
+        """读回落盘文件正文，用于物化后复验入口文档非空；无法读取时返回 None（按不可验证失败）。"""
+        ...
+
 
 class FileMaterializer(Protocol):
 

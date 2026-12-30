@@ -1,5 +1,7 @@
 import logging
 import os
+import threading
+import time
 
 from fastapi import HTTPException
 
@@ -209,7 +211,7 @@ def _recorded_ownership(user: dict, repo_key: str) -> dict:
     if _row_org:
         out["cands"].append(_row_org)
     try:
-        out["cands"].extend(get_org_ids_by_repo_key(repo_key))
+        out["cands"].extend(_lookup_org_ids_for_repo(repo_key))
     except Exception as _e:
         out["lookup_failed"] = True
         log.warning(f"recorded ownership: org_repo_key lookup failed ({repo_key}): {_e}")
@@ -309,3 +311,45 @@ _HOST_PERMISSION_CODES = frozenset({
     "permission_denied", "webhook_permission_denied", "webhook_credential_expired",
     "webhook_permission_denied_owner",
 })
+
+
+def _lookup_org_ids_for_repo(repo_key: str) -> list[str]:
+    from src.domains.mgmt.user import org_db
+    fn = getattr(org_db, "get_org_ids_by_repo_key", None)
+    if not callable(fn):
+        return []
+    return list(org_db.call_with_strict(fn, repo_key) or [])
+
+
+def _org_owner_info(org_id: str, *, strict: bool = True) -> dict:
+    if not org_id:
+        return {}
+    from src.domains.mgmt.user import org_db
+    fn = getattr(org_db, "get_org_owner_info", None)
+    if callable(fn):
+        return org_db.call_with_strict(fn, org_id) or {}
+    with org_db.db_lock:
+        c = org_db.db.cursor()
+        c.execute("SELECT id, owner_id, COALESCE(is_personal, 0) "
+                  "FROM organization WHERE id=? LIMIT 1", (org_id,))
+        row = c.fetchone()
+    if not row:
+        return {}
+    return {"id": str(row[0] or ""), "owner_id": str(row[1] or ""),
+            "is_personal": bool(row[2])}
+
+
+# 兼容旧导入路径（实现已迁至 hosting_permission）。
+def can_repair_hosting(*args, **kwargs):
+    from src.domains.mgmt.user import hosting_permission as _hp
+    return _hp.can_repair_hosting(*args, **kwargs)
+
+
+def can_claim_orphan_hosting(*args, **kwargs):
+    from src.domains.mgmt.user import hosting_permission as _hp
+    return _hp.can_claim_orphan_hosting(*args, **kwargs)
+
+
+def clear_upstream_repo_admin_cache() -> None:
+    from src.domains.mgmt.user import hosting_permission as _hp
+    _hp.clear_upstream_repo_admin_cache()

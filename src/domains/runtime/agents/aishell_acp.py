@@ -155,6 +155,7 @@ class AishellDshACPBackend:
             stdin=proc.stdin,
             stdout=proc.stdout,
             label=label,
+            workspace_root=cwd,
         )
 
         event_queue: list[tuple[str, object]] = []

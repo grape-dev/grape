@@ -1023,3 +1023,19 @@ html[data-theme-mode="light"] .oauth-btn.icon-only svg[data-brand="huawei"] {
 :root[data-theme-mode="dark"] .auth-page .oauth-unconfigured-hint a,
 :root[data-theme-mode="dark"] .auth-page .oauth-info b { color: #5cb2ff; }
 :root[data-theme-mode="dark"] .lang-switch { color: #a1a1a6; }
+
+.auth-signup-mode-notice {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(120, 120, 128, 0.1);
+  color: var(--t2, #6e6e73);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.auth-signup-mode-notice b {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--t, #1d1d1f);
+  font-size: 13px;
+}

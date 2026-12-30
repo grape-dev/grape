@@ -16,8 +16,6 @@ import subprocess
 
 import shutil
 
-from typing import Generator
-
 import shlex
 import select as _select_mod
 from typing import Generator, Protocol, Callable

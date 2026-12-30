@@ -44,6 +44,7 @@ _DEFAULTS = {
     "confirm_minutes": 10,
     "lookback_mode": "runtime",
     "compensate_enabled": True,
+    "scan_enabled": True,
     "handoff_notify_webhook": "",
 }
 
@@ -74,6 +75,8 @@ def _load_patrol_config(path: str = "") -> dict:
                 raise ValueError(f"lookback_mode={v!r} 须为 audit/runtime")
             elif k == "compensate_enabled" and not isinstance(v, bool):
                 raise ValueError(f"compensate_enabled={v!r} 须为布尔")
+            elif k == "scan_enabled" and not isinstance(v, bool):
+                raise ValueError(f"scan_enabled={v!r} 须为布尔")
             elif k == "handoff_notify_webhook" and not isinstance(v, str):
                 raise ValueError(f"handoff_notify_webhook={v!r} 须为字符串")
             cfg[k] = v
@@ -93,6 +96,8 @@ _COMPENSATE_ENABLED_META = "patrol:compensate_enabled"
 
 _COMPENSATE_BLOCKLIST_META = "patrol:compensate_blocklist"
 
+_SCAN_ENABLED_META = "patrol:scan_enabled"
+
 _HANDOFF_NOTIFY_WEBHOOK_META = "patrol:handoff_notify_webhook"
 
 _HANDOFF_NOTIFY_INTERVAL_META = "patrol:handoff_notify_interval_minutes"
@@ -110,6 +115,7 @@ _META_KEY_OF = {
     "confirm_minutes": _CONFIRM_META,
     "lookback_mode": _LOOKBACK_META,
     "compensate_enabled": _COMPENSATE_ENABLED_META,
+    "scan_enabled": _SCAN_ENABLED_META,
     "handoff_notify_webhook": _HANDOFF_NOTIFY_WEBHOOK_META,
 }
 
@@ -141,6 +147,7 @@ def patrol_runtime_config() -> dict:
         "confirm_minutes": _meta_int(_CONFIRM_META, _cfg["confirm_minutes"]),
         "lookback_mode": _meta_mode(_cfg["lookback_mode"]),
         "compensate_enabled": compensate_enabled(),
+        "scan_enabled": scan_enabled(),
     }
 
 def _seed_meta_from_file() -> int:
@@ -240,6 +247,18 @@ def compensate_enabled() -> bool:
     if val in ("0", "false", "no"):
         return False
     log.warning(f"[patrol] invalid {_COMPENSATE_ENABLED_META}={raw!r}, treated as false")
+    return False
+
+def scan_enabled() -> bool:
+    raw = _meta_value(_SCAN_ENABLED_META)
+    if not raw:
+        return bool(_cfg.get("scan_enabled", _DEFAULTS["scan_enabled"]))
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes"):
+        return True
+    if val in ("0", "false", "no"):
+        return False
+    log.warning(f"[patrol] invalid {_SCAN_ENABLED_META}={raw!r}, treated as false")
     return False
 
 def compensate_repo_blocked(repo_key: str) -> bool:
@@ -1700,7 +1719,8 @@ async def patrol_loop():
     rc = patrol_runtime_config()
     log.info(f"Patrol loop started (interval={rc['interval_seconds']}s, "
              f"confirm={rc['confirm_minutes']}min, mode={rc['lookback_mode']}, "
-             f"compensate={rc['compensate_enabled']}; 真源=DB meta，每周期重读)")
+             f"scan={rc['scan_enabled']}, compensate={rc['compensate_enabled']}; "
+             f"真源=DB meta，每周期重读)")
     backoff = 10
     while True:
         try:
@@ -1734,10 +1754,11 @@ async def patrol_loop():
                         log.info(f"[patrol] a2a queue reconcile: dispatched {len(_drained)}")
                 except Exception as e:
                     log.warning(f"[patrol] a2a queue reconcile failed: {e}")
-                try:
-                    await asyncio.to_thread(run_patrol_once)
-                except PatrolScanInProgress:
-                    log.info("[patrol] auto scan skipped: manual scan in flight")
+                if rc["scan_enabled"]:
+                    try:
+                        await asyncio.to_thread(run_patrol_once)
+                    except PatrolScanInProgress:
+                        log.info("[patrol] auto scan skipped: manual scan in flight")
             await asyncio.sleep(rc["interval_seconds"])
             backoff = 10
         except asyncio.CancelledError:

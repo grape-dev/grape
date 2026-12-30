@@ -1,5 +1,5 @@
 
-import gzip, http.client, json, math, random, re, time, urllib.request, urllib.error, urllib.parse, os, posixpath, shutil, tarfile, tempfile
+import gzip, http.client, json, math, random, re, threading, time, urllib.request, urllib.error, urllib.parse, os, posixpath, shutil, tarfile, tempfile
 
 import requests as _requests
 
@@ -657,9 +657,21 @@ def reject_project_invite(token: str, invitation_token: str) -> bool:
         log.warning(f"reject_project_invite failed: {e}")
         return False
 
-def accept_invite_for_repo(token: str, owner: str, repo: str) -> bool:
+def accept_invite_for_repo(token: str, owner: str, repo: str, provider: str = "") -> bool:
+    """查询邀请列表，找到匹配 owner/repo 的邀请并接受。返回是否成功。"""
     if not token or not owner or not repo:
         return False
+    if provider:
+        try:
+            _wd = _collab_family(provider)
+            _name = _ACCEPT_NAMES.get(_wd)
+        except Exception:
+            _name = None
+        if _name and _name != "accept_invite_for_repo":
+            try:
+                return bool(globals()[_name](token, owner, repo))
+            except Exception:
+                return False
     try:
         invites = list_user_invites(token, per_page=100)
     except RuntimeError as e:
@@ -1893,6 +1905,8 @@ def get_hosting_provider_config(provider: str) -> dict:
         
         "bot_token": get_global_bot_token_for(provider),
         "webhook_path_b": bool(getattr(_pc, "webhook_path_b", False)),
+        "webhook_secret_mode": str(getattr(_pc, "webhook_secret_mode", "") or ""),
+        "webhook_owner_required": bool(getattr(_pc, "webhook_owner_required", False)),
         # Issue #5993 能力位透传：gitee_v5 家族（gitcode/gitee）v5 hooks 查询
         # 401/404 需上报可操作 502 详情（卡派生，调用方不写方言分支）。
         "webhook_query_40x_detail": bool(getattr(_pc, "webhook_query_40x_detail", False)),
@@ -1938,7 +1952,13 @@ def get_hosting_provider_config(provider: str) -> dict:
 
 
 def resolve_use_path_b(hcfg: dict, bot_token: str) -> bool:
-    return bool((hcfg or {}).get("webhook_path_b")) or not (bot_token or "")
+    cfg = hcfg or {}
+    mode = str(cfg.get("webhook_secret_mode") or "").strip()
+    if mode == "random_secret":
+        return True
+    if mode == "token_compare":
+        return not (bot_token or "")
+    return bool(cfg.get("webhook_path_b")) or not (bot_token or "")
 
 
 def _hook_missing_error(err: Exception) -> bool:
@@ -1988,6 +2008,7 @@ class HookBuildError(RuntimeError):
     def __init__(self, err: Exception, removed: bool):
         super().__init__(str(err))
         self.removed = bool(removed)
+        self.cause = err
 
 
 def build_repo_webhook_with_candidates(hcfg: dict | None, repo_key: str, owner: str, repo: str,
@@ -2117,6 +2138,12 @@ def _provider_of(repo_key: str) -> str:
 
 
 def owner_webhook_mode(hcfg: dict | None, use_path_b: bool) -> bool:
+    cfg = hcfg or {}
+    mode = str(cfg.get("webhook_secret_mode") or "").strip()
+    if mode == "random_secret":
+        return True
+    if mode == "token_compare" and not bool(cfg.get("webhook_owner_required")):
+        return bool(use_path_b)
     return bool(use_path_b) or ((hcfg or {}).get("webhook_dialect") == "github_web")
 
 
@@ -3093,7 +3120,9 @@ def get_github_repo_permissions(api_token: str, owner: str, repo: str) -> dict |
         log.warning(f"get_github_repo_permissions failed: {e}")
         return None
 
-def add_github_collaborator(api_token: str, owner: str, repo: str, username: str, permission: str = "push") -> bool:
+def add_github_collaborator(api_token: str, owner: str, repo: str, username: str, permission: str = "maintain") -> bool:
+    """将用户添加为 GitHub 仓库协作者；Agent 身份要求 maintain 及以上。"""
+
     if not username or not api_token:
         return False
     url = f"{_GITHUB_API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}"
@@ -3348,7 +3377,21 @@ def _template_source_downloader(source_platform: str, ref: str = ""):
 _COLLAB_FUNC_NAMES = {
     "github_web": ("add_github_collaborator", "remove_github_collaborator"),
     "gitee_v5": ("add_collaborator", "remove_collaborator"),
+    "gitee_generic": ("add_gitee_collaborator", "remove_gitee_collaborator"),
+    "gitlab_v4": ("add_gitlab_collaborator", "remove_gitlab_collaborator"),
 }
+
+
+def _collab_family(provider: str) -> str:
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        _ad = create_provider(provider)
+        _fam = str(getattr(_ad, "collaborator_family", "") or "")
+        if _fam:
+            return _fam
+    except Exception as e:
+        log.warning(f"collaborator family resolve failed provider={provider}: {e}")
+    return _dialect_of(provider)
 
 
 def get_collaborator_funcs(provider: str):
@@ -3358,24 +3401,54 @@ def get_collaborator_funcs(provider: str):
         raise ValueError(
             f"未知 VCS 平台 '{provider}'：未配置平台卡，无法派生协作者能力。")
     _wd = getattr(_pc, "webhook_dialect", "") or ""
-    _names = _COLLAB_FUNC_NAMES.get(_wd)
+    _key = _collab_family(provider)
+    _names = _COLLAB_FUNC_NAMES.get(_key)
     if _names is None:
         raise ValueError(
-            f"平台 '{provider}' 协作者形态未支持（webhook_dialect={_wd!r}）："
+            f"平台 '{provider}' 协作者形态未支持（webhook_dialect={_wd!r}, family={_key!r}）："
             f"请声明已实现的方言（{'/'.join(_COLLAB_FUNC_NAMES)}）")
     return tuple(globals()[n] for n in _names)
 
 
+# ── bot 权限判定 / 邀请接受家族（B 批续，2026-11-13）：与协作者家族同轴分派 ──
+_BOT_MAINTAINER_ROLES = ("admin", "maintain")
+def _repair_throttle_seconds() -> float:
+    try:
+        return max(0.0, float(str(os.environ.get(
+            "GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS", "") or "0.0").strip()))
+    except (TypeError, ValueError):
+        return 0.0
+_BOT_MAINTAINER_ACCESS_LEVEL = 40
+_BOT_AGENT_WRITE_ROLES = ("push", "maintain", "admin")
+_BOT_AGENT_WRITE_ACCESS_LEVEL = 30
+_BOT_WRITE_PERMISSION_VALUES = (
+    "write", "push", "maintain", "maintainer", "admin", "owner", "developer")
+
 
 def _gh_bot_is_maintainer(bot_token: str, owner: str, repo: str, bot_username: str = "") -> bool:
     _perm = get_github_repo_permissions(bot_token, owner, repo)
-    return bool(_perm and (_perm.get("admin") or _perm.get("maintain") or _perm.get("push")))
+    return bool(_perm and any(_perm.get(k) for k in _BOT_MAINTAINER_ROLES))
 
 
 def _gc_bot_is_maintainer(bot_token: str, owner: str, repo: str, bot_username: str = "") -> bool:
     perm = get_member_permission(bot_token, owner, repo, bot_username)
     try:
-        return bool(perm and int(perm.get("access_level") or 0) >= 40)
+        return bool(perm and int(perm.get("access_level") or 0) >= _BOT_MAINTAINER_ACCESS_LEVEL)
+    except (TypeError, ValueError):
+        return False
+
+
+def _gl_bot_is_maintainer(bot_token: str, owner: str, repo: str, bot_username: str = "") -> bool:
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        res = create_provider("gitlab").get_collaborator_permission(
+            bot_token, owner, repo, bot_username)
+    except Exception:
+        return False
+    if not isinstance(res, dict):
+        return False
+    try:
+        return int(res.get("access_level") or 0) >= _BOT_MAINTAINER_ACCESS_LEVEL
     except (TypeError, ValueError):
         return False
 
@@ -3383,8 +3456,9 @@ def _gc_bot_is_maintainer(bot_token: str, owner: str, repo: str, bot_username: s
 _BOT_MAINTAINER_NAMES = {
     "github_web": "_gh_bot_is_maintainer",
     "gitee_v5": "_gc_bot_is_maintainer",
+    "gitlab_v4": "_gl_bot_is_maintainer",
 }
-_INVITE_PERMISSION = {"github_web": "push", "gitee_v5": "maintainer"}
+_INVITE_PERMISSION = {"github_web": "maintain", "gitee_v5": "maintainer", "gitlab_v4": "maintainer"}
 
 
 _REPO_TOKEN_GETTERS = {
@@ -3404,7 +3478,46 @@ _REPO_TOKEN_GETTERS = {
         "use_provider_key": False,
     },
 }
-_ACCEPT_NAMES = {"github_web": "accept_github_invite", "gitee_v5": "accept_invite_for_repo"}
+_ACCEPT_NAMES = {
+    "github_web": "accept_github_invite",
+    "gitee_v5": "accept_invite_for_repo",
+    "gitee_generic": "accept_gitee_invite",
+    "gitlab_v4": "accept_gitlab_invite",
+}
+
+
+def add_gitee_collaborator(api_token, owner, repo, username, permission="maintainer"):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitee").add_collaborator(
+        api_token, owner, repo, username, permission)
+
+
+def remove_gitee_collaborator(api_token, owner, repo, username):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitee").remove_collaborator(api_token, owner, repo, username)
+
+
+def accept_gitee_invite(bot_token, owner, repo):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitee").accept_collaborator_invite(
+        bot_token, owner, repo)
+
+
+def add_gitlab_collaborator(api_token, owner, repo, username, permission="maintainer"):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitlab").add_collaborator(
+        api_token, owner, repo, username, permission)
+
+
+def remove_gitlab_collaborator(api_token, owner, repo, username):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitlab").remove_collaborator(api_token, owner, repo, username)
+
+
+def accept_gitlab_invite(bot_token, owner, repo):
+    from src.domains.mgmt.vcs import create_provider
+    return create_provider("gitlab").accept_collaborator_invite(
+        bot_token, owner, repo)
 
 
 def _dialect_of(provider: str) -> str:
@@ -3422,6 +3535,18 @@ def repo_token_getters(provider: str) -> dict:
 
 def bot_is_maintainer(provider: str, bot_token: str, owner: str, repo: str,
                       bot_username: str = "") -> bool:
+    if _collab_family(provider) == "gitee_generic":
+        perm = vcs_user_permission(provider, bot_token, owner, repo, bot_username)
+        if not isinstance(perm, dict):
+            return False
+        try:
+            level = int(perm.get("access_level") or 0)
+        except (TypeError, ValueError):
+            level = 0
+        role = str(perm.get("role") or "").lower()
+        return bool(perm.get("is_maintainer")) \
+            or level >= _BOT_MAINTAINER_ACCESS_LEVEL \
+            or role in ("admin", "maintain", "maintainer")
     _wd = _dialect_of(provider)
     _name = _BOT_MAINTAINER_NAMES.get(_wd)
     if _name is None:
@@ -3430,7 +3555,8 @@ def bot_is_maintainer(provider: str, bot_token: str, owner: str, repo: str,
 
 
 def invite_permission_for(provider: str) -> str:
-    return _INVITE_PERMISSION.get(_dialect_of(provider), "push")
+    """邀请协作者时的 permission 值（方言派生：GitHub=maintain / 其余=maintainer）。"""
+    return _INVITE_PERMISSION.get(_dialect_of(provider), "maintain")
 
 
 def vcs_user_login(provider: str, token: str) -> str:
@@ -3496,16 +3622,44 @@ def _token_login_status_gitcode(token: str) -> dict:
     return {"status": 200, "login": str((data or {}).get("login") or "")}
 
 
+_GITHUB_ROLE_WRITE_DIALECTS = frozenset({"github_web"})
+
+
+def _agent_write_from_permission(dialect: str, data, role: str = "",
+                                   access_level: int = 0) -> bool:
+    perm = str(data.get("permission") or role or "").strip().lower() if isinstance(data, dict) else ""
+    perms = (data.get("permissions") or {}) if isinstance(data, dict) else {}
+    if dialect in _GITHUB_ROLE_WRITE_DIALECTS:
+        if role in _BOT_AGENT_WRITE_ROLES or perm in _BOT_AGENT_WRITE_ROLES:
+            return True
+        return isinstance(perms, dict) and any(
+            bool(perms.get(k)) for k in _BOT_AGENT_WRITE_ROLES)
+    if access_level >= _BOT_AGENT_WRITE_ACCESS_LEVEL:
+        return True
+    if perm in _BOT_WRITE_PERMISSION_VALUES or role in _BOT_WRITE_PERMISSION_VALUES:
+        return True
+    return isinstance(perms, dict) and any(
+        bool(perms.get(k)) for k in _BOT_AGENT_WRITE_ROLES)
+
+
 def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
                                login: str) -> dict:
-    
-    
-    
-    
+    """归一化某用户权限 **并保留三态**：``{"state", "is_maintainer", "is_writer", "role", "access_level"}``。
+
+    state：
+    - ``ok``     上游 200，权限数据有效；
+    - ``denied`` 上游明确 401/403/404（离仓、令牌失效、仓库不可见）；
+    - ``unknown`` 网络错误/无限流状态/方言不支持——瞬时故障，调用方不得据此删凭据。
+    """
+    # 复审 Finding-2：权限探针**只对 provider=gitcode / github 成立**。
+    # gitee 与 gitcode 共用 gitee_v5 方言，但 get_member_permission_status 固定打 GitCode 的
+    # API_BASE——拿 gitee 令牌去问 GitCode 必然 401/404，会把有效凭据判 denied 后误删；
+    # 其它方言（gitlab 等）同理没有探针。因此按 **provider** 白名单，未支持的一律 unknown（保守不删）。
     _prov = (provider or "").strip().lower()
     from src.domains.mgmt.vcs import capabilities as _vcs_caps
     if not _vcs_caps.can_probe_permission(_prov):
-        return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+        return {"state": "unknown", "is_maintainer": False, "is_writer": False,
+                "role": "", "access_level": 0}
     from src.domains.mgmt.vcs.factory import resolve_provider
     _adapter = resolve_provider(_prov)
     if _adapter is not None and getattr(_adapter, "permission_probe_returns_role_dict", False):
@@ -3514,24 +3668,33 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
         except Exception as e:  
             status = int(getattr(e, "status", 0) or getattr(e, "code", 0) or 0)
             if status in (401, 403, 404):
-                return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
-            return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+                return {"state": "denied", "is_maintainer": False, "is_writer": False,
+                        "role": "", "access_level": 0}
+            return {"state": "unknown", "is_maintainer": False, "is_writer": False,
+                    "role": "", "access_level": 0}
         if not isinstance(res, dict):
-            return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
-        role = str(res.get("role") or "").lower()
+            return {"state": "denied", "is_maintainer": False, "is_writer": False,
+                    "role": "", "access_level": 0}
+        role = str(res.get("role") or res.get("role_name") or "").lower()
         level = int(res.get("access_level") or 0)
-        return {"state": "ok", "is_maintainer": role == "admin" or level >= 40,
+        is_m = role in ("admin", "maintain", "maintainer") or level >= _BOT_MAINTAINER_ACCESS_LEVEL
+        is_w = _agent_write_from_permission("gitlab_v4", res, role, level)
+        return {"state": "ok", "is_maintainer": is_m, "is_writer": is_w,
                 "role": role, "access_level": level}
     _wd = _dialect_of(provider)
     if _wd == "github_web":
         res = get_github_collaborator_permission_status(token, owner, repo, login)
         role = (res.get("role") or "").lower()
         if res.get("status") == 200:
-            return {"state": "ok", "is_maintainer": role in ("admin", "maintain"),
+            return {"state": "ok",
+                    "is_maintainer": role in _BOT_MAINTAINER_ROLES,
+                    "is_writer": _agent_write_from_permission("github_web", {}, role, 0),
                     "role": role, "access_level": 0}
         if res.get("status") in (401, 403, 404):
-            return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
-        return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+            return {"state": "denied", "is_maintainer": False, "is_writer": False,
+                    "role": "", "access_level": 0}
+        return {"state": "unknown", "is_maintainer": False, "is_writer": False,
+                "role": "", "access_level": 0}
     res = get_member_permission_status(token, owner, repo, login)
     data = res.get("data") or {}
     if res.get("status") == 200:
@@ -3539,21 +3702,24 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
             lvl = int(data.get("access_level", 0) or 0)
         except (TypeError, ValueError):
             lvl = 0
-        ok = lvl >= 40 or str(data.get("permission", "") or "").lower() == "admin"
-        return {"state": "ok", "is_maintainer": ok,
+        ok = lvl >= _BOT_MAINTAINER_ACCESS_LEVEL \
+            or str(data.get("permission", "") or "").lower() == "admin"
+        writer = _agent_write_from_permission("gitee_v5", data, "", lvl)
+        return {"state": "ok", "is_maintainer": ok, "is_writer": writer,
                 "role": str(data.get("role_name", "") or ""), "access_level": lvl}
     if res.get("status") in (401, 403, 404):
-        return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
-    return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+        return {"state": "denied", "is_maintainer": False, "is_writer": False,
+                "role": "", "access_level": 0}
+    return {"state": "unknown", "is_maintainer": False, "is_writer": False,
+            "role": "", "access_level": 0}
 
 
 
 
 
-_BOT_WRITE_ROLES = ("admin", "maintain", "push")
-
-
-_BOT_WRITE_ACCESS_LEVEL = 40
+# ── 仓库级 bot 凭据有效性校验 / 失效清理 ──────────────────────
+# Agent 写门槛（评论/建 PR/推送/执行写回）与管理门槛（托管/repair/存量邀请/
+# webhook）分开判定：validate_repo_bot_credential 只判 Agent 写可用性。
 
 
 def _bot_cred_result(state: str, reason: str, http_code: int = 0,
@@ -3564,6 +3730,19 @@ def _bot_cred_result(state: str, reason: str, http_code: int = 0,
 
 def validate_repo_bot_credential(provider: str, token: str, owner: str,
                                  repo: str, bot_username: str = "") -> dict:
+    """校验仓库级 bot 是否仍具备 Agent 写权限。
+
+    返回 ``{"usable": bool, "state": "valid"|"invalid"|"unknown",
+    "reason": str, "http_code": int, "permission": dict}``。
+
+    Agent 写门槛（管理门槛另由 bot_is_maintainer/ensure_bot_maintainer 复核）：
+    - GitHub：permissions 含 push/maintain/admin（任一为 true）；
+    - GitLab：access_level >= 30（Developer）或 permission 为写权限值；
+    - Gitee/GitCode：access_level >= 30（Gitee admin=50/push=30/pull=20，
+      GitCode 探测结果 30=Developer/40=Maintainer/50=Admin）或 permission 为写权限值；
+    - 401/403/404：明确失效（令牌被吊销 / 机器人已离仓 / 仓库不可见）；
+    - 429/5xx/网络异常：``unknown``——不作失效结论，避免误删有效凭据。
+    """
     if not token:
         return _bot_cred_result("invalid", "credential_missing")
     username = str(bot_username or "").strip()
@@ -3599,7 +3778,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
                 return _bot_cred_result("invalid", "credential_rejected", code)
             return _bot_cred_result("unknown", "upstream_unavailable", code)
         perms = (data.get("permissions") or {}) if isinstance(data, dict) else {}
-        if any(bool(perms.get(k)) for k in _BOT_WRITE_ROLES):
+        if _agent_write_from_permission("github_web", data or {}, "", 0):
             return _bot_cred_result("valid", "write_permission", permission=perms)
         return _bot_cred_result("invalid", "insufficient_permission", permission=perms)
 
@@ -3621,7 +3800,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
             level = int(perm.get("access_level", 0) or 0)
         except (TypeError, ValueError):
             level = 0
-        if level >= _BOT_WRITE_ACCESS_LEVEL or str(perm.get("permission", "")).lower() == "admin":
+        if _agent_write_from_permission("gitlab_v4", perm, "", level):
             return _bot_cred_result("valid", "write_permission", permission=perm)
         return _bot_cred_result("invalid", "insufficient_permission", permission=perm)
 
@@ -3650,7 +3829,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
         level = int(data.get("access_level", 0) or 0)
     except (TypeError, ValueError):
         level = 0
-    if level >= _BOT_WRITE_ACCESS_LEVEL or str(data.get("permission", "")).lower() == "admin":
+    if _agent_write_from_permission(dialect, data, "", level):
         return _bot_cred_result("valid", "write_permission", permission=data)
     return _bot_cred_result("invalid", "insufficient_permission", permission=data)
 
@@ -3718,8 +3897,9 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
             _prov_obj = create_provider(prov)
             _bot_col = _prov_obj.token_storage_field() or ""
             _wh_col = _prov_obj.webhook_token_field() or ""
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"invalidate_repo_bot_credentials: resolve provider fields failed "
+                        f"repo={rk} prov={prov}: {e}")
         _sets = ["bot_token_status=''"]
         if _bot_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _bot_col):
             _sets.append(f"{_bot_col}=''")
@@ -3737,8 +3917,8 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
     except Exception as e:  
         try:
             _db.rollback()
-        except Exception:
-            pass
+        except Exception as rb_e:
+            log.warning(f"invalidate_repo_bot_credentials: rollback failed repo={rk}: {rb_e}")
         log.warning(f"invalidate_repo_bot_credentials: clear legacy columns failed "
                     f"repo={rk}: {e}")
 
@@ -3764,18 +3944,435 @@ def invalidate_stale_bot_credential(repo_key: str, provider: str = "",
 
 
 
-def vcs_user_permission(provider: str, token: str, owner: str, repo: str, login: str) -> dict:
-    _wd = _dialect_of(provider)
-    if _wd == "github_web":
-        role = (get_github_collaborator_permission(token, owner, repo, login) or "").lower()
-        return {"is_maintainer": role in ("admin", "maintain"), "role": role, "access_level": 0}
+def _perm_github_web(provider, token, owner, repo, login):
+    role = (get_github_collaborator_permission(token, owner, repo, login) or "").lower()
+    return {"is_maintainer": role in _BOT_MAINTAINER_ROLES, "role": role, "access_level": 0}
+
+
+def _perm_adapter(provider, token, owner, repo, login):
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        res = create_provider(provider).get_collaborator_permission(token, owner, repo, login)
+    except Exception:
+        res = None
+    if isinstance(res, dict):
+        try:
+            lvl = int(res.get("access_level", 0) or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        role = str(res.get("role") or res.get("role_name") or "").lower()
+        perm = str(res.get("permission") or "").lower()
+        ok = lvl >= _BOT_MAINTAINER_ACCESS_LEVEL \
+            or role in ("admin", "maintain", "maintainer") \
+            or perm in ("admin", "maintain", "maintainer")
+        return {"is_maintainer": ok, "role": role, "access_level": lvl}
+    if isinstance(res, str):
+        role = res.strip().lower()
+        return {"is_maintainer": role in ("admin", "maintain", "maintainer"),
+                "role": role, "access_level": 0}
+    return None
+
+
+def _perm_gitee_v5(provider, token, owner, repo, login):
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        _ad = create_provider(provider)
+    except Exception:
+        _ad = None
+    if getattr(_ad, "permission_probe_returns_role_dict", False):
+        return _perm_adapter(provider, token, owner, repo, login)
     data = get_member_permission(token, owner, repo, login) or {}
     try:
         lvl = int(data.get("access_level", 0) or 0)
     except (TypeError, ValueError):
         lvl = 0
-    ok = lvl >= 40 or str(data.get("permission", "") or "").lower() == "admin"
+    ok = lvl >= _BOT_MAINTAINER_ACCESS_LEVEL \
+        or str(data.get("permission", "") or "").lower() == "admin"
     return {"is_maintainer": ok, "role": str(data.get("role_name", "") or ""), "access_level": lvl}
+
+
+_PERMISSION_NAMES = {
+    "github_web": "_perm_github_web",
+    "gitee_v5": "_perm_gitee_v5",
+    "gitlab_v4": "_perm_adapter",
+}
+
+
+def vcs_user_permission(provider: str, token: str, owner: str, repo: str, login: str) -> dict:
+    """归一化某用户在该仓库的权限：{is_maintainer, role, access_level}（方言分派）。"""
+    _wd = _dialect_of(provider)
+    _name = _PERMISSION_NAMES.get(_wd, "_perm_adapter")
+    return globals()[_name](provider, token, owner, repo, login)
+
+
+def ensure_bot_maintainer(provider: str, owner: str, repo: str,
+                          bot_token: str, bot_username: str, owner_token: str,
+                          accept_fn=None) -> dict:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.ensure_bot_maintainer",
+                          {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "ensure_bot_maintainer",
+                                 "provider": provider}):
+            out = _ensure_bot_maintainer_impl(
+                provider, owner, repo, bot_token, bot_username, owner_token,
+                accept_fn=accept_fn)
+            _outcome = str(out.get("bot_status") or "ok")
+            return out
+    finally:
+        observe("ensure_bot_maintainer", outcome=_outcome, provider=provider,
+                elapsed=time.monotonic() - _start)
+
+
+def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
+                                bot_token: str, bot_username: str,
+                                owner_token: str, accept_fn=None) -> dict:
+    """owner 令牌邀请 bot → 接受邀请 → 复核 Maintainer（>=40 或 GitHub maintain/admin）。"""
+    out = {"ok": False, "bot_status": "not_configured",
+           "access_level": 0, "reason": ""}
+    if not bot_token or not bot_username or not owner_token:
+        out["reason"] = "missing_credentials"
+        return out
+
+    def _has_maintainer() -> tuple[bool, int, str]:
+        try:
+            perm = vcs_user_permission(provider, bot_token, owner, repo, bot_username)
+        except Exception as e:
+            return False, 0, f"permission_probe_failed:{type(e).__name__}"
+        if not isinstance(perm, dict):
+            return False, 0, "permission_unverifiable"
+        try:
+            level = int(perm.get("access_level") or 0)
+        except (TypeError, ValueError):
+            level = 0
+        role = str(perm.get("role") or "").lower()
+        ok = bool(perm.get("is_maintainer")) or level >= _BOT_MAINTAINER_ACCESS_LEVEL \
+            or role in ("admin", "maintain", "maintainer")
+        return ok, level, ""
+
+    ok, level, probe_reason = _has_maintainer()
+    if ok:
+        out.update(ok=True, bot_status="ok", access_level=level)
+        return out
+    if probe_reason.startswith("permission_probe_failed:"):
+        out.update(bot_status="error", reason=probe_reason)
+        return out
+
+    _add = None
+    try:
+        _add, _ = get_collaborator_funcs(provider)
+    except Exception:
+        _add = None
+    _perm = invite_permission_for(provider)
+    try:
+        if _add is not None:
+            _res = _add(owner_token, owner, repo, bot_username, _perm)
+        else:
+            from src.domains.mgmt.vcs import create_provider
+            _res = create_provider(provider).add_collaborator(
+                owner_token, owner, repo, bot_username, _perm)
+    except TypeError:
+        try:
+            _res = _add(owner_token, owner, repo, bot_username) if _add is not None else False
+        except Exception as e:
+            log.warning(f"ensure_bot_maintainer: invite failed ({provider}): {type(e).__name__}")
+            _res = False
+    except Exception as e:
+        log.warning(f"ensure_bot_maintainer: invite failed ({provider}): {type(e).__name__}")
+        _res = False
+    invite_ok = _res[0] if isinstance(_res, tuple) else bool(_res)
+    if invite_ok:
+        if callable(accept_fn):
+            try:
+                _accepted = bool(accept_fn(bot_token, owner, repo))
+            except Exception:
+                _accepted = False
+        else:
+            _accepted = accept_bot_invite(provider, bot_token, owner, repo)
+        if not _accepted:
+            ok, level, _ = _has_maintainer()
+            if not ok:
+                out.update(bot_status="accept_failed", reason="accept_failed",
+                           access_level=level)
+                return out
+            out.update(ok=True, bot_status="ok", access_level=level)
+            return out
+    ok, level, probe_reason = _has_maintainer()
+    if ok:
+        out.update(ok=True, bot_status="ok", access_level=level)
+    elif invite_ok:
+        out.update(bot_status="insufficient_permission",
+                   access_level=level, reason="insufficient_permission")
+    else:
+        out.update(bot_status="invite_failed", access_level=level,
+                   reason="invite_failed")
+    return out
+
+
+def resolve_path_b_host_token(host_user_id, provider: str,
+                              host_token_getter=None) -> str:
+    if callable(host_token_getter):
+        return host_token_getter(host_user_id) or ""
+    from src.api.deps import get_user_token_for
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+    acc = get_grape_account_by_id(host_user_id)
+    if acc and acc.get("username"):
+        return get_user_token_for(acc["username"], host_user_id, provider=provider) or ""
+    return ""
+
+
+def repair_path_b_repo_identity(provider: str, repo_row: dict, bot_token: str,
+                                bot_username: str, *, host_token_getter=None,
+                                persist_cb=None) -> dict:
+    host_token = resolve_path_b_host_token(
+        repo_row.get("host_user_id"), provider, host_token_getter)
+    if not host_token:
+        return {"ok": False, "reason": "host_token_missing"}
+    owner = str(repo_row.get("repo_owner") or "")
+    repo = str(repo_row.get("repo_name") or "")
+    out = ensure_bot_maintainer(provider, owner, repo, bot_token,
+                                bot_username, host_token)
+    if not out.get("ok"):
+        reason = str(out.get("reason") or out.get("bot_status") or "bot_permission_required")
+        if reason not in ("host_token_missing",):
+            reason = "bot_permission_required"
+        return {"ok": False, "reason": reason}
+    if callable(persist_cb):
+        persisted = persist_cb(provider, repo_row, host_token)
+        if isinstance(persisted, str) and persisted:
+            return {"ok": False, "reason": persisted}
+        if persisted is False:
+            return {"ok": False, "reason": "persist_failed"}
+    return {"ok": True, "reason": "", "host_token": host_token}
+
+
+def persist_path_b_blocked_reports(provider: str, blocked: list[dict], *,
+                                   audit_reason: str = "repair_owner_fallback") -> None:
+    try:
+        import json as _json
+        from src.domains.mgmt.user.db import set_meta_value as _set_meta
+        _set_meta(f"path_b_blocked_repos_{provider}",
+                  _json.dumps(blocked, ensure_ascii=False))
+    except Exception as e:
+        log.warning(f"persist path_b blocked meta failed provider={provider}: {e}")
+    if not blocked:
+        return
+    try:
+        from src.domains.mgmt.auth.audit import log_audit as _log_audit
+        for item in blocked:
+            _log_audit("path_b_blocked", detail={
+                "repo_key": str(item.get("repo_key") or ""),
+                "provider": provider, "reason": str(item.get("reason") or ""),
+                "mode": "enforce", "credential_level": "none",
+                "agent_identity": "blocked", "source": audit_reason,
+            })
+    except Exception as e:
+        log.warning(f"audit path_b blocked failed provider={provider}: {e}")
+
+
+def inventory_owner_fallback_repos(provider: str = "gitcode") -> list[dict]:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.inventory",
+                          {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "inventory",
+                                 "provider": provider}):
+            rows = _inventory_owner_fallback_repos_impl(provider)
+            _outcome = "ok"
+            return rows
+    finally:
+        observe("inventory", outcome=_outcome, provider=provider,
+                elapsed=time.monotonic() - _start)
+
+
+def _inventory_owner_fallback_repos_impl(provider: str = "gitcode") -> list[dict]:
+    """盘点 host_user_id>0 且无仓库级 bot 凭据的存量托管仓。"""
+    from src.domains.mgmt.user.db import _query_path_b_repos, get_path_b_blocked_repos
+    rows = _query_path_b_repos(provider)
+    blocked = {str(b.get("repo_key") or "")
+               for b in get_path_b_blocked_repos(provider) or []}
+    out = []
+    for row in rows or []:
+        _rk = str(row.get("repo_key") or "")
+        out.append({
+            "repo_key": _rk,
+            "provider": provider,
+            "repo_owner": str(row.get("repo_owner") or ""),
+            "repo_name": str(row.get("repo_name") or ""),
+            "host_user_id": row.get("host_user_id"),
+            "agent_identity": "blocked" if _rk in blocked else "owner",
+        })
+    return out
+
+
+_REPAIR_STATE_LOCK = threading.Lock()
+_REPAIR_RUNNING: set[str] = set()
+_REPAIR_BATCHES: dict[str, dict] = {}
+
+
+def start_repair_owner_fallback_repos(provider: str = "gitcode", *,
+                                      actor_user_id: str = "") -> dict:
+    with _REPAIR_STATE_LOCK:
+        if provider in _REPAIR_RUNNING:
+            _cur = _REPAIR_BATCHES.get(provider) or {}
+            return {"accepted": True, "started": False, "provider": provider,
+                    "batch_id": _cur.get("batch_id", "")}
+        _batch_id = f"repair-{provider}-{int(time.time() * 1000)}"
+        _REPAIR_RUNNING.add(provider)
+        _REPAIR_BATCHES[provider] = {
+            "batch_id": _batch_id, "provider": provider, "status": "running",
+            "result": None, "error": "",
+        }
+
+    def _run():
+        _result = None
+        _error = ""
+        _status = "completed"
+        try:
+            _result = repair_owner_fallback_repos(
+                provider, dry_run=False, actor_user_id=actor_user_id)
+        except Exception as e:
+            _status = "failed"
+            _error = f"{type(e).__name__}: {e}"
+            log.warning(f"repair_owner_fallback_repos batch failed provider={provider} "
+                        f"batch={_batch_id}: {_error}")
+        with _REPAIR_STATE_LOCK:
+            _REPAIR_BATCHES[provider] = {
+                "batch_id": _batch_id, "provider": provider, "status": _status,
+                "result": _result, "error": _error,
+            }
+            _REPAIR_RUNNING.discard(provider)
+
+    threading.Thread(target=_run, daemon=True,
+                     name=f"agent-identity-repair-{provider}").start()
+    return {"accepted": True, "started": True, "provider": provider,
+            "batch_id": _batch_id}
+
+
+def get_repair_batch_state(provider: str = "gitcode") -> dict:
+    with _REPAIR_STATE_LOCK:
+        return dict(_REPAIR_BATCHES.get(provider) or {})
+
+
+def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = True,
+                                host_token_getter=None,
+                                actor_user_id: str = "") -> dict:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.repair",
+                          {"provider": provider, "dry_run": bool(dry_run)}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "repair",
+                                 "provider": provider}):
+            result = _repair_owner_fallback_repos_impl(
+                provider, dry_run=dry_run, host_token_getter=host_token_getter,
+                actor_user_id=actor_user_id)
+            if result.get("repaired"):
+                _outcome = "repaired"
+            elif result.get("fallback"):
+                _outcome = "blocked"
+            else:
+                _outcome = "ok"
+            return result
+    finally:
+        observe("repair", outcome=_outcome, provider=provider,
+                elapsed=time.monotonic() - _start)
+
+
+def _repair_owner_fallback_repos_impl(provider: str = "gitcode", *, dry_run: bool = True,
+                                      host_token_getter=None,
+                                      actor_user_id: str = "") -> dict:
+    """存量个人托管仓批量补齐 bot 维护者；补不齐的落入 fallback 清单。"""
+    rows = inventory_owner_fallback_repos(provider)
+    result = {"mode": "dry-run" if dry_run else "execute", "provider": provider,
+              "scanned": len(rows), "repaired": [], "fallback": []}
+    cfg = {} if dry_run else get_hosting_provider_config(provider)
+    import time as _time
+    for row in rows:
+        rk = row["repo_key"]
+        owner = row["repo_owner"]
+        repo = row["repo_name"]
+        if dry_run:
+            result["fallback"].append({"repo_key": rk, "reason": "pending"})
+            continue
+        _throttle = _repair_throttle_seconds()
+        if _throttle > 0:
+            _time.sleep(_throttle)
+        try:
+            bot_token = cfg.get("bot_token") or ""
+            bot_username = cfg.get("bot_username") or ""
+
+            def _persist(_provider, _row, _host_token, _rk=rk, _owner=owner,
+                         _repo=repo, _bot_token=bot_token,
+                         _bot_username=bot_username, _cfg=cfg):
+                from src.domains.mgmt.user.db import add_managed_repo
+                add_managed_repo(
+                    _rk, _owner, _repo,
+                    **{_cfg.get("db_bot_token_field") or "bot": _bot_token},
+                    bot_username=_bot_username)
+                return True
+
+            out = repair_path_b_repo_identity(
+                provider, row, bot_token, bot_username,
+                host_token_getter=host_token_getter, persist_cb=_persist)
+            if out.get("ok"):
+                result["repaired"].append({"repo_key": rk, "bot_status": "ok"})
+                try:
+                    from src.domains.mgmt.auth.audit import log_audit as _audit
+                    _audit("repo_agent_identity_resolved",
+                           user_id=str(actor_user_id or ""),
+                           operator_id=str(actor_user_id or ""),
+                           detail={"repo_key": rk, "provider": provider,
+                                   "mode": "execute",
+                                   "credential_level": "repo_bot",
+                                   "agent_identity": "bot",
+                                   "source": "repair_batch"})
+                except Exception as _ae:
+                    log.warning(f"repair audit failed repo={rk}: {_ae}")
+            else:
+                result["fallback"].append({
+                    "repo_key": rk, "reason": str(out.get("reason") or "")})
+        except Exception as e:
+            result["fallback"].append({"repo_key": rk, "reason": type(e).__name__})
+    if not dry_run:
+        persist_path_b_blocked_reports(
+            provider, result["fallback"], audit_reason="repair_owner_fallback")
+    return result
+
+def accept_bot_invite(provider: str, bot_token: str, owner: str, repo: str) -> bool:
+    """接受机器人协作邀请（方言分派；未登记方言回退适配器端口）。"""
+    try:
+        _wd = _dialect_of(provider)
+    except Exception:
+        _wd = ""
+    _accept_name = _ACCEPT_NAMES.get(_collab_family(provider))
+    if _accept_name is not None:
+        try:
+            return bool(globals()[_accept_name](bot_token, owner, repo))
+        except Exception as e:
+            log.warning(f"accept_bot_invite failed ({provider}): {e}")
+            return False
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        return bool(create_provider(provider).accept_collaborator_invite(
+            bot_token, owner, repo))
+    except Exception as e:
+        log.warning(f"accept_bot_invite failed ({provider}): {e}")
+        return False
 
 
 def invite_bot_collaborator(provider: str, api_token: str, bot_token: str,
@@ -3790,7 +4387,7 @@ def invite_bot_collaborator(provider: str, api_token: str, bot_token: str,
     ok = _res[0] if isinstance(_res, tuple) else bool(_res)
     if not ok:
         return False
-    _accept_name = _ACCEPT_NAMES.get(_wd)
+    _accept_name = _ACCEPT_NAMES.get(_collab_family(provider))
     if _accept_name is not None:
         try:
             globals()[_accept_name](bot_token, owner, repo)

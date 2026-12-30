@@ -240,11 +240,18 @@ def build_bwrap_argv(
             log.info(f"GRAPE_TASK_RW_DIRS: {_task_rw_dirs}")
         except Exception as _e:
             log.warning(f"GRAPE_TASK_RW_DIRS parse failed: {_e}")
+    _post_targets = {target for _src, target, _mode in _post_tmpfs_binds}
     for p in rw_paths:
-        if p and os.path.isdir(p):
-            if p.startswith(_real_home + "/"):
-                _post_tmpfs_binds.append((p, p, "rw"))
+        if not p:
+            continue
+        if p.startswith(_real_home + "/"):
+            if p in _seen:
                 continue
+            if os.path.exists(p) and p not in _post_targets:
+                _post_tmpfs_binds.append((p, p, "ro"))
+                _post_targets.add(p)
+            continue
+        if os.path.isdir(p):
             opts += ["--bind", p, p]
 
     _handled_targets = set()
@@ -296,8 +303,6 @@ def build_bwrap_argv(
     log.info(f"BWRAP all binds: {_all_binds}")
 
 
-    _add_git_shields(opts, cwd)
-
     _issues_idx = cwd.find("/issues/")
     if _issues_idx > 0:
         _codebase = os.path.join(cwd[:_issues_idx], "codebase")
@@ -305,6 +310,8 @@ def build_bwrap_argv(
             opts += ["--bind", _codebase, _codebase]
 
     opts += ["--bind", cwd, cwd, "--chdir", cwd]
+
+    _add_git_shields(opts, cwd)
 
     stage2_src = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stage2.py"))
     if os.path.exists(stage2_src):
@@ -314,27 +321,72 @@ def build_bwrap_argv(
     return opts
 
 
+def _shield_empty_dir() -> str:
+    path = os.path.join(_SANDBOX_HOME_BASE, ".git-shield-empty")
+    os.makedirs(path, exist_ok=True)
+    try:
+        os.chmod(path, 0o555)
+    except OSError as _e:
+        log.debug(f"chmod git shield dir failed {path}: {_e}")
+    return path
+
+
+def _shield_path(opts: list[str], path: str) -> None:
+    if not path or not os.path.exists(path):
+        return
+    if os.path.isdir(path):
+        opts += ["--ro-bind", _shield_empty_dir(), path]
+    else:
+        opts += ["--ro-bind", "/dev/null", path]
+
+
+def _resolve_common_git_dir(git_dir: str) -> str | None:
+    commondir_file = os.path.join(git_dir, "commondir")
+    if not os.path.isfile(commondir_file):
+        return None
+    try:
+        with open(commondir_file) as f:
+            raw = f.read().strip()
+    except OSError as _e:
+        log.debug(f"read git commondir failed {commondir_file}: {_e}")
+        return None
+    if not raw:
+        return None
+    if not os.path.isabs(raw):
+        raw = os.path.join(git_dir, raw)
+    return os.path.normpath(raw)
+
+
+def _git_dirs_for(worktree: str) -> list[str]:
+    git_dir = _resolve_git_dir(worktree)
+    if not git_dir or not os.path.isdir(git_dir):
+        return []
+    dirs = [git_dir]
+    common = _resolve_common_git_dir(git_dir)
+    if common and common not in dirs and os.path.isdir(common):
+        dirs.append(common)
+    return dirs
+
+
 def _add_git_shields(opts: list[str], cwd: str):
-    git_dir = _resolve_git_dir(cwd)
-    if git_dir and os.path.isdir(git_dir):
+    for git_dir in _git_dirs_for(cwd):
         for sub in ("hooks", "config"):
-            path = os.path.join(git_dir, sub)
-            if os.path.exists(path):
-                opts += ["--ro-bind", "/dev/null", path]
-    gitmodules = os.path.join(cwd, ".gitmodules")
-    if os.path.exists(gitmodules):
-        opts += ["--ro-bind", "/dev/null", gitmodules]
+            _shield_path(opts, os.path.join(git_dir, sub))
+    _shield_path(opts, os.path.join(cwd, ".gitmodules"))
 
     _issues_idx = cwd.find("/issues/")
     if _issues_idx > 0:
         _codebase = os.path.join(cwd[:_issues_idx], "codebase")
         if os.path.isdir(_codebase):
-            cb_git = os.path.join(_codebase, ".git")
-            if os.path.isdir(cb_git):
+            for git_dir in _git_dirs_for(_codebase):
                 for sub in ("hooks", "config"):
-                    path = os.path.join(cb_git, sub)
-                    if os.path.exists(path):
-                        opts += ["--ro-bind", "/dev/null", path]
+                    _shield_path(opts, os.path.join(git_dir, sub))
+            _shield_path(opts, os.path.join(_codebase, ".gitmodules"))
+
+    _real_home = os.path.expanduser("~")
+    _xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(_real_home, ".config")
+    _shield_path(opts, os.path.join(_real_home, ".gitconfig"))
+    _shield_path(opts, os.path.join(_xdg_config, "git", "config"))
 
 
 def _resolve_git_dir(cwd: str) -> str | None:

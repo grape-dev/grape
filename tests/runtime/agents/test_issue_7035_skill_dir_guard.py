@@ -71,6 +71,13 @@ class _Sink:
             f.write(content)
         self.writes.append((dest_dir, rel, content))
 
+    def read_file(self, path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return None
+
     def upload_skill(self, obs_url):  # pragma: no cover - 本组用例走 skill_files
         raise AssertionError("upload_skill should not be called")
 

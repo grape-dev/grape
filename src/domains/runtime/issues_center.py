@@ -1566,7 +1566,8 @@ _REACTIVATE_IDEMPOTENT_STATUSES = ("active", "processing")
 
 def declare_issue_awaiting_input(repo_key: str, issue_number: int,
                                  questions: object = "", notify: bool = True,
-                                 issue_id: int = 0) -> dict:
+                                 issue_id: int = 0, actor: str = "",
+                                 reason: str = "") -> dict:
     """把需要用户判断的等待显式落到既有 ``awaiting_input`` 状态（唯一实现）。
 
     「提问即进入等待确认」的服务端落点，与 ``POST /api/issues/{id}/awaiting-input``
@@ -1655,6 +1656,9 @@ def declare_issue_awaiting_input(repo_key: str, issue_number: int,
         if changed:
             log.info(f"Issue awaiting-input declared: {repo_key}/#{num} -> awaiting_input "
                      f"issue={issue_id} (questions={text[:60]})")
+            _record_issue_status_transition(
+                repo_key, num, cur_status, "awaiting_input",
+                action="awaiting_input", actor=actor, reason=reason)
             if notify:
                 maybe_notify_review_point_status(repo_key, num, "awaiting_input", text)
             return {"changed": True, "status": status or "awaiting_input",

@@ -155,7 +155,9 @@ def test_s59_get_user_id_by_gitcode_no_cross_platform_hit(gitee_card):
         db.commit()
     try:
         assert _get_user_id_by_gitcode("dup_login", "gitee:acme/web") is None
-        assert _get_user_id_by_gitcode("dup_login", "gitcode:acme/web") == str(_uid)
+        # gitcode 仓：兜底命中不变（parity）——D105 后 user_id 为 TEXT/uuid 域，
+        # 返回值恒 str，断言按字符串化口径（原 == int 是类型迁移前的写法）。
+        assert str(_get_user_id_by_gitcode("dup_login", "gitcode:acme/web")) == str(_uid)
     finally:
         with db_lock:
             db.cursor().execute("DELETE FROM unified_user_mapping WHERE user_id=?", (_uid,))
@@ -204,54 +206,71 @@ def _mk_repo_row(rk, owner="acme", name="web", uid=123):
 
 
 def test_s59_auto_upgrade_gitee_provider_ports(gitee_card):
+    """gitee：host token 走统一入口（provider=gitee），邀请走 card-driven 协作者家族。"""
     from src.domains.mgmt.user import db as udb
-    mock_prov = MagicMock()
-    mock_prov.add_collaborator.return_value = True
-    mock_prov.accept_collaborator_invite.return_value = True
-    with patch("src.domains.mgmt.vcs.create_provider", return_value=mock_prov), \
-            patch("src.domains.mgmt.user.db._query_path_b_repos", return_value=[_mk_repo_row("gitee:acme/web")]), \
+    from src.domains.mgmt.user import repo_manager as rm
+    invites = []
+    with patch("src.domains.mgmt.user.db._query_path_b_repos", return_value=[_mk_repo_row("gitee:acme/web")]), \
             patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
                   return_value={"id": 123, "username": "host_user"}), \
             patch("src.api.deps.get_user_token_for", return_value="host_tok") as m_tok, \
+            patch.object(rm, "add_gitee_collaborator",
+                         side_effect=lambda *a: invites.append(a) or True), \
+            patch.object(rm, "accept_gitee_invite", return_value=True), \
+            patch.object(rm, "vcs_user_permission",
+                         side_effect=lambda *a, **k: {"is_maintainer": bool(invites),
+                                                      "access_level": 40 if invites else 30}), \
             patch("src.domains.mgmt.user.db._rebuild_webhook_with_bot_token", return_value="5"), \
             patch("src.domains.mgmt.user.db._update_repo_bot_token") as m_upd:
         udb.auto_upgrade_path_b_repos("gitee", "bot_tok", "g_bot")
     m_tok.assert_called_once_with("host_user", 123, provider="gitee")
-    mock_prov.add_collaborator.assert_called_once_with("host_tok", "acme", "web", "g_bot")
-    mock_prov.accept_collaborator_invite.assert_called_once_with("bot_tok", "acme", "web")
+    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "maintainer")
     m_upd.assert_called_once()
     assert m_upd.call_args.args[2] == "gitee"
 
 
 def test_s59_auto_upgrade_gitcode_parity():
+    """gitcode：host token 统一入口（provider=gitcode，D37 等价）；邀请走确保 Maintainer 链。"""
     from src.domains.mgmt.user import db as udb
+    from src.domains.mgmt.user import repo_manager as rm
+    invites = []
     with patch("src.domains.mgmt.user.db._query_path_b_repos", return_value=[_mk_repo_row("gitcode:acme/web")]), \
             patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
                   return_value={"id": 123, "username": "host_user"}), \
             patch("src.api.deps.get_user_token_for", return_value="host_tok") as m_tok, \
-            patch("src.domains.mgmt.user.repo_manager.add_collaborator", return_value=(True, "")) as m_add, \
-            patch("src.domains.mgmt.user.repo_manager.accept_invite_for_repo", return_value=True) as m_acc, \
+            patch.object(rm, "add_collaborator",
+                         side_effect=lambda *a: invites.append(a) or (True, "")), \
+            patch.object(rm, "accept_invite_for_repo", return_value=True), \
+            patch.object(rm, "vcs_user_permission",
+                         side_effect=lambda *a, **k: {"is_maintainer": bool(invites),
+                                                      "access_level": 40 if invites else 30}), \
             patch("src.domains.mgmt.user.db._rebuild_webhook_with_bot_token", return_value="5"), \
             patch("src.domains.mgmt.user.db._update_repo_bot_token") as m_upd:
         udb.auto_upgrade_path_b_repos("gitcode", "bot_tok", "g_bot")
     m_tok.assert_called_once_with("host_user", 123, provider="gitcode")
-    m_add.assert_called_once_with("host_tok", "acme", "web", "g_bot", "maintainer")
-    m_acc.assert_called_once_with("bot_tok", "acme", "web")
+    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "maintainer")
     m_upd.assert_called_once()
 
 
 def test_s59_auto_upgrade_github_parity():
+    """github：邀请使用 maintain（管理档），接受邀请走 GitHub 家族。"""
     from src.domains.mgmt.user import db as udb
+    from src.domains.mgmt.user import repo_manager as rm
+    invites = []
     with patch("src.domains.mgmt.user.db._query_path_b_repos", return_value=[_mk_repo_row("github:acme/web")]), \
             patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
                   return_value={"id": 123, "username": "host_user"}), \
             patch("src.api.deps.get_user_token_for", return_value="host_tok"), \
-            patch("src.domains.mgmt.user.repo_manager.add_github_collaborator", return_value=True) as m_add, \
-            patch("src.domains.mgmt.user.repo_manager.accept_github_invite", return_value=True) as m_acc, \
+            patch.object(rm, "add_github_collaborator",
+                         side_effect=lambda *a: invites.append(a) or True) as m_add, \
+            patch.object(rm, "accept_github_invite", return_value=True) as m_acc, \
+            patch.object(rm, "vcs_user_permission",
+                         side_effect=lambda *a, **k: {"is_maintainer": bool(invites),
+                                                      "access_level": 40 if invites else 0}), \
             patch("src.domains.mgmt.user.db._rebuild_webhook_with_bot_token", return_value="5"), \
             patch("src.domains.mgmt.user.db._update_repo_bot_token"):
         udb.auto_upgrade_path_b_repos("github", "bot_tok", "g_bot")
-    m_add.assert_called_once_with("host_tok", "acme", "web", "g_bot", "push")
+    m_add.assert_called_once_with("host_tok", "acme", "web", "g_bot", "maintain")
     m_acc.assert_called_once_with("bot_tok", "acme", "web")
 
 

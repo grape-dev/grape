@@ -32,7 +32,7 @@ class LLMHandler(_JSONHandler):
             {
                 "summary": "退款重试采用指数退避",
                 "overview": "退款重试上下文",
-                "claims": [{"id": "claim:1"}],
+                "claims": [{"id": "claim:1", "statement": "退款重试改用指数退避"}],
             },
             ensure_ascii=False,
         )

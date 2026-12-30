@@ -53,6 +53,50 @@ def _status_of(rv: Any, exc: BaseException | None) -> tuple[int, bool]:
     return 200, False
 
 
+_FAILURE_MARKERS = ("error", "failed", "failure")
+
+
+def _body_failure_status(rv: Any) -> int:
+    if isinstance(rv, (list, tuple)):
+        for item in rv:
+            code = _body_failure_status(item)
+            if code >= 400:
+                return code
+        return 0
+    if not isinstance(rv, dict):
+        code = getattr(rv, "status_code", None)
+        return int(code) if isinstance(code, int) and code >= 400 else 0
+    for key in ("status_code", "http_status"):
+        try:
+            code = int(rv.get(key) or 0)
+        except (TypeError, ValueError):
+            code = 0
+        if code >= 400:
+            return code
+    for key in ("code",):
+        try:
+            code = int(rv.get(key) or 0)
+        except (TypeError, ValueError):
+            code = 0
+        if 400 <= code < 600:
+            return code
+    err_code = str(rv.get("error_code") or "")
+    status_text = str(rv.get("status") or rv.get("result") or "").lower()
+    detail = rv.get("detail")
+    nested = _body_failure_status(detail) if detail is not None else 0
+    if nested >= 400:
+        return nested
+    if err_code or any(status_text == m or status_text.startswith(m + "_")
+                       for m in _FAILURE_MARKERS):
+        code = 0
+        try:
+            code = int(rv.get("code") or 0)
+        except (TypeError, ValueError):
+            code = 0
+        return code if 400 <= code < 600 else 502
+    return 0
+
+
 def _resolve_detail(detail: Any, rv: Any, exc: BaseException | None) -> dict | None:
     if callable(detail):
         try:
@@ -126,9 +170,13 @@ def audited(func: Callable | None = None, *, event_type: str = "",
 
     def finalize(scope: dict, started: float, rv: Any, exc: BaseException | None) -> None:
         try:
-            if contexts.is_explicit(contexts.request_id_var.get()):
-                return
             status, error = _status_of(rv, exc)
+            body_status = _body_failure_status(rv)
+            if body_status >= 400:
+                status, error = body_status, True
+            if contexts.is_explicit(contexts.request_id_var.get()) \
+                    and not error and status < 400:
+                return
             _emit(scope, str(scope.get("method") or "").upper(),
                   str(scope.get("path") or ""), status, error,
                   (time.perf_counter() - started) * 1000,

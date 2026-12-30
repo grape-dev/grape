@@ -3144,7 +3144,8 @@ def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
 
 _PLATFORM_CARD_COLUMNS = (
     "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
-    "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
+    "event_header", "webhook_verify", "webhook_dialect",
+    "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
     "pr_comment_endpoint", "pr_labels_via_issues", "workflows_write", "legacy_token_symbol",
@@ -7203,6 +7204,18 @@ def member_org_ids(user_id) -> set:
     return _impl(user_id)
 
 
+def repo_org_ids(repo_key: str) -> list[str]:
+    from src.domains.mgmt.user.org_db import repo_org_ids as _impl
+
+    return _impl(repo_key)
+
+
+def user_context_repo_keys(user_id) -> set:
+    from src.domains.mgmt.repo_visibility import user_context_repo_keys as _impl
+
+    return _impl(user_id)
+
+
 def org_managed_repos(user_id, org_id: str = "") -> list[dict]:
     from src.domains.mgmt.repo_visibility import org_managed_repos as _impl
 
@@ -7225,6 +7238,12 @@ def visible_repo_keys(user_id, org_id: str = "") -> list[str]:
     from src.domains.mgmt.repo_visibility import visible_repo_keys as _impl
 
     return _impl(user_id, org_id)
+
+
+def readable_repo_key_subset(user_id, repo_keys) -> set[str]:
+    from src.domains.mgmt.repo_visibility import readable_repo_key_subset as _impl
+
+    return _impl(user_id, repo_keys)
 
 
 def get_user_repos(user_id: int, org_id: int = 0) -> list[dict]:
@@ -7679,6 +7698,13 @@ def log_audit(event_type: str, user_id: 'str | int' = 0, operator_id: 'str | int
     from src.domains.mgmt.auth.audit import log_audit as _impl
 
     return _impl(event_type, user_id=user_id, operator_id=operator_id, ip=ip, detail=detail)
+
+
+def count_recent_events(event_type: str, since_seconds: 'float | None' = None,
+                        repo_key: str = "") -> int:
+    from src.domains.mgmt.auth.audit import count_recent_events as _impl
+
+    return _impl(event_type, since_seconds=since_seconds, repo_key=repo_key)
 
 
 def encrypt(plaintext: str) -> str:
@@ -9540,6 +9566,30 @@ def prepare_grape_accounts_mirror_rows(source_columns, source_rows, *,
 def repo_dev_scene(repo_key: str) -> str:
     row = read_one_any("repo_dev_scene", (repo_key,))
     return str(row[0] or "") if row else ""
+
+
+def user_owns_identity(username, user_id, owner_name: str = "", owner_id: str = "") -> bool:
+    from src.domains.mgmt.ownership import user_owns_identity as _impl
+
+    return _impl(username, user_id, owner_name, owner_id)
+
+
+def authz_mode() -> str:
+    from src.domains.mgmt.access_control import authz_mode as _impl
+
+    return _impl()
+
+
+def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> None:
+    from src.domains.mgmt.access_control import check_repo_write_access as _impl
+
+    return _impl(user, repo_key, capability)
+
+
+def check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
+    from src.domains.mgmt.access_control import check_runtime_owner_or_admin as _impl
+
+    return _impl(runtime_id, user)
 
 
 

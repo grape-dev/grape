@@ -121,6 +121,9 @@ CAP_LABELS_ZH: dict[str, str] = {
     "repo.context.read": "读取项目上下文",
     "repo.context.write": "写入项目上下文",
     "repo.context.review": "审批项目上下文操作",
+    "org.context.read": "读取组织上下文",
+    "org.context.write": "写入组织上下文",
+    "org.context.review": "审批组织上下文操作",
     "repo.knowledge.read": "查看项目知识库",
     "repo.knowledge.create": "新增知识条目",
     "repo.knowledge.update": "修改知识条目",
@@ -1426,6 +1429,48 @@ def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
     return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
 
 
+def effective_capabilities(subject_ref: str, scope_ref: str, *,
+                           credential_kind: str = "jwt", tier: str = "write") -> set[str]:
+    """一次性算出某主体在单个 scope 下经凭据收窄后允许的全部能力点。
+
+    判定口径与 effective()/decide() 对齐，但主体、成员关系、绑定行和收窄只算一次，
+    供“同一 scope 下批量校验多个能力点”的调用方使用（避免逐能力点查库）。
+    """
+    cap_map = _capability_catalog()
+    subject = get_subject(subject_ref)
+    if not subject or subject.get("status") != "active":
+        return set()
+    if subject.get("kind") == "agent":
+        return set()
+    domain = scope_domain(scope_ref)
+    if not domain:
+        return set()
+    if domain == "self":
+        if subject.get("kind") != "human":
+            return set()
+        return {code for code, meta in cap_map.items()
+                if (meta or {}).get("lifecycle") == "active"}
+    parts = _parse_scope(scope_ref)
+    if domain in ("org", "repo"):
+        if not _is_member(subject, parts.get("org", "")):
+            return set()
+    if domain == "repo" and not parts.get("repo"):
+        return set()
+    rows = _active_bindings_nearest(subject["id"], scope_ref)
+    caps = _caps_from_rows(rows, cap_map)
+    repo_bound = any(_scope_layer(r["scope_ref"]) == "resource" for r in rows)
+    if domain == "repo" and not repo_bound:
+        caps |= default_caps(subject, scope_ref, cap_map)
+    if not caps:
+        return set()
+    narrowed, reason, _matched = narrow(
+        caps, scope_ref, {"kind": credential_kind, "tier": tier}, cap_map)
+    if reason:
+        return set()
+    return {code for code in narrowed
+            if (cap_map.get(code) or {}).get("lifecycle") == "active"}
+
+
 def effective(subject_ref: str, capability: str, scope: str, actor: str = "",
               credential_kind: str = "jwt", tier: str = "write") -> dict:
     req = {
@@ -1517,6 +1562,9 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.context.read", "repo", "context", "read", 0, "any"),
     ("repo.context.write", "repo", "context", "write", 1, "jwt|key"),
     ("repo.context.review", "repo", "context", "review", 1, "jwt|key"),
+    ("org.context.read", "org", "context", "read", 0, "any"),
+    ("org.context.write", "org", "context", "write", 1, "jwt|key"),
+    ("org.context.review", "org", "context", "review", 1, "jwt|key"),
     ("repo.knowledge.read", "repo", "knowledge", "read", 0, "any"),
     ("repo.knowledge.create", "repo", "knowledge", "create", 1, "jwt|key"),
     ("repo.knowledge.update", "repo", "knowledge", "update", 1, "jwt|key"),
@@ -1570,8 +1618,8 @@ def seed_min() -> None:
             "repo.label.write", "repo.milestone.write",
         ], []),
         ("repo-admin", ["repo.*"], []),
-        ("org-member", ["org.member.read", "repo.*.read"], []),
-        ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.*", "repo.*.read"], []),
+        ("org-member", ["org.member.read", "org.context.read", "repo.*.read"], []),
+        ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.*", "org.context.read", "org.context.write", "org.context.review", "repo.*.read"], []),
         ("org-owner", ["org.*", "repo.*.read"], []),
         ("personal-owner", ["org.*", "repo.*.read"], []),
         ("platform-admin", ["platform.*"], []),

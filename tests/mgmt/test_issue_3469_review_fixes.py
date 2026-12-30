@@ -221,6 +221,8 @@ def test_register_send_code_uses_identity_email_format(client):
     from unittest.mock import patch
 
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
+         patch("src.domains.mgmt.routes.grape_auth.signup_policy.evaluate_signup_policy",
+               return_value={"decision": "allowed", "mode": "open"}), \
          patch("src.domains.mgmt.routes.grape_auth.is_username_taken", return_value=False):
         r = client.post("/api/auth/register/send-code",
                         json={"username": "okname", "email": "a@b", "password": "TestPass123!"})

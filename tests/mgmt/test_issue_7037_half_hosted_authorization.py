@@ -1,3 +1,7 @@
+
+from src.domains.mgmt.user import hosting_alignment as HA
+
+from src.domains.mgmt.user import hosting_repair as HR
 import os
 import sys
 
@@ -113,7 +117,7 @@ def test_github_without_host_marks_admin_required_without_upstream_call(monkeypa
     status, built = [], []
     monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "0")
     monkeypatch.setattr(mgmt_db, "set_host_status",
-                        lambda rk, st="", step="", err="": status.append((rk, st, step)))
+                        lambda rk, st="", step="", err="", **kw: status.append((rk, st, step)))
     monkeypatch.setattr(mgmt_db, "_rebuild_webhook_url_for_provider",
                         lambda url, provider: url + "/webhook/" + provider)
     monkeypatch.setattr(rm_mod, "build_repo_webhook_with_candidates",
@@ -135,7 +139,7 @@ def test_github_with_host_user_uses_host_token_first(monkeypatch):
     status, added, seen = [], [], {}
     monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "u1")
     monkeypatch.setattr(mgmt_db, "set_host_status",
-                        lambda rk, st="", step="", err="": status.append((rk, st, step)))
+                        lambda rk, st="", step="", err="", **kw: status.append((rk, st, step)))
     monkeypatch.setattr(mgmt_db, "add_managed_repo",
                         lambda *a, **kw: added.append(kw))
     monkeypatch.setattr(mgmt_db, "clear_managed_repo_webhook_token",
@@ -166,18 +170,21 @@ def test_non_github_bot_only_keeps_existing_pending_path(monkeypatch):
     status = []
     monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "0")
     monkeypatch.setattr(mgmt_db, "set_host_status",
-                        lambda rk, st="", step="", err="": status.append((rk, st, step)))
+                        lambda rk, st="", step="", err="", **kw: status.append((rk, st, step)))
     monkeypatch.setattr(mgmt_db, "_rebuild_webhook_url_for_provider",
                         lambda url, provider: url + "/webhook/" + provider)
     monkeypatch.setattr(mgmt_db, "clear_managed_webhook_state", lambda rk: True)
-    monkeypatch.setattr(rm_mod, "build_repo_webhook_with_candidates",
-                        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("403")))
+    def _raise_403(*a, **kw):
+        err = RuntimeError("403")
+        err.status_code = 403
+        raise err
+    monkeypatch.setattr(rm_mod, "build_repo_webhook_with_candidates", _raise_403)
 
     out = align._align_one(_row(RK_GITEE, {"webhook_dialect": "gitee_v5"}),
                            "https://grape.example.com",
                            lambda rk: [("global_bot", "bot-token")])
-    assert out["action"] == align.PENDING_STATUS
-    assert (RK_GITEE, align.PENDING_STATUS, align.PENDING_STEP) in status
+    assert out["action"] == align.ADMIN_REQUIRED_STATUS
+    assert not any(st == align.PENDING_STATUS for _rk, st, _step in status)
 
 
 def test_owner_scan_excludes_admin_required_terminal(monkeypatch):
@@ -188,9 +195,9 @@ def test_owner_scan_excludes_admin_required_terminal(monkeypatch):
         return []
 
     from src.domains.mgmt.user import webhook_alignment as align
-    monkeypatch.setattr(align, "_paged_scan", _fake_scan)
+    monkeypatch.setattr(HA, "_paged_scan", _fake_scan)
     align._owner_mode_rows()
-    assert "<>" in seen["sql"] and "host_status" in seen["sql"]
+    assert "host_status" in seen["sql"] and "NOT IN" in seen["sql"]
     assert align.ADMIN_REQUIRED_STATUS in seen["params"]
 
 
@@ -206,10 +213,16 @@ def _stub_action_route(monkeypatch, repo_key=RK_GH):
     monkeypatch.setattr(mgmt_db, "reconcile_credential_host_status",
                         lambda rk: {"complete": True, "missing": []})
     monkeypatch.setattr(deps, "check_repo_access", lambda user, rk: None)
+    monkeypatch.setattr(deps, "check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(deps, "get_user_token_for",
                         lambda *a, **k: "caller-token")
     monkeypatch.setattr("src.domains.mgmt.routes.repos._claim_allowed",
                         lambda user, rk: True)
+    monkeypatch.setattr("src.domains.mgmt.user.hosting_repair.can_repair_hosting",
+                        lambda *a, **k: {
+                            "allowed": True, "allowed_actions": ["repair", "rehost"],
+                            "reason_code": "HOST_SELF", "retryable": False,
+                            "required_action": ""})
 
 
 def test_caller_token_heads_the_default_candidate_chain(monkeypatch):
@@ -291,6 +304,7 @@ def test_write_endpoints_reject_non_member_before_any_write(monkeypatch, endpoin
     from src.domains.mgmt.user import webhook_alignment as align
 
     _orig_check_access = deps.check_repo_access
+    _orig_check_write = deps.check_repo_write_access
     _stub_action_route(monkeypatch)
     written = []
     monkeypatch.setattr(mgmt_db, "set_managed_repo_host_user",
@@ -298,6 +312,10 @@ def test_write_endpoints_reject_non_member_before_any_write(monkeypatch, endpoin
     monkeypatch.setattr(align, "rebuild_managed_webhook",
                         lambda *a, **kw: written.append(("rebuild", a)))
     monkeypatch.setattr(deps, "check_repo_access", _orig_check_access)
+    monkeypatch.setattr(deps, "check_repo_write_access",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            HTTPException(403, detail={"code": 403,
+                                                       "error_code": "PERMISSION_DENIED"})))
     monkeypatch.setattr(deps.user_db, "get_managed_repos", lambda uid: [])
     monkeypatch.setattr(hosting, "is_repo_hosted", lambda rk: True)
 
@@ -325,7 +343,8 @@ def test_rehost_writes_host_and_rebuilds_hook_in_same_request(monkeypatch):
 
     _stub_action_route(monkeypatch)
     bound = {"repo_key": RK_GH, "host_user_id": "u9"}
-    monkeypatch.setattr(repos_mod, "bind_repo_host_user", lambda *a, **k: bound)
+    monkeypatch.setattr(repos_mod, "_bind_repo_host_user_flow",
+                        lambda *a, **k: bound)
     rebuilt = []
     monkeypatch.setattr(align, "rebuild_managed_webhook",
                         lambda rk, **kw: rebuilt.append(rk) or {"webhook_id": 5})
@@ -346,8 +365,11 @@ def test_rehost_repair_path_rewrites_host_user(monkeypatch):
     from src.domains.mgmt.user import webhook_alignment as align
 
     _stub_action_route(monkeypatch)
-    monkeypatch.setattr(repos_mod, "bind_repo_host_user",
-                        lambda *a, **k: {"repo_key": RK_GH, "host_user_id": "u9"})
+    bound_calls = []
+    monkeypatch.setattr(
+        repos_mod, "_bind_repo_host_user_flow",
+        lambda *a, **k: (bound_calls.append(k.get("authorization")),
+                         {"repo_key": RK_GH, "host_user_id": "u9"})[-1])
 
     def _rebuild(*a, **kw):
         raise align.WebhookAlignError(
@@ -364,7 +386,8 @@ def test_rehost_repair_path_rewrites_host_user(monkeypatch):
 
     out = repos_mod.rehost_repo_with_current_user(
         "issue7037", "ghadmin", provider="", repo_key="", user={"id": "u9"})
-    assert rewritten == [(RK_GH, "u9")]
+    assert bound_calls and bound_calls[0]["reason_code"] == "HOST_SELF"
+    assert rewritten == []
     assert out["host_user_id"] == "u9"
 
 
@@ -471,13 +494,15 @@ def test_align_one_maps_upstream_404_to_terminal_result(monkeypatch):
     status = []
     monkeypatch.setattr(mgmt_db, "get_host_user_id", lambda rk: "0")
     monkeypatch.setattr(mgmt_db, "set_host_status",
-                        lambda rk, st="", step="", err="": status.append((rk, st, step)))
+                        lambda rk, st="", step="", err="", **kw: status.append((rk, st, step)))
     monkeypatch.setattr(mgmt_db, "_rebuild_webhook_url_for_provider",
                         lambda url, provider: url + "/webhook/" + provider)
     monkeypatch.setattr(mgmt_db, "clear_managed_webhook_state", lambda rk: True)
-    monkeypatch.setattr(rm_mod, "build_repo_webhook_with_candidates",
-                        lambda *a, **k: (_ for _ in ()).throw(
-                            RuntimeError("GitHub API POST failed (404): Not Found")))
+    def _raise_404(*a, **k):
+        err = RuntimeError("GitHub API POST failed (404): Not Found")
+        err.status_code = 404
+        raise err
+    monkeypatch.setattr(rm_mod, "build_repo_webhook_with_candidates", _raise_404)
 
     out = align._align_one(_row(RK_GITEE, {"webhook_dialect": "gitee_v5"}),
                            "https://grape.example.com",

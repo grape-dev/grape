@@ -12798,7 +12798,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/agent-runtimes/{rid}": {
@@ -30466,6 +30466,79 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/context/scopes": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List readable context scopes (host discovery, paged)",
+        "operationId": "context_scopes",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/context/capabilities": {
       "get": {
         "tags": [
@@ -44893,10 +44966,44 @@
             "type": "string",
             "title": "Valid Until",
             "default": ""
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/CreateApiKeyGrant"
+            },
+            "type": "array",
+            "title": "Grants",
+            "default": []
           }
         },
         "type": "object",
         "title": "CreateApiKeyBody"
+      },
+      "CreateApiKeyGrant": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Capabilities",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "scope"
+        ],
+        "title": "CreateApiKeyGrant"
       },
       "CreateBranchRequest": {
         "properties": {
@@ -53652,6 +53759,7 @@
       "/api/context/resolve",
       "/api/context/restore-redaction",
       "/api/context/retire",
+      "/api/context/scopes",
       "/api/context/search",
       "/api/context/stage",
       "/api/context/upload",
@@ -53965,7 +54073,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 558,
+  "x-endpoint-count": 559,
   "x-groups": [
     "a2a",
     "agents",
@@ -54013,6 +54121,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "5c36f7fb80",
-  "x-generated-at": "2026-12-29T07:38:29.959599+00:00"
+  "x-source-commit": "49a836e77f",
+  "x-generated-at": "2026-12-30T02:24:54.232581+00:00"
 }

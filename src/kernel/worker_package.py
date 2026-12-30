@@ -76,6 +76,7 @@ MANIFEST = [
     "src/api/chat_session_env.py",
     "src/api/code_version.py",
     "src/api/contract_versioning.py",
+    "src/api/contract_headers.py",
     "src/api/errors.py",
     "src/api/event_rule.py",
     "src/api/exception_handlers.py",

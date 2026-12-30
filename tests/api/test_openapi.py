@@ -725,6 +725,7 @@ EXPECTED_PUBLIC = {
     "context_resolve": ("post", "/api/context/resolve"),
     "context_restore_redaction": ("post", "/api/context/restore-redaction"),
     "context_retire": ("post", "/api/context/retire"),
+    "context_scopes": ("get", "/api/context/scopes"),
     "context_search": ("get", "/api/context/search"),
     "context_stage": ("post", "/api/context/stage"),
     "context_upload": ("post", "/api/context/upload"),

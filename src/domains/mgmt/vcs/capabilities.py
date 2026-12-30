@@ -58,3 +58,19 @@ def unsupported_message(provider: str, capability: str = FETCH_ARCHIVE) -> str:
     if capability == FETCH_ARCHIVE:
         return f"该平台暂不支持来源校验（{provider}）"
     return f"该平台暂不支持该能力（{provider} / {capability}）"
+
+def role_allows_host(provider: str, role: str) -> bool:
+    adapter = _adapter(provider)
+    if adapter is not None and callable(getattr(adapter, "role_allows_host", None)):
+        return bool(adapter.role_allows_host(role))
+    roles = getattr(adapter, "host_roles", None) or frozenset({"admin", "owner"})
+    return str(role or "").strip().lower() in roles
+
+
+def role_allows_admin(provider: str, role: str) -> bool:
+    adapter = _adapter(provider)
+    if adapter is not None and callable(getattr(adapter, "role_allows_admin", None)):
+        return bool(adapter.role_allows_admin(role))
+    roles = getattr(adapter, "admin_roles", None) or frozenset({"admin", "owner"})
+    return str(role or "").strip().lower() in roles
+

@@ -4,6 +4,11 @@
     <h1>Grape</h1>
     <p class="subtitle" data-i18n="app.login.register_sub">{{ t('app.login.register_sub', 'AI Native DevOps') }}</p>
 
+    <div id="signupModeNotice" class="auth-signup-mode-notice" v-if="signupNoticeKey" role="status">
+      <b v-if="signupNoticeTitleKey" :data-i18n="signupNoticeTitleKey">{{ t(signupNoticeTitleKey) }}</b>
+      <span :data-i18n="signupNoticeKey">{{ t(signupNoticeKey) }}</span>
+    </div>
+
     <!-- 登录表单：保持旧壳的 id/name 契约，app.js 的 pwdLogin/校验函数按 id 取元素，行为零改动 -->
     <form id="pwdLogin" @submit.prevent="onSubmit">
       <div class="field-group">
@@ -62,8 +67,8 @@
 
     <!-- 主链接（忘记密码按服务端邮箱配置显隐，零闪动：注入值同步读取） -->
     <div class="auth-links">
-      <a href="/register" data-i18n="app.login.register">{{ t('app.login.register', '注册账号') }}</a>
-      <span class="dot" id="forgotDot" v-show="emailConfigured">·</span>
+      <a href="/register" v-if="!signupClosed" data-i18n="app.login.register">{{ t('app.login.register', '注册账号') }}</a>
+      <span class="dot" id="forgotDot" v-show="emailConfigured && !signupClosed">·</span>
       <a href="/forgot" id="forgotLink" data-i18n="app.login.forgot_password" v-show="emailConfigured">{{ t('app.login.forgot_password', '忘记密码') }}</a>
     </div>
 
@@ -119,6 +124,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { useSignupMode } from '../composables/useSignupMode.js'
 
 const G = window
 // 静态图走服务端路径（不绑定构建期资源解析：绝对 /static 路径在 vite 里会被当 import 处理）
@@ -133,6 +139,7 @@ const providers = ref(
     : []
 )
 const emailConfigured = !!G.__EMAIL_CONFIGURED__
+const { signupMode, signupClosed, signupNoticeTitleKey, signupNoticeKey, reconcileSignupMode } = useSignupMode()
 
 const NAME_MAP = { hwcloud: '华为云', huawei: '华为云', gitcode: 'GitCode', gitee: 'Gitee', github: 'GitHub', gitlab: 'GitLab' }
 
@@ -206,21 +213,12 @@ function onProvidersEvent(ev) {
   applyProviders(ev && ev.detail && ev.detail.providers)
 }
 function refreshProviders() {
-  // 对账：服务端注入是首帧快照，运行时状态以 API 为准（配置可能在页面存活期变更）
-  try {
-    const api = G.API
-    if (api && api.get) {
-      api.get('/auth/providers').then((d) => applyProviders(d && d.providers)).catch(() => {})
-    }
-  } catch (e) {
-    /* 目录不可用时保留注入快照 */
-  }
+  reconcileSignupMode(G.API, applyProviders)
 }
 
 onMounted(() => {
   window.addEventListener('grape:oauth-providers', onProvidersEvent)
-  if (!providers.value.length) refreshProviders()
-  else refreshProviders()
+  refreshProviders()
   // 语言包晚到 / 已就绪两种场景都刷一次 data-i18n 兜底（Vue 自身文案已渲染）
   if (G.I18N && G.I18N.applyI18nToDOM) setTimeout(() => G.I18N.applyI18nToDOM(), 0)
   const el = document.getElementById('loginUser')
@@ -244,7 +242,7 @@ function showResetNotice() {
   }
 }
 
-defineExpose({ providers })
+defineExpose({ providers, signupMode })
 </script>
 
 <style>

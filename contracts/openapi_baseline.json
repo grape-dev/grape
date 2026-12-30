@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 558,
-  "min_endpoint_count": 502,
+  "endpoint_count": 559,
+  "min_endpoint_count": 503,
   "groups": [
     "a2a",
     "agents",
@@ -50,5 +50,5 @@
     "version"
   ],
   "change_reason": "8142 voice feedback baseline; Issue #7130: autopilot user config endpoints user_scope authz",
-  "source_commit": "5c36f7fb80"
+  "source_commit": "49a836e77f"
 }

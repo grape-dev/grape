@@ -44,11 +44,12 @@ class CredWorld:
     rc_value: str | None = None
     rc_undecryptable: bool = False
     rc_row_id: str = "cred-1"
-    bot_status: str = ""
-    legacy_column: str = ""
-    global_bot: str = ""
-    global_status: str = ""
-    host_user_id: str = ""
+    bot_status: str = ""               # managed_repos.bot_token_status（唯一过期来源）
+    legacy_column: str = ""            # managed_repos.bot_<provider>_token 存量列
+    global_bot: str = ""               # 全局 bot token
+    global_bot_undecryptable: bool = False
+    global_status: str = ""            # 全局 bot 过期标记
+    host_user_id: str = ""             # 非空 = path-B（归属者托管）
     host_username: str = "owner-login"
     user_tokens: dict = field(default_factory=dict)
 
@@ -79,7 +80,17 @@ class FakePorts:
                 "undecryptable": False}
 
     def get_global_bot_token_for(self, provider_name):
-        return self._w.global_bot
+        return "" if self._w.global_bot_undecryptable else self._w.global_bot
+
+    def global_bot_token_source(self, provider_name):
+        if self._w.global_bot_undecryptable:
+            return "platform_row_undecryptable"
+        if self._w.global_bot:
+            return "platform_row"
+        return "none"
+
+    def global_bot_token_decrypt_failed(self, provider_name):
+        return bool(self._w.global_bot_undecryptable)
 
     def get_global_bot_usernames_for(self, provider_name):
         return [self._w.host_username] if self._w.host_username else []
