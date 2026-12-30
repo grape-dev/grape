@@ -1197,8 +1197,9 @@ def _profile_patch_model(paths) -> str:
 def _aishell_dsh_model() -> str:
     import glob
     home = os.environ.get("AISHELL_HOME", os.path.expanduser("~/.aishell"))
-    paths = sorted(glob.glob(os.path.join(home, "profiles", "acp", "*.patch.yml")),
-                   reverse=True)
+    paths = glob.glob(os.path.join(home, "profiles", "acp", "*.patch.yml"))
+    if len(paths) != 1:
+        return ""
     return _profile_patch_model(paths)
 
 

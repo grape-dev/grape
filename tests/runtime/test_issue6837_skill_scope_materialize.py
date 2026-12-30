@@ -636,3 +636,84 @@ def test_requeue_not_ready_when_only_official_fallback_for_bound_tier(
     assert ok_b, r_b
     assert scheduler._skill_materialized_ready(
         skills_root, "demo-skill", scope=scope, owner_id=owner) is True
+
+
+def test_fallback_write_skips_when_legacy_dir_readable(skills_root):
+    legacy = os.path.join(skills_root, "demo-skill")
+    os.makedirs(legacy)
+    with open(os.path.join(legacy, "SKILL.md"), "w", encoding="utf-8") as f:
+        f.write("# legacy\n")
+    assert sm.write_skill_fallback(
+        skills_root, "demo-skill", "obs down", "fetch",
+        scope="repo", owner_id="o/r") is False
+    assert sm.verify_skill_execution_consistency(
+        "demo-skill", skills_root, scope="repo", owner_id="o/r")["reason"] == \
+        "bound skill materialized"
+
+
+def test_legacy_readable_dir_plus_tier_fallback_is_degraded(skills_root):
+    legacy = os.path.join(skills_root, "demo-skill")
+    os.makedirs(legacy)
+    with open(os.path.join(legacy, "SKILL.md"), "w", encoding="utf-8") as f:
+        f.write("# legacy\n")
+    tier = sm.resolve_materialized_dir(
+        skills_root, "demo-skill", "repo", "o/r", for_write=True)
+    os.makedirs(tier)
+    with open(os.path.join(tier, sm.FALLBACK_FILENAME), "w", encoding="utf-8") as f:
+        f.write("fallback\n")
+    sv = sm.verify_skill_execution_consistency(
+        "demo-skill", skills_root, scope="repo", owner_id="o/r")
+    assert sv["ok"] is True
+    assert sv["source"] == "degraded_recovery"
+
+
+def test_fallback_recovery_guide_restores_tier_dir(skills_root, tmp_path, monkeypatch):
+    import io
+    import json
+    import subprocess
+    import sys
+    import zipfile
+
+    legacy = os.path.join(skills_root, "demo-skill")
+    os.makedirs(legacy)
+    detail_file = tmp_path / "detail.json"
+    monkeypatch.setattr(sm, "SKILL_DETAIL_FILE", str(detail_file))
+    assert sm.write_skill_fallback(
+        skills_root, "demo-skill", "obs down", "fetch",
+        scope="repo", owner_id="gitcode:o/r") is True
+    bound = sm.resolve_materialized_dir(
+        skills_root, "demo-skill", "repo", "gitcode:o/r", for_write=True)
+    with open(os.path.join(bound, sm.FALLBACK_FILENAME), encoding="utf-8") as f:
+        notice = f.read()
+    assert f"Local directory: {bound}" in notice
+    assert sm.verify_skill_execution_consistency(
+        "demo-skill", skills_root, scope="repo", owner_id="gitcode:o/r"
+    )["source"] == "degraded_recovery"
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("demo-skill/SKILL.md",
+                    "---\nname: demo-skill\n---\n# recovered\n")
+        zf.writestr("demo-skill/references/runbook.md", "runbook")
+    zip_path = tmp_path / "demo-skill.zip"
+    zip_path.write_bytes(buf.getvalue())
+    detail_file.write_text(
+        json.dumps({"zip_url": zip_path.as_uri()}), encoding="utf-8")
+
+    lines = notice.splitlines()
+    start = next(i for i, line in enumerate(lines)
+                 if line.strip() == "python3 - <<'PY'")
+    code_lines = []
+    for line in lines[start + 1:]:
+        if line.strip() == "PY":
+            break
+        code_lines.append(line[4:] if line.startswith("    ") else line)
+    subprocess.run([sys.executable, "-c", "\n".join(code_lines)], check=True)
+
+    restored = sm.verify_skill_execution_consistency(
+        "demo-skill", skills_root, scope="repo", owner_id="gitcode:o/r")
+    assert restored["ok"] is True
+    assert restored["source"] == "bound"
+    assert restored["reason"] == "bound skill materialized"
+    assert os.path.isfile(os.path.join(bound, sm.FALLBACK_FILENAME)) is False
+    assert os.path.isdir(legacy)

@@ -581,6 +581,9 @@ jobs:
           python -m pytest -q tests/runtime/test_issue6837_skill_scope_materialize.py \
                             tests/runtime/test_issue1635_skill_baseline_drift.py \
                             tests/mgmt/test_issue6837_skill_name_collisions.py
+      - name: "Skill obs convert receipt id regression (issue #6837)"
+        run: |
+          python -m pytest -q tests/insight/test_skills_obs.py
       - name: OpenAPI contract copy integrity regression
         # 库内契约副本（/static/openapi.json 下载源）此前只比路径集合，一次误提交的
         # 重生成副本「409 个 path 不变、schema 从 207 掉到 46、116 处 $ref 悬空」照样全绿。

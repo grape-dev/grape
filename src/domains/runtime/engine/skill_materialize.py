@@ -737,10 +737,14 @@ SKILL_DETAIL_CONTRACT_TEXT = (
 SKILL_DETAIL_FILE = "/tmp/skill-detail.json"
 
 
-def _skill_recovery_target(skill_name: str, skill_dir: str) -> tuple[str, str]:
+def _skill_recovery_target(skill_name: str, skill_dir: str,
+                           dst: str = "") -> tuple[str, str]:
     """返回 (skills_root, 技能目录)：只用任务注入根，不以环境变量或 '.' 兜底。"""
     root = (skill_dir or "").strip()
     name = (skill_name or "").strip()
+    _dst = (dst or "").strip()
+    if _dst:
+        return root or "<task-injected skills root>", _dst
     if root:
         return root, (os.path.join(root, name) if name else root)
     placeholder = "<task-injected skills root>"
@@ -757,34 +761,50 @@ SKILL_RECOVERY_HINT = (
     "lands at DEVOPS_SKILLS_DIR/<skill>/, preserving Unix permission bits."
 )
 
-def _skill_zip_extract_script(skill_name: str = "", skill_dir: str = "") -> str:
-    root, _dst = _skill_recovery_target(skill_name, skill_dir)
+def _skill_zip_extract_script(skill_name: str = "", skill_dir: str = "",
+                              dst: str = "") -> str:
+    root, target = _skill_recovery_target(skill_name, skill_dir, dst)
+    name = skill_name or ""
     return (
         "python3 - <<'PY'\n"
-        "import io, json, os, urllib.request, zipfile\n"
+        "import io, json, os, shutil, tempfile, urllib.request, zipfile\n"
         f"d = json.load(open({SKILL_DETAIL_FILE!r}))\n"
         f"skills_root = {root!r}\n"
+        f"dst = {target!r}\n"
+        f"archive_root = {name!r}\n"
         "data = urllib.request.urlopen(d['zip_url']).read()\n"
+        "tmp = tempfile.mkdtemp(prefix='.skill-recover-')\n"
         "with zipfile.ZipFile(io.BytesIO(data)) as zf:\n"
-        "    zf.extractall(skills_root)\n"
+        "    zf.extractall(tmp)\n"
         "    for info in zf.infolist():\n"
         "        mode = info.external_attr >> 16\n"
         "        if mode and not info.is_dir():\n"
-        "            p = os.path.join(skills_root, info.filename)\n"
+        "            p = os.path.join(tmp, info.filename)\n"
         "            if os.path.isfile(p):\n"
         "                os.chmod(p, mode & 0o777)\n"
+        "src = os.path.join(tmp, archive_root) if archive_root else ''\n"
+        "if not (src and os.path.isdir(src)):\n"
+        "    src = tmp\n"
+        "os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)\n"
+        "if os.path.isdir(dst):\n"
+        "    shutil.rmtree(dst)\n"
+        "elif os.path.isfile(dst):\n"
+        "    os.remove(dst)\n"
+        "shutil.move(src, dst)\n"
+        "shutil.rmtree(tmp, ignore_errors=True)\n"
         "PY"
     )
 
 
-def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "") -> str:
+def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "",
+                              dst: str = "") -> str:
     """降级恢复步骤（FALLBACK.md 与 prompt 降级说明共用的单一来源）。"""
     name = skill_name or "<skill>"
-    root, dst = _skill_recovery_target(skill_name, skill_dir)
+    root, dst = _skill_recovery_target(skill_name, skill_dir, dst)
     q_name = shlex.quote(skill_name) if skill_name else "<skill>"
     detail_arg = shlex.quote(skill_name) if skill_name else "<skill_id>"
     script = "\n".join("    " + line
-                       for line in _skill_zip_extract_script(skill_name, skill_dir)
+                       for line in _skill_zip_extract_script(skill_name, skill_dir, dst)
                        .splitlines())
     return (
         "## How to recover\n\n"
@@ -803,13 +823,14 @@ def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "") -> str:
     )
 
 
-def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "") -> str:
+def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "",
+                             dst: str = "") -> str:
     """prompt 降级说明用的紧凑恢复指引（与 FALLBACK.md 同源事实）。"""
     name = skill_name or "<skill>"
-    root, dst = _skill_recovery_target(skill_name, skill_dir)
+    root, dst = _skill_recovery_target(skill_name, skill_dir, dst)
     q_name = shlex.quote(skill_name) if skill_name else "<skill>"
     detail_arg = shlex.quote(skill_name) if skill_name else "<skill_id>"
-    script = _skill_zip_extract_script(skill_name, skill_dir)
+    script = _skill_zip_extract_script(skill_name, skill_dir, dst)
     return (
         f"{SKILL_DETAIL_CONTRACT_TEXT} Steps: `grape skills search --q {q_name} "
         f"--json-out` -> `grape skills detail --skill_id {detail_arg} --json-out "
@@ -823,8 +844,10 @@ def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "") -> str:
 
 def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "",
                                skill_dir: str = "", *, skill_id: int = 0,
-                               version: str = "", missing=None) -> str:
-    dst = os.path.join(skill_dir, skill_name) if skill_dir and skill_name else skill_dir
+                               version: str = "", missing=None,
+                               dst: str = "") -> str:
+    dst = (dst or "").strip() or (
+        os.path.join(skill_dir, skill_name) if skill_dir and skill_name else skill_dir)
     _extra_lines = ""
     if int(skill_id or 0):
         _extra_lines += f"- Skill id: {int(skill_id)}\n"
@@ -842,7 +865,7 @@ def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "
         f"- Failed stage: {stage or 'unknown'}\n"
         f"- Failure reason: {reason or 'unknown'}\n"
         f"- Local directory: {dst or 'unknown'}\n\n"
-        + skill_recovery_steps_text(skill_name, skill_dir)
+        + skill_recovery_steps_text(skill_name, skill_dir, dst)
     )
 
 
@@ -853,15 +876,16 @@ def write_skill_fallback(skills_root: str, skill_name: str,
                          missing=None) -> bool:
     if not skill_name:
         return False
+    read_dst = resolve_materialized_dir(skills_root, skill_name, scope, owner_id)
+    if skill_md_readable(os.path.join(read_dst, SKILL_MD_FILENAME)):
+        return False
     dst = resolve_materialized_dir(skills_root, skill_name, scope, owner_id,
                                    for_write=True)
     try:
-        if skill_md_readable(os.path.join(dst, SKILL_MD_FILENAME)):
-            return False
         os.makedirs(dst, exist_ok=True)
         content = skill_fallback_notice_text(
             skill_name, reason, stage, skills_root,
-            skill_id=skill_id, version=version, missing=missing)
+            skill_id=skill_id, version=version, missing=missing, dst=dst)
         write_skill_text_exact(os.path.join(dst, FALLBACK_FILENAME), content)
         _log_fallback.warning(
             f"[skill] fallback file written: skill={skill_name} "
@@ -1521,7 +1545,8 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                            "ok": _chk["ok"], "reason": _chk["detail"]})
             return result
     # 同名不同档：绑定档位未物化，但目录内存在同名其它档 → 不得当作已物化（跨档校验）。
-    if scope or owner_id:
+    _bound_degraded = os.path.isfile(os.path.join(_bound_dir, FALLBACK_FILENAME))
+    if (scope or owner_id) and not _bound_degraded:
         for e_scope, e_owner, e_name in _scan_materialized_entries(skill_dir):
             if e_name != bound:
                 continue

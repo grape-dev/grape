@@ -209,6 +209,16 @@ class TestAishellDshModel:
         monkeypatch.setenv("AISHELL_HOME", str(home))
         assert _aishell_dsh_model() == ""
 
+    def test_multiple_profiles_degrade_to_unknown(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine.engine_model import _aishell_dsh_model
+
+        acp = tmp_path / "aishell" / "profiles" / "acp"
+        acp.mkdir(parents=True)
+        (acp / "a.patch.yml").write_text(self._PROFILE, encoding="utf-8")
+        (acp / "b.patch.yml").write_text(self._PROFILE, encoding="utf-8")
+        monkeypatch.setenv("AISHELL_HOME", str(tmp_path / "aishell"))
+        assert _aishell_dsh_model() == ""
+
 
 class TestRegisterWithModel:
     def test_register_persists_model(self, client):
