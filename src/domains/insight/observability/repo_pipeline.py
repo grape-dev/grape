@@ -48,35 +48,46 @@ _HASH_ISSUE_RE = re.compile(r"#(\d+)")
 _PR_NUM_KEYS = ("pr_number", "pr_num", "pull_request_number", "number")
 
 _METRICS: Optional[Dict[str, Any]] = None
+_METRICS_LOCK = threading.Lock()
+_METRIC_ERRORS_LOGGED: Set[str] = set()
+
+
+def _metric_error(where: str, e: Exception) -> None:
+    if where in _METRIC_ERRORS_LOGGED:
+        return
+    _METRIC_ERRORS_LOGGED.add(where)
+    log.debug(f"repo_pipeline metric {where} failed: {e}")
 
 
 def _metrics() -> Dict[str, Any]:
     global _METRICS
     if _METRICS is None:
-        try:
-            from prometheus_client import Counter, Histogram
-            from src.domains.insight.observability import registry
-            _METRICS = {
-                "refresh_runs": Counter(
-                    "grape_obs_repo_pipeline_refresh_total",
-                    "Repo pipeline refresh stage outcomes",
-                    ["stage", "outcome"], registry=registry),
-                "refresh_duration": Histogram(
-                    "grape_obs_repo_pipeline_refresh_duration_seconds",
-                    "Repo pipeline refresh stage duration in seconds",
-                    ["stage"], registry=registry),
-                "vcs_pages": Counter(
-                    "grape_obs_repo_pipeline_vcs_pages_total",
-                    "Repo pipeline VCS pages fetched by kind",
-                    ["kind"], registry=registry),
-                "vcs_truncated": Counter(
-                    "grape_obs_repo_pipeline_vcs_truncated_total",
-                    "Repo pipeline VCS truncation detections by kind",
-                    ["kind"], registry=registry),
-            }
-        except Exception as e:
-            log.debug(f"repo_pipeline metrics wiring skipped: {e}")
-            _METRICS = {}
+        with _METRICS_LOCK:
+            if _METRICS is None:
+                try:
+                    from prometheus_client import Counter, Histogram
+                    from src.domains.insight.observability import registry
+                    _METRICS = {
+                        "refresh_runs": Counter(
+                            "grape_obs_repo_pipeline_refresh_total",
+                            "Repo pipeline refresh stage outcomes",
+                            ["stage", "outcome"], registry=registry),
+                        "refresh_duration": Histogram(
+                            "grape_obs_repo_pipeline_refresh_duration_seconds",
+                            "Repo pipeline refresh stage duration in seconds",
+                            ["stage"], registry=registry),
+                        "vcs_pages": Counter(
+                            "grape_obs_repo_pipeline_vcs_pages_total",
+                            "Repo pipeline VCS pages fetched by kind",
+                            ["kind"], registry=registry),
+                        "vcs_truncated": Counter(
+                            "grape_obs_repo_pipeline_vcs_truncated_total",
+                            "Repo pipeline VCS truncation detections by kind",
+                            ["kind"], registry=registry),
+                    }
+                except Exception as e:
+                    log.debug(f"repo_pipeline metrics wiring skipped: {e}")
+                    _METRICS = {}
     return _METRICS
 
 
@@ -86,30 +97,40 @@ def _metric_inc(name: str, **labels: str) -> None:
         return
     try:
         p[name].labels(**labels).inc()
-    except Exception:
-        pass
+    except Exception as e:
+        _metric_error(f"inc:{name}", e)
+
+
+class _ObservedState:
+    __slots__ = ("outcome",)
+
+    def __init__(self) -> None:
+        self.outcome = "ok"
+
+    def mark_error(self) -> None:
+        self.outcome = "error"
 
 
 @contextmanager
 def _observed(operation: str):
     started = time.monotonic()
     p = _metrics()
-    outcome = "ok"
+    state = _ObservedState()
     with feature_span(f"obs.repo_pipeline.{operation}", {"feature": "obs_repo_pipeline"}), \
             feature_profile({"feature": "obs_repo_pipeline", "operation": operation}):
         try:
-            yield
+            yield state
         except Exception:
-            outcome = "error"
+            state.outcome = "error"
             raise
         finally:
             if p:
                 try:
-                    p["refresh_runs"].labels(stage=operation, outcome=outcome).inc()
+                    p["refresh_runs"].labels(stage=operation, outcome=state.outcome).inc()
                     p["refresh_duration"].labels(stage=operation).observe(
                         time.monotonic() - started)
-                except Exception:
-                    pass
+                except Exception as e:
+                    _metric_error(f"observed:{operation}", e)
 
 
 class VcsFetchError(RuntimeError):
@@ -925,33 +946,36 @@ def _thresholds() -> Dict[str, Any]:
 def _load_scenes(repo_key: str) -> Tuple[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]], Optional[_StageError]]:
     from src.domains.mgmt.public import get_scenes
 
-    with _observed("scenes"):
+    with _observed("scenes") as obs:
         try:
             scenes = get_scenes(repo_key=repo_key) or []
             return _classify_scenes(scenes), None
         except Exception as e:
             log.warning(f"repo_pipeline scenes failed repo={repo_key}: {e}")
+            obs.mark_error()
             return ([], [], []), _StageError("scenes", str(e) or "scenes failed")
 
 
 def _load_review_table(repo_key: str, review_scenes: List[Dict[str, Any]],
                        window: _Window) -> Tuple[Dict[str, Any], Optional[_StageError]]:
-    with _observed("review"):
+    with _observed("review") as obs:
         try:
             return _review_table(repo_key, review_scenes, window.start, window.end), None
         except Exception as e:
             log.warning(f"repo_pipeline review table failed repo={repo_key}: {e}")
+            obs.mark_error()
             return _unavailable_table(), _StageError("review", str(e) or "review table failed")
 
 
 def _load_vcs_tables(repo_key: str) -> Tuple[Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]], Optional[_StageError]]:
-    with _observed("vcs"):
+    with _observed("vcs") as obs:
         try:
             return _fetch_vcs(repo_key), None
         except Exception as e:
             log.warning(f"repo_pipeline vcs fetch failed repo={repo_key}: {e}")
             msg = str(e) or "vcs fetch failed"
             msg = msg[:_vcs_error_max_len()]
+            obs.mark_error()
             return None, _StageError("vcs", msg)
 
 
@@ -959,7 +983,7 @@ def _load_issue_tables(repo_key: str, delivery_scenes: List[Dict[str, Any]],
                        non_delivery_scenes: List[Dict[str, Any]],
                        vcs_pair: Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]],
                        window: _Window) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[_StageError], bool]:
-    with _observed("aggregate"):
+    with _observed("aggregate") as obs:
         try:
             vcs_issues, vcs_prs, _ = vcs_pair or ([], [], False)
             platform_map = _platform_issue_map(repo_key)
@@ -975,6 +999,7 @@ def _load_issue_tables(repo_key: str, delivery_scenes: List[Dict[str, Any]],
                     _issue_tables(non_delivery_scenes, "non_delivery", inputs)), None, handoff_truncated
         except Exception as e:
             log.warning(f"repo_pipeline aggregate failed repo={repo_key}: {e}")
+            obs.mark_error()
             return None, _StageError("aggregate", str(e) or "aggregate failed"), False
 
 
