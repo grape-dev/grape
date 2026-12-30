@@ -6,10 +6,16 @@ READY = "ready"
 PENDING_REVIEW = "pending_review"
 NOT_MERGEABLE = "not_mergeable"
 UNKNOWN = "unknown"
+MERGED = "merged"
+CLOSED = "closed"
+TERMINAL_VERDICTS = (MERGED, CLOSED)
+BLOCKING_VERDICTS = (PENDING_REVIEW, NOT_MERGEABLE, MERGED, CLOSED)
 
 _LABEL_READY = "可合入"
 _LABEL_BLOCKED = "待评审/不可合入"
 _LABEL_UNKNOWN = "无法判定"
+_LABEL_MERGED = "已合并"
+_LABEL_CLOSED = "已关闭"
 
 _SUPPORTED_PROVIDER = "gitcode"
 _MISSING_MERGEABLE_CODES = {"mergeable", "can_merge_check", "base_sha_mismatch",
@@ -31,6 +37,36 @@ def _bool_missing(code: str, value, value_false_message: str) -> dict:
     return _item(code, value_false_message)
 
 
+
+def _nonempty(value) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return bool(value)
+
+
+def _terminal_verdict(detail: dict) -> str:
+    state = str(detail.get("state") or "").strip().lower()
+    if (state == MERGED or detail.get("merged") is True
+            or _nonempty(detail.get("merged_at"))
+            or _nonempty(detail.get("merged_by"))):
+        return MERGED
+    if state == CLOSED:
+        return CLOSED
+    return ""
+
+
+def _terminal_result(verdict: str, fields: dict) -> dict:
+    if verdict == MERGED:
+        ready, label, summary = True, _LABEL_MERGED, "已合并（PR 已合入）"
+    else:
+        ready, label, summary = False, _LABEL_CLOSED, "已关闭（PR 未合入）"
+    return {"ready": ready, "verdict": verdict, "label": label,
+            "summary": summary, "missing": [], "warnings": [],
+            "fields": fields}
+
+
 def evaluate_merge_readiness(detail, provider: str = _SUPPORTED_PROVIDER,
                              target_base_sha: str = "") -> dict:
     if not provider or str(provider).lower() != _SUPPORTED_PROVIDER:
@@ -50,7 +86,12 @@ def evaluate_merge_readiness(detail, provider: str = _SUPPORTED_PROVIDER,
             "approval_reviewers_required_passed"),
         "approval_required_reviewers_count": _switch.get(
             "approval_required_reviewers_count"),
+        "approval_reviewers": detail.get("approval_reviewers"),
     }
+
+    _terminal = _terminal_verdict(detail)
+    if _terminal:
+        return _terminal_result(_terminal, _fields)
 
     _missing: list[dict] = []
     _warnings: list[str] = []

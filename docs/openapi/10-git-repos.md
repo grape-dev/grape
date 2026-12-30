@@ -539,6 +539,8 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 >
 > `merge_readiness` 在 head.sha 重解析**之后**计算（不再基于旧快照）。provider 的 `mergeable`/`can_merge_check` 是平台内部字段、本地无法凭空重算：识别到 head 已重建后会重新读取一次 PR 详情，若 provider 已按新 tip 重解析（返回 head.sha == 远端 tip）则采纳其 `mergeable` 等字段并标记 `mergeable_source=provider_refreshed`；仍冻结旧快照时保留原值并标记 `mergeable_source=provider_snapshot_stale`（`stale` 块已显式告警，可改用 `pulls refresh`）。
 
+> **Issue #8237（终态 PR 判定）**：`merge_readiness.verdict` 对已合入 PR 返回 `merged`（`label=已合并`、`ready=true`、`missing=[]`，识别依据 `state=merged` 或 `merged=true`/`merged_at`/`merged_by` 非空）；对已关闭且未合入 PR 返回 `closed`（`label=已关闭`、`ready=false`、`missing=[]`）；终态不再返回「待评审/不可合入」。`pulls merge` 前置门禁对终态同样拦截：返回 409（`gate.verdict=merged/closed`、`gate.missing=[]`），不调用上游合入端点；未合并 PR 的判定与门禁不变。
+
 ### POST /api/git-repo/{owner}/{repo}/pulls/{number}/refresh
 
 **Issue #5204**：非破坏性显式刷新入口（provider 自动重解析缺失时的兜底）。重新读取 PR、按远端 head 分支 tip 重解析 `head.sha`、重算 `merge_readiness`，返回 PR 对象并附加：
@@ -635,6 +637,8 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 - **默认空 = 全部拦截**：未配置或解析不出规则时，同任务回填 PR 仍按原「禁止自审自合」返回 403，且不读取变更文件、不写审计（与既有行为逐字节一致）。
 - 文件模式不含 `/` 时按 basename 匹配（如 `delivery.json` 命中任意目录下的同名文件）；含 `/` 时按完整路径匹配。
 - 放行审计在合入成功后落终态（`pr_merge_backfill_allowed`）；拦截审计在判定 403 前落（`pr_merge_backfill_denied`）。任一键不成立即维持现行 403，QA 结论门禁 / merge readiness / 冲突标记扫描 / 本链绑定均不放宽。
+
+**Issue #8237（终态 PR 门禁）**：`merge_readiness.verdict` 为 `merged` 或 `closed` 的终态 PR 在 `pre_merge_readiness` 阶段返回 **409**（`gate.verdict=merged/closed`、`gate.missing=[]`），不调用上游 `PUT /pulls/{n}/merge`；`merged` 的 `ready=true` 不构成放行依据。
 
 **错误（Issue #558 透传语义）**：上游平台拒绝合并（如 PR 不可自动合并返回 405）时，本接口**透传上游真实状态码与完整错误 message**（如 405/409，`detail.message` 为上游原文，不截断）；仅代理自身异常（超时/连接失败）返回 502。
 

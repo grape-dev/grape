@@ -474,6 +474,8 @@ approval_reviewers_required_passed`；仅当
 > `mergeable_state`；`approval_required_reviewers_count` 在 `mergeable_state.merge_request_switch`。
 > 非 GitCode provider（`mergeable_state` 为字符串枚举）返回 `verdict=unknown`，合入路径按原流程继续。
 
+**Issue #8237 终态 PR**：已合入（`detail.state=merged`，或 `merged=true` / `merged_at` / `merged_by` 非空）时跳过合并前条件校验，返回 `verdict=merged`、`label=已合并`、`ready=true`、`missing=[]`；`detail.state=closed` 且无合并证据时返回 `verdict=closed`、`label=已关闭`、`ready=false`、`missing=[]`。终态不产出「待评审/不可合入」。`pulls merge` 前置门禁对终态同样拦截：返回 409（`gate.verdict=merged/closed`、`gate.missing=[]`），不调用上游合入端点；未合并 PR 的判定与门禁不变。
+
 ### PATCH /api/git-repo/{owner}/{repo}/pulls/{number}
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
 > CLI：`grape git-repo pulls update --owner {owner} --repo {repo} --number {number} --json '{...}'`（operation_id=`gitrepo_pulls_update`）。
@@ -516,6 +518,8 @@ approval_reviewers_required_passed`；仅当
            "missing": [{"code": "reviewers_not_assigned", "message": "approval_reviewers 为空（待指定评审人）"}],
            "warnings": []}}}
 ```
+
+**Issue #8237 终态门禁**：终态 PR（`merge_readiness.verdict=merged/closed`）同样在 `pre_merge_readiness` 阶段被拦截，返回 **409**、`gate.verdict=merged` 或 `closed`、`gate.missing=[]`，不调用上游 `PUT /pulls/{n}/merge`（`merged` 的 `ready=true` 不构成放行依据，`closed` 的 `ready=false` 同样拦截）。
 
 ### GET/POST /api/git-repo/{owner}/{repo}/pulls/{number}/comments
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
