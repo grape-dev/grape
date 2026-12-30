@@ -122,20 +122,40 @@ class TestRepoOwnership:
         assert calls == [(user, "gitcode:alice/repo")]
 
     def test_api_key_enforce_mode_requires_bound_capability(self, repos, monkeypatch):
-        from src.api import authz_context
+        from src.api import authz_pep
         from src.api import authz_pep_guard
 
         monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
+        monkeypatch.setattr(authz_pep, "authorize",
+                            lambda **kw: (False, {"reason": "NO_BINDING"}))
         with pytest.raises(HTTPException) as ei:
             ap._check_repo_access(_api_key_user(), "gitcode:alice/repo")
         assert ei.value.status_code == 403
 
-        monkeypatch.setattr(authz_pep_guard, "guard_repo", lambda *a, **k: None)
-        tok = authz_context.set_current("repo.autopilot.read")
-        try:
-            ap._check_repo_access(_api_key_user(), "gitcode:alice/repo")
-        finally:
-            authz_context.reset_current(tok)
+        seen = []
+        monkeypatch.setattr(authz_pep, "authorize",
+                            lambda **kw: (seen.append(kw), (True, {"reason": "ALLOW"}))[1])
+        monkeypatch.setattr(authz_pep_guard, "guard_repo",
+                            lambda user, capability, owner, repo:
+                            seen.append({"capability": capability, "owner": owner, "repo": repo}))
+        ap._check_repo_access(_api_key_user(), "gitcode:alice/repo", "repo.issue.create")
+        assert any(x.get("capability") == "repo.issue.create" for x in seen)
+
+    def test_dispatch_route_derives_known_issue_create_capability(self, repos, monkeypatch):
+        from src.api import authz_pep_guard
+        from src.api.authz_global import derive
+
+        capability, scope = derive(
+            "/api/autopilot/executions/{exec_id}/dispatch", "POST")
+        assert (capability, scope) == ("repo.issue.create", "repo")
+        seen = []
+        monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
+        monkeypatch.setattr(
+            authz_pep_guard, "guard_repo",
+            lambda user, cap, owner, repo: seen.append((cap, owner, repo)))
+        ap._check_repo_access(
+            _api_key_user(), "gitcode:alice/repo", capability)
+        assert seen == [("repo.issue.create", "alice", "repo")]
 
 
 _TASKS_DDL = """

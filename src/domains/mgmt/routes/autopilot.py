@@ -69,19 +69,22 @@ def _caller_managed_repo_keys(user: dict) -> list[str] | None:
     return [r.get("repo_key") or "" for r in get_managed_repos(str(user.get("id") or ""))]
 
 
-def _api_key_repo_read_allowed(user: dict, repo_key: str) -> bool:
+def _api_key_repo_capability_allowed(user: dict, repo_key: str, capability: str) -> bool:
     if str(user.get("auth_type") or "") != "api_key":
         return True
     from src.api import authz_pep
     if authz_pep.mode() != "enforce":
         return True
+    from src.api.deps import user_manages_repo
     from src.api.authz_pep_guard import guard_repo
     from src.kernel.repo_key import split_owner_repo
     if not (repo_key or "").strip():
         return False
+    if not user_manages_repo(str(user.get("id") or ""), repo_key):
+        return False
     try:
         owner, repo = split_owner_repo(repo_key)
-        guard_repo(user, "repo.autopilot.read", owner, repo)
+        guard_repo(user, capability, owner, repo)
         return True
     except HTTPException as exc:
         if exc.status_code == 403:
@@ -89,7 +92,17 @@ def _api_key_repo_read_allowed(user: dict, repo_key: str) -> bool:
         raise
 
 
-def _check_repo_access(user: dict, repo_key: str) -> None:
+def _check_repo_access(user: dict, repo_key: str, capability: str = "repo.autopilot.read") -> None:
+    if str(user.get("auth_type") or "") == "api_key":
+        from src.api import authz_pep
+        if authz_pep.mode() == "enforce":
+            if not _api_key_repo_capability_allowed(user, repo_key, capability):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "PERMISSION_DENIED",
+                    "capability": capability,
+                    "message": "API Key 无权访问该仓库或缺少所需能力绑定",
+                })
+            return
     check_repo_access(user, repo_key)
 
 
@@ -128,24 +141,40 @@ def _visible_task_ids(user: dict) -> list[int]:
         visible_keys.add(bare.lower())
         visible_keys.update(c.lower() for c in repo_key_candidates(bare))
 
+    clauses = []
+    params: list = []
+    uid = str(user.get("id") or "")
+    if uid:
+        clauses.append("(COALESCE(repo_key, '')='' AND created_by=?)")
+        params.append(uid)
+    if visible_keys:
+        clauses.append(f"LOWER(repo_key) IN ({','.join('?' * len(visible_keys))})")
+        params.extend(sorted(visible_keys))
+    if not clauses:
+        return []
+    sql = ("SELECT id, repo_key, created_by FROM autopilot_tasks WHERE "
+           + " OR ".join(clauses))
     with db_lock:
         c = db.cursor()
-        rows = list(c.execute(
-            "SELECT id, repo_key, created_by FROM autopilot_tasks").fetchall())
+        rows = list(c.execute(sql, params).fetchall())
+    from src.api import authz_pep
+    api_key_enforce = (str(user.get("auth_type") or "") == "api_key"
+                       and authz_pep.mode() == "enforce")
+    allowed_cache: dict[str, bool] = {}
     out = []
     for tid, rk, created_by in rows:
         repo = str(rk or "").strip()
         if repo:
-            if repo.lower() not in visible_keys:
-                continue
-            if not _api_key_repo_read_allowed(user, repo):
-                continue
-            out.append(int(tid))
-        elif _created_by_caller(user, created_by):
-            if str(user.get("auth_type") or "") == "api_key":
-                from src.api import authz_pep
-                if authz_pep.mode() == "enforce":
+            if api_key_enforce:
+                allowed = allowed_cache.get(repo)
+                if allowed is None:
+                    allowed = _api_key_repo_capability_allowed(
+                        user, repo, "repo.autopilot.read")
+                    allowed_cache[repo] = allowed
+                if not allowed:
                     continue
+            out.append(int(tid))
+        elif _created_by_caller(user, created_by) and not api_key_enforce:
             out.append(int(tid))
     return out
 
@@ -160,7 +189,8 @@ def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> 
         raise _task_not_found()
     task_repo_key = (row[1] or "").strip()
     if task_repo_key:
-        _check_repo_access(user, task_repo_key)
+        _check_repo_access(user, task_repo_key,
+                           write_capability or "repo.autopilot.read")
     elif not _created_by_caller(user, row[2]):
         raise _task_not_found()
     if task_repo_key:
@@ -527,6 +557,10 @@ def list_tasks(
         base = rk.split(":", 1)[1] if ":" in rk else rk
         _repo_base.add(base)
     tasks = []
+    from src.api import authz_pep
+    api_key_enforce = (str(user.get("auth_type") or "") == "api_key"
+                       and authz_pep.mode() == "enforce")
+    allowed_cache: dict[str, bool] = {}
     for r in rows:
         _rk = str(r[2] or "").strip()
         _visible = ((_rk in user_repos) or
@@ -535,11 +569,16 @@ def list_tasks(
                      (_rk.split(":", 1)[1] if ":" in _rk else _rk) in _repo_base))
         if not _visible:
             continue
-        if str(user.get("auth_type") or "") == "api_key":
-            from src.api import authz_pep
-            if authz_pep.mode() == "enforce":
-                if not _rk or not _api_key_repo_read_allowed(user, _rk):
-                    continue
+        if api_key_enforce:
+            if not _rk:
+                continue
+            allowed = allowed_cache.get(_rk)
+            if allowed is None:
+                allowed = _api_key_repo_capability_allowed(
+                    user, _rk, "repo.autopilot.read")
+                allowed_cache[_rk] = allowed
+            if not allowed:
+                continue
         tasks.append(_row_to_task(r))
     try:
         from src.domains.runtime.public import get_detached_engine_hints
