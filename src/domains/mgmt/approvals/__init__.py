@@ -275,5 +275,17 @@ def mark_execution(request_id: str, result: str, detail: str = "") -> None:
                result=result, detail=(detail or "")[:500])
 
 
+def claim_execution_retry(request_id: str) -> bool:
+    """原子认领失败审批的重试执行权，防止并发重试重复写上游。"""
+    db, db_lock = _db()
+    with db_lock:
+        cur = db.execute(
+            f"UPDATE {_TABLE} SET execution_result=?, updated_at=? "
+            f"WHERE request_id=? AND status=? AND execution_result=?",
+            ("retrying", _now(), request_id, STATUS_APPROVED, "failed"))
+        db.commit()
+        return cur.rowcount == 1
+
+
 def expires_iso(rec: dict) -> str:
     return datetime.fromtimestamp(int(rec.get("expires_at") or 0), tz=timezone.utc).isoformat()

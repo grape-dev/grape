@@ -6,6 +6,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_issue_6
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import src.api.git_repo_api as gra
@@ -97,6 +98,43 @@ def test_owner_approval_executes_reopen_once(monkeypatch):
         app.dependency_overrides.clear()
     patches = [p for m, p in seen if m == "PATCH"]
     assert len(patches) == 1, "一次性消费：重复批准不得再次写上游"
+
+
+def test_failed_execution_can_retry_once_claimed(monkeypatch):
+    body = _create_request(monkeypatch)
+    calls = {"token": 0}
+    seen = []
+
+    def _fake_token(*a, **k):
+        calls["token"] += 1
+        if calls["token"] == 1:
+            raise HTTPException(status_code=424, detail={
+                "code": 424, "error_code": "CREDENTIAL_NOT_CONFIGURED",
+                "message": "first attempt missing credential"})
+        return "USER-TOKEN"
+
+    def _fake_vcs(provider, method, url, token=None, payload=None, *a, **k):
+        seen.append((method, payload))
+        if method == "GET":
+            return {"title": "demo issue"}
+        return {"number": ISSUE, "state": "open"}
+
+    monkeypatch.setattr(gra, "_repo_token", _fake_token)
+    monkeypatch.setattr(gra, "_vcs_req", _fake_vcs)
+    app.dependency_overrides[gra._require_reopen_approver] = lambda: dict(_APPROVER)
+    try:
+        r1 = _client.post(f"/api/git-repo/reopen-approvals/{body['request_id']}/approve")
+        assert r1.status_code == 424, r1.text
+        assert approvals.get_request(body["request_id"])["execution_result"] == "failed"
+        r2 = _client.post(f"/api/git-repo/reopen-approvals/{body['request_id']}/approve")
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["execution_result"] == "succeeded"
+        r3 = _client.post(f"/api/git-repo/reopen-approvals/{body['request_id']}/approve")
+        assert r3.status_code == 200 and r3.json()["already_decided"] is True
+    finally:
+        app.dependency_overrides.clear()
+    patches = [p for m, p in seen if m == "PATCH"]
+    assert len(patches) == 1
 
 
 def test_non_owner_cannot_approve(monkeypatch):

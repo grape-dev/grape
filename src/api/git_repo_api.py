@@ -1470,10 +1470,16 @@ def approve_reopen(request_id: str, user: dict = Depends(_require_reopen_approve
     except _approvals.ReopenApprovalError as e:
         raise HTTPException(status_code=e.status, detail=e.detail())
     if decided.get("already_decided"):
-        return {"request_id": request_id, "status": decided["status"],
-                "approved": decided.get("approved"), "execution_result": decided.get("execution_result") or "",
-                "already_decided": True,
-                "message": "该审批已裁决，一次性消费，不会重复执行。"}
+        retryable = (
+            decided.get("status") == _approvals.STATUS_APPROVED
+            and decided.get("execution_result") == "failed"
+            and _approvals.claim_execution_retry(request_id)
+        )
+        if not retryable:
+            return {"request_id": request_id, "status": decided["status"],
+                    "approved": decided.get("approved"), "execution_result": decided.get("execution_result") or "",
+                    "already_decided": True,
+                    "message": "该审批已裁决，一次性消费，不会重复执行。"}
     try:
         resp = _execute_issue_reopen(rec["repo_key"], rec["issue_number"], user)
         detail = str((resp or {}).get("state") or "") if isinstance(resp, dict) else ""
