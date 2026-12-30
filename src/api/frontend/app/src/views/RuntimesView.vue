@@ -305,23 +305,26 @@
                 <span class="rtv-k">{{ t('label.scene') }}</span>
                 <span class="rtv-pills" v-html="sceneTagSummary(rt.scene_tags)"></span>
               </div>
-              <div class="rtv-kv rtv-kv-pills">
+              <div class="rtv-kv rtv-kv-tags">
                 <span class="rtv-k">{{ t('label.tags') }}</span>
                 <span class="rtv-pills" v-html="engineTagSummary(rt.agent_tags)"></span>
               </div>
               <!-- Issue #5326：网格卡片仅展示「参与广播」状态文本（只读），修改入口在详情弹窗 -->
-              <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
-                <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
-                <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
-                  isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
-                }}</span>
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.installed') }}</span>
-                {{ installStateText(rt) }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('health_score') }}</span> <span v-html="healthScoreHtml(rt)"></span>
+              <div class="rtv-kv rtv-kv-statusrow">
+                <span class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
+                  <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
+                  <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
+                    isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
+                  }}</span>
+                </span>
+                <span class="rtv-kv">
+                  <span class="rtv-k">{{ t('label.installed') }}</span>
+                  {{ installStateText(rt) }}
+                </span>
+                <span class="rtv-kv">
+                  <span class="rtv-k">{{ t('health_score') }}</span>
+                  <span v-html="healthScoreHtml(rt)"></span>
+                </span>
               </div>
               <!-- Issue #865：模型（配置模型优先，回退最近使用；title 说明来源） -->
               <div class="rtv-kv rtv-kv-full" :title="engineModelTooltip(rt)">
@@ -506,10 +509,6 @@
                     >{{ d.credential_status || '' }}</b
                   >
                 </div>
-                <div v-if="d.credential_id" class="rtv-kv">
-                  <span class="rtv-k">{{ t('credential.max_concurrent') }}</span>
-                  <span :title="t('credential.max_concurrent_desc')">{{ workerMaxLabel(d) }}</span>
-                </div>
                 <div v-if="(d.scope || 'global') === 'repo'" class="rtv-kv rtv-kv-repos">
                   <span class="rtv-k">{{ t('label.repo_keys') }}</span>
                   <span class="rtv-repo-chips">
@@ -599,12 +598,6 @@
                 </template>
                 <template v-else>—</template>
               </span>
-              <details v-if="deviceSourceRows(d).length > 1" class="rtv-cli-offline" @click.stop>
-                <summary class="rtv-cli rtv-cli-off">{{ t('label.merged_sources', { n: deviceSourceRows(d).length }) }}</summary>
-                <span v-for="s in deviceSourceRows(d)" :key="'ds' + d.credential_id + '-' + s.id" class="rtv-cli rtv-cli-off">
-                  {{ sourceItemText(s) }}
-                </span>
-              </details>
             </div>
           </div>
         </div>
@@ -2800,18 +2793,6 @@ function hostedOfflineEngines(d) {
   const list = (d && d.runtimes) || []
   return list.filter((rt) => !_runtimeEffective(rt))
 }
-function deviceSourceRows(d) {
-  const out = []
-  const seen = new Set()
-  ;((d && d.runtimes) || []).forEach((rt) => {
-    ;(rt.sources || []).forEach((s) => {
-      if (s.id === undefined || seen.has(s.id)) return
-      seen.add(s.id)
-      out.push(s)
-    })
-  })
-  return out
-}
 function sourceItemText(s) {
   const parts = []
   if (s.credential_name) parts.push(s.credential_name)
@@ -3543,11 +3524,6 @@ function renameCredential(cid) {
         .catch((e) => app().showToast(t('credential.toast_rename_failed', { msg: e.message })))
     },
   })
-}
-// Issue #6734：卡片展示凭据当前总并发上限；0 = 不限额。
-function workerMaxLabel(d) {
-  const n = d && d.max_concurrent != null ? Number(d.max_concurrent) : 0
-  return n > 0 ? String(n) : '∞'
 }
 // Issue #6734：设置 worker（凭据）维度总并发上限（0=不限额），独立于改名。
 function setWorkerMaxConcurrent(d) {
@@ -4875,12 +4851,12 @@ onBeforeUnmount(function () {
 }
 .rtv-watermark {
   position: absolute;
-  right: 12px;
-  bottom: 8px;
-  width: 56px;
-  height: 56px;
+  right: 14px;
+  bottom: 3px;
+  width: 40px;
+  height: 40px;
   object-fit: contain;
-  opacity: 0.25;
+  opacity: 0.18;
   pointer-events: none;
 }
 .rtv-ecard-head {
@@ -4993,10 +4969,17 @@ onBeforeUnmount(function () {
 .rtv-ecard-grid .rtv-kv {
   min-width: 0;
 }
-.rtv-ecard-grid .rtv-kv-pills {
+.rtv-ecard-grid .rtv-kv-pills,
+.rtv-ecard-grid .rtv-kv-tags {
+  grid-column: 1 / -1;
   align-items: flex-start;
   white-space: normal;
   overflow: visible;
+}
+.rtv-ecard-grid .rtv-kv-statusrow {
+  grid-column: 1 / -1;
+  gap: 4px 16px;
+  flex-wrap: wrap;
 }
 .rtv-pills {
   display: flex;
@@ -5068,7 +5051,7 @@ onBeforeUnmount(function () {
 .rtv-ecard-grid .rtv-kv-full {
   position: relative;
   padding-top: 8px;
-  padding-right: 72px;
+  padding-right: 54px;
   margin-top: 2px;
   color: var(--wb-ink, var(--t));
   font-weight: 500;
@@ -5078,7 +5061,7 @@ onBeforeUnmount(function () {
   position: absolute;
   top: 0;
   left: 0;
-  right: 72px;
+  right: 0;
   height: 1px;
   background: var(--wb-line, var(--b));
 }

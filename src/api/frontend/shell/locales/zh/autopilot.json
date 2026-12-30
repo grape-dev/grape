@@ -228,7 +228,9 @@
     "saved": "高级选项已保存",
     "save_failed": "保存失败: {{msg}}",
     "branch_empty": "暂无可用分支",
-    "branch_failed": "分支获取失败: {{msg}}"
+    "branch_failed": "分支获取失败: {{msg}}",
+    "branch_search_placeholder": "搜索分支（名称包含，忽略大小写）",
+    "branch_no_match": "无匹配分支"
   },
   "toggle": {
     "enabled": "已启用",

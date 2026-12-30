@@ -85,16 +85,6 @@
               </div>
             </template>
           </template>
-          <!-- 进行中任务的流式气泡 -->
-          <div v-if="streaming" :id="streaming.elId" class="msg l">
-            <div class="cv__msg-hd">
-              <img class="cv__msg-av" :src="welcomeLogo" alt="" />
-              <span class="cv__msg-who">{{ t('workbench.assistant') }}</span>
-            </div>
-            <div v-if="streaming.stepText" class="chat-ticker">{{ streaming.stepText }}</div>
-            <span class="chat-dots"><span></span><span></span><span></span></span>
-          </div>
-
           <!-- Issue #5445：离开底部时浮现，点击平滑回底并恢复自动跟随 -->
           <button
             v-show="showScrollBottom"
@@ -1428,8 +1418,8 @@ function switchConversation(convId) {
                 el_id: elId,
                 status: 'running',
               })
-              if (!streaming.value) streaming.value = { elId: elId, stepText: '' }
-              startStream(lastMsg.task_id, elId, convId)
+              if (!streaming.value) streaming.value = {}
+              startStream(lastMsg.task_id, convId)
             } else if (st.status === 'done' || st.status === 'error' || hasAgentReply) {
               if (hasAgentReply) clearStoredTask(convId)
               else {
@@ -1534,7 +1524,7 @@ function autoResize(ev) {
 }
 
 // ── 发送 + SSE 流式（v31 submit/stream 分离）──
-const streaming = ref(null) // {elId, stepText, taskId}
+const streaming = ref(null) // {taskId}
 const stopping = ref(false)
 let pendingStop = false // submit 在途（无 task_id）时的停止意图，task_id 一到即补发取消
 function sendChatStream() {
@@ -1573,9 +1563,9 @@ function doSend() {
   // 用户消息立即上屏
   const userMsg = withCreatedAt({ role: 'user', content: msg })
   messages.value.push(userMsg)
-  // 流式占位气泡
+  // 流式占位
   const tid = 't' + Date.now()
-  streaming.value = { elId: tid, stepText: '' }
+  streaming.value = {}
   // Issue #5445：用户主动发送时强制回底并恢复跟随（发送动作即表达关注最新消息）。
   nextTick(function () {
     scrollBody(true)
@@ -1631,7 +1621,7 @@ function doSend() {
       }
       setStoredTask(cid, { task_id: r.task_id, conv_id: cid, el_id: tid, status: 'running' })
       if (currentConvId.value !== cid) return
-      startStream(r.task_id, tid, cid)
+      startStream(r.task_id, cid)
     })
     .catch(function (e) {
       pendingStop = false
@@ -1717,7 +1707,7 @@ async function stopChatStream() {
     stopping.value = false
   }
 }
-async function startStream(taskId, elId, convId) {
+async function startStream(taskId, convId) {
   if (streamAbort) {
     streamAbort.abort()
     streamAbort = null
@@ -1788,10 +1778,6 @@ async function startStream(taskId, elId, convId) {
           } else if (d.type === 'text' && d.text) {
             finalText += d.text
             upsertBubble(renderMarkdown(finalText))
-          } else if (d.text && streaming.value) {
-            // 中间步骤 → ticker + dots 动画
-            const prefix = d.type === 'step_start' ? '▸ ' : d.type === 'step_finish' ? '✓ ' : ''
-            streaming.value.stepText = prefix + d.text
           }
         } catch (e) {
           /* ignore：与老代码同款静默降级 */
@@ -1807,7 +1793,7 @@ async function startStream(taskId, elId, convId) {
   } catch (e) {
     if (e && e.name === 'AbortError') return
     // 连接断开 → 后端继续执行，保留任务态供切回恢复
-    if (streaming.value && isOwnerConv()) streaming.value.stepText = ''
+    if (streaming.value && isOwnerConv()) streaming.value = null
   }
 }
 
@@ -2373,14 +2359,14 @@ G.window.resumeChatTask = function () {
                 return
               }
               if (!streaming.value) {
-                streaming.value = { elId: task.el_id, stepText: '' }
-                startStream(task.task_id, task.el_id, currentConvId.value)
+                streaming.value = {}
+                startStream(task.task_id, currentConvId.value)
               }
             })
             .catch(function () {
               if (!streaming.value) {
-                streaming.value = { elId: task.el_id, stepText: '' }
-                startStream(task.task_id, task.el_id, currentConvId.value)
+                streaming.value = {}
+                startStream(task.task_id, currentConvId.value)
               }
             })
         } else {
