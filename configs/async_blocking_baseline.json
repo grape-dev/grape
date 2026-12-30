@@ -1,8 +1,8 @@
 {
-  "total": 277,
+  "total": 278,
   "by_kind": {
     "A6 db_lock in async": 42,
-    "A7 db_lock around bulk scan": 235
+    "A7 db_lock around bulk scan": 236
   },
   "items": [
     "src/api/authz_config.py:103:A7 db_lock around bulk scan",
@@ -99,10 +99,11 @@
     "src/domains/mgmt/routes/agents.py:767:A6 db_lock in async",
     "src/domains/mgmt/routes/agents.py:787:A6 db_lock in async",
     "src/domains/mgmt/routes/authz_admin.py:42:A7 db_lock around bulk scan",
-    "src/domains/mgmt/routes/autopilot.py:1000:A6 db_lock in async",
-    "src/domains/mgmt/routes/autopilot.py:1079:A7 db_lock around bulk scan",
-    "src/domains/mgmt/routes/autopilot.py:508:A7 db_lock around bulk scan",
-    "src/domains/mgmt/routes/autopilot.py:847:A7 db_lock around bulk scan",
+    "src/domains/mgmt/routes/autopilot.py:1059:A6 db_lock in async",
+    "src/domains/mgmt/routes/autopilot.py:1138:A7 db_lock around bulk scan",
+    "src/domains/mgmt/routes/autopilot.py:157:A7 db_lock around bulk scan",
+    "src/domains/mgmt/routes/autopilot.py:549:A7 db_lock around bulk scan",
+    "src/domains/mgmt/routes/autopilot.py:906:A7 db_lock around bulk scan",
     "src/domains/mgmt/routes/community.py:133:A7 db_lock around bulk scan",
     "src/domains/mgmt/routes/community.py:40:A7 db_lock around bulk scan",
     "src/domains/mgmt/routes/community.py:82:A7 db_lock around bulk scan",
