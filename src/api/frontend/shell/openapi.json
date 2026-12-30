@@ -6469,6 +6469,32 @@
             }
           }
         },
+        "x-session-token-write-fields": [
+          "assignee",
+          "body",
+          "labels",
+          "milestone_id"
+        ],
+        "x-session-token-user-only-fields": [
+          "state"
+        ],
+        "x-session-token-reopen-approval": {
+          "states": [
+            "reopen",
+            "open",
+            "opened"
+          ],
+          "status": "pending_approval",
+          "http_status": 202,
+          "response_fields": [
+            "request_id",
+            "status",
+            "approved",
+            "approve_url",
+            "expires_at"
+          ],
+          "approval": "Issue 归属人或 admin 在 approve_url 确认后，平台以该用户凭据一次性执行 reopen；未批准/超时保持 closed，agent 不接触用户令牌。"
+        },
         "security": [
           {
             "apiKey": []
@@ -13427,6 +13453,80 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/settings/runtime-credentials/repo-options": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "List selectable repos for credential binding",
+        "description": "Returns the current user's visible managed repos grouped by project/org, optionally filtered to one project and annotated with the bound state of a credential.",
+        "operationId": "settings_runtime_credential_repo_options",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Id"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "cid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Cid"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -45672,6 +45772,11 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
           }
         },
         "type": "object",
@@ -45696,6 +45801,11 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
           }
         },
         "type": "object",
@@ -50407,6 +50517,11 @@
             "title": "Repo Keys",
             "default": []
           },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
+          },
           "cred_type": {
             "type": "string",
             "title": "Cred Type",
@@ -53946,6 +54061,7 @@
       "/api/settings/agent-runtimes/{rid}/desired-plugins",
       "/api/settings/llm-credentials/system-status",
       "/api/settings/llm-credentials/{cred_id}/toggle",
+      "/api/settings/runtime-credentials/repo-options",
       "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
       "/api/settings/sandbox-templates/{tpl_id}/probe",
@@ -54177,7 +54293,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 561,
+  "x-endpoint-count": 562,
   "x-groups": [
     "a2a",
     "agents",
@@ -54224,6 +54340,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-29T14:39:29.053413+00:00"
+  "x-source-commit": "9e9e1b10b8",
+  "x-generated-at": "2026-12-30T02:20:30.576350+00:00"
 }
