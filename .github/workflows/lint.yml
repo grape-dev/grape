@@ -114,6 +114,9 @@ jobs:
       - name: "Session tmpdir sandbox workspace fallback (issue #8247)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8247_session_tmpdir_sandbox_workspace.py
+      - name: "Issue #8163 agent-runtimes refresh admin gate (pytest)"
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8163_agent_runtimes_refresh_authz.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -1080,6 +1083,19 @@ jobs:
         # 避免重复安装。lint.yml 逐文件白名单，无目录兜底，未登记即 CI 零命中。
         run: |
           python -m pytest -q tests/runtime/test_install_worker_bwrap_tristate.py
+      - name: "Install-worker registration pipefail guard (issue #8598)"
+        # Issue #8598：pipefail 下 `journalctl/tail ... | grep -q` 命中即关闭管道，
+        # 上游 SIGPIPE 141 把命中判成未命中。lint.yml 逐文件白名单，无目录兜底，
+        # 未登记则本静态守卫在 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_install_registration_pipefail.py
+      - name: "Worker upgrade state / branch guard contract regression (issues #7819 #8200)"
+        # QA REQ-D15：本批新增套件此前只在本地跑过，lint.yml 逐文件白名单、
+        # 无目录级兜底，未登记即 CI 零命中：upgrading 心跳单判据（fresh→upgrading /
+        # stale→offline）、ps1 进程回收等待常量可覆盖、hook 契约 runtime-error 阻断。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7819_worker_upgrade.py \
+                            tests/runtime/test_issue_8200_branch_guard_contract.py
       - name: "dash-leading prompt argv normalization (issue #7158)"
         # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
         # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退

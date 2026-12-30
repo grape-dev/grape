@@ -8,6 +8,7 @@ from src.domains.runtime.engine.claim_predicate import (
 )
 
 REASON_OFFLINE = "engine_offline"
+REASON_UPGRADING = "upgrading"
 REASON_UNHEALTHY = "engine_unhealthy"
 REASON_FAILURE_RATE = "engine_failure_rate_exceeded"
 REASON_MISSING = "engine_missing"
@@ -15,9 +16,10 @@ REASON_ELIGIBLE = "eligible"
 REASON_DISPATCH_LOW_SCORE = "low_score"
 REASON_DISPATCH_CONSECUTIVE_FAILURES = "consecutive_failures"
 REASON_DISPATCH_HEARTBEAT_LOST = "heartbeat_lost"
+REASON_DISPATCH_UPGRADING = "upgrading"
 REASON_DISPATCH_HEALTH_UNAVAILABLE = "health_unavailable"
 REASON_DISPATCH_ENGINE_MISSING = "engine_missing"
-_REASON_PRIORITY = (REASON_MISSING, REASON_OFFLINE, REASON_FAILURE_RATE, REASON_UNHEALTHY)
+_REASON_PRIORITY = (REASON_MISSING, REASON_UPGRADING, REASON_OFFLINE, REASON_FAILURE_RATE, REASON_UNHEALTHY)
 
 
 def dispatch_thresholds() -> dict:
@@ -259,12 +261,15 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
             base["dispatch_block_detail"] = {"runtime_id": rid}
         return base
 
-    from src.domains.runtime.engine.health import engine_health_ok
+    from src.domains.runtime.engine.health import engine_health_ok, upgrading_claim_block_reason
     heartbeat = _heartbeat_snapshot(row, th)
+    _stale = int(th.get("heartbeat_stale_seconds") or 0)
+    _upgrading_block = upgrading_claim_block_reason(
+        row.get("status"), row.get("last_seen_at"), stale_seconds=_stale)
     reachable = engine_health_ok(
         row.get("credential_id") or 0, row.get("status"), row.get("healthy"),
         row.get("installed"), row.get("last_seen_at"),
-        stale_seconds=int(th.get("heartbeat_stale_seconds") or 0))
+        stale_seconds=_stale) and not _upgrading_block
 
     base.update({
         "name": row.get("name") or f"引擎#{rid}",
@@ -279,7 +284,11 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
 
     reasons = []
     rules = []
-    if not reachable:
+    if _upgrading_block == REASON_UPGRADING:
+        reasons.append(REASON_UPGRADING)
+        rules.append({"rule": "upgrading", "actual": row.get("status") or "",
+                      "threshold": REASON_UPGRADING})
+    elif not reachable:
         reasons.append(REASON_OFFLINE)
         rules.append({
             "rule": "heartbeat", "actual": heartbeat["age_seconds"],
@@ -324,6 +333,10 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
     if health["health_unavailable"]:
         dispatch_reason = REASON_DISPATCH_HEALTH_UNAVAILABLE
         block_detail = {"runtime_id": rid, "health_error": health["health_error"]}
+    elif _upgrading_block == REASON_UPGRADING:
+        dispatch_reason = REASON_DISPATCH_UPGRADING
+        block_detail = {"runtime_id": rid, "engine_state": row.get("status") or "",
+                        "upgrading_block_reason": _upgrading_block}
     elif not reachable:
         dispatch_reason = REASON_DISPATCH_HEARTBEAT_LOST
         block_detail = {"runtime_id": rid, "heartbeat": heartbeat,

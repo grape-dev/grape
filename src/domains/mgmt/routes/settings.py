@@ -2696,7 +2696,7 @@ def readd_agent_runtime(rid: int, user: dict = Depends(require_org_member), repo
 
 @router.post("/agent-runtimes/refresh", operation_id="settings_agent_runtimes_refresh", summary="Refresh agent runtimes", description="Manually refreshes executors: discovers local engines, child-process probe, and persists to DB.")
 @audited
-def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
+def refresh_agent_runtimes(user: dict = Depends(require_admin)):
     from src.domains.mgmt.user.local_runtimes import probe_and_persist_local_runtimes
     from src.kernel.config import log
     try:
@@ -2711,7 +2711,7 @@ def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
 
 @router.post("/backend-agents/refresh", operation_id="settings_backend_agents_refresh", summary="Refresh backend agents (legacy alias)", description="Legacy alias for refreshing agent runtimes.")
 @audited
-async def refresh_backend_agents(user: dict = Depends(require_org_member)):
+async def refresh_backend_agents(user: dict = Depends(require_admin)):
     return refresh_agent_runtimes(user)
 
 _SCOPE_ALIAS = {"user": "user", "personal": "user", "个人": "user", "repo": "repo", "仓库": "repo", "global": "global", "全局": "global"}

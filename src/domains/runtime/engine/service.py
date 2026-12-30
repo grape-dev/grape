@@ -1508,7 +1508,18 @@ def _runtime_claimable_reason_locked(c, runtime_id: int) -> str:
         return "engine_not_found"
     if not r:
         return "engine_not_found"
-    from src.domains.runtime.engine.health import engine_health_ok as _health_ok_fn
+    from src.domains.runtime.engine.health import (
+        engine_health_ok as _health_ok_fn,
+        is_upgrading_status as _is_upgrading_status,
+        upgrading_claim_block_reason as _upgrading_block_reason,
+    )
+    if r[4]:
+        _uc_block = _upgrading_block_reason(r[0], r[3],
+                                            stale_seconds=_RUNTIME_STALE_SECONDS)
+        if _uc_block:
+            return _uc_block
+    elif _is_upgrading_status(r[0]):
+        return "upgrading"
     if not _health_ok_fn(r[4] or 0, r[0], r[1], r[5], r[3],
                          stale_seconds=_RUNTIME_STALE_SECONDS):
         return _claim_reject_reason(r[2] or "", r[4] or 0, r[5], r[1])
@@ -4012,6 +4023,8 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
     with lock_owner("claim"), db_lock:
         c = _rt_db.cursor()
         try:
+            if _runtime_upgrading_block_reason(c, runtime_id):
+                return None
             from src.domains.runtime.engine.claim_gate import engine_claim_block
             _egate = engine_claim_block(c, runtime_id, check_executor=False,
                                         check_capacity=False)
@@ -4472,6 +4485,11 @@ def _engine_claimable_now(cursor, engine_id: int, task_tag: str, task_repo: str,
         _healthy_flag = _pv[3] if _pv else None
         _status = (_pv[4] if _pv and len(_pv) > 4 else None)
         _last_seen = (_pv[5] if _pv and len(_pv) > 5 else None)
+        from src.domains.runtime.engine.health import (
+            upgrading_claim_block_reason as _upgrading_block_reason)
+        if _upgrading_block_reason(_status, _last_seen,
+                                   stale_seconds=_RUNTIME_STALE_SECONDS):
+            return False
         _worker_version = ""
         try:
             cursor.execute("SELECT worker_version FROM agent_runtimes WHERE id=?", (engine_id,))
@@ -4863,6 +4881,32 @@ _CLAIM_HEALTH_CACHE: dict[int, tuple[float, bool]] = {}
 _CLAIM_HEALTH_CACHE_LOCK = threading.Lock()
 
 
+def _runtime_upgrading_block_reason(cursor, runtime_id: int) -> str:
+    from src.domains.runtime.engine.health import (
+        is_upgrading_status as _is_upgrading_status,
+        upgrading_claim_block_reason as _upgrading_block_reason,
+    )
+    try:
+        row = cursor.execute(
+            "SELECT COALESCE(status,''), last_seen_at, COALESCE(credential_id,0) "
+            "FROM agent_runtimes WHERE id=?",
+            (runtime_id,)).fetchone()
+    except DB_ERRORS as _e:
+        log.warning(f"_runtime_upgrading_block_reason: DB error for "
+                    f"runtime={runtime_id}: {_e}, conservatively reject claim")
+        return "runtime_read_error"
+    if not row:
+        return ""
+    if not (row[2] or 0):
+        return "upgrading" if _is_upgrading_status(row[0]) else ""
+    return _upgrading_block_reason(row[0], row[1],
+                                   stale_seconds=_RUNTIME_STALE_SECONDS)
+
+
+def _runtime_upgrading(cursor, runtime_id: int) -> bool:
+    return bool(_runtime_upgrading_block_reason(cursor, runtime_id))
+
+
 def _claim_engine_healthy(runtime_id: int) -> bool:
     if not runtime_id:
         return True
@@ -4932,6 +4976,8 @@ def _claim_by_tag_impl(tag: str, runtime_id: int, expected_task_id=None, expecte
     with lock_owner("claim_by_tag"), db_lock:
         c = _rt_db.cursor()
         try:
+            if _runtime_upgrading_block_reason(c, runtime_id):
+                return None
             from src.domains.runtime.engine.claim_gate import engine_claim_block
             _egate = engine_claim_block(c, runtime_id, check_capacity=False)
             if not _egate.allowed:

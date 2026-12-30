@@ -213,6 +213,10 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0,
 def selector_candidate_engines(selector: dict, agent_type: str,
                                repo_key: str = "", user_id: int = 0,
                                repo_sets: dict | None = None) -> tuple:
+    from src.domains.runtime.engine.health import (
+        RUNTIME_STATUS_UPGRADING as _UPGRADING,
+        upgrading_claim_block_reason as _upgrading_block_reason,
+    )
     members = _all_engines_snapshot()
     if not selector or not (selector.get("tags") or []):
         return [], []
@@ -236,7 +240,13 @@ def selector_candidate_engines(selector: dict, agent_type: str,
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "role"})
                 continue
             if not _health_ok(m):
-                why = "offline" if (m.get("status") or "") != "online" else "stale"
+                _upg_reason = _upgrading_block_reason(
+                    m.get("status"), m.get("last_seen_at"),
+                    stale_seconds=_RUNTIME_STALE_SECONDS)
+                if _upg_reason == _UPGRADING:
+                    why = "upgrading"
+                else:
+                    why = "offline" if (m.get("status") or "") != "online" else "stale"
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": why})
                 continue
             if _selector_scope_blocks(m, repo_key=repo_key, user_id=user_id,
@@ -259,7 +269,7 @@ def selector_enqueue_failure_reason(selector: dict, agent_type: str,
     if matched:
         return ""
     tags = ", ".join(str(t) for t in ((selector or {}).get("tags") or []))
-    if any(d.get("reason") in ("offline", "stale") for d in dropped):
+    if any(d.get("reason") in ("offline", "stale", "upgrading") for d in dropped):
         return (f"命中标签 [{tags}] 的引擎当前均不在线，可能正在重启——任务暂不入队，"
                 f"稍后 redispatch 重试（Issue #1208）")
     return (f"无引擎满足标签 [{tags}]——请检查场景引擎配置（去场景编辑中调整标签，"
@@ -525,8 +535,8 @@ def _member_scope(m: dict, repo: str, repo_sets: dict | None = None) -> str:
     return "global"
 
 def _health_ok(m: dict) -> bool:
-    from src.domains.runtime.engine.health import engine_health_ok
-    return engine_health_ok(
+    from src.domains.runtime.engine.health import engine_claimable_ok
+    return engine_claimable_ok(
         m.get("credential_id") or 0,
         m.get("status"),
         m.get("healthy"),

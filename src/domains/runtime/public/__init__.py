@@ -10586,6 +10586,20 @@ def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
     return _impl(credential_id, status, healthy, installed, last_seen_at, stale_seconds)
 
 
+def engine_claimable_ok(credential_id, status, healthy, installed, last_seen_at,
+                        stale_seconds: int | None = None) -> bool:
+    from src.domains.runtime.engine.health import engine_claimable_ok as _impl
+
+    return _impl(credential_id, status, healthy, installed, last_seen_at, stale_seconds)
+
+
+def upgrading_claim_block_reason(status: str, last_seen_at: str | None,
+                                 stale_seconds: int | None = None) -> str:
+    from src.domains.runtime.engine.health import (
+        upgrading_claim_block_reason as _impl)
+    return _impl(status, last_seen_at, stale_seconds)
+
+
 def heartbeat_live(status: str, last_seen_at: str | None,
                    stale_seconds: int | None = None) -> bool:
     """远端引擎心跳存活判定的唯一真源（供 mgmt 区分失联与健康位判否，Issue #6556）。"""

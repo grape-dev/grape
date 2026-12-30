@@ -846,6 +846,7 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     # 前者是 health_scorer 不可用，后者是健康行查询失败，两者都可能同时发生）
     health_degraded = False
     health_error = ""
+    _upg_block = ""
     # Issue #6501：引擎侧统一接活判定（与认领链同尺子），默认不阻断。
     dispatch_blocked = False
     dispatch_block_reason = ""
@@ -865,8 +866,10 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
         name = row[0] or row[1] or name
         try:
             from src.domains.runtime.public import (
-                engine_health_ok, heartbeat_failure_reason)
+                engine_health_ok, heartbeat_failure_reason,
+                upgrading_claim_block_reason)
             reachable = engine_health_ok(row[2], row[3], row[4], row[5], row[6])
+            _upg_block = upgrading_claim_block_reason(row[3] or "", row[6])
             reachability = "reachable" if reachable else "unreachable"
             if not reachable:
                 # Issue #6556 REQ-D14：原因码与 health_scorer 单一词表对齐——
@@ -994,6 +997,8 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
             entry["reason"] = (f"心跳超时（last_seen_at={_hb.get('last_seen_at') or '-'}，"
                                f"距今 {_hb.get('age_seconds')}s，阈值 "
                                f"{_hb.get('timeout_seconds')}s）")
+        elif _rc == "upgrading":
+            entry["reason"] = "引擎升级中，暂不可派发"
     except Exception as _de:
         _dispatch_degraded = True
         log.warning(f"engine-status: dispatch decision failed runtime={rid}: {_de}")
@@ -1005,11 +1010,13 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     if _eligible is None:
         _unknown = (bool(health_degraded) or bool(_dispatch_degraded)
                     or health_score is None or bool(query_failed))
+        _upg_fallback = _upg_block if row else ""
         entry["dispatch_blocked"] = bool(
-            health_abnormal or _unknown or reachability != "reachable")
-        # 原因优先保留结构化 health_reason（engine_missing 等），未知才回退兜底。
+            health_abnormal or _unknown or reachability != "reachable"
+            or _upg_fallback)
         entry["dispatch_block_reason"] = (
-            entry.get("health_reason") or "health_unavailable")
+            "upgrading" if _upg_fallback == "upgrading"
+            else (entry.get("health_reason") or "health_unavailable"))
     else:
         # Issue #6501：dispatch_blocked 以 evaluate_engine_dispatch 的判定为准，
         # 已含引擎饱和/容量等拒派原因，不能仅用 eligible 反推覆盖。
@@ -1145,7 +1152,8 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                         _sel, _tag, repo_key=repo_key, user_id=user_id)
                     if _matched:
                         pass  # 有健康命中 → 不标记
-                    elif any(d.get("reason") in ("offline", "stale") for d in _dropped):
+                    elif any(d.get("reason") in ("offline", "stale", "upgrading")
+                             for d in _dropped):
                         selector_offline_nodes.append(str(_tag))
                     else:
                         selector_dead_nodes.append(str(_tag))

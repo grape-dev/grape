@@ -921,7 +921,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                 _probe_blocked = False
                 log.warning(f"ops/overview probe gate failed for {rname}: {_e}")
             _installed = True if rinstalled is None else bool(rinstalled)
-            available = (not _probe_blocked) and bool(_rt_dash.engine_health_ok(
+            available = (not _probe_blocked) and bool(_rt_dash.engine_claimable_ok(
                 cid or 0, rstatus, rhealthy, _installed, rlast_seen))
             running = _running_counts.get(rid, 0)
             max_conc = rmax or 0

@@ -951,7 +951,7 @@ class RuntimeClient:
             payload["workspace_identity"] = dict(workspace_identity)
         return await self._request("POST", f"/api/runtime/tasks/{task_id}/start", payload)
 
-    async def heartbeat(self, runtime_ids: list[int], log_lines: list = None, metrics: dict = None, probe_results: dict = None) -> dict | None:
+    async def heartbeat(self, runtime_ids: list[int], log_lines: list = None, metrics: dict = None, probe_results: dict = None, upgrading: bool | None = None) -> dict | None:
         _raw_ids = list(runtime_ids or [])
         _valid_ids = [rid for rid in (parse_runtime_id(x) for x in _raw_ids) if rid is not None]
         if len(_valid_ids) != len(_raw_ids):
@@ -964,6 +964,8 @@ class RuntimeClient:
             return None
         runtime_ids = _valid_ids
         payload = {"runtime_ids": runtime_ids}
+        if upgrading is not None:
+            payload["upgrading"] = bool(upgrading)
         payload.update(self._worker_instance_identity())
         if log_lines:
             payload["log_lines"] = log_lines

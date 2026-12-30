@@ -675,6 +675,14 @@ for name in modules:
         importlib.import_module(name)
     except Exception as exc:
         missing.append("%s (%s: %s)" % (name, exc.__class__.__name__, exc))
+if not missing:
+    try:
+        _bg = importlib.import_module("src.domains.runtime.engine.branch_guard")
+        _bg.assert_ancestor_relation_contract()
+        _bg.assert_hook_template_version(
+            _bg.render_pre_push_hook_content(install_dir, "contract-check"))
+    except Exception as exc:
+        missing.append("branch_guard hook contract (%s: %s)" % (exc.__class__.__name__, exc))
 if missing:
     print("; ".join(missing))
     raise SystemExit(1)
@@ -712,7 +720,7 @@ PY
   if [ -z "$_pkg_ver" ] || [ -z "$_rt_ver" ]; then
     log "Warning: worker version consistency check skipped (version unavailable)"
   elif [ "$_pkg_ver" != "$_rt_ver" ]; then
-    log "Warning: worker package VERSION ($_pkg_ver) != runtime src fingerprint ($_rt_ver); package may be stale or modified in place, please reinstall a fresh package"
+    log "Warning: worker package VERSION ($_pkg_ver) != runtime src fingerprint ($_rt_ver); package may be stale or modified in place, please reinstall a fresh package (re-run install-worker.sh with the current package)"
   else
     log "Worker package and runtime src version match ($_pkg_ver)"
   fi
@@ -997,13 +1005,13 @@ wait_runtime_registered() {
     if [ $((_i % 10)) -eq 0 ]; then
       log "waiting for worker registration... ($((_i * 3))s elapsed)"
     fi
-    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -q "$_mark"; then
+    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -c "$_mark" >/dev/null; then
       return 0
     fi
     if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
       return 2
     fi
-    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -qE "Traceback \(most recent call last\)|CRITICAL: Worker crashed"; then
+    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -cE "Traceback \(most recent call last\)|CRITICAL: Worker crashed" >/dev/null; then
       return 3
     fi
     sleep 3
@@ -2431,13 +2439,13 @@ _worker_log_has() {
   local _needle="$1"
   if [ -n "${_USING_SYSTEMD:-}" ]; then
     if journalctl -u runtime-agent --since "$_BOOT_STAMP" --no-pager 2>/dev/null \
-        | grep -q -- "$_needle"; then
+        | grep -c -- "$_needle" >/dev/null; then
       return 0
     fi
   fi
   if [ -f "$INSTALL_DIR/data/worker.log" ]; then
     if tail -c "+$((_LOG_OFFSET + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null \
-        | grep -q -- "$_needle"; then
+        | grep -c -- "$_needle" >/dev/null; then
       return 0
     fi
   fi
@@ -2542,7 +2550,7 @@ EOF
   _unit_state="$(systemctl show $SERVICE_NAME --property=ActiveState --value 2>/dev/null || true)"
   _unit_sub="$(systemctl show $SERVICE_NAME --property=SubState --value 2>/dev/null || true)"
   if [ "$_unit_state" != "active" ] || [ "$_unit_sub" = "auto-restart" ] \
-     || journalctl -u $SERVICE_NAME --since "-10 seconds" --no-pager 2>/dev/null | grep -q "Traceback"; then
+     || journalctl -u $SERVICE_NAME --since "-10 seconds" --no-pager 2>/dev/null | grep -c "Traceback" >/dev/null; then
     restore_upgrade_backup systemd start_failed || true
     fail "New agent crashed on startup (active=$_unit_state sub=$_unit_sub, rollback attempted); logs: journalctl -u $SERVICE_NAME"
   fi
@@ -2571,13 +2579,13 @@ EOF
       # 锚定判据，交下方宽窗 + 存活双条件，不猜锚点。
       _since_ts="$(date -d "$_start_ts -2 seconds" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
       if [ -n "$_since_ts" ] \
-         && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -q "$REGISTER_LOG"; then
+         && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" >/dev/null; then
         _reg_ok=1; break
       fi
     fi
     # 宽窗兜底（每轮必查）：restart 后同 unit 的历史注册行仍在 journal，单凭宽窗命中
     # 会把上一轮注册读成本轮成功——故必须叠加「本实例 venv 进程活着」。
-    if journalctl -u $SERVICE_NAME --since "-15 min" --no-pager 2>/dev/null | grep -q "$REGISTER_LOG"; then
+    if journalctl -u $SERVICE_NAME --since "-15 min" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" >/dev/null; then
       if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then
         _reg_ok=1; break
       fi
@@ -2586,11 +2594,11 @@ EOF
     # systemd 部署的 unit 无 StandardOutput，日志只进 journal，该文件通常不存在——
     # 不存在即不参与判定（不是「恒空兜底」），缺失事实写进回滚证据。
     if [ -f "$INSTALL_DIR/data/worker.log" ] \
-       && tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -q "$REGISTER_LOG"; then
+       && tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -c "$REGISTER_LOG" >/dev/null; then
       _reg_ok=1; break
     fi
     if [ -n "${_since_ts:-}" ] \
-       && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -qE "Traceback \(most recent call last\)|CRITICAL: Worker crashed"; then
+       && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -cE "Traceback \(most recent call last\)|CRITICAL: Worker crashed" >/dev/null; then
       _reg_early_fail="start_failed"; break
     fi
     if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then

@@ -123,7 +123,7 @@ HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 LEASE_LOCK_MODULE = "src.kernel.lock"
 ALLOW_UNVERIFIED_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
 _ALLOW_UNVERIFIED_VALUES = ("1", "true", "yes", "on")
-HOOK_TEMPLATE_VERSION = "2028-19"
+HOOK_TEMPLATE_VERSION = "2028-20"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 _HOOK_LOG_QUIET_CODE = (
     "if not (os.environ.get('GRAPE_LOG_STDERR_LEVEL') or '').strip():\n"
@@ -1266,6 +1266,87 @@ def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "",
     log.warning(f"branch guard merge-base undetermined (rc={r.returncode}) "
                 f"{str(ancestor)[:12]}..{str(descendant)[:12]}: {(r.stderr or '')[:200]}")
     return None
+
+
+def _contract_scan_root() -> str:
+    path = os.path.abspath(__file__)
+    for _ in range(5):
+        path = os.path.dirname(path)
+    return path
+
+
+def _contract_scan_files() -> list[str]:
+    src_root = os.path.join(_contract_scan_root(), "src")
+    if not os.path.isdir(src_root):
+        return [os.path.abspath(__file__)]
+    files: list[str] = []
+    for dirpath, _dirnames, filenames in os.walk(src_root):
+        for name in filenames:
+            if not name.endswith(".py"):
+                continue
+            fp = os.path.join(dirpath, name)
+            try:
+                with open(fp, encoding="utf-8") as fh:
+                    text = fh.read()
+            except OSError as _e:
+                log.debug(f"branch guard contract scan skip {fp}: {_e}")
+                continue
+            if "_ancestor_relation" in text:
+                files.append(fp)
+    return sorted(files) or [os.path.abspath(__file__)]
+
+
+def ancestor_relation_contract_violations(source: str | None = None) -> list[str]:
+    import ast as _ast
+    import inspect
+    violations: list[str] = []
+    try:
+        sig = inspect.signature(_ancestor_relation)
+        sig.bind("ancestor", "descendant", "", repo_key="", target="", token="")
+    except TypeError as e:
+        violations.append(f"definition: {e}")
+        return violations
+    sources: list[tuple[str, str]] = []
+    if source is not None:
+        sources.append(("source", source))
+    else:
+        for fp in _contract_scan_files():
+            try:
+                with open(fp, encoding="utf-8") as fh:
+                    sources.append((fp, fh.read()))
+            except OSError as e:
+                violations.append(f"{fp}: {e.__class__.__name__}: {e}")
+    if not sources:
+        return violations + ["source: no files scanned"]
+    for label, text in sources:
+        try:
+            tree = _ast.parse(text)
+        except SyntaxError as e:
+            violations.append(f"{label}: {e}")
+            continue
+        for node in _ast.walk(tree):
+            if not isinstance(node, _ast.Call):
+                continue
+            if not (isinstance(node.func, _ast.Name)
+                    and node.func.id == "_ancestor_relation"):
+                continue
+            if any(isinstance(a, _ast.Starred) for a in node.args):
+                continue
+            if any(k.arg is None for k in node.keywords):
+                continue
+            try:
+                sig.bind(*([None] * len(node.args)),
+                         **{k.arg: None for k in node.keywords})
+            except TypeError as e:
+                violations.append(f"{label}:{node.lineno}: {e}")
+    return violations
+
+
+def assert_ancestor_relation_contract() -> None:
+    violations = ancestor_relation_contract_violations()
+    if violations:
+        raise RuntimeError(
+            "branch guard ancestor contract mismatch: " + "; ".join(violations))
 
 
 def _object_present(sha: str, repo_dir: str) -> bool:
@@ -3334,7 +3415,8 @@ def _structured_reason(reason_code: str, port_name: str = "") -> str:
 
 
 def _structured_degraded_alert(reason_code: str, port_name: str = "", *,
-                               stage: str = "", detail: str = "") -> str:
+                               stage: str = "", detail: str = "",
+                               exception_type: str = "") -> str:
     """Issue #6013：降级/阻断场景的脱敏结构化告警单行（stderr 与日志通道复用同一文本）。
 
     字段用 ``key=value`` 单行输出：
@@ -3342,13 +3424,17 @@ def _structured_degraded_alert(reason_code: str, port_name: str = "", *,
       ``missing_schema`` / ``db_unavailable`` / ``lock_store_readonly`` /
       ``runtime_error``）；
     - port：缺失端口名（无端口取 ``-``）；
+    - reason_code：原始原因码（空值取 ``-``）；
+    - stage：触发阶段（空值取 ``-``）；
+    - exception_type：异常类型名（空值取 ``-``）；
     - repair：可执行修复短值（已脱敏，不含路径与空白）；
     - detail：白名单化的附带信息（如缺表表名），不含原始异常文本。
     """
     reason = _structured_reason(reason_code, port_name)
     repair = _STRUCTURED_REPAIR.get(reason_code, "manual")
-    return (f"reason={reason} stage={stage or '-'} port={port_name or '-'} "
-            f"repair={repair} detail={detail or '-'}")
+    return (f"reason_code={reason_code or '-'} reason={reason} "
+            f"stage={stage or '-'} exception_type={exception_type or '-'} "
+            f"port={port_name or '-'} repair={repair} detail={detail or '-'}")
 
 
 def _fail_closed(reason: str, user_hint: str,
@@ -3397,7 +3483,8 @@ def _fail_closed(reason: str, user_hint: str,
                  or _port_name_from_text(reason))
     structured = _structured_degraded_alert(
         alert["reason_code"], port_name, stage=stage,
-        detail=",".join(alert.get("missing_tables") or []))
+        detail=",".join(alert.get("missing_tables") or []),
+        exception_type=alert["exception_type"])
     sys.stderr.write(
         f"\n[branch-guard] BLOCKED {user_hint}"
         f"；reason_code={alert['reason_code']}{exc_field}{tables_field} [{structured}]\n")
@@ -3663,7 +3750,9 @@ def _pre_push_tmpdir_template() -> list[str]:
         '}',
         '_grape_select_tmpdir() {',
         '    _grape_try_tmpdir "$TASK_TMPDIR" && return 0',
+        '    _grape_try_tmpdir "$GRAPE_TASK_TMPDIR_MSYS" && return 0',
         '    _grape_try_tmpdir "$SESSION_DIR" && return 0',
+        '    _grape_try_tmpdir "$GRAPE_SESSION_DIR_MSYS" && return 0',
         '    _grape_try_tmpdir "$TMPDIR" && return 0',
         '    _grape_try_tmpdir "$TEMP" && return 0',
         '    _grape_try_tmpdir "$TMP" && return 0',
@@ -3719,39 +3808,14 @@ def _pre_push_tmpdir_template() -> list[str]:
     ]
 
 
-def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
-    if not wt_dir or not repo_key:
-        _hook_not_upgraded(
-            repo_key, wt_dir, "missing wt_dir/repo_key for hook install")
-        return False
+def render_pre_push_hook_content(wt_dir: str, repo_key: str) -> str:
     from src.domains.runtime.engine.dependency_check import (
         PRE_PUSH_GATE_SKIPPED,
         PRE_PUSH_PROBE_MISSING,
     )
-    try:
-        hooks_dir = _hooks_dir(wt_dir)
-        if not hooks_dir:
-            _hook_not_upgraded(repo_key, wt_dir, "hooks dir not resolvable")
-            return False
-        os.makedirs(hooks_dir, exist_ok=True)
-        hook_path = os.path.join(hooks_dir, "pre-push")
-        preserved = os.path.join(hooks_dir, "pre-push.grape-local")
-        if os.path.isfile(hook_path):
-            try:
-                with open(hook_path, "r", encoding="utf-8", errors="replace") as f:
-                    existing = f.read()
-                if HOOK_MARKER not in existing:
-                    if os.path.isfile(preserved):
-                        os.remove(preserved)
-                    os.replace(hook_path, preserved)
-                elif HOOK_VERSION_LINE in existing:
-                    if _existing_hook_usable(existing, repo_key):
-                        return True
-            except Exception as e:
-                log.debug(f"existing hook probe failed {repo_key}: {e}")
-        code = _hook_runtime_entry_code()
-        module_root = _stable_module_root(wt_dir)
-        lines = [
+    code = _hook_runtime_entry_code()
+    module_root = _stable_module_root(wt_dir)
+    lines = [
             "#!/bin/sh",
             HOOK_MARKER,
             HOOK_VERSION_LINE,
@@ -3783,6 +3847,8 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             'if [ -z "$PY" ]; then _probe_py "$GRAPE_PYTHON" "" GRAPE_PYTHON; fi',
             'if [ -z "$PY" ] && [ -n "$VIRTUAL_ENV" ]; then _probe_py "$VIRTUAL_ENV/bin/python3" "" VIRTUAL_ENV; fi',
             'if [ -z "$PY" ] && [ -n "$ROOT" ]; then _probe_py "$ROOT/.venv/bin/python3" "" .venv; fi',
+            'if [ -z "$PY" ] && [ "$OS" = "Windows_NT" ] && [ -n "$VIRTUAL_ENV" ]; then _probe_py "$VIRTUAL_ENV/Scripts/python.exe" "" VIRTUAL_ENV-win; fi',
+            'if [ -z "$PY" ] && [ "$OS" = "Windows_NT" ] && [ -n "$ROOT" ]; then _probe_py "$ROOT/.venv/Scripts/python.exe" "" .venv-win; fi',
             'if [ -z "$PY" ] && [ "$OS" = "Windows_NT" ]; then',
             '    _P=$(command -v py 2>/dev/null || true)',
             '    if [ -n "$_P" ]; then _probe_py "$_P" "-3" "py -3"; fi',
@@ -3833,7 +3899,7 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             "        exit 1",
             "    fi",
             ('    _py_missing="[branch-guard] BLOCKED 未找到可用的 python 解释器'
-             '（GRAPE_PYTHON/VIRTUAL_ENV/.venv/python3/python/py -3 均未解析到）；'
+             '（GRAPE_PYTHON/VIRTUAL_ENV/.venv 的 bin/python3 与 Scripts/python.exe、python/py -3 均未解析到）；'
              'reason_code=dependency-unavailable；请重装/升级 worker 包或设置 GRAPE_PYTHON"'),
             '    if _allow_unverified; then',
             '        echo "$_py_missing；已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）" >&2',
@@ -3873,9 +3939,55 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             "fi",
             'exit "$RC"',
             "",
-        ]
+    ]
+    return "\n".join(lines)
+
+
+def hook_template_version_violations(content: str) -> list[str]:
+    lines = [ln for ln in (content or "").splitlines()
+             if ln.startswith("# hook-template-version:")]
+    expected = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
+    if lines != [expected]:
+        return [f"version line {lines!r} != {expected!r}"]
+    return []
+
+
+def assert_hook_template_version(content: str) -> None:
+    violations = hook_template_version_violations(content)
+    if violations:
+        raise RuntimeError(
+            "branch guard hook template version mismatch: " + "; ".join(violations))
+
+
+def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
+    if not wt_dir or not repo_key:
+        _hook_not_upgraded(
+            repo_key, wt_dir, "missing wt_dir/repo_key for hook install")
+        return False
+    try:
+        hooks_dir = _hooks_dir(wt_dir)
+        if not hooks_dir:
+            _hook_not_upgraded(repo_key, wt_dir, "hooks dir not resolvable")
+            return False
+        os.makedirs(hooks_dir, exist_ok=True)
+        hook_path = os.path.join(hooks_dir, "pre-push")
+        preserved = os.path.join(hooks_dir, "pre-push.grape-local")
+        if os.path.isfile(hook_path):
+            try:
+                with open(hook_path, "r", encoding="utf-8", errors="replace") as f:
+                    existing = f.read()
+                if HOOK_MARKER not in existing:
+                    if os.path.isfile(preserved):
+                        os.remove(preserved)
+                    os.replace(hook_path, preserved)
+                elif HOOK_VERSION_LINE in existing:
+                    if _existing_hook_usable(existing, repo_key):
+                        return True
+            except Exception as e:
+                log.debug(f"existing hook probe failed {repo_key}: {e}")
+        content = render_pre_push_hook_content(wt_dir, repo_key)
         with open(hook_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
+            f.write(content)
         try:
             os.chmod(hook_path, 0o755)
         except Exception as e:
