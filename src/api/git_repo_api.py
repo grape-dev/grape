@@ -6133,8 +6133,8 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     _pre_merge_qa_gate(owner, repo, number, p, _token, _repo_key,
                        pr_detail=_pr_detail, detail_loaded=True)
     from src.api.merge_readiness import (
-        NOT_MERGEABLE,
-        PENDING_REVIEW,
+        BLOCKING_VERDICTS,
+        TERMINAL_VERDICTS,
         UNKNOWN,
         evaluate_merge_readiness,
     )
@@ -6144,12 +6144,18 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
         _target_base_sha = _dispatch_base_snapshot(_repo_key, _pr_detail)
     _readiness = evaluate_merge_readiness(
         _pr_detail, p, target_base_sha=_target_base_sha)
-    if _readiness.get("verdict") in (PENDING_REVIEW, NOT_MERGEABLE):
+    if _readiness.get("verdict") in BLOCKING_VERDICTS:
         record_gate_log(_repo_key, number, "pre_merge_readiness", "blocked", _readiness)
+        if _readiness.get("verdict") in TERMINAL_VERDICTS:
+            _gate_message = (f"merge blocked by merge readiness gate (Issue #8237): "
+                             f"PR {_readiness.get('label')}（verdict="
+                             f"{_readiness.get('verdict')}），无需再次合入")
+        else:
+            _gate_message = (f"merge blocked by merge readiness gate (Issue #2324): "
+                             f"{_readiness.get('summary')}")
         raise HTTPException(status_code=409, detail={
             "code": 409,
-            "message": f"merge blocked by merge readiness gate (Issue #2324): "
-                       f"{_readiness.get('summary')}",
+            "message": _gate_message,
             "gate": {"phase": "pre_merge_readiness",
                      "verdict": _readiness.get("verdict"),
                      "missing": _readiness.get("missing", []),

@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '568',
+        'all-views.css': '587',
         'api.js': '47',
         'app.css': '33',
         'app.js': '413',
@@ -44,7 +44,7 @@ FROZEN = {
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '19',
         'workbench-views.css': '188',
-        'workbench.css': '51',
+        'workbench.css': '52',
         'worker-name.js': '2',
     },
     'admin.html': {
@@ -167,7 +167,10 @@ def test_register_and_forgot_agree():
 # 2026-12-28（同步 dev 77d25e0f51 并集）：dev 侧 view 样式改动与 492 档并集，再抬一档 492→493，重算指纹。
 # 2026-12-28（同步 dev 49ac40e637 并集）：dev 侧 TinyPager/分页器共享 CSS 与 PR 侧 ObservabilityView 样式并集，525→526，重算指纹。
 # 2026-12-29（第 6 轮复审整改）：删除 AccountView/AccountApiKeys 未引用模板与旧个人权限块，源指纹变化，抬一档 563→564，重算指纹。
-ALL_VIEWS = ('568', 'b7c3ff2bc9e27ce6')
+# 2026-12-30（同步 gitcode/dev 并集）：dev 侧 view 样式改动与 PR 侧 AGSearchSelect/ChatView/RuntimesView 样式并集，再抬一档 584→585，重算指纹。
+# 2026-12-30（QA 复审整改 F3/F5/F7/F8）：AutopilotView/ChatView/RuntimesView 改动，源指纹变化，抬一档 585→586，重算指纹。
+# 2026-12-30（同步 dev 2823f352cd 并集）：dev 侧 view 样式改动与 PR 侧 ProviderDynamicFields/SandboxView 等样式并集，586→587，重算指纹。
+ALL_VIEWS = ('587', 'dc132a9c2b06fda2')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

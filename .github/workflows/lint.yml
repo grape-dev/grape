@@ -1376,6 +1376,13 @@ jobs:
         # 该运行时文件入口；命令与 PR 描述「测试」段同一，用例数可复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_6783_sandbox_template_provider_id.py
+      - name: "AgentSphere sandbox backend and admin registry regression (issue #8018)"
+        # Issue #8018 新增 AgentSphere 云沙箱后端与注册表驱动管理面；本 job
+        # 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中，后端发现、
+        # 模板隔离或平台注册表鉴权退化时回归不可见。
+        run: |
+          python -m pytest -q tests/runtime/test_agentsphere.py \
+                            tests/api/test_issue_8018_admin_platform_registry.py
       - name: "Sandbox platform buttons manifest regression (issue #5124)"
         # 同上：前端平台按钮从 MANIFEST 派生，回到硬编码即红；此前无 CI 入口。
         run: node tests/js/test_sandbox_platform_buttons_manifest.js
@@ -2264,6 +2271,15 @@ jobs:
         # if _persist_event_a2a_baseline_payload (or either call site) is dropped again.
         run: |
           python -m pytest -q tests/runtime/test_direct_executor_a2a_baseline_payload.py
+      - name: "Cloud sandbox resilience: egress retry, silent timeout, CloudWAF 418 (issue #8538)"
+        # Explicit per-file workflow: register modified timeout-budget regression too so CI
+        # does not silently skip the WAF cross-layer budget coverage this PR touches.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8538_cloud_sandbox_resilience.py \
+                            tests/runtime/test_issue_8538_silent_timeout.py \
+                            tests/runtime/test_issue_8538_llm_waf.py \
+                            tests/runtime/test_issue_5471_timeout_budget.py \
+                            tests/kernel/test_issue_6536_business_api_probe_metrics.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest

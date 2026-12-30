@@ -11,6 +11,33 @@ import time
 
 _GATEWAY_PRIVATE_DATA_KEYS = ("gateway_name", "gateway_disconnected", "gateway_session_id")
 
+_HEARTBEAT_DEFAULT_SECONDS = 30.0
+_HEARTBEAT_MIN_SECONDS = 10.0
+_HEARTBEAT_MAX_SECONDS = 120.0
+_EMIT_LOCK = threading.Lock()
+
+
+def _heartbeat_interval() -> float:
+    raw = os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", "")
+    try:
+        val = float(str(raw).strip()) if str(raw).strip() else _HEARTBEAT_DEFAULT_SECONDS
+    except (TypeError, ValueError):
+        val = _HEARTBEAT_DEFAULT_SECONDS
+    return max(_HEARTBEAT_MIN_SECONDS, min(_HEARTBEAT_MAX_SECONDS, val))
+
+
+def _heartbeat_payload(started: float, interval: float) -> dict:
+    return {
+        "type": "heartbeat",
+        "ts": round(time.time(), 3),
+        "silent_sec": round(max(0.0, time.time() - started), 3),
+        "heartbeat_interval": interval,
+        "tier": os.environ.get("RUNTIME_TIMEOUT_TIER", "standard"),
+        "step_count": 0,
+        "tool_count": 0,
+        "engine_alive": True,
+    }
+
 _SESSION_ID_MASK_UNDECIDED = "<undecided>"
 _SESSION_ID_MASK_HEAD = _SESSION_ID_MASK_UNDECIDED
 _SESSION_ID_MASK_TAIL = _SESSION_ID_MASK_UNDECIDED
@@ -42,8 +69,9 @@ def _mask_session_id(session_id) -> str:
 
 def emit(event: dict):
     line = json.dumps(event, ensure_ascii=False)
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    with _EMIT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
 
 def emit_text(content: str):
     if content:
@@ -441,6 +469,22 @@ class ACPWrapper:
         stderr_thread = threading.Thread(target=self._stderr_reader, daemon=True)
         stderr_thread.start()
 
+        hb_interval = _heartbeat_interval()
+        hb_started = time.time()
+        hb_stop = threading.Event()
+
+        def _heartbeat_loop():
+            while not hb_stop.wait(hb_interval):
+                try:
+                    if self.proc is None or self.proc.poll() is not None:
+                        return
+                except Exception:
+                    return
+                emit(_heartbeat_payload(hb_started, hb_interval))
+
+        hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+        hb_thread.start()
+
         try:
             init_result, init_err = self._request("initialize", {
                 "protocolVersion": 1,
@@ -538,6 +582,7 @@ class ACPWrapper:
             emit_done(1, errors=[str(e)])
             return 1
         finally:
+            hb_stop.set()
             self._kill_proc()
 
     def _kill_proc(self):

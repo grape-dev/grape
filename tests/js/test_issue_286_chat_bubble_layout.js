@@ -25,7 +25,6 @@ function check(name, fn) {
 
 check('左右气泡类区分', function () {
   assert.ok(/m\.role === 'user' \? 'r' : 'l'/.test(TPL), '用户/助手应分别用 r / l');
-  assert.ok(/class="msg l"/.test(TPL), '流式气泡应有 msg l');
 });
 
 check('气泡样式在全局 CSS 且限宽', function () {

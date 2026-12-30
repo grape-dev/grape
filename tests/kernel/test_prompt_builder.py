@@ -742,8 +742,8 @@ class TestIssue7390TransientProbeRetry:
              patch.object(pb.time, "monotonic", clock.monotonic), \
              patch.object(pb.time, "sleep", clock.sleep):
             assert pb._probe_business_api(self.BIZ) is False
+            detail = pb._probe_detail(self.BIZ)
         assert calls["health"] == 2
-        detail = pb._probe_detail(self.BIZ)
         assert detail.get("retries") == 1
         assert detail.get("elapsed_ms", 0) <= 1000
 
@@ -762,8 +762,8 @@ class TestIssue7390TransientProbeRetry:
              patch.object(pb.time, "monotonic", clock.monotonic), \
              patch.object(pb.time, "sleep", clock.sleep):
             assert pb._probe_business_api(self.BIZ) is False
+            detail = pb._probe_detail(self.BIZ)
         assert calls["health"] == 2
-        detail = pb._probe_detail(self.BIZ)
         assert detail.get("retries") == 1
         assert detail.get("elapsed_ms", 0) <= 1000
 

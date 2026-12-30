@@ -15267,7 +15267,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/settings/sandbox-engines": {
@@ -54471,8 +54471,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "22064b47a5",
-  "x-generated-at": "2026-12-30T06:31:36.290301+00:00",
-  "change_reason": "8142 voice feedback baseline; sync dev 0475bf5cfe; Issue #7130/#904: autopilot user endpoints user_scope authz",
-  "updated_at": "2026-12-30T06:32:08.033064+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-30T07:08:46.358847+00:00",
+  "change_reason": "add /api/settings/sandbox-platforms registry-driven platform list and admin-scoped token access for the AgentSphere backend",
+  "updated_at": "2026-12-30T07:09:07.104130+00:00"
 }

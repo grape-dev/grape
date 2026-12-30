@@ -222,6 +222,12 @@
             :style="cardAlertStyle(rt)"
             @click="openEngineDetail(rt.id)"
           >
+            <img
+              v-if="engineWatermark(rt.page_type)"
+              :src="engineWatermark(rt.page_type)"
+              class="rtv-watermark"
+              alt=""
+            />
             <div class="rtv-ecard-head">
               <span class="rtv-ename">
                 <span class="rtv-ename-b">{{ rt.alias || engineDisplayName(rt) || '—' }}</span>
@@ -295,27 +301,30 @@
                 <span class="rtv-k">{{ t('label.worker') }}</span>
                 {{ rt.worker_name || (rt.is_local ? t('label.local') : '—') }}
               </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.scene') }}</span
-                ><span v-html="sceneTagSummary(rt.scene_tags)"></span>
+              <div class="rtv-kv rtv-kv-pills">
+                <span class="rtv-k">{{ t('label.scene') }}</span>
+                <span class="rtv-pills" v-html="sceneTagSummary(rt.scene_tags)"></span>
               </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.tags') }}</span
-                ><span v-html="engineTagSummary(rt.agent_tags)"></span>
+              <div class="rtv-kv rtv-kv-tags">
+                <span class="rtv-k">{{ t('label.tags') }}</span>
+                <span class="rtv-pills" v-html="engineTagSummary(rt.agent_tags)"></span>
               </div>
               <!-- Issue #5326：网格卡片仅展示「参与广播」状态文本（只读），修改入口在详情弹窗 -->
-              <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
-                <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
-                <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
-                  isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
-                }}</span>
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('label.installed') }}</span>
-                {{ installStateText(rt) }}
-              </div>
-              <div class="rtv-kv">
-                <span class="rtv-k">{{ t('health_score') }}</span> <span v-html="healthScoreHtml(rt)"></span>
+              <div class="rtv-kv rtv-kv-statusrow">
+                <span class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
+                  <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
+                  <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
+                    isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
+                  }}</span>
+                </span>
+                <span class="rtv-kv">
+                  <span class="rtv-k">{{ t('label.installed') }}</span>
+                  {{ installStateText(rt) }}
+                </span>
+                <span class="rtv-kv">
+                  <span class="rtv-k">{{ t('health_score') }}</span>
+                  <span v-html="healthScoreHtml(rt)"></span>
+                </span>
               </div>
               <!-- Issue #865：模型（配置模型优先，回退最近使用；title 说明来源） -->
               <div class="rtv-kv rtv-kv-full" :title="engineModelTooltip(rt)">
@@ -1459,18 +1468,18 @@
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_key_desc') }}</div>
                     <!-- [DevBox 对接] 平台差异字段按所选平台 ui_schema 渲染（注册表驱动，不硬编码）：
                          必填项/字段集随各平台 schema 声明（cubesandbox → SSL 证书；devbox → 网关/TLS 组） -->
-                    <template v-for="grp in sbSchemaGroups" :key="grp.title">
-                      <div v-if="grp.title" class="rtv-cred-desc" style="margin-top: 8px; font-weight: 600; color: var(--t2)">{{ grp.title }}</div>
+                    <template v-for="grp in sbSchemaGroups" :key="grp.title_key || grp.title">
+                      <div v-if="grp.title_key || grp.title" class="rtv-cred-desc" style="margin-top: 8px; font-weight: 600; color: var(--t2)">{{ resolveGroupTitle(grp) }}</div>
                       <template v-for="f in grp.fields" :key="f.name">
                         <template v-if="f.type === 'bool'">
                           <label class="rtv-cred-lbl2" style="display: flex; align-items: center; gap: 6px; font-weight: normal; cursor: pointer">
                             <input type="checkbox" v-model="sbCredForm.extra[f.name]" />
-                            {{ f.label }}
+                            {{ resolveFieldLabel(f) }}
                           </label>
                         </template>
                         <template v-else>
                           <label class="rtv-cred-lbl2"
-                            >{{ f.label }}
+                            >{{ resolveFieldLabel(f) }}
                             <span class="rtv-req">{{ f.required ? t('credential.sandbox_conn_required') : t('credential.sandbox_conn_optional') }}</span>
                           </label>
                           <textarea
@@ -1478,11 +1487,11 @@
                             v-model="sbCredForm.extra[f.name]"
                             class="rtv-cred-input"
                             style="font-size: 11px; min-height: 56px; resize: vertical; font-family: inherit"
-                            :placeholder="f.placeholder || ''"
+                            :placeholder="resolveFieldPlaceholder(f)"
                           ></textarea>
-                          <input v-else v-model="sbCredForm.extra[f.name]" class="rtv-cred-input" :placeholder="f.placeholder || ''" />
+                          <input v-else v-model="sbCredForm.extra[f.name]" class="rtv-cred-input" :placeholder="resolveFieldPlaceholder(f)" />
                         </template>
-                        <div v-if="f.help" class="rtv-cred-desc">{{ f.help }}</div>
+                        <div v-if="f.help_key || f.help" class="rtv-cred-desc">{{ resolveFieldHelp(f) }}</div>
                       </template>
                     </template>
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_conn_desc') }}</div>
@@ -1900,6 +1909,12 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
 import RepoPicker from '@/components/RepoPicker.vue'
 import { useDevboxCredentials } from '../composables/useDevboxCredentials.js'
+import {
+  schemaFieldHelp as resolveFieldHelp,
+  schemaFieldLabel as resolveFieldLabel,
+  schemaFieldPlaceholder as resolveFieldPlaceholder,
+  schemaGroupTitle as resolveGroupTitle,
+} from '../composables/adminPlatformFields.js'
 
 const G = globalThis
 const showSunsetBanner = Date.now() < Date.parse('2026-12-31T00:00:00+08:00')
@@ -2328,7 +2343,7 @@ function engineTagSummary(tags) {
   return shown
     .map((x) => {
       const color = RT_TAG_COLORS[x] || 'var(--rtv-tg-all)'
-      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(rtTagLabel(x)) || esc(x)}</span>`
+      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent)">${esc(rtTagLabel(x)) || esc(x)}</span>`
     })
     .join('')
 }
@@ -2339,7 +2354,7 @@ function sceneTagSummary(tags) {
     .map((x) => {
       const dn = sceneDisplayName(x)
       const color = SCENE_TAG_COLORS[x] || 'var(--rtv-scn-default)'
-      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent);margin:0 2px">${esc(dn)}</span>`
+      return `<span style="font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;color:${color};background:color-mix(in srgb, ${color} 14%, transparent)">${esc(dn)}</span>`
     })
     .join('')
 }
@@ -3741,7 +3756,7 @@ function doCreateSandboxCredential() {
       const s = String(v || '').trim()
       if (s) extra[f.name] = s
       if (f.required && !s) {
-        app().showToast(t('credential.sandbox_toast_extra_required', { field: f.label || f.name }))
+        app().showToast(t('credential.sandbox_toast_extra_required', { field: resolveFieldLabel(f) }))
         return
       }
     }
@@ -4864,6 +4879,16 @@ onBeforeUnmount(function () {
 .rtv-ecard:hover {
   border-color: var(--wb-field-line, var(--b));
 }
+.rtv-watermark {
+  position: absolute;
+  right: 14px;
+  bottom: 3px;
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  opacity: 0.18;
+  pointer-events: none;
+}
 .rtv-ecard-head {
   display: flex;
   align-items: center;
@@ -4974,6 +4999,32 @@ onBeforeUnmount(function () {
 .rtv-ecard-grid .rtv-kv {
   min-width: 0;
 }
+.rtv-ecard-grid .rtv-kv-pills,
+.rtv-ecard-grid .rtv-kv-tags {
+  grid-column: 1 / -1;
+  align-items: flex-start;
+  white-space: normal;
+  overflow: visible;
+}
+.rtv-ecard-grid .rtv-kv-statusrow {
+  grid-column: 1 / -1;
+  gap: 4px 16px;
+  flex-wrap: wrap;
+}
+.rtv-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 2px;
+  min-width: 0;
+  flex: 1;
+}
+.rtv-pills > span {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .rtv-ecard-grid .rtv-kv-wide {
   grid-column: 1 / -1;
 }
@@ -5028,11 +5079,21 @@ onBeforeUnmount(function () {
   min-width: 0;
 }
 .rtv-ecard-grid .rtv-kv-full {
+  position: relative;
   padding-top: 8px;
+  padding-right: 54px;
   margin-top: 2px;
-  border-top: 1px solid var(--wb-line, var(--b));
   color: var(--wb-ink, var(--t));
   font-weight: 500;
+}
+.rtv-ecard-grid .rtv-kv-full::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--wb-line, var(--b));
 }
 .rtv-vellipsis {
   overflow: hidden;

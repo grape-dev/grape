@@ -265,9 +265,11 @@ class DbContextStore:
                 if current is not None and disallowed:
                     marks = ",".join("?" for _ in disallowed)
                     c.execute(
-                        "SELECT 1 FROM t_context_artifact "
-                        f"WHERE scope=? AND version=? AND visibility IN ({marks}) LIMIT 1",
-                        (scope, current, *disallowed),
+                        "SELECT 1 FROM t_context_manifest_artifact "
+                        f"WHERE scope=? AND visibility IN ({marks}) "
+                        "AND valid_from_version<=? "
+                        "AND (valid_to_version IS NULL OR valid_to_version>=?) LIMIT 1",
+                        (scope, *disallowed, current, current),
                     )
                     if c.fetchone() is not None:
                         self.db.rollback()
@@ -405,9 +407,12 @@ class DbContextStore:
 
     def _artifacts(self, c, scope: str, version: int) -> list[Artifact]:
         c.execute(
-            "SELECT unit_key, view, visibility, status, content_hash FROM t_context_artifact "
-            "WHERE scope=? AND version=? ORDER BY unit_key, view",
-            (scope, version),
+            "SELECT unit_key, view, visibility, status, content_hash "
+            "FROM t_context_manifest_artifact "
+            "WHERE scope=? AND valid_from_version<=? "
+            "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+            "ORDER BY unit_key, view",
+            (scope, version, version),
         )
         return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
 
@@ -416,15 +421,17 @@ class DbContextStore:
     ) -> list[str]:
         esc = _escape_like(str(prefix or ""))
         sql = (
-            "SELECT DISTINCT unit_key FROM t_context_artifact "
-            "WHERE scope=? AND version=? AND unit_key>=? AND unit_key<=? "
+            "SELECT DISTINCT unit_key FROM t_context_manifest_artifact "
+            "WHERE scope=? AND valid_from_version<=? "
+            "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+            "AND unit_key>=? AND unit_key<=? "
             + ("AND status='active' " if active_only else "")
             + "AND unit_key LIKE ? ESCAPE '!' ORDER BY unit_key"
         )
         hi = esc + chr(0x10FFFF)
         c = self._cursor()
         try:
-            c.execute(sql, (scope, version, esc, hi, esc + "%"))
+            c.execute(sql, (scope, version, version, esc, hi, esc + "%"))
             return [str(row[0]) for row in (c.fetchall() or [])]
         finally:
             c.close()
@@ -481,9 +488,11 @@ class DbContextStore:
                 marks = ",".join("?" for _ in chunk)
                 c.execute(
                     "SELECT unit_key, view, visibility, status, content_hash "
-                    "FROM t_context_artifact WHERE scope=? AND version=? "
+                    "FROM t_context_manifest_artifact WHERE scope=? "
+                    "AND valid_from_version<=? "
+                    "AND (valid_to_version IS NULL OR valid_to_version>=?) "
                     f"AND unit_key IN ({marks}) ORDER BY unit_key, view",
-                    (scope, version, *chunk),
+                    (scope, version, version, *chunk),
                 )
                 out.extend(self._artifact_from_row(row) for row in (c.fetchall() or []))
             return out
@@ -494,9 +503,12 @@ class DbContextStore:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT unit_key, view, visibility, status, content_hash FROM t_context_artifact "
-                "WHERE scope=? AND version=? AND unit_key=? AND view=?",
-                (scope, version, unit_key, view),
+                "SELECT unit_key, view, visibility, status, content_hash "
+                "FROM t_context_manifest_artifact "
+                "WHERE scope=? AND unit_key=? AND view=? "
+                "AND valid_from_version<=? "
+                "AND (valid_to_version IS NULL OR valid_to_version>=?)",
+                (scope, unit_key, view, version, version),
             )
             row = c.fetchone()
             return self._artifact_from_row(row) if row else None
@@ -514,11 +526,13 @@ class DbContextStore:
                 "(SELECT r.action FROM t_context_redaction r "
                 "WHERE r.scope=a.scope AND r.content_hash=a.content_hash "
                 "ORDER BY r.created_at DESC, r.id DESC LIMIT 1) "
-                "FROM t_context_artifact a "
-                "JOIN t_context_version v ON v.scope=a.scope AND v.version=a.version "
+                "FROM t_context_manifest_artifact a "
+                "JOIN t_context_version v ON v.scope=a.scope AND v.version=? "
                 "LEFT JOIN t_context_scope s ON s.scope=a.scope "
-                "WHERE a.scope=? AND a.version=? AND a.unit_key=? AND a.view=?",
-                (scope, version, unit_key, view),
+                "WHERE a.scope=? AND a.unit_key=? AND a.view=? "
+                "AND a.valid_from_version<=? "
+                "AND (a.valid_to_version IS NULL OR a.valid_to_version>=?)",
+                (version, scope, unit_key, view, version, version),
             )
             row = c.fetchone()
             if not row:
@@ -574,19 +588,24 @@ class DbContextStore:
                 prefix = f"{escaped}%"
                 c.execute(
                     "SELECT a.unit_key, a.view, a.visibility, a.status, a.content_hash "
-                    "FROM t_context_artifact a "
-                    f"WHERE a.scope=? AND a.version=? AND a.status='active' "
+                    "FROM t_context_manifest_artifact a "
+                    f"WHERE a.scope=? AND a.status='active' "
+                    "AND a.valid_from_version<=? "
+                    "AND (a.valid_to_version IS NULL OR a.valid_to_version>=?) "
                     f"AND (a.unit_key=? OR a.unit_key LIKE ? ESCAPE '!'){filter_sql} "
                     "ORDER BY a.unit_key, a.view LIMIT ?",
-                    (scope, version, q, prefix, *filter_values, limit),
+                    (scope, version, version, q, prefix, *filter_values, limit),
                 )
             else:
                 c.execute(
                     "SELECT a.unit_key, a.view, a.visibility, a.status, a.content_hash "
-                    "FROM t_context_artifact a "
-                    f"WHERE a.scope=? AND a.version=? AND a.status='active'{filter_sql} "
+                    "FROM t_context_manifest_artifact a "
+                    f"WHERE a.scope=? AND a.status='active' "
+                    "AND a.valid_from_version<=? "
+                    "AND (a.valid_to_version IS NULL OR a.valid_to_version>=?)"
+                    f"{filter_sql} "
                     "ORDER BY a.unit_key, a.view LIMIT ?",
-                    (scope, version, *filter_values, limit),
+                    (scope, version, version, *filter_values, limit),
                 )
             return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
         finally:
@@ -608,11 +627,13 @@ class DbContextStore:
         c.execute(
             "SELECT COUNT(*), COALESCE(AVG(doc_len), 0) FROM ("
             "SELECT a.content_hash, MAX(d.doc_len) AS doc_len "
-            "FROM t_context_artifact a "
+            "FROM t_context_manifest_artifact a "
             "LEFT JOIN t_context_search_doc d ON d.content_hash=a.content_hash "
-            "WHERE a.scope=? AND a.version=? AND a.status='active' "
+            "WHERE a.scope=? AND a.status='active' "
+            "AND a.valid_from_version<=? "
+            "AND (a.valid_to_version IS NULL OR a.valid_to_version>=?) "
             "GROUP BY a.content_hash) corpus",
-            (scope, version),
+            (scope, version, version),
         )
         row = c.fetchone() or (0, 0)
         result = (int(row[0] or 0), float(row[1] or 0.0))
@@ -646,10 +667,12 @@ class DbContextStore:
             c.execute(
                 "SELECT t.term, COUNT(DISTINCT a.content_hash) "
                 "FROM t_context_search_term t "
-                "JOIN t_context_artifact a ON a.content_hash=t.content_hash "
-                "WHERE a.scope=? AND a.version=? AND a.status='active' "
+                "JOIN t_context_manifest_artifact a ON a.content_hash=t.content_hash "
+                "WHERE a.scope=? AND a.status='active' "
+                "AND a.valid_from_version<=? "
+                "AND (a.valid_to_version IS NULL OR a.valid_to_version>=?) "
                 f"AND t.term IN ({marks}) GROUP BY t.term",
-                (scope, version, *missing),
+                (scope, version, version, *missing),
             )
             found = {str(row[0]): int(row[1] or 0) for row in (c.fetchall() or [])}
             with self._search_stats_lock:
@@ -693,12 +716,14 @@ class DbContextStore:
             "SELECT a.unit_key, a.view, a.visibility, a.status, a.content_hash, "
             "SUM(t.tf) AS total_tf, COALESCE(MAX(d.doc_len), 0) AS doc_len "
             "FROM t_context_search_term t "
-            "JOIN t_context_artifact a ON a.content_hash=t.content_hash "
+            "JOIN t_context_manifest_artifact a ON a.content_hash=t.content_hash "
             "LEFT JOIN t_context_search_doc d ON d.content_hash=a.content_hash "
-            "WHERE a.scope=? AND a.version=? AND a.status='active' "
+            "WHERE a.scope=? AND a.status='active' "
+            "AND a.valid_from_version<=? "
+            "AND (a.valid_to_version IS NULL OR a.valid_to_version>=?) "
             f"AND t.term IN ({marks}) "
         )
-        params: list = [scope, version, *wanted]
+        params: list = [scope, version, version, *wanted]
         if visibilities is not None:
             vmarks = ",".join("?" for _ in visibilities)
             if visibilities:
@@ -827,9 +852,12 @@ class DbContextStore:
 
     def _claims(self, c, scope: str, version: int) -> list[Claim]:
         c.execute(
-            "SELECT claim_id, state, evidence_json, unit_key FROM t_context_claim "
-            "WHERE scope=? AND version=? ORDER BY claim_id",
-            (scope, version),
+            "SELECT claim_id, state, evidence_json, unit_key "
+            "FROM t_context_manifest_claim "
+            "WHERE scope=? AND valid_from_version<=? "
+            "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+            "ORDER BY claim_id",
+            (scope, version, version),
         )
         out: list[Claim] = []
         for row in c.fetchall() or []:
@@ -854,9 +882,13 @@ class DbContextStore:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT claim_id, state, evidence_json, unit_key FROM t_context_claim "
-                "WHERE scope=? AND version=? AND unit_key=? ORDER BY claim_id",
-                (scope, version, unit_key),
+                "SELECT claim_id, state, evidence_json, unit_key "
+                "FROM t_context_manifest_claim "
+                "WHERE scope=? AND unit_key=? "
+                "AND valid_from_version<=? "
+                "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+                "ORDER BY claim_id",
+                (scope, unit_key, version, version),
             )
             out: list[Claim] = []
             for row in c.fetchall() or []:
@@ -874,9 +906,12 @@ class DbContextStore:
 
     def _citations(self, c, scope: str, version: int) -> list[Citation]:
         c.execute(
-            "SELECT citation_id, source_ref, source_hash, verified FROM t_context_citation "
-            "WHERE scope=? AND version=? ORDER BY citation_id",
-            (scope, version),
+            "SELECT citation_id, source_ref, source_hash, verified "
+            "FROM t_context_manifest_citation "
+            "WHERE scope=? AND valid_from_version<=? "
+            "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+            "ORDER BY citation_id",
+            (scope, version, version),
         )
         return [
             Citation(
@@ -903,9 +938,13 @@ class DbContextStore:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT citation_id, source_ref, source_hash, verified FROM t_context_citation "
-                f"WHERE scope=? AND version=? AND citation_id IN ({marks}) ORDER BY citation_id",
-                (scope, version, *wanted),
+                "SELECT citation_id, source_ref, source_hash, verified "
+                "FROM t_context_manifest_citation "
+                "WHERE scope=? AND citation_id IN (" + marks + ") "
+                "AND valid_from_version<=? "
+                "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+                "ORDER BY citation_id",
+                (scope, *wanted, version, version),
             )
             return [
                 Citation(
@@ -921,8 +960,11 @@ class DbContextStore:
 
     def _edges(self, c, scope: str, version: int) -> list[Edge]:
         c.execute(
-            "SELECT src, rel, dst FROM t_context_edge WHERE scope=? AND version=? ORDER BY src, rel, dst",
-            (scope, version),
+            "SELECT src, rel, dst FROM t_context_manifest_edge "
+            "WHERE scope=? AND valid_from_version<=? "
+            "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+            "ORDER BY src, rel, dst",
+            (scope, version, version),
         )
         return [Edge(src=str(row[0]), rel=str(row[1]), dst=str(row[2])) for row in (c.fetchall() or [])]
 
@@ -930,8 +972,11 @@ class DbContextStore:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT src, rel, dst FROM t_context_edge WHERE scope=? AND version=? AND src=? ORDER BY rel, dst",
-                (scope, version, src),
+                "SELECT src, rel, dst FROM t_context_manifest_edge "
+                "WHERE scope=? AND src=? AND valid_from_version<=? "
+                "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+                "ORDER BY rel, dst",
+                (scope, src, version, version),
             )
             return [Edge(src=str(row[0]), rel=str(row[1]), dst=str(row[2])) for row in (c.fetchall() or [])]
         finally:
@@ -948,9 +993,12 @@ class DbContextStore:
                 chunk = wanted[i:i + self.sql_chunk_size]
                 marks = ",".join("?" for _ in chunk)
                 c.execute(
-                    "SELECT src, rel, dst FROM t_context_edge "
-                    f"WHERE scope=? AND version=? AND src IN ({marks}) ORDER BY src, rel, dst",
-                    (scope, version, *chunk),
+                    "SELECT src, rel, dst FROM t_context_manifest_edge "
+                    f"WHERE scope=? AND src IN ({marks}) "
+                    "AND valid_from_version<=? "
+                    "AND (valid_to_version IS NULL OR valid_to_version>=?) "
+                    "ORDER BY src, rel, dst",
+                    (scope, *chunk, version, version),
                 )
                 out.extend(
                     Edge(src=str(row[0]), rel=str(row[1]), dst=str(row[2]))
@@ -1182,7 +1230,7 @@ class DbContextStore:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT 1 FROM t_context_artifact WHERE scope=? AND content_hash=? LIMIT 1",
+                "SELECT 1 FROM t_context_manifest_artifact WHERE scope=? AND content_hash=? LIMIT 1",
                 (scope, content_hash_value),
             )
             return c.fetchone() is not None
@@ -1193,7 +1241,7 @@ class DbContextStore:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT 1 FROM t_context_artifact WHERE scope=? AND content_hash=? LIMIT 1",
+                "SELECT 1 FROM t_context_manifest_artifact WHERE scope=? AND content_hash=? LIMIT 1",
                 (scope, content_hash_value),
             )
             return c.fetchone() is not None
@@ -1216,7 +1264,7 @@ class DbContextStore:
                 )
                 found.update(str(row[0]) for row in (c.fetchall() or []))
                 c.execute(
-                    f"SELECT DISTINCT content_hash FROM t_context_artifact "
+                    f"SELECT DISTINCT content_hash FROM t_context_manifest_artifact "
                     f"WHERE scope=? AND content_hash IN ({marks})",
                     (scope, *chunk),
                 )
@@ -1247,6 +1295,105 @@ class DbContextStore:
             return (str(row[0]), int(row[1])) if row else None
         finally:
             c.close()
+
+    @staticmethod
+    def _sync_interval_table(
+        c,
+        table: str,
+        scope: str,
+        version: int,
+        prev: Optional[int],
+        columns: tuple[str, ...],
+        key_len: int,
+        items: list[tuple],
+    ) -> None:
+        select_cols = ", ".join(columns + ("valid_from_version",))
+        c.execute(
+            f"SELECT {select_cols} FROM {table} "
+            "WHERE scope=? AND valid_to_version IS NULL",
+            (scope,),
+        )
+        open_rows: dict[tuple, tuple[tuple, int]] = {}
+        for row in c.fetchall() or []:
+            values = tuple(row[i] for i in range(len(columns)))
+            open_rows[values[:key_len]] = (values, int(row[len(columns)]))
+        incoming: dict[tuple, tuple] = {}
+        for item in items:
+            values = tuple(item)
+            incoming[values[:key_len]] = values
+        close_to = prev if prev is not None else version - 1
+        for key, (values, _valid_from) in open_rows.items():
+            new_values = incoming.get(key)
+            if new_values == values:
+                continue
+            c.execute(
+                f"UPDATE {table} SET valid_to_version=? "
+                "WHERE scope=? AND valid_to_version IS NULL AND "
+                + " AND ".join(f"{column}=?" for column in columns[:key_len]),
+                (close_to, scope, *key),
+            )
+        for key, values in incoming.items():
+            existing = open_rows.get(key)
+            if existing is not None and existing[0] == values:
+                continue
+            c.execute(
+                f"INSERT INTO {table} (scope, {', '.join(columns)}, valid_from_version, valid_to_version) "
+                f"VALUES (?, {', '.join('?' for _ in columns)}, ?, NULL)",
+                (scope, *values, version),
+            )
+
+    def sync_manifest_intervals(
+        self,
+        c,
+        scope: str,
+        version: int,
+        prev: Optional[int],
+        *,
+        artifacts: list[tuple],
+        claims: list[tuple],
+        citations: list[tuple],
+        edges: list[tuple],
+    ) -> None:
+        self._sync_interval_table(
+            c,
+            "t_context_manifest_artifact",
+            scope,
+            version,
+            prev,
+            ("unit_key", "view", "visibility", "status", "content_hash"),
+            2,
+            artifacts,
+        )
+        self._sync_interval_table(
+            c,
+            "t_context_manifest_claim",
+            scope,
+            version,
+            prev,
+            ("claim_id", "unit_key", "state", "evidence_json"),
+            1,
+            claims,
+        )
+        self._sync_interval_table(
+            c,
+            "t_context_manifest_citation",
+            scope,
+            version,
+            prev,
+            ("citation_id", "source_ref", "source_hash", "verified"),
+            1,
+            citations,
+        )
+        self._sync_interval_table(
+            c,
+            "t_context_manifest_edge",
+            scope,
+            version,
+            prev,
+            ("src", "rel", "dst"),
+            3,
+            edges,
+        )
 
     def commit_publish(
         self,
@@ -1296,14 +1443,13 @@ class DbContextStore:
                     (scope, manifest.version, manifest.ceiling.value,
                      manifest_hash_value or manifest_hash(manifest), now),
                 )
-                c.executemany(
-                    "INSERT INTO t_context_artifact "
-                    "(scope, version, unit_key, view, visibility, status, content_hash) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    [
+                self.sync_manifest_intervals(
+                    c,
+                    scope,
+                    manifest.version,
+                    expected_current,
+                    artifacts=[
                         (
-                            scope,
-                            manifest.version,
                             artifact.unit_key,
                             artifact.view.value,
                             artifact.visibility.value,
@@ -1312,15 +1458,8 @@ class DbContextStore:
                         )
                         for artifact in manifest.artifacts
                     ],
-                )
-                c.executemany(
-                    "INSERT INTO t_context_claim "
-                    "(scope, version, claim_id, unit_key, state, evidence_json) "
-                    "VALUES (?,?,?,?,?,?)",
-                    [
+                    claims=[
                         (
-                            scope,
-                            manifest.version,
                             claim.id,
                             claim.unit_key,
                             claim.state.value,
@@ -1328,15 +1467,8 @@ class DbContextStore:
                         )
                         for claim in manifest.claims
                     ],
-                )
-                c.executemany(
-                    "INSERT INTO t_context_citation "
-                    "(scope, version, citation_id, source_ref, source_hash, verified) "
-                    "VALUES (?,?,?,?,?,?)",
-                    [
+                    citations=[
                         (
-                            scope,
-                            manifest.version,
                             citation.id,
                             citation.source_ref,
                             citation.source_hash,
@@ -1344,10 +1476,7 @@ class DbContextStore:
                         )
                         for citation in manifest.citations
                     ],
-                )
-                c.executemany(
-                    "INSERT INTO t_context_edge (scope, version, src, rel, dst) VALUES (?,?,?,?,?)",
-                    [(scope, manifest.version, edge.src, edge.rel, edge.dst) for edge in manifest.edges],
+                    edges=[(edge.src, edge.rel, edge.dst) for edge in manifest.edges],
                 )
                 c.execute(
                     "INSERT INTO t_context_idem (scope, idem_key, payload_hash, version, created_at) "
@@ -2053,9 +2182,9 @@ class DbContextStore:
                 )
                 removed["t_context_access"] = int(getattr(c, "rowcount", 0) or 0)
                 stale_refs = (
-                    "content_hash NOT IN (SELECT DISTINCT content_hash FROM t_context_artifact) "
+                    "content_hash NOT IN (SELECT DISTINCT content_hash FROM t_context_manifest_artifact) "
                     "AND content_hash NOT IN (SELECT DISTINCT content_hash FROM t_context_staged) "
-                    "AND content_hash NOT IN (SELECT DISTINCT source_hash FROM t_context_citation)"
+                    "AND content_hash NOT IN (SELECT DISTINCT source_hash FROM t_context_manifest_citation)"
                 )
                 c.execute(f"SELECT content_hash FROM t_context_content WHERE {stale_refs}")
                 stale_hashes = [str(row[0]) for row in (c.fetchall() or [])]

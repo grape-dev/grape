@@ -117,7 +117,7 @@ class TestDigestAgreement:
     def test_stale_common_module_is_detected(self, tmp_path):
         stale = tmp_path / "stale_common.py"
         text = COMMON.read_text(encoding="utf-8")
-        stale.write_text(text.replace("stdin_text: str | None = None", ""),
+        stale.write_text(text.replace("timeout: float", "timeout: int"),
                          encoding="utf-8")
         proc, events = _run_wrapper(OPENCODE_WRAPPER, tmp_path, stale)
         reported = _identity(events)

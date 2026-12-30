@@ -97,6 +97,7 @@ DISPATCH_PERMANENT = "dispatch_unreachable_permanent"
 AUTH_CONFIG = "auth_config"
 CONFIG_ERROR = "config_error"
 QUOTA_EXHAUSTED = "quota_exhausted"
+LLM_WAF_BLOCKED = "llm_waf_blocked"
 TASK_FAILURE = "task_failure"
 SKILL_MATERIALIZE = SKILL_REPULL_CAUSE
 
@@ -145,7 +146,7 @@ MODEL_CONFIG_ALERT_ESCALATE_AT = 2
 MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
 _RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE,
-              SKILL_MATERIALIZE, RECOVERABLE_STOP)
+              SKILL_MATERIALIZE, RECOVERABLE_STOP, LLM_WAF_BLOCKED)
 
 EXHAUSTED_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED",
                          "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")
@@ -267,6 +268,12 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                     "category": "config_error"}
     except Exception:
         pass
+    if _txt:
+        _low = _txt.lower()
+        if ("silent timeout" in _low or "silent_timeout" in _low
+                or "no_progress:" in _low or re.search(r"\bno_progress\b", _low)):
+            return {"error_class": TASK_FAILURE, "transient": False,
+                    "reason": _txt[:300], "category": "timeout"}
     if _txt and SKILL_MATERIALIZE in _txt:
         return {"error_class": SKILL_MATERIALIZE, "transient": True, "reason": _txt[:300],
                 "category": "skill_materialize"}
@@ -285,6 +292,10 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
         log.warning(f"transient_retry: model failure classification failed: {e}")
         _mf = {"category": "unknown"}
     _category = _mf.get("category") or "unknown"
+    if _category == "llm_waf_blocked":
+        return {"error_class": LLM_WAF_BLOCKED, "transient": True,
+                "reason": _txt[:300], "category": _category,
+                "waf_event_id": _mf.get("waf_event_id", "")}
     if _txt and is_quota_exhausted_error(_txt):
         return {"error_class": QUOTA_EXHAUSTED, "transient": False, "reason": _txt[:300],
                 "category": _category}
@@ -406,6 +417,14 @@ def _collect_tool_uses_from_agent_logs(event_seq) -> list:
 
 
 
+def waf_redispatch_max() -> int:
+    try:
+        return max(0, min(1, int(os.environ.get(
+            "GRAPE_LLM_WAF_REDISPATCH_MAX", "1") or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
 def retry_max() -> int:
     try:
         from src.kernel.config import GRAPE_TRANSIENT_RETRY_MAX
@@ -465,6 +484,7 @@ _CLASS_LABELS = {
     GATEWAY_DISCONNECTED: "引擎网关断连（turn 结果未知，需按 session id 确认后续做）",
     DISPATCH_PERMANENT: "派发期引擎配置性不可用",
     RECOVERABLE_STOP: "循环守卫/无进展（可恢复）",
+    LLM_WAF_BLOCKED: "LLM 代理被 WAF 拦截（CloudWAF 418）",
     AUTH_CONFIG: "配置类错误（鉴权/凭据）",
     CONFIG_ERROR: "模型配置错误（不可重试）",
     TASK_FAILURE: "任务执行失败",
@@ -504,6 +524,8 @@ def format_stream_failure_result(error_class: str, attempts: int, max_retries: i
         parts.append(f"{_label}，未自动重试")
     elif error_class == RECOVERABLE_STOP:
         parts.append(f"{_label}，自动重试 {attempts}/{max_retries} 次后仍失败")
+    elif error_class == LLM_WAF_BLOCKED:
+        parts.append(f"{_label}，进程内重试后仍被拦截（自动重派上限 {max_retries or 1} 次）")
     elif attempts:
         parts.append(f"上游瞬时抖动（{_label}），自动重试 {attempts}/{max_retries} 次后仍失败")
     else:
@@ -847,6 +869,20 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
     if not _effective_tool_uses and event_seq:
         _effective_tool_uses = _collect_tool_uses_from_agent_logs(event_seq)
     if has_write_evidence(_effective_tool_uses, result_text):
+        if _cls["error_class"] == LLM_WAF_BLOCKED:
+            try:
+                _append_task_error(task_id, {
+                    "error_code": "LLM_WAF_BLOCKED_NO_REDISPATCH",
+                    "error_class": _cls["error_class"],
+                    "waf_event_id": _cls.get("waf_event_id", ""),
+                    "reason": _cls["reason"][:200],
+                    "note": "external write evidence present; automatic redispatch skipped"})
+            except Exception as _we:
+                log.warning(f"transient_retry: record waf no-redispatch failed for "
+                            f"{task_id}: {_we}")
+            log.info(f"transient_retry: task {task_id} {_cls['error_class']} with write "
+                     f"evidence, no auto-redispatch")
+            return False
         if has_output:
             from src.domains.runtime.engine.delivery_verify import (
                 delivery_unverified_error_entry, is_delivery_unverified,
@@ -901,18 +937,21 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
                  f"evidence, no auto-retry")
         return False
     _attempts = attempts or 0
+    _is_waf = _cls["error_class"] == LLM_WAF_BLOCKED
+    _eff_retry_max = waf_redispatch_max() if _is_waf else retry_max()
     _planned_delay = _backoff_delay(_attempts)
     _budget_exhausted = _retry_budget_exhausted(_attempts, _planned_delay)
-    if _attempts >= retry_max() or _budget_exhausted:
+    if _attempts >= _eff_retry_max or _budget_exhausted:
         _hints = failure_hints(_cls["error_class"])
         _reason = _cls["reason"][:200]
-        if _budget_exhausted and _attempts < retry_max():
+        if _budget_exhausted and _attempts < _eff_retry_max:
             _reason = (f"retry budget exhausted ({retry_budget()}s) before attempt "
                        f"{_attempts + 1}; {_reason}")[:200]
         _append_task_error(task_id, {
             "error_code": "TRANSIENT_RETRY_EXHAUSTED",
-            "attempts": _attempts, "max": retry_max(),
+            "attempts": _attempts, "max": _eff_retry_max,
             "error_class": _cls["error_class"],
+            "waf_event_id": _cls.get("waf_event_id", ""),
             "stop_reason": _cls.get("stop_reason", ""),
             "reason": _reason,
             "budget_exhausted": bool(_budget_exhausted),
@@ -920,21 +959,22 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
             "max_delay_sec": retry_max_delay(),
             **_hints})
         log.info(f"transient_retry: task {task_id} retry exhausted "
-                 f"(attempts={_attempts}, class={_cls['error_class']}, "
+                 f"(attempts={_attempts}, max={_eff_retry_max}, class={_cls['error_class']}, "
                  f"budget_exhausted={_budget_exhausted})")
         return False
 
     _append_task_error(task_id, {
         "error_code": "TRANSIENT_RETRY", "attempts": _attempts + 1,
-        "max": retry_max(), "error_class": _cls["error_class"],
+        "max": _eff_retry_max, "error_class": _cls["error_class"],
+        "waf_event_id": _cls.get("waf_event_id", ""),
         "stop_reason": _cls.get("stop_reason", ""),
         "reason": _cls["reason"][:200],
         **failure_hints(_cls["error_class"])})
-    _notify_retry(task_id, _attempts + 1, retry_max(),
+    _notify_retry(task_id, _attempts + 1, _eff_retry_max,
                   _cls["error_class"], _cls["reason"])
     _delay = _planned_delay
     log.info(f"transient_retry: task {task_id} {(_cls['error_class'])} -> retry in {_delay}s "
-             f"(attempt {_attempts + 1}/{retry_max()}, budget={retry_budget()}s)")
+             f"(attempt {_attempts + 1}/{_eff_retry_max}, budget={retry_budget()}s)")
     t = threading.Timer(_delay, _do_requeue, args=(task_id, _started_snap))
     t.daemon = True
     t.start()

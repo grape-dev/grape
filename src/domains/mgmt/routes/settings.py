@@ -28,7 +28,8 @@ from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.ownership import user_owns_identity
 
 from src.api.deps import (get_user_or_none, require_admin as _deps_require_admin,
-                          require_no_session_token, require_org_member,
+                          require_no_session_token, require_no_session_token_or_admin,
+                          require_org_member,
                           require_org_member_or_admin,
                           require_org_member_or_platform_admin,
                           require_settings_runtime_owner_or_admin,
@@ -5673,7 +5674,9 @@ def _validate_platform(platform: str) -> str:
 @router.get("/sandbox-platforms", operation_id="settings_sandbox_platforms",
             summary="List supported sandbox platforms",
             description="Returns supported platform names and their extra_config fields. Driven by backend registry + Pydantic models, no hardcoding.")
-def list_sandbox_platforms(user: dict = Depends(require_no_session_token)):
+def list_sandbox_platforms(user: dict = Depends(require_no_session_token_or_admin)):
+    """返回云沙箱平台列表 + 每个平台的 ui_schema。本地沙箱不在此列表中。
+    按 adapter.priority 排序（小的优先），前端默认选第一个。"""
     from src.domains.runtime.public import get_all_adapters
     cloud_adapters = sorted(
         [a for a in get_all_adapters() if getattr(a, "is_cloud", True)],

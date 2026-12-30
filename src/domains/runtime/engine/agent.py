@@ -3225,11 +3225,17 @@ def _apply_local_worker_base_override(env: dict, task: dict, local_base: str):
         env["GRAPE_SERVER_URL"] = local_base
         log.info("local worker: single-address deploy, override GRAPE_SERVER_URL -> %s", local_base)
     _business_effective = env.get("GRAPE_SERVER_URL") or ""
-    _svc_refs = (
-        ("GRAPE_VCS_BASE_URL", "vcs", _business_base, _business_effective),
-        ("GRAPE_ISSUE_BASE_URL", "issue", _business_base, _business_effective),
-        ("GRAPE_A2A_BASE_URL", "a2a", _runtime_base, local_base),
+    from src.kernel.service_diagnostics import (
+        SERVICE_BASE_ENV_KEYS as _svc_keys,
+        SERVICE_BASE_FOLLOW as _svc_follow,
     )
+    _svc_refs = []
+    for _svc, _key in _svc_keys.items():
+        if _svc_follow.get(_svc) == "runtime":
+            _ref, _target = _runtime_base, local_base
+        else:
+            _ref, _target = _business_base, _business_effective
+        _svc_refs.append((_key, _svc, _ref, _target))
     _overridden = {}
     for _key, _svc, _ref, _target in _svc_refs:
         _val = env.get(_key) or ""
@@ -5176,8 +5182,9 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 _local_base = _local_base + ":3000"
         _apply_local_worker_base_override(env, task, _local_base)
         log.info(f"local worker: override RUNTIME_SERVER_URL/server_url -> {_local_base}")
-    _missing_svc_bases = [k for k in ("GRAPE_VCS_BASE_URL", "GRAPE_ISSUE_BASE_URL",
-                                      "GRAPE_A2A_BASE_URL") if not (env.get(k) or "").strip()]
+    from src.kernel.service_diagnostics import SERVICE_BASE_ENV_KEYS as _svc_keys
+    _missing_svc_bases = [k for k in _svc_keys.values()
+                          if not (env.get(k) or "").strip()]
     if _missing_svc_bases:
         log.warning(
             "task %s missing service base env: %s; server dispatch should inject "

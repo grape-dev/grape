@@ -46,6 +46,8 @@ jsonschema>=4.18,<5
 # Install from source: pip install /path/to/devspace-devbox/python-sdk
 # Or: pip install devbox-sdk (when published to PyPI)
 # devbox-sdk>=0.1.0  # requires Python >=3.10 (worker venv, not grape main 3.9)
+# AgentSphere cloud sandbox SDK (optional, lazy import; requires AgentSphere E2B patch)
+# AgentSphere 云沙箱：pip install "e2b==2.42.0" "e2b-code-interpreter==2.9.1"
 opentelemetry-sdk>=1.27,<2
 opentelemetry-exporter-otlp-proto-grpc>=1.27,<2
 opentelemetry-exporter-otlp-proto-http>=1.27,<2

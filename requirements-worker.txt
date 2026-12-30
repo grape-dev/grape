@@ -25,6 +25,8 @@ SQLAlchemy>=2.0
 # platform SDK + network proxy.
 cubesandbox>=0.7
 requests>=2.31
+# AgentSphere cloud sandbox SDK is optional:
+# AgentSphere cloud sandbox: pip install "e2b==2.42.0" "e2b-code-interpreter==2.9.1"
 # Issue #666 (M4): codegraph (project-info analysis engine) is an npm platform
 # binary package @colbymchenry/codegraph (self-contained node runtime + Rust core),
 # NOT a pip package -- hence not declared here. Worker-side preinstall goes through
@@ -65,8 +67,8 @@ pyyaml>=6.0
 # chain uses stdlib + aiohttp only (no bundled websockets wheel). The mgmt IM
 # runtime pins websockets>=12.0,<15 in requirements.txt / pyproject.toml.
 
-# MR !3138 A9 顺手项：chat-file 落 xlsx 需 openpyxl（test capture xlsx bytes 依赖），
-# 与 pyyaml 同理声明版本下限，避免离线打包缺轮子。
+# MR !3138 A9 follow-up: chat-file xlsx needs openpyxl (test captures xlsx bytes),
+# pin a lower bound like pyyaml so offline packaging always has wheels.
 openpyxl>=3.1
 psutil>=5.9
 # Issue #5329: QA workstation runs `make lint` (scripts/check_f811.py F811 gate) in the

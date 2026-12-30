@@ -16,8 +16,7 @@
               <label class="gw-field">
                 <span>{{ tr('platform') }} <em>*</em></span>
                 <select v-model="pform.platform" class="ipt" @change="onPlatformChange">
-                  <option value="cubesandbox">CubeSandbox</option>
-                  <option value="devbox">DevBox</option>
+                  <option v-for="p in platforms" :key="p.platform" :value="p.platform">{{ p.display_name || p.platform }}</option>
                 </select>
               </label>
             </div>
@@ -58,6 +57,7 @@
               <b>{{ tr('cube_proxy_note_title') }}</b>
               <p>{{ tr('cube_proxy_note_body') }}</p>
             </div>
+            <ProviderDynamicFields :groups="groupsFor(pform.platform)" :model="pform" />
           </section>
 
           <section class="gw-form-section">
@@ -125,6 +125,7 @@
               <b>{{ tr('cube_proxy_note_title') }}</b>
               <p>{{ tr('cube_proxy_note_body') }}</p>
             </div>
+            <ProviderDynamicFields :groups="groupsFor(editForm.platform)" :model="editForm" />
           </section>
           <section class="gw-form-section">
             <h4>{{ tr('capacity') }}</h4>
@@ -144,7 +145,7 @@
 </template>
 
 <script setup>
-defineProps([
+const props = defineProps([
   'busy',
   'canCreateProvider',
   'createProvider',
@@ -153,6 +154,7 @@ defineProps([
   'inferCubeProxy',
   'onPlatformChange',
   'pform',
+  'platforms',
   'pview',
   'saveProviderEdit',
   'showApiKey',
@@ -160,9 +162,14 @@ defineProps([
 ])
 // 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
 // 语言切换由 useI18n 统一驱动，不复制页面语言状态。
+import ProviderDynamicFields from './ProviderDynamicFields.vue'
 import { useI18n } from '../../../composables/useI18n.js'
+import { providerGroupsFor } from '../../../composables/adminPlatformFields.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
+function groupsFor(platform) {
+  return providerGroupsFor(props.platforms, platform)
+}
 </script>
 
 <style scoped>
@@ -173,4 +180,9 @@ const tr = (key, params) => t(key, params)
 .gw-key-toggle{position:absolute;right:8px;top:50%;transform:translateY(-50%);border:0;background:transparent;color:var(--gw-blue-2);font-size:11.5px;cursor:pointer}
 .gw-number-wrap{display:flex;align-items:center;gap:8px}
 .gw-number-wrap span{font-size:12.5px;color:var(--gw-muted-2)}
+.gw-field{min-width:0}
+:deep(.gw-field){min-width:0}
+:deep(.gw-check-control){display:flex;align-items:center;height:40px;box-sizing:border-box;padding:0 11px;border:1px solid var(--gw-line-4);border-radius:9px;background:var(--gw-surface)}
+:deep(.gw-check-control input){width:18px;height:18px;margin:0;accent-color:var(--gw-blue-2)}
+:deep(.gw-field .ipt.gw-textarea){height:auto;min-height:84px;padding:10px 11px;line-height:1.5;resize:vertical}
 </style>

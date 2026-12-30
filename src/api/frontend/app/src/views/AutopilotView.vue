@@ -417,18 +417,23 @@
               detailWbOn ? tt('advanced.enabled') : tt('advanced.disabled')
             }}</span>
           </div>
-          <div class="apv-adv-wbsel" :class="{ off: !detailWbOn }">
-            <select v-model="detailWbBranch" class="apv-input">
-              <option v-if="detailWbFallback" :value="detailWbBranch">{{ detailWbBranch }}</option>
-              <option v-else-if="detailBranchState.loading" value="">{{ tc('loading') }}</option>
-              <option v-else-if="!detailBranches.length" value="">{{ tt('advanced.branch_empty') }}</option>
-              <option v-for="br in detailBranches" :key="br.name" :value="br.name">
-                {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
-              </option>
-            </select>
-            <div v-if="detailBranchState.error" class="apv-hint">
-              {{ tt('advanced.branch_failed', { msg: detailBranchState.error }) }}
-            </div>
+          <div class="apv-adv-wbsel apv-branchsel" :class="{ off: !detailWbOn }">
+            <AGSearchSelect
+              v-model="detailWbBranch"
+              :options="detailBranchOptions"
+              :placeholder="tt('advanced.branch_search_placeholder')"
+              :search-placeholder="tt('advanced.branch_search_placeholder')"
+              :loading="detailBranchState.loading"
+              :loading-text="tc('loading')"
+              :empty-text="detailBranchEmptyText"
+              :error-text="
+                detailBranchState.error
+                  ? tt('advanced.branch_failed', { msg: detailBranchState.error })
+                  : ''
+              "
+              :retry-text="tc('retry')"
+              @retry="retryDetailBranches()"
+            />
           </div>
           <div>
             <label class="apv-lbl-s">{{ tt('advanced.custom_fields_label') }}</label>
@@ -814,18 +819,24 @@
                   dlg.wbOn ? tt('advanced.enabled') : tt('advanced.disabled')
                 }}</span>
               </div>
-              <div class="apv-adv-wbsel" :class="{ off: !dlg.wbOn }">
-                <select v-model="dlg.workBranch" class="apv-input">
-                  <option v-if="dlgBranchState.loading" value="">{{ tc('loading') }}</option>
-                  <option v-else-if="!dlgBranches.length" value="">{{ tt('advanced.branch_empty') }}</option>
-                  <option v-for="br in dlgBranches" :key="br.name" :value="br.name">
-                    {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
-                  </option>
-                </select>
-                <div v-if="dlgBranchState.error" class="apv-hint">
-                  {{ tt('advanced.branch_failed', { msg: dlgBranchState.error }) }}
-                </div>
-                <div v-else class="apv-hint">{{ tt('form.work_branch_hint') }}</div>
+              <div class="apv-adv-wbsel apv-branchsel" :class="{ off: !dlg.wbOn }">
+                <AGSearchSelect
+                  v-model="dlg.workBranch"
+                  :options="dlgBranchOptions"
+                  :placeholder="tt('advanced.branch_search_placeholder')"
+                  :search-placeholder="tt('advanced.branch_search_placeholder')"
+                  :loading="dlgBranchState.loading"
+                  :loading-text="tc('loading')"
+                  :empty-text="dlgBranchEmptyText"
+                  :error-text="
+                    dlgBranchState.error
+                      ? tt('advanced.branch_failed', { msg: dlgBranchState.error })
+                      : ''
+                  "
+                  :retry-text="tc('retry')"
+                  @retry="loadDlgBranches()"
+                />
+                <div v-if="!dlgBranchState.error" class="apv-hint">{{ tt('form.work_branch_hint') }}</div>
               </div>
               <div>
                 <label class="apv-lbl-s">{{ tt('form.custom_fields_label') }}</label>
@@ -1166,6 +1177,7 @@ import { uiConfig } from '../lib/features.js'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import AGSearchSelect from '@/components/AGSearchSelect.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
@@ -1262,10 +1274,24 @@ const findingsLoadingFor = ref(null)
 const detailWbOn = ref(false)
 const detailWbBranch = ref('')
 const detailBranches = ref([])
-// 分支列表拉取失败或尚未返回时仍保留已保存分支的可见选项，避免配置看起来为空
-const detailWbFallback = computed(function () {
-  const cur = detailWbBranch.value
-  return !!cur && !detailBranches.value.some((b) => b.name === cur)
+function buildBranchOptions(branches, current) {
+  const options = (branches || [])
+    .filter((b) => b && b.name)
+    .map((b) => ({
+      value: String(b.name),
+      name: String(b.name),
+      label: String(b.name) + (b.protected ? ' 🔒' : ''),
+    }))
+  if (current && !options.some((o) => o.value === current)) {
+    options.unshift({ value: current, name: current, label: current })
+  }
+  return options
+}
+const detailBranchOptions = computed(function () {
+  return buildBranchOptions(detailBranches.value, detailWbBranch.value)
+})
+const detailBranchEmptyText = computed(function () {
+  return detailBranchOptions.value.length ? tt('advanced.branch_no_match') : tt('advanced.branch_empty')
 })
 // 空列表 ≠ 仍在加载：请求失败也要落到可见结果，否则下拉永远停在「加载中」。
 const detailBranchState = reactive({ loading: false, error: '' })
@@ -1299,6 +1325,12 @@ const dlg = reactive({
 const dlgCustomFields = ref([])
 const dlgBranches = ref([])
 const dlgBranchState = reactive({ loading: false, error: '' })
+const dlgBranchOptions = computed(function () {
+  return buildBranchOptions(dlgBranches.value, dlg.workBranch)
+})
+const dlgBranchEmptyText = computed(function () {
+  return dlgBranchOptions.value.length ? tt('advanced.branch_no_match') : tt('advanced.branch_empty')
+})
 const selectedEngines = reactive(new Set())
 const engines = ref([])
 // Issue #486：引擎列表按表单所属仓库过滤并缓存，切仓需重拉（避免跨仓串缓存）
@@ -2142,6 +2174,29 @@ function loadBranches(repoKeyRaw, target, state, pickDefault) {
       state.error = (e && e.message) || String(e || '')
     })
 }
+function retryDetailBranches() {
+  if (!detail.value) return
+  loadBranches(detail.value.repo_key, detailBranches, detailBranchState, function (branches) {
+    if (!detailWbBranch.value) detailWbBranch.value = branches[0].name
+  })
+}
+function dialogBranchRepoKey() {
+  const repo = dlg.editingId ? null : currentRepo()
+  const rkFull = dlg.editingId
+    ? dlg.repoKey || ''
+    : repo
+      ? repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider })
+      : ''
+  const prov = providerFromRepoKey(rkFull)
+  const rk = rkFull.slice(rkFull.indexOf(':') + 1)
+  if (prov && rk.split('/').length === 2) return prov + ':' + rk
+  return dlg.editingId ? rkFull : ''
+}
+function loadDlgBranches() {
+  loadBranches(dialogBranchRepoKey(), dlgBranches, dlgBranchState, function (branches) {
+    if (!dlg.workBranch) dlg.workBranch = branches[0].name
+  })
+}
 function toggleEnabled(id, enabled) {
   API()
     .put('/autopilot/tasks/' + id, { enabled: !!enabled })
@@ -2748,22 +2803,7 @@ function showCreate(templateId) {
   parseCron(cron.value)
   syncCron()
   // 加载分支列表（当前仓库）
-  const repo = currentRepo()
-  // 前缀必须跟随仓库实际平台；原来先剥常见前缀再硬拼 'gitcode:'，gitee/gitlab 仓会去错平台拉分支
-  const rkFull = repo
-    ? repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider })
-    : ''
-  const prov = providerFromRepoKey(rkFull)
-  const rk = rkFull.slice(rkFull.indexOf(':') + 1)
-  // 无仓库/仓库键不完整也要走一次 reset，否则下拉会带着上一个任务的加载态或错误
-  loadBranches(
-    prov && rk.split('/').length === 2 ? prov + ':' + rk : '',
-    dlgBranches,
-    dlgBranchState,
-    function (branches) {
-      if (!dlg.workBranch) dlg.workBranch = branches[0].name
-    }
-  )
+  loadDlgBranches()
 }
 function editTask(id) {
   dlg.editingId = id
@@ -3572,6 +3612,20 @@ onBeforeUnmount(function () {
 .apv-adv-wbsel.off {
   opacity: 0.5;
   pointer-events: none;
+}
+.apv-branchsel :deep(.agss) {
+  display: flex;
+  width: 100%;
+  max-width: none;
+}
+.apv-branchsel :deep(.agss-trigger) {
+  width: 100%;
+  max-width: none;
+  padding: 8px 12px;
+  border-color: var(--b);
+  border-radius: 8px;
+  background: var(--c);
+  font-size: 13px;
 }
 .apv-input {
   width: 100%;

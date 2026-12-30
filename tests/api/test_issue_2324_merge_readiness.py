@@ -4,7 +4,7 @@ import pytest
 from fastapi import HTTPException
 
 from src.api import git_repo_api
-from src.api.git_repo_api import PRMergeBody, get_pull, merge_pull
+from src.api.git_repo_api import PRMergeBody, get_pull, merge_pull, refresh_pull
 from src.api.merge_readiness import evaluate_merge_readiness
 
 
@@ -139,6 +139,114 @@ def test_non_gitcode_provider_is_unknown():
     assert r["verdict"] == "unknown"
     assert r["ready"] is False
 
+
+
+def test_terminal_merged_with_missing_merge_fields_is_merged():
+    d = _detail(mergeable=False)
+    d.pop("can_merge_check")
+    d["state"] = "merged"
+    r = evaluate_merge_readiness(d)
+    assert r["verdict"] == "merged"
+    assert r["label"] == "已合并"
+    assert r["ready"] is True
+    assert r["missing"] == []
+    assert {"mergeable", "can_merge_check", "approval_reviewers"} <= set(r["fields"])
+
+
+def test_terminal_closed_with_missing_merge_fields_is_closed():
+    d = _detail(mergeable=False)
+    d.pop("can_merge_check")
+    d["state"] = "closed"
+    r = evaluate_merge_readiness(d)
+    assert r["verdict"] == "closed"
+    assert r["label"] == "已关闭"
+    assert r["ready"] is False
+    assert r["missing"] == []
+    assert "待评审/不可合入" not in r["summary"]
+
+
+@pytest.mark.parametrize("patch", [
+    {"state": "  MERGED  "},
+    {"state": " Closed "},
+    {"state": "open", "merged": True},
+    {"state": "open", "merged_at": "2026-12-28T10:00:00Z"},
+    {"state": "", "merged_by": {"login": "alice"}},
+])
+def test_terminal_state_normalization_and_merged_evidence(patch):
+    d = {"number": 1340, **patch}
+    r = evaluate_merge_readiness(d)
+    assert r["verdict"] in ("merged", "closed")
+    assert r["missing"] == []
+    assert r["ready"] is (r["verdict"] == "merged")
+
+
+def test_non_terminal_open_still_reports_missing_fields():
+    d = {"number": 1340, "state": "open", "mergeable": False}
+    r = evaluate_merge_readiness(d)
+    assert r["verdict"] == "not_mergeable"
+    assert r["ready"] is False
+    codes = [m["code"] for m in r["missing"]]
+    assert "mergeable" in codes and "can_merge_check" in codes
+
+
+def test_get_pull_terminal_merged_payload_is_complete():
+    detail = _terminal_detail("merged")
+    with patch.object(git_repo_api, "_vcs_req", lambda *a, **k: dict(detail)), \
+            patch("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: dict(detail)), \
+            patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
+        resp = get_pull("o", "hello", 1340, user={"id": 1}, p="gitcode")
+    mr = resp["merge_readiness"]
+    assert mr["verdict"] == "merged"
+    assert mr["label"] == "已合并"
+    assert mr["ready"] is True
+    assert mr["missing"] == []
+    assert mr["warnings"] == []
+
+
+def test_get_pull_terminal_closed_payload_not_blocking_label():
+    detail = _terminal_detail("closed")
+    with patch.object(git_repo_api, "_vcs_req", lambda *a, **k: dict(detail)), \
+            patch("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: dict(detail)), \
+            patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
+        resp = get_pull("o", "hello", 1340, user={"id": 1}, p="gitcode")
+    mr = resp["merge_readiness"]
+    assert mr["verdict"] == "closed"
+    assert mr["label"] == "已关闭"
+    assert mr["ready"] is False
+    assert mr["missing"] == []
+    assert "待评审/不可合入" not in mr["summary"]
+
+
+def test_refresh_pull_terminal_matches_get_pull():
+    detail = _terminal_detail("merged")
+    with patch.object(git_repo_api, "_vcs_req", lambda *a, **k: dict(detail)), \
+            patch("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: dict(detail)), \
+            patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
+        resp = refresh_pull("o", "hello", 1340, user={"id": 1}, p="gitcode")
+    mr = resp["merge_readiness"]
+    assert mr["verdict"] == "merged"
+    assert mr["label"] == "已合并"
+    assert mr["ready"] is True
+    assert mr["missing"] == []
+    assert resp["refresh"]["refreshed"] is False
+
+
+def _terminal_detail(state):
+    d = _detail(mergeable=False)
+    d.pop("can_merge_check")
+    d["state"] = state
+    return d
+
+
+@pytest.mark.parametrize("state", ["merged", "closed"])
+def test_merge_route_blocks_terminal_pr_without_upstream_merge(state):
+    with pytest.raises(HTTPException) as exc:
+        _merge_with(_terminal_detail(state))
+    assert exc.value.status_code == 409
+    gate = exc.value.detail["gate"]
+    assert gate["phase"] == "pre_merge_readiness"
+    assert gate["verdict"] == state
+    assert gate["missing"] == []
 
 
 def test_get_pull_attaches_merge_readiness():
