@@ -104,8 +104,9 @@ def test_row_to_task_tolerates_legacy_18_column_row():
 
 def test_list_tasks_exposes_dispatch_fields(env):
     conn, user = env
-    conn.execute("UPDATE autopilot_tasks SET repo_key='', dispatch_state=?, dispatch_state_reason=?, "
-                 "dispatch_state_at='2026-11-22T00:00:00+00:00' WHERE id=1",
+    user = {**user, "id": 1}
+    conn.execute("UPDATE autopilot_tasks SET repo_key='', created_by=1, dispatch_state=?, "
+                 "dispatch_state_reason=?, dispatch_state_at='2026-11-22T00:00:00+00:00' WHERE id=1",
                  (BLOCKED, AUTOPILOT_EMPTY_INSTRUCTION_REASON))
     conn.commit()
     tasks = ap.list_tasks(user, repo_key="", enabled=None)["tasks"]

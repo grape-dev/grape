@@ -12934,3 +12934,14 @@ from src.domains.runtime.migrations.credential_reject_state import (
     MIGRATION as _M_CREDENTIAL_REJECT_STATE,
 )
 register_migration(**_M_CREDENTIAL_REJECT_STATE)
+
+from src.domains.mgmt.migrations.autopilot_orphan_task_owner import (
+    run as _fn_autopilot_orphan_task_owner,
+)
+register_migration(
+    version="202612300002",
+    name="issue7130-autopilot-orphan-task-owner-backfill",
+    kind="backfill",
+    domains=("mgmt",),
+    fn=_fn_autopilot_orphan_task_owner,
+)

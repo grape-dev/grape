@@ -209,6 +209,10 @@ def derive(path: str, method: str) -> tuple[str, str] | None:
         domain, rest, scope, fixed = "repo", segs[1:], "repo", "scene"
     elif segs[0] == "knowledge":
         domain, rest, scope, fixed = "repo", segs[1:], "repo", "knowledge"
+    elif (segs[0] == "autopilot" and len(segs) >= 3
+          and segs[1] == "executions" and segs[2] != ""
+          and path.rstrip("/").endswith("/dispatch")):
+        return "repo.issue.create", "repo"
     elif segs[0] == "autopilot":
         domain, rest, scope, fixed = "repo", segs[1:], "repo", "autopilot"
     elif segs[0] == "pipeline":
