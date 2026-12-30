@@ -96,16 +96,20 @@ def _api_key_repo_capability_allowed(user: dict, repo_key: str, capability: str)
         raise
 
 
+def _permission_denied(capability: str,
+                       message: str = "API Key 无权访问该仓库或缺少所需能力绑定") -> HTTPException:
+    return HTTPException(status_code=403, detail={
+        "code": 403, "error_code": "PERMISSION_DENIED",
+        "capability": capability, "message": message,
+    })
+
+
 def _check_repo_access(user: dict, repo_key: str, capability: str = "repo.autopilot.read") -> None:
     if str(user.get("auth_type") or "") == "api_key":
         from src.api import authz_pep
         if authz_pep.mode() == "enforce":
             if not _api_key_repo_capability_allowed(user, repo_key, capability):
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "error_code": "PERMISSION_DENIED",
-                    "capability": capability,
-                    "message": "API Key 无权访问该仓库或缺少所需能力绑定",
-                })
+                raise _permission_denied(capability)
             return
     check_repo_access(user, repo_key)
 
@@ -218,11 +222,7 @@ def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> 
             api_key_enforce = authz_pep.mode() == "enforce"
         if write_capability and api_key_enforce:
             if not _api_key_repo_owned(user, task_repo_key):
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "error_code": "PERMISSION_DENIED",
-                    "capability": write_capability,
-                    "message": "API Key 无权访问该仓库或缺少所需能力绑定",
-                })
+                raise _permission_denied(write_capability)
         else:
             _check_repo_access(user, task_repo_key,
                                write_capability or "repo.autopilot.read")
@@ -233,12 +233,9 @@ def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> 
     elif str(user.get("auth_type") or "") == "api_key":
         from src.api import authz_pep
         if authz_pep.mode() == "enforce":
-            raise HTTPException(status_code=403, detail={
-                "code": 403,
-                "error_code": "PERMISSION_DENIED",
-                "capability": write_capability or "repo.autopilot.read",
-                "message": "enforce 模式下 API Key 不得访问无仓库归属的自动化任务，请使用 Web JWT",
-            })
+            raise _permission_denied(
+                write_capability or "repo.autopilot.read",
+                "enforce 模式下 API Key 不得访问无仓库归属的自动化任务，请使用 Web JWT")
     return {"id": row[0], "repo_key": task_repo_key}
 
 def _check_exec_access(user: dict, exec_id: int, write_capability: str = "") -> dict:
