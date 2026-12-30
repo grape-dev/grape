@@ -405,19 +405,19 @@ class TestExecutionListScope:
         assert out["executions"] == [] and out["total"] == 0
 
     def test_list_without_task_id_requires_capability_in_enforce(self, scope, monkeypatch):
-        from src.api import authz_context
+        from src.api import authz_pep
 
         _, alice, _, _ = scope
         monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
-        with pytest.raises(HTTPException) as ei:
-            ap.list_executions(user=alice, task_id=None, status=None, limit=50, offset=0)
-        assert ei.value.status_code == 403
-        tok = authz_context.set_current("repo.autopilot.read")
-        try:
-            out = ap.list_executions(user=alice, task_id=None, status=None, limit=50, offset=0)
-        finally:
-            authz_context.reset_current(tok)
-        assert out["total"] == 3
+        monkeypatch.setattr(authz_pep, "authorize",
+                            lambda **kw: (False, {"reason": "DENY"}))
+        out = ap.list_executions(user=alice, task_id=None, status=None, limit=50, offset=0)
+        assert out["executions"] == [] and out["total"] == 0
+        monkeypatch.setattr(authz_pep, "authorize",
+                            lambda **kw: (True, {"reason": "ALLOW"}))
+        out = ap.list_executions(user=alice, task_id=None, status=None, limit=50, offset=0)
+        assert out["total"] == 2
+        assert _ALICE_SECRET in {e["result"] for e in out["executions"]}
 
 
 class TestRepoLessTaskOwnership:
@@ -443,23 +443,21 @@ class TestRepoLessTaskOwnership:
         assert ap.get_task(ids.alice_no_repo, alice)["name"] == "renamed"
 
     def test_list_tasks_without_repo_key_requires_capability_in_enforce(self, scope, monkeypatch):
-        from src.api import authz_context
+        from src.api import authz_pep
 
-        _, alice, _, ids = scope
+        conn, alice, _, ids = scope
         monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
-        with pytest.raises(HTTPException) as ei:
-            ap.list_tasks(user=alice, repo_key="", enabled=None)
-        assert ei.value.status_code == 403
-        tok = authz_context.set_current("repo.autopilot.read")
-        try:
-            out = ap.list_tasks(user=alice, repo_key="", enabled=None)
-        finally:
-            authz_context.reset_current(tok)
-        assert ids.alice_no_repo in {t["id"] for t in out["tasks"]}
+        monkeypatch.setattr(authz_pep, "authorize",
+                            lambda **kw: (False, {"reason": "DENY"}))
+        out = ap.list_tasks(user=alice, repo_key="", enabled=None)
+        assert out["tasks"] == []
+        monkeypatch.setattr(authz_pep, "authorize",
+                            lambda **kw: (True, {"reason": "ALLOW"}))
+        out = ap.list_tasks(user=alice, repo_key="", enabled=None)
+        assert ids.alice_repo in {t["id"] for t in out["tasks"]}
+        assert ids.alice_no_repo not in {t["id"] for t in out["tasks"]}
 
     def test_repo_less_dispatch_write_requires_capability_in_enforce(self, scope, monkeypatch):
-        from src.api import authz_context
-
         _, alice, _, ids = scope
         monkeypatch.setattr(ap._rt_ap, "read_one_any",
                             lambda *a, **k: (8001, ids.alice_no_repo), raising=True)
@@ -467,29 +465,16 @@ class TestRepoLessTaskOwnership:
         with pytest.raises(HTTPException) as ei:
             ap._check_exec_access(alice, 8001, "repo.issue.create")
         assert ei.value.status_code == 403
-        tok = authz_context.set_current("repo.issue.create")
-        try:
-            got = ap._check_exec_access(alice, 8001, "repo.issue.create")
-        finally:
-            authz_context.reset_current(tok)
-        assert got["task_id"] == ids.alice_no_repo
 
-    def test_repo_less_api_key_write_requires_capability_in_enforce(self, scope, monkeypatch):
-        from src.api import authz_context
-
+    def test_repo_less_api_key_write_denied_in_enforce(self, scope, monkeypatch):
         conn, alice, _, ids = scope
         monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
         with pytest.raises(HTTPException) as ei:
             ap.update_task(ids.alice_no_repo, ap.UpdateTaskBody(name="blocked"), alice)
         assert ei.value.status_code == 403
-        tok = authz_context.set_current("repo.autopilot.update")
-        try:
-            ap.update_task(ids.alice_no_repo, ap.UpdateTaskBody(name="renamed"), alice)
-        finally:
-            authz_context.reset_current(tok)
         row = conn.execute("SELECT name FROM autopilot_tasks WHERE id=?",
                            (ids.alice_no_repo,)).fetchone()
-        assert row[0] == "renamed"
+        assert row[0] == "alice-no-repo"
 
     def test_other_user_cannot_mutate_it(self, scope):
         conn, _, bob, ids = scope

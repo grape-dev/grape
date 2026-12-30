@@ -69,21 +69,24 @@ def _caller_managed_repo_keys(user: dict) -> list[str] | None:
     return [r.get("repo_key") or "" for r in get_managed_repos(str(user.get("id") or ""))]
 
 
-def _require_api_key_enforce_capability(user: dict, capability: str) -> None:
+def _api_key_repo_read_allowed(user: dict, repo_key: str) -> bool:
     if str(user.get("auth_type") or "") != "api_key":
-        return
+        return True
     from src.api import authz_pep
-    from src.api.authz_context import current_capability
     if authz_pep.mode() != "enforce":
-        return
-    cap = str(current_capability.get() or "").strip()
-    if not cap or cap != capability:
-        raise HTTPException(status_code=403, detail={
-            "code": 403,
-            "error_code": "PERMISSION_DENIED",
-            "capability": capability,
-            "message": "API Key 缺少所需能力绑定",
-        })
+        return True
+    from src.api.authz_pep_guard import guard_repo
+    from src.kernel.repo_key import split_owner_repo
+    if not (repo_key or "").strip():
+        return False
+    try:
+        owner, repo = split_owner_repo(repo_key)
+        guard_repo(user, "repo.autopilot.read", owner, repo)
+        return True
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            return False
+        raise
 
 
 def _check_repo_access(user: dict, repo_key: str) -> None:
@@ -125,22 +128,26 @@ def _visible_task_ids(user: dict) -> list[int]:
         visible_keys.add(bare.lower())
         visible_keys.update(c.lower() for c in repo_key_candidates(bare))
 
-    clauses = []
-    params: list = []
-    uid = str(user.get("id") or "")
-    if uid:
-        clauses.append("(COALESCE(repo_key, '')='' AND created_by=?)")
-        params.append(uid)
-    if visible_keys:
-        clauses.append(f"LOWER(repo_key) IN ({','.join('?' * len(visible_keys))})")
-        params.extend(sorted(visible_keys))
-    if not clauses:
-        return []
-    sql = "SELECT id FROM autopilot_tasks WHERE " + " OR ".join(clauses)
     with db_lock:
         c = db.cursor()
-        rows = list(c.execute(sql, params))
-    return [int(r[0]) for r in rows]
+        rows = list(c.execute(
+            "SELECT id, repo_key, created_by FROM autopilot_tasks").fetchall())
+    out = []
+    for tid, rk, created_by in rows:
+        repo = str(rk or "").strip()
+        if repo:
+            if repo.lower() not in visible_keys:
+                continue
+            if not _api_key_repo_read_allowed(user, repo):
+                continue
+            out.append(int(tid))
+        elif _created_by_caller(user, created_by):
+            if str(user.get("auth_type") or "") == "api_key":
+                from src.api import authz_pep
+                if authz_pep.mode() == "enforce":
+                    continue
+            out.append(int(tid))
+    return out
 
 
 def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> dict:
@@ -159,9 +166,15 @@ def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> 
     if task_repo_key:
         if write_capability:
             check_repo_write_access(user, task_repo_key, write_capability)
-    else:
-        _require_api_key_enforce_capability(
-            user, write_capability if write_capability else "repo.autopilot.read")
+    elif str(user.get("auth_type") or "") == "api_key":
+        from src.api import authz_pep
+        if authz_pep.mode() == "enforce":
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "error_code": "PERMISSION_DENIED",
+                "capability": write_capability or "repo.autopilot.read",
+                "message": "enforce 模式下 API Key 不得访问无仓库归属的自动化任务，请使用 Web JWT",
+            })
     return {"id": row[0], "repo_key": task_repo_key}
 
 def _check_exec_access(user: dict, exec_id: int, write_capability: str = "") -> dict:
@@ -487,8 +500,6 @@ def list_tasks(
 ):
     if repo_key:
         _check_repo_access(user, repo_key)
-    else:
-        _require_api_key_enforce_capability(user, "repo.autopilot.read")
     sql = ("SELECT id, name, repo_key, agent_type, instruction, skill_name, "
            "cron, max_retry, enabled, last_run_at, next_run_at, created_at, updated_at, created_by, engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids, dispatch_state, dispatch_state_reason, dispatch_state_at "
            "FROM autopilot_tasks")
@@ -515,11 +526,21 @@ def list_tasks(
     for rk in user_repos:
         base = rk.split(":", 1)[1] if ":" in rk else rk
         _repo_base.add(base)
-    tasks = [_row_to_task(r) for r in rows
-             if (r[2] in user_repos) or
-             (not r[2] and _created_by_caller(user, r[13] if len(r) > 13 else 0)) or
-             (_cross_platform_ok and bool(r[2]) and
-              (r[2].split(":", 1)[1] if ":" in r[2] else r[2]) in _repo_base)]
+    tasks = []
+    for r in rows:
+        _rk = str(r[2] or "").strip()
+        _visible = ((_rk in user_repos) or
+                    (not _rk and _created_by_caller(user, r[13] if len(r) > 13 else 0)) or
+                    (_cross_platform_ok and bool(_rk) and
+                     (_rk.split(":", 1)[1] if ":" in _rk else _rk) in _repo_base))
+        if not _visible:
+            continue
+        if str(user.get("auth_type") or "") == "api_key":
+            from src.api import authz_pep
+            if authz_pep.mode() == "enforce":
+                if not _rk or not _api_key_repo_read_allowed(user, _rk):
+                    continue
+        tasks.append(_row_to_task(r))
     try:
         from src.domains.runtime.public import get_detached_engine_hints
         import json as _json_hint
@@ -832,7 +853,6 @@ def list_executions(
             log.info(f"Autopilot: executions filter task={task_id} missing row, return empty result")
         _scope = [int(task_id)]
     else:
-        _require_api_key_enforce_capability(user, "repo.autopilot.read")
         _scope = _visible_task_ids(user)
     _page = _rt_ap.list_autopilot_executions(status=status or "", limit=limit, offset=offset,
                                              task_ids=_scope)
