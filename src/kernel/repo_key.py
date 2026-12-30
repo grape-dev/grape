@@ -176,9 +176,6 @@ def same_repo_key(left: str, right: str) -> bool:
     return repo_key_casefold(left) == repo_key_casefold(right)
 
 
-
-
-
 def repo_key_claim_fold(value: str) -> str:
     return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
                    for ch in str(value or ""))
