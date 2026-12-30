@@ -184,6 +184,17 @@ def test_assert_still_rejects_invisible_repo():
     assert ei.value.status_code == 403
 
 
+def test_assert_fails_closed_when_managed_lookup_errors(monkeypatch):
+    user = _seed_user("lookup-fail", [_PREFIX + "lf/r1"])
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.managed_repo_keys_lookup", lambda keys: None
+    )
+    with pytest.raises(HTTPException) as ei:
+        _assert_caller_owns_repos(user, ["gitcode:" + _PREFIX + "lf/r1"])
+    assert ei.value.status_code == 503
+    assert ei.value.detail.get("error_code") == "managed_repo_lookup_failed"
+
+
 # ── 2. repo_filter 成员资格 ─────────────────────────────────────────────────
 def test_repo_filter_outsider_cannot_see_bound_credential():
     vis = _make_visible_credential_fn("outsider", set(), repo_filter=_PREFIX + "f/a")

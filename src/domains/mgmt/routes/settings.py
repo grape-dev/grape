@@ -247,8 +247,10 @@ def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
         return
     _managed = managed_repo_keys_lookup(_keys)
     if _managed is None:
-        log.warning("_assert_caller_owns_repos: managed repo batch lookup failed; skipping hosted check")
-        return
+        log.warning("_assert_caller_owns_repos: managed repo batch lookup failed; deny bindings")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "managed_repo_lookup_failed",
+            "message": "仓库托管状态查询失败，请稍后重试。"})
     _managed_lower = {str(k or "").strip().lower() for k in _managed}
     for rk in _keys:
         if str(rk or "").strip().lower() not in _managed_lower:
