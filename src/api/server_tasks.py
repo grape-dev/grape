@@ -1308,21 +1308,44 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
         from src.domains.insight.observability import loops as _obs_loops_rp
 
         _rp_tick_sec = _obs_repo_pipeline.loop_tick_sec()
-        if _rp_tick_sec is not None:
+        if _rp_tick_sec is not None and _obs_repo_pipeline.claim_loop_guard():
+            _rp_key = _obs_repo_pipeline.loop_lease_key()
+            _rp_ttl = _obs_repo_pipeline.loop_lease_ttl(_rp_tick_sec)
+            _rp_holder = _obs_repo_pipeline.new_loop_lease_holder()
+
             async def _obs_repo_pipeline_loop():
-                while True:
-                    await asyncio.sleep(_rp_tick_sec)
-                    try:
-                        n = await _obs_repo_pipeline.active_refresh_tick()
-                        if n:
-                            log.info(f"Observability repo pipeline refreshed: {n} repo(s)")
-                        _obs_loops_rp.beat("obs_repo_pipeline")
-                    except Exception as e:
-                        _obs_loops_rp.fail("obs_repo_pipeline", e)
-                        log.warning(f"Observability repo pipeline loop failed: {e}")
+                from src.kernel.lock import acquire_lock, release_lock, renew_lock
+
+                _held = False
+                try:
+                    while True:
+                        if not _held:
+                            _held = await asyncio.to_thread(
+                                acquire_lock, _rp_key, _rp_ttl, _rp_holder)
+                        if _held:
+                            try:
+                                n = await _obs_repo_pipeline.active_refresh_tick()
+                                if n:
+                                    log.info(f"Observability repo pipeline refreshed: {n} repo(s)")
+                                _obs_loops_rp.beat("obs_repo_pipeline")
+                                _held = await asyncio.to_thread(
+                                    renew_lock, _rp_key, _rp_ttl, _rp_holder)
+                            except Exception as e:
+                                _obs_loops_rp.fail("obs_repo_pipeline", e)
+                                log.warning(f"Observability repo pipeline loop failed: {e}")
+                        await asyncio.sleep(_rp_tick_sec)
+                finally:
+                    if _held:
+                        try:
+                            await asyncio.to_thread(release_lock, _rp_key, _rp_holder)
+                        except Exception:
+                            pass
+                    _obs_repo_pipeline.reset_loop_guard()
 
             h["obs_repo_pipeline_task"] = asyncio.create_task(_obs_repo_pipeline_loop())
             log.info(f"Observability repo pipeline loop started (tick {_rp_tick_sec}s)")
+        elif _rp_tick_sec is None:
+            log.info("Observability repo pipeline loop disabled (OBS_REPO_PIPELINE_LOOP_TICK_SEC)")
     except Exception as e:
         log.warning(f"Observability repo pipeline loop start failed: {e}")
 

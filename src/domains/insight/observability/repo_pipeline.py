@@ -35,6 +35,10 @@ COLUMNS = ("repo_key", "snapshot_json", "snapshot_at", "last_success_at",
 _REFRESHING_LOCK = threading.Lock()
 _REFRESHING: Set[str] = set()
 
+_LOOP_GUARD_LOCK = threading.Lock()
+_LOOP_GUARD = False
+_LOOP_LEASE_KEY = "obs_repo_pipeline_loop_lease"
+
 _BRANCH_ISSUE_RE = re.compile(r"(?:issue|issues)[-_/ ]?(\d+)", re.IGNORECASE)
 _HASH_ISSUE_RE = re.compile(r"#(\d+)")
 _PR_NUM_KEYS = ("pr_number", "pr_num", "pull_request_number", "number")
@@ -69,8 +73,45 @@ def active_window_sec() -> int:
     return _env_int("OBS_REPO_PIPELINE_ACTIVE_WINDOW_SEC", 86400, 600, 7 * 86400)
 
 
-def loop_tick_sec() -> int:
+def loop_tick_sec() -> Optional[int]:
+    raw = os.environ.get("OBS_REPO_PIPELINE_LOOP_TICK_SEC")
+    if raw is not None:
+        s = str(raw).strip().lower()
+        if s in ("", "0", "off", "false", "no", "disabled"):
+            return None
+        try:
+            if int(s) <= 0:
+                return None
+        except Exception:
+            pass
     return _env_int("OBS_REPO_PIPELINE_LOOP_TICK_SEC", 60, 10, 3600)
+
+
+def loop_lease_key() -> str:
+    return _LOOP_LEASE_KEY
+
+
+def loop_lease_ttl(tick_sec: int) -> int:
+    return max(180, int(tick_sec) * 3)
+
+
+def new_loop_lease_holder() -> str:
+    return f"obs-repo-pipeline-loop:{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(8)}"
+
+
+def claim_loop_guard() -> bool:
+    global _LOOP_GUARD
+    with _LOOP_GUARD_LOCK:
+        if _LOOP_GUARD:
+            return False
+        _LOOP_GUARD = True
+        return True
+
+
+def reset_loop_guard() -> None:
+    global _LOOP_GUARD
+    with _LOOP_GUARD_LOCK:
+        _LOOP_GUARD = False
 
 
 def _vcs_max_pages() -> int:
@@ -546,9 +587,9 @@ def _platform_issue_map(repo_key: str) -> Dict[int, Dict[str, Any]]:
     return out
 
 
-def _handoff_map(repo_key: str, start: datetime, end: datetime) -> Dict[str, Set[int]]:
+def _handoff_map(repo_key: str, start: datetime, end: datetime) -> Tuple[Dict[str, Set[int]], bool]:
     out: Dict[str, Set[int]] = {}
-    events, _ = _query_today_events(repo_key, "cross_scene_handoff", start)
+    events, truncated = _query_today_events(repo_key, "cross_scene_handoff", start)
     for ev in events:
         if not _in_window(_parse_dt(ev.get("created_at")), start, end):
             continue
@@ -569,7 +610,7 @@ def _handoff_map(repo_key: str, start: datetime, end: datetime) -> Dict[str, Set
         if not num:
             continue
         out.setdefault(target, set()).add(num)
-    return out
+    return out, truncated
 
 
 def _batch_pr_keys(prs: List[Dict[str, Any]]) -> Set[Any]:
@@ -847,11 +888,11 @@ def _load_vcs_tables(repo_key: str) -> Tuple[Optional[Tuple[List[Dict[str, Any]]
 def _load_issue_tables(repo_key: str, delivery_scenes: List[Dict[str, Any]],
                        non_delivery_scenes: List[Dict[str, Any]],
                        vcs_pair: Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]],
-                       window: _Window) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[_StageError]]:
+                       window: _Window) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[_StageError], bool]:
     try:
         vcs_issues, vcs_prs, _ = vcs_pair or ([], [], False)
         platform_map = _platform_issue_map(repo_key)
-        handoff_map = _handoff_map(repo_key, window.start, window.end)
+        handoff_map, handoff_truncated = _handoff_map(repo_key, window.start, window.end)
         inputs = _IssueTablesInputs(
             platform_map=platform_map,
             handoff_map=handoff_map,
@@ -860,10 +901,10 @@ def _load_issue_tables(repo_key: str, delivery_scenes: List[Dict[str, Any]],
             window=window,
         )
         return (_issue_tables(delivery_scenes, "delivery", inputs),
-                _issue_tables(non_delivery_scenes, "non_delivery", inputs)), None
+                _issue_tables(non_delivery_scenes, "non_delivery", inputs)), None, handoff_truncated
     except Exception as e:
         log.warning(f"repo_pipeline aggregate failed repo={repo_key}: {e}")
-        return None, _StageError("aggregate", str(e) or "aggregate failed")
+        return None, _StageError("aggregate", str(e) or "aggregate failed"), False
 
 
 def _collect_refresh_data(repo_key: str, window: _Window,
@@ -897,10 +938,11 @@ def _collect_refresh_data(repo_key: str, window: _Window,
             vcs_failed = True
         else:
             vcs_truncated = bool(vcs_pair[2]) if vcs_pair else False
-            tables_pair, stage_error = _load_issue_tables(
+            tables_pair, stage_error, handoff_truncated = _load_issue_tables(
                 repo_key, delivery_scenes, non_delivery_scenes, vcs_pair, window)
             if stage_error is None:
                 delivery_table, non_delivery_table = tables_pair or (_empty_table(), _empty_table())
+                events_truncated = bool(events_truncated or handoff_truncated)
     if stage_error is not None:
         prev_payload = _payload_from_row(old_row)
         if not vcs_failed:
@@ -1219,13 +1261,25 @@ def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
     return _build_response(repo_key, row, payload, tables, triggered)
 
 
-def _active_rows() -> List[Dict[str, Any]]:
+def _active_rows(since_iso: str = "", before_iso: str = "") -> List[Dict[str, Any]]:
     from src.kernel.db_registry import cursor_for
 
-    cols = ", ".join(COLUMNS)
+    cols = ("repo_key, '' AS snapshot_json, snapshot_at, last_success_at, last_access_at, "
+            "vcs_ok, vcs_error, vcs_failed_at, schema_version, updated_at")
+    where: List[str] = []
+    params: List[Any] = []
+    if since_iso:
+        where.append("last_access_at>=?")
+        params.append(since_iso)
+    if before_iso:
+        where.append("COALESCE(NULLIF(updated_at,''), snapshot_at)<=?")
+        params.append(before_iso)
+    sql = f"SELECT {cols} FROM {TABLE}"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
     try:
         with cursor_for("insight") as c:
-            c.execute(f"SELECT {cols} FROM {TABLE}")
+            c.execute(sql, tuple(params))
             rows = c.fetchall() or []
         return [_row_dict(r) for r in rows]
     except Exception as e:
@@ -1238,7 +1292,9 @@ async def active_refresh_tick() -> int:
     interval = active_refresh_sec()
     now = _now()
     done = 0
-    for row in _active_rows():
+    since_iso = _iso(now - timedelta(seconds=win))
+    before_iso = _iso(now - timedelta(seconds=interval))
+    for row in _active_rows(since_iso, before_iso):
         rk = row.get("repo_key") or ""
         if not rk:
             continue
