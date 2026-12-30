@@ -12,7 +12,7 @@ def encrypt_plugin_credential_vault(dry_run: bool = False) -> dict:
 
 
 MIGRATION = {
-    "version": "202612290003",
+    "version": "202612300001",
     "name": "encrypt-plugin-credential-vault-secrets",
     "kind": "backfill",
     "fn": encrypt_plugin_credential_vault,
