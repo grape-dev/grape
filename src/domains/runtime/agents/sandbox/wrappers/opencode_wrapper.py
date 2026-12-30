@@ -67,9 +67,17 @@ def main():
             _attempt_timeout = min(_attempt_timeout, max(0.0, _remaining))
         _waf_attempts += 1
         _waf = {}
+        _prev_sid = _sid
         _exit, _stderr, _sid = run_once(
             _run_cmd, _attempt_timeout, cwd, "opencode", stdin_text=prompt,
             waf_result=_waf)
+        # A blocked attempt can produce no sessionID event (e.g. 418 on the
+        # first resume call). Keep the previous session so retries stay in
+        # the same conversation; when the engine reports a new sessionID it
+        # wins (the existing session-replaced path). This is a conservative
+        # "do not lose context" choice, not an exact session-boundary claim.
+        if not _sid:
+            _sid = _prev_sid
         if _waf.get("blocked"):
             if _retry_started is None:
                 _retry_started = time.monotonic()

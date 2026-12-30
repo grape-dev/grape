@@ -104,6 +104,30 @@ def test_egress_probe_redacts_private_ip_and_internal_host_in_curl_output():
     assert "to redacted-host" in msg and "toredacted" not in msg
 
 
+def test_probe_redact_text_keeps_ports_and_curl_keywords():
+    assert cw._probe_redact_text("Resolving timed out 10.1.2.3:53") == (
+        "Resolving timed out redacted-host:53")
+    assert cw._probe_redact_text("host=api.internal:8443") == (
+        "host=redacted-host:8443")
+    assert cw._probe_redact_text(
+        "curl: (7) Failed to connect to 192.168.0.59 port 443") == (
+        "curl: (7) Failed to connect to redacted-host port 443")
+    assert cw._probe_redact_text("Could not resolve host: api.node.local") == (
+        "Could not resolve host: redacted-host")
+    # Single-label internal hosts which look like English words must still
+    # be redacted; only curl prose ("Resolving timed out ...") is skipped.
+    assert cw._probe_redact_text("could not resolve host: timed") == (
+        "could not resolve host: redacted-host")
+    assert cw._probe_redact_text("host=redis:6379") == (
+        "host=redacted-host:6379")
+    assert cw._probe_redact_text("connected to out:6379") == (
+        "connected to redacted-host:6379")
+    assert cw._probe_redact_text("Failed to connect to port port 80") == (
+        "Failed to connect to redacted-host port 80")
+    assert cw._probe_redact_text("Resolving redis:53") == (
+        "Resolving redacted-host:53")
+
+
 def test_egress_probe_deadline_starts_after_sandbox_prepare(monkeypatch):
     import types
     clock = {"t": 1000.0}

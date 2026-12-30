@@ -682,12 +682,17 @@ def _probe_redact_text(text: str, probe_url: str = "") -> str:
     import re as _re_r
     from urllib.parse import urlsplit as _us
     from src.domains.runtime.engine.payload_guard import redact as _redact
+    import uuid as _uuid
+    _HOST_TOKEN = f"\x01rh:{_uuid.uuid4().hex}\x02"
     s = str(text or "")
     if not s:
         return ""
+    s = s.replace("redacted-host", _HOST_TOKEN)
     _raw_url = str(probe_url or "")
     if _raw_url:
-        s = s.replace(_raw_url, _probe_endpoint_display(_raw_url))
+        _display = _probe_endpoint_display(_raw_url).replace(
+            "redacted-host", _HOST_TOKEN)
+        s = s.replace(_raw_url, _display)
         try:
             _raw_host = (_us(_raw_url).hostname or "").strip().lower()
         except Exception:
@@ -695,7 +700,7 @@ def _probe_redact_text(text: str, probe_url: str = "") -> str:
         if _raw_host and _host_is_internal(_raw_host):
             s = _re_r.sub(
                 r"(?i)(?<![A-Za-z0-9.-])" + _re_r.escape(_raw_host)
-                + r"(?![A-Za-z0-9.-])", "redacted-host", s)
+                + r"(?![A-Za-z0-9.-])", lambda _m: _HOST_TOKEN, s)
 
     def _ip_repl(match):
         token = match.group(0)
@@ -705,7 +710,7 @@ def _probe_redact_text(text: str, probe_url: str = "") -> str:
             return token
         if (ip.is_private or ip.is_loopback or ip.is_link_local
                 or ip.is_reserved or ip.is_multicast):
-            return "redacted-host"
+            return _HOST_TOKEN
         return token
 
     s = _re_r.sub(
@@ -713,21 +718,40 @@ def _probe_redact_text(text: str, probe_url: str = "") -> str:
     s = _re_r.sub(
         r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
         r"(?:local|internal|svc|lan|localdomain|home\.arpa)\b",
-        "redacted-host", s)
+        lambda _m: _HOST_TOKEN, s)
     s = _re_r.sub(
-        r"(?i)\b(?:[a-z0-9-]+\.){0,2}cluster\.local\b", "redacted-host", s)
-    s = _re_r.sub(r"(?i)\blocalhost\b", "redacted-host", s)
+        r"(?i)\b(?:[a-z0-9-]+\.){0,2}cluster\.local\b",
+        lambda _m: _HOST_TOKEN, s)
+    s = _re_r.sub(r"(?i)\blocalhost\b", lambda _m: _HOST_TOKEN, s)
 
-    def _curl_host_repl(match):
+    def _host_token_repl(match):
         token = match.group(2)
         if _host_is_internal(token):
-            return match.group(0)[:match.start(2) - match.start(0)] + "redacted-host"
+            return (match.group(0)[:match.start(2) - match.start(0)]
+                    + _HOST_TOKEN)
+        return match.group(0)
+
+    # Phrases whose following token is always a host position: no word
+    # blacklist, otherwise real single-label hosts (redis/timed/port/out)
+    # would leak.
+    s = _re_r.sub(
+        r"(?i)\b(could not resolve host:|failed to connect to|"
+        r"connected to|host[=:])\s*([A-Za-z0-9_.-]+)",
+        _host_token_repl, s)
+
+    # "Resolving <host>:<port>" is a host only when followed by :port;
+    # "Resolving timed out ..." is curl prose and must not be touched.
+    def _resolving_host_repl(match):
+        token = match.group(1)
+        if _host_is_internal(token):
+            return (match.group(0)[:match.start(1) - match.start(0)]
+                    + _HOST_TOKEN)
         return match.group(0)
 
     s = _re_r.sub(
-        r"(?i)\b(could not resolve host:|failed to connect to|"
-        r"connected to|resolving|host:)\s*([A-Za-z0-9_.-]+)",
-        _curl_host_repl, s)
+        r"(?i)\bresolving\s+([A-Za-z0-9_.-]+)(?=:\d+)",
+        _resolving_host_repl, s)
+    s = s.replace(_HOST_TOKEN, "redacted-host")
     return _redact(s)
 
 
