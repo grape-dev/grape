@@ -25,8 +25,9 @@
 
 - `_command_index` 与 `_segment_command_parts` 改用 `word_tokens` 切词、`strip_quotes`
   还原命令词与启动器词，命令名与 `payload_guard` 其余还原入口同口径。
-- `_strip_quotes` 委派到 `strip_quotes`：先 `undouble_quotes(...).strip()`，再剥除残余未配对
-  的边沿引号（`strip("\"'")`），消除三处还原对同一词给出不同结果。
+- 删除 `_strip_quotes`，各调用点直接改走 `shell_lex.strip_quotes`：先
+  `undouble_quotes(...).strip()`，再剥除残余未配对的边沿引号（`strip("\"'")`），消除
+  各处还原对同一词给出不同结果。
 - `unwrap_quotes` 不再固定三层：循环剥离直到首尾不再成对，终止由串长严格递减保证。
 - `_inline_script` 的内联脚本还原改用 `undouble_quotes`，与词法还原口径一致。
 - `_command_basename` 改走 `shell_lex.strip_quotes(tok).rsplit("/", 1)[-1]`，与
@@ -38,7 +39,8 @@
 
 - `scan` / `is_blocked` / `blocked_kinds` 签名与返回值不变。
 - 引号内文本不做二次命令解析的既有语义保持不变（切段仍为引号感知）。
-- 保留 `payload_guard._unwrap_quotes` 等私有名引用兼容（委派到统一模块）。
+- 仅保留 `payload_guard._unwrap_quotes` 单个别名（`= shell_lex.unwrap_quotes`）供按私有名
+  引用的调用方兼容。
 
 ## 测试
 
