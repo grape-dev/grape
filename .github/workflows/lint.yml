@@ -1418,9 +1418,11 @@ jobs:
         # unverified」「本地 direct 引擎仍拒绝」「config key_env 指名变量已提供即算
         # env 提供」「agent 注册循环传递 runtime_type」四条断言面被改坏都不会变红。
         # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        # Issue #8485：Hermes .env provider 加载（含空白值口径）套件同步登记。
         run: |
           python -m pytest -q tests/runtime/test_issue_6021_provider_check.py \
-                            tests/runtime/test_issue_4346_session_guard.py
+                            tests/runtime/test_issue_4346_session_guard.py \
+                            tests/runtime/test_issue_8485_hermes_dotenv_provider_check.py
       - name: "Terminal sandbox kill / shared credential delete idempotent semantics (issue #6994)"
         # Issue #6994：三处「目标不存在/已终态」操作的 405→200 幂等语义只由本套件守护，
         # 本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中——终态短路被撤销、
