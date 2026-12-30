@@ -66,7 +66,7 @@ A scope can contain units from multiple kinds and multiple producers; producer i
 
 - Any hosted repository can have a repository scope created on first use (event, upload, or explicit publication by an authorized principal).
 - Automatic collection requires its own source configuration, but that configuration is not a prerequisite for reading, uploading, publishing, or governance of the scope.
-- Repository access is checked against the authenticated principal and the repository; organization access is checked against the principal and the organization.
+- Repository access is checked against the authenticated principal and the repository, including organizations the repository is associated with; organization access is checked against the principal and the organization.
 
 ### 3.1 Ownership of documents and cross-scope context
 
@@ -205,7 +205,9 @@ Validation requires every evidence citation to be verified in the same contribut
 
 The transport-neutral protocol is `ContextKind` in `src/domains/context/aci/protocols.py`; `AgentContextInterface` combines `ContextConsumer`, `ContextProducer`, and `ContextGovernance`. The only extractor implementation in this delivery is the HTTP LLM extractor behind the extractor port; worker-task extraction is not part of the engine.
 
-The issue kind maps issue webhook events to `issue:<number>` unit keys, hashes the issue snapshot and comments, builds an extraction request, validates the model output, and produces `source`, `summary`, and `overview` artifacts for the issue unit.
+The issue kind maps issue webhook events to `issue:<number>` unit keys, hashes the issue snapshot and comments, builds an extraction request, validates the model output, and produces `source`, `summary`, `overview`, and `evidence` artifacts for the issue unit; the `evidence` artifact carries a JSON document mapping each manifest claim id to its statement, while the manifest claims reference the issue citation. Extraction validates the structured output and, when a field is missing or empty (for example a claim without a statement), sends the validation error back to the model for one bounded correction round before failing the job. Every claim statement is kept: `GRAPE_CONTEXT_LLM_MAX_CLAIMS` defaults to `0`, meaning no claim-count truncation; a positive value caps the number of claims retained. An extracted issue with no claims produces no claim entities rather than a placeholder claim without a statement.
+
+The knowledge kind produces `knowledge:<source_key>` unit keys from a generic source snapshot. Event-derived kind instances accept triggers that map a platform event to a source key; for issue-derived knowledge the close trigger maps an issue close to `issue:<number>`, and the source adapter returns a snapshot carrying `source_key` and `source_type`. The extractor validates `summary`, a free-form Markdown `overview`, and `knowledge` items with an id, statement, and optional section label, then publishes `summary`, `overview`, and `evidence` artifacts; claims reference the snapshot citation. Every knowledge statement is kept: `GRAPE_CONTEXT_LLM_MAX_KNOWLEDGE_ITEMS` defaults to `0`, meaning no item-count truncation; a positive value caps the number of knowledge items retained. Any source type can register its own source adapter under its `source_key` prefix (for example `issue:` or a future `chat:`) without changing the kind. When extraction returns an empty knowledge array, an existing unit for that source is retired rather than replaced with empty content, and an empty plan is a successful no-op that records the source hash. A snapshot without `source_key` is rejected as invalid rather than treated as empty knowledge. A `knowledge:` unit stays inside the scope it was derived for.
 
 ### 7.1 Repository context model
 
@@ -251,6 +253,8 @@ Task runtimes consume context through ACI-C rather than from Git branch state.
 - The first `Resolve` may record its version on the task for reproducibility. The task record does not store context bytes.
 - If the scope has no published version, the unit has not been generated, or the principal cannot read it, the read returns a uniform not-found result and the task continues without context; task startup does not block on generation.
 - Because the runtime reads from the platform rather than the branch, the same view does not depend on the worktree state of the task.
+
+Scope discovery is a host-level API outside ACI-C: `GET /api/context/scopes` pages the readable published scopes for the authenticated principal (`scope`, `kind`, `current_version`, `ceiling`) with a keyset cursor over the scope column. Membership candidates are resolved from repository and organization tables, and each candidate is filtered through the context policy read decision (including the authz capability check when authz is enabled); only scopes with a current published version are returned. ACI-C calls still require one explicit scope; callers may use the discovery result to drive per-scope reads or searches.
 
 ## 10. Governance
 
@@ -306,6 +310,9 @@ These constraints apply to storage and access paths, not only to tuning:
 - `Cite` loads the claims and citations needed for the requested unit.
 - Active redaction lookup is one query over the redaction ledger, not a scan of all history; the active set is cached per scope for a short TTL and invalidated by redaction commits.
 - A read does not load the whole scope, all versions, or the whole manifest.
+- Scope discovery pages a bounded candidate set: repository and organization membership candidates are resolved from their own tables and cached for a short TTL, while the published-scope lookup applies the keyset cursor and page bound to the candidates and returns only scopes with a current published version.
+- Kind ownership lookups query unit keys by prefix on the version's artifact index instead of loading every artifact in the scope.
+- Knowledge extraction triggered by an issue close runs as its own source-hash keyed job; the `knowledge:` namespace is resolved by prefix and does not add a table or a scope.
 - Read paths do not call the LLM or upstream source APIs.
 
 ### Writes
@@ -363,7 +370,7 @@ mgmt process
   ├── wiring.py              builds adapters and service
   └── adapters
         db_store   -> src/domains/mgmt/context_store.py (t_context_* rows and publish transaction)
-        policy     -> RepoPolicy -> authz domain (repo.context.read/write/review)
+        policy     -> ContextPolicy -> authz domain (repo.context.read/write/review for repo scopes, org.context.read/write/review for org scopes)
         blob       -> BlobStore over the shared storage abstraction (object/local storage); falls back to t_context_content
         source     -> IssueSourceAdapter -> VCS API for issue snapshots and comments
         extractor  -> LLMExtractor -> LLM HTTP endpoint
@@ -373,7 +380,7 @@ mgmt process
 
 Tables belong to `mgmt` in the table ownership registry while hosted there. Only adapters access mgmt storage and services.
 
-`/api/context/*` routes participate in the global authz PEP middleware and map to `repo.context.read` / `repo.context.write` / `repo.context.review`; the scope is carried in the request query or JSON body and resolves to the repository authz scope. Ingress from the event process reaches the engine through the cross-domain write channel (`cross_write`), not through a direct in-process mgmt call.
+`/api/context/*` routes participate in the global authz PEP middleware and map to `repo.context.read` / `repo.context.write` / `repo.context.review` for repository scopes and `org.context.read` / `org.context.write` / `org.context.review` for organization scopes; the scope (`repo:<provider>:<owner>/<repo>` or `org:<org_id>`) is carried in the request query or JSON body. Repository scopes resolve through repository membership and each organization associated with the repository; organization scopes resolve through organization membership and roles. Ingress from the event process reaches the engine through the cross-domain write channel (`cross_write`), not through a direct in-process mgmt call.
 
 A future move to a separate `context` process changes only:
 

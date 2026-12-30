@@ -44,7 +44,7 @@ def _strip_comment(line: str) -> str:
         elif ch in "\"'":
             quote = ch
             out.append(ch)
-        elif ch == "#":
+        elif ch == "#" and (not out or out[-1].isspace()):
             break
         else:
             out.append(ch)
@@ -241,10 +241,17 @@ def _resolve_env_value(raw, env) -> str:
 
 def _resolve_entry_key(entry: dict, env, key_env_first: bool = True) -> str:
     key_env = entry.get("key_env")
+    api_key_env = str(entry.get("api_key_env") or "").strip()
     if key_env_first and key_env:
         return _resolve_env_value("${%s}" % key_env, env)
-    return (_resolve_env_value(entry.get("api_key"), env)
-            or _resolve_env_value("${%s}" % key_env if key_env else None, env))
+    value = _resolve_env_value(entry.get("api_key"), env)
+    if value:
+        return value
+    if key_env:
+        value = _resolve_env_value("${%s}" % key_env, env)
+    if value:
+        return value
+    return _resolve_env_value("${%s}" % api_key_env if api_key_env else None, env)
 
 
 def _resolve_gateway(model_cfg: dict, cfg: dict, env) -> tuple[str, str]:
@@ -310,10 +317,6 @@ def _resolve_fallback_gateway(entry: dict, cfg: dict, env, default_url: str,
     raw = entry.get("raw") or {}
     base_url = entry.get("base_url") or ""
     api_key = _resolve_entry_key(raw, env, key_env_first=False)
-    if not api_key:
-        api_key_env = str(raw.get("api_key_env") or "").strip()
-        if api_key_env:
-            api_key = env.get(api_key_env, "")
     if base_url:
         if not api_key and default_url and base_url.rstrip("/") == default_url.rstrip("/"):
             api_key = default_key
@@ -336,6 +339,15 @@ def _collect_key_env_names(cfg: dict) -> list[str]:
             if v and v not in seen:
                 seen.add(v)
                 names.append(v)
+        _api = entry.get("api_key")
+        if _api is None:
+            return
+        m = ENV_PATTERN.match(str(_api).strip())
+        if m:
+            v = m.group(1)
+            if v and v not in seen:
+                seen.add(v)
+                names.append(v)
 
     _add(cfg.get("model"))
     for _key in ("providers", "model_aliases", "custom_providers"):
@@ -353,8 +365,40 @@ def _collect_key_env_names(cfg: dict) -> list[str]:
     return names
 
 
+def _read_hermes_dotenv(home: str, names: list[str], warnings: list | None = None) -> dict[str, str]:
+    wanted = {str(n).strip() for n in names if str(n or "").strip()}
+    if not wanted:
+        return {}
+    path = os.path.join(home, ".env")
+    values: dict[str, str] = {}
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                if key not in wanted:
+                    continue
+                value = _unquote(_strip_comment(value.strip())).strip()
+                if value:
+                    values[key] = value
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        if warnings is not None:
+            warnings.append(f"cannot read .env ({e}); provider validation continues without it")
+        return {}
+    return values
+
+
 def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = None) -> dict | None:
-    env = dict(os.environ) if env is None else env
+    env = dict(os.environ) if env is None else dict(env)
     from src.kernel.hermes_home import hermes_home as _hermes_home_path
     home = hermes_home or _hermes_home_path(env)
     config_path = os.path.join(home, "config.yaml")
@@ -368,6 +412,11 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
         return {"config_path": config_path, "default_model": "", "targets": [],
                 "warnings": [f"cannot parse config.yaml ({e}); validation skipped"],
                 "key_env_names": []}
+
+    key_env_names = _collect_key_env_names(cfg)
+    for _k, _v in _read_hermes_dotenv(home, key_env_names, parse_warnings).items():
+        if not str(env.get(_k) or "").strip():
+            env[_k] = _v
 
     model_cfg = cfg.get("model")
     if isinstance(model_cfg, str):
@@ -448,7 +497,7 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
 
     return {"config_path": config_path, "default_model": default_model,
             "targets": targets, "warnings": warnings,
-            "key_env_names": _collect_key_env_names(cfg)}
+            "key_env_names": key_env_names}
 
 
 def gateway_models_url(base_url: str) -> str:

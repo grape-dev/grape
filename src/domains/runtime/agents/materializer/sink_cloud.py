@@ -58,3 +58,9 @@ class CloudSandboxSink:
         if not _upload:
             raise RuntimeError("sandbox has no upload_skill method")
         _upload(obs_url)
+
+    def read_file(self, path: str):
+        _read = getattr(self._sandbox, 'read_file', None)
+        if not _read:
+            return None
+        return _read(path)

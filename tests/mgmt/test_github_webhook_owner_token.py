@@ -88,14 +88,14 @@ class TestHostRepoWiring:
 
     def test_create_hook_secret_is_always_generated(self):
         assert "if not _gh_webhook_secret:" in self.body
-        assert "_secrets.token_urlsafe(32)" in self.body
+        assert "_new_webhook_secret()" in self.body
 
     def test_db_webhook_token_column_written_empty(self):
         assert '_gh_db_wh_token = ""' in self.body
 
     def test_remove_hook_uses_owner_token(self):
-        assert '_hcfg["remove_webhook"](_path_b_owner_token()' in self.body
-        assert '_hcfg["remove_webhook"](api_token' not in self.body
+        assert "remove_args_provider=lambda: (_path_b_owner_token(), owner, repo_name)" in self.body
+        assert "_gh_hook_token = _path_b_owner_token()" in self.body
 
     def test_failure_classified_with_github_dialect(self):
         assert '_classify_host_failure(e, "github_web")' in self.body
@@ -109,7 +109,8 @@ class TestCreateAfterHostWiring:
         assert "_owner_webhook = _owner_webhook_mode(_hcfg, _use_path_b)" in self.body
 
     def test_failure_classification_passes_dialect(self):
-        assert 'classify_host_failure(e, _hcfg.get("webhook_dialect", ""))' in self.body
+        assert '_classify_host_failure(' in self.body
+        assert 'e, _hcfg.get("webhook_dialect", ""), use_path_b=_use_path_b' in self.body
 
 
 class TestRepairHostWiring:
@@ -120,13 +121,14 @@ class TestRepairHostWiring:
         assert "_owner_webhook = _owner_webhook_mode(_cfg, _use_path_b)" in self.body
 
     def test_hook_token_follows_owner_mode(self):
-        assert "_wh_token = api_token if _owner_webhook else bot_token" in self.body
+        assert "_wh_token = api_token if _owner_webhook else _effective_bot_token" in self.body
 
     def test_setup_kwargs_follow_owner_mode(self):
-        assert '_cfg["setup_webhook_kwargs"](_wh_password, bot_token, _owner_webhook)' in self.body
+        assert '_cfg["setup_webhook_kwargs"](_wh_password, _effective_bot_token, _owner_webhook)' in self.body
 
     def test_failure_classification_passes_dialect(self):
-        assert 'classify_host_failure(_we, _cfg.get("webhook_dialect", ""))' in self.body
+        assert '_classify_host_failure(' in self.body
+        assert '_we, _cfg.get("webhook_dialect", ""), use_path_b=_use_path_b' in self.body
 
 
 class TestDialectScopedClassification:
@@ -450,6 +452,8 @@ class TestHostRepoGithubBehavior:
             f"github_webhook_token 列应写空串（验签走 secret），实际 {row!r}")
         assert row.get("webhook_secret") == secret, "落库 secret 必须与建 hook 用的一致"
         assert row.get("webhook_id") == 4787
+        assert "agent_identity" not in row, (
+            f"github 托管不得向 managed_repos 传未知 agent_identity 列: {row!r}")
 
         self._clean()
 

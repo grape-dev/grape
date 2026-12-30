@@ -1,16 +1,25 @@
 
 import json
+import os
 import asyncio
 import logging
+import tempfile
 
 from src.domains.runtime.engine.skill_materialize import (
     FALLBACK_FILENAME,
     SKILL_MD_FILENAME,
     _normalize_rel_path,
+    classify_skill_entry,
+    format_skill_materialize_failure,
+    is_skill_text_file,
     parse_skill_md_references_text,
+    read_skill_version_text,
+    repull_registered_skill,
+    skill_entry_text_readable,
     skill_fallback_notice_text,
     skill_recovery_hint_text,
     split_obs_reference,
+    strip_utf8_bom_text,
     validate_skill_files,
 )
 from .skill_dir_guard import _DEFAULT_PROBE, resolve_skill_dir, verify_materialized_dir
@@ -62,16 +71,19 @@ class SkillMaterializer:
     async def materialize(self, task: dict, prompt: str) -> str:
         _skill_obs_url = self._env.get("SKILL_OBS_URL", "")
         _skill_name = str(task.get("skill") or "").strip()
+        _skill_id = int(task.get("skill_id") or 0)
         _skills, _ref_keys = self._split_skill_files(task.get("skill_files", ""))
         # 落盘裁决含只读 git 子进程，入口无条件在线程池预热并缓存（Issue #7035）：
         # 后续写入端、降级分支与 {{SKILL_DIR}} 替换端只读缓存；即使仅 OBS 引用或
         # prompt 无占位符，也不在事件循环内同步触发 git 探测。
         await asyncio.to_thread(self._skill_target_dir)
+        _version = self._first_version(_skills, _skill_name)
 
         if not _skill_obs_url and not _skills:
             if _ref_keys:
                 return await self._degrade(
-                    task, prompt, self._reference_only_reason(_ref_keys), list(_ref_keys))
+                    task, prompt, self._reference_only_reason(_ref_keys), list(_ref_keys),
+                    skill_id=_skill_id, version=_version)
             if _skill_name:
                 log.warning(f"{self._log_tag}skill '{_skill_name}' bound without any "
                             f"materializable source (no SKILL_OBS_URL, no skill_files)")
@@ -80,51 +92,105 @@ class SkillMaterializer:
             return self._replace_skill_dir(prompt)
 
         _materialized = False
+        _empty_names: set = set()
+        _degrade_reason = ""
 
         if _skill_obs_url:
             try:
                 await asyncio.to_thread(self._sink.upload_skill, _skill_obs_url)
-                log.info(f"{self._log_tag}skill uploaded: url={_skill_obs_url[:60]}")
-                await self._progress(MaterializeStage.SKILL_UPLOADED, f"url={_skill_obs_url[:60]}")
-                _materialized = True
+                _unreadable = await asyncio.to_thread(
+                    self._unreadable_entries,
+                    self._skill_names(task, _skills, _ref_keys))
+                if _unreadable:
+                    _empty_names.update(_unreadable)
+                    _degrade_reason = self._empty_entry_reason("OBS upload", _unreadable)
+                    log.warning(f"{self._log_tag}{_degrade_reason}")
+                    await self._progress(MaterializeStage.SKILL_MATERIALIZE_FAIL,
+                                         _degrade_reason)
+                else:
+                    log.info(f"{self._log_tag}skill uploaded: url={_skill_obs_url[:60]}")
+                    await self._progress(MaterializeStage.SKILL_UPLOADED, f"url={_skill_obs_url[:60]}")
+                    _materialized = True
             except Exception as e:
                 log.warning(f"{self._log_tag}skill OBS upload failed, fallback to skill_files: {e}")
                 await self._progress(MaterializeStage.SKILL_UPLOAD_FAIL, f"err={e}")
 
-        _degrade_reason = ""
         _written: dict = {}
         _missing_refs: dict = {}
         if not _materialized and _skills:
-            _incomplete = self._incomplete_skill_files(_skills)
+            _incomplete, _empty_inline = self._incomplete_skill_files(_skills)
             if _incomplete:
-                _reason = f"skill_files incomplete: {'; '.join(_incomplete)}"
+                _reason = format_skill_materialize_failure(
+                    _skill_name, self._missing_entry_names(_skills),
+                    f"skill_files incomplete: {'; '.join(_incomplete)}",
+                    skill_id=_skill_id, version=_version)
                 log.warning(f"{self._log_tag}{_reason}")
                 await self._progress(MaterializeStage.SKILL_MATERIALIZE_FAIL, _reason)
                 raise SkillMaterializeError(_reason)
+            for _name in _empty_inline:
+                _skills.pop(_name, None)
+            if _empty_inline:
+                _empty_names.update(_empty_inline)
+                _degrade_reason = self._empty_entry_reason("inline payload", _empty_inline)
+                log.warning(f"{self._log_tag}{_degrade_reason}")
+                await self._progress(MaterializeStage.SKILL_MATERIALIZE_FAIL,
+                                     _degrade_reason)
             _written, _failures = await self._write_skill_files(_skills)
             _missing_md = sorted(n for n, rels in _written.items()
                                  if SKILL_MD_FILENAME not in rels)
             _absent = sorted(set(_skills) - set(_written))
             _missing_refs = self._missing_references(_skills, _written)
             if not _failures and not _missing_md and not _missing_refs:
-                _count = sum(len(rels) for rels in _written.values())
-                log.info(f"{self._log_tag}skill_files materialized: files={_count}")
-                await self._progress(MaterializeStage.SKILL_MATERIALIZED, f"files={_count}")
-                _materialized = True
+                _unreadable = await asyncio.to_thread(
+                    self._unreadable_entries, list(_written))
+                if _unreadable:
+                    _degrade_reason = self._empty_entry_reason("write", _unreadable)
+                    for _name in _unreadable:
+                        _written.pop(_name, None)
+                    _empty_names.update(_unreadable)
+                    log.warning(f"{self._log_tag}{_degrade_reason}")
+                _resolved_empty = bool(_empty_names)
+                _empty_names.difference_update(_written)
+                if not _empty_names:
+                    _count = sum(len(rels) for rels in _written.values())
+                    log.info(f"{self._log_tag}skill_files materialized: files={_count}")
+                    await self._progress(MaterializeStage.SKILL_MATERIALIZED, f"files={_count}")
+                    if _resolved_empty:
+                        task["_skill_materialize"] = {
+                            "status": "recovered",
+                            "detail": (f"empty {SKILL_MD_FILENAME} recovered by "
+                                       f"inline skill_files"),
+                            "skill_dir": self._skill_target_dir(),
+                            "skill_id": int(task.get("skill_id") or 0),
+                        }
+                    _materialized = True
             else:
-                _degrade_reason = self._incomplete_reason(
-                    _failures, _missing_md, _absent, _missing_refs)
+                _missing_list = sorted(set(_absent) | set(_missing_md))
+                for _refs in _missing_refs.values():
+                    for _ref in _refs:
+                        if _ref not in _missing_list:
+                            _missing_list.append(_ref)
+                _degrade_reason = format_skill_materialize_failure(
+                    _skill_name, _missing_list,
+                    self._incomplete_reason(_failures, _missing_md, _absent, _missing_refs),
+                    skill_id=_skill_id, version=_version)
                 log.warning(f"{self._log_tag}skill_files materialize incomplete: {_degrade_reason}")
 
         if not _materialized:
-            if _skill_obs_url:
+            if _empty_names:
+                _recovered = await self._repull_registered_skill(task)
+                if _recovered:
+                    return self._replace_skill_dir(prompt)
+            if _skill_obs_url and not _empty_names:
                 await self._progress(MaterializeStage.SKILL_FAIL, "OBS + skill_files both failed")
                 raise SkillMaterializeError(
                     f"skill materialize failed: OBS upload failed + "
                     f"{_degrade_reason or 'no inline skill_files'}"
                 )
-            return await self._degrade(task, prompt, _degrade_reason, list(_skills),
-                                       _written, _missing_refs)
+            _degrade_names = list(dict.fromkeys([*_skills, *sorted(_empty_names)]))
+            return await self._degrade(task, prompt, _degrade_reason, _degrade_names,
+                                       _written, _missing_refs,
+                                       skill_id=_skill_id, version=_version)
 
         # 物化后自检（Issue #7035）：落盘目录在 git 工作树内时，`git status --porcelain`
         # 不应因本次物化新增改动；非空只清理本次写入清单内的未跟踪产物并记 WARNING，不阻断任务。
@@ -135,6 +201,143 @@ class SkillMaterializer:
             probe=self._probe(), written=self._written_manifest(_written))
 
         return self._replace_skill_dir(prompt)
+
+    def _skill_names(self, task: dict, skills: dict, ref_keys: dict) -> list:
+        _bound = str(task.get("skill") or "").strip()
+        _names = ([_bound] if _bound else []) + list(skills) + list(ref_keys)
+        return list(dict.fromkeys(n for n in _names if n))
+
+    @staticmethod
+    def _empty_entry_reason(stage: str, names: list) -> str:
+        return (f"empty or unreadable {SKILL_MD_FILENAME} after {stage} "
+                f"for: {', '.join(names)}")
+
+    def _entry_readable(self, skill_name: str) -> bool:
+        """读回已落盘的 SKILL.md 判内容；不可读回按不可验证处理（fail-closed）。"""
+        _read = getattr(self._sink, "read_file", None)
+        if not callable(_read):
+            log.warning(f"{self._log_tag}sink lacks read_file; cannot verify "
+                        f"{skill_name}/{SKILL_MD_FILENAME}")
+            return False
+        _path = f"{self._skill_target_dir()}/{skill_name}/{SKILL_MD_FILENAME}"
+        try:
+            _text = _read(_path)
+        except Exception as e:
+            log.warning(f"{self._log_tag}read back {_path} failed: {e}")
+            return False
+        if _text is None:
+            log.warning(f"{self._log_tag}read back {_path} returned no content")
+            return False
+        return skill_entry_text_readable(_text)
+
+    def _unreadable_entries(self, names: list) -> list:
+        return [_name for _name in names if not self._entry_readable(_name)]
+
+    def _registry_repull_evidence(self, task: dict) -> tuple:
+        _skill_id = int(task.get("skill_id") or 0)
+        _scope = str(task.get("skill_scope") or task.get("scope") or "")
+        _obs_key = ""
+        try:
+            _parsed = json.loads(task.get("skill_files") or "{}")
+        except Exception:
+            _parsed = {}
+        if isinstance(_parsed, dict):
+            for _files in _parsed.values():
+                try:
+                    _body, _key = split_obs_reference(_files)
+                except Exception:
+                    _key = ""
+                if _key:
+                    _obs_key = _key
+                    break
+        _zip_key = _obs_key
+        _source_dir = ""
+        _task_path = str(task.get("skill_path") or "")
+        if _task_path:
+            if os.path.isfile(_task_path):
+                _task_path = os.path.dirname(_task_path)
+            if os.path.isdir(_task_path):
+                _source_dir = _task_path
+        if _skill_id:
+            try:
+                from src.domains.mgmt.public import get_skill_by_id, get_skill_path
+                _sk = get_skill_by_id(_skill_id) or {}
+                if _sk:
+                    _scope = str(_sk.get("scope") or _scope)
+                    _key = str(_sk.get("file_path") or "")
+                    if _key:
+                        _zip_key = _key
+                    _path = get_skill_path(_skill_id)
+                    if _path and os.path.isfile(_path):
+                        _source_dir = _source_dir or os.path.dirname(_path)
+            except Exception as e:
+                log.warning(f"{self._log_tag}skill registry evidence resolve failed: {e}")
+        _fetch_zip = None
+        if _zip_key:
+            from src.domains.runtime.storage import get_skill_zip_bytes
+            _fetch_zip = lambda: get_skill_zip_bytes(_zip_key)
+        return _skill_id, _scope, _fetch_zip, _source_dir
+
+    async def _repull_registered_skill(self, task: dict) -> bool:
+        _name = str(task.get("skill") or "").strip()
+        if not _name:
+            return False
+        try:
+            _sid, _scope, _fetch_zip, _source_dir = self._registry_repull_evidence(task)
+        except Exception as e:
+            log.warning(f"{self._log_tag}skill re-pull evidence resolve failed: {e}")
+            return False
+        if not (_sid or _scope or _fetch_zip or _source_dir):
+            log.warning(f"{self._log_tag}skill re-pull skipped: no registry source for '{_name}'")
+            return False
+        with tempfile.TemporaryDirectory(prefix="grape-skill-repull-") as _tmp:
+            _out = await asyncio.to_thread(
+                repull_registered_skill, _tmp, _name,
+                skill_id=_sid, scope=_scope, fetch_zip=_fetch_zip,
+                source_dir=_source_dir, stage="cloud_sandbox")
+            if _out.get("status") != "ok":
+                log.warning(f"{self._log_tag}skill re-pull failed for '{_name}': "
+                            f"status={_out.get('status')} detail={(_out.get('detail') or '-')[:200]}")
+                return False
+            _root = os.path.join(_tmp, _name)
+            _entries = []
+            for _dirpath, _dirnames, _filenames in os.walk(_root):
+                _dirnames.sort()
+                for _fn in sorted(_filenames):
+                    _full = os.path.join(_dirpath, _fn)
+                    _rel = os.path.relpath(_full, _root).replace(os.sep, "/")
+                    try:
+                        with open(_full, "rb") as _fh:
+                            _raw = _fh.read()
+                    except Exception as e:
+                        log.warning(f"{self._log_tag}skill re-pull read failed: {_rel}: {e}")
+                        return False
+                    if is_skill_text_file(_rel, _raw):
+                        _entries.append((_rel, strip_utf8_bom_text(_raw.decode("utf-8"))))
+                    else:
+                        _entries.append((_rel, _raw))
+            if not _entries:
+                log.warning(f"{self._log_tag}skill re-pull produced no files for '{_name}'")
+                return False
+            _skill_dir = self._skill_target_dir()
+            for _rel, _content in _entries:
+                await asyncio.to_thread(
+                    self._sink.write_file, _skill_dir, f"{_name}/{_rel}", _content)
+        _unreadable = await asyncio.to_thread(self._unreadable_entries, [_name])
+        if _unreadable:
+            log.warning(f"{self._log_tag}{self._empty_entry_reason('re-pull', _unreadable)}")
+            return False
+        task["_skill_materialize"] = {
+            "status": "recovered",
+            "detail": f"empty SKILL.md recovered by re-pull from {_out.get('source') or 'registry'}",
+            "skill_dir": _skill_dir,
+            "skill_id": _sid,
+        }
+        await self._progress(MaterializeStage.SKILL_MATERIALIZED,
+                             "recovered by re-pull")
+        log.info(f"{self._log_tag}skill entry empty, recovered by re-pull "
+                 f"source={_out.get('source') or 'registry'}")
+        return True
 
     def _split_skill_files(self, raw) -> tuple[dict, dict]:
         if not raw:
@@ -179,7 +382,7 @@ class SkillMaterializer:
             _landed, _skill_failed = await self._write_entries(_skill_dir, _safe_name, _body)
             _written.setdefault(_safe_name, []).extend(_landed)
             _failures.extend(_skill_failed)
-            if _entry and not _skill_failed:
+            if _entry:
                 try:
                     await self._write_entry(_skill_dir, _safe_name, SKILL_MD_FILENAME, _entry)
                     _written[_safe_name].append(SKILL_MD_FILENAME)
@@ -202,8 +405,9 @@ class SkillMaterializer:
     async def _write_entry(self, skill_dir: str, safe_name: str, rel: str,
                            content: str) -> None:
         _safe_rel = _normalize_rel_path(rel)
+        _text = strip_utf8_bom_text(content if isinstance(content, str) else str(content))
         await asyncio.to_thread(
-            self._sink.write_file, skill_dir, f"{safe_name}/{_safe_rel}", content)
+            self._sink.write_file, skill_dir, f"{safe_name}/{_safe_rel}", _text)
 
     @staticmethod
     def _missing_references(skills: dict, written: dict) -> dict:
@@ -228,13 +432,44 @@ class SkillMaterializer:
         return _missing
 
     @staticmethod
-    def _incomplete_skill_files(skills: dict) -> list:
-        _bad: list = []
+    def _skill_version(files: dict) -> str:
+        for rel, content in (files or {}).items():
+            if _is_entry_rel(rel):
+                return read_skill_version_text(content if isinstance(content, str) else "")
+        return ""
+
+    @classmethod
+    def _first_version(cls, skills: dict, bound: str = "") -> str:
+        names = ([bound] if bound in skills else []) + [n for n in skills if n != bound]
+        for name in names:
+            version = cls._skill_version(skills.get(name) or {})
+            if version:
+                return version
+        return ""
+
+    @staticmethod
+    def _missing_entry_names(skills: dict) -> list:
+        missing = []
         for _name, files in skills.items():
+            _ok, _absent = validate_skill_files(files, _name)
+            if not _ok:
+                for item in _absent:
+                    if item not in missing:
+                        missing.append(item)
+        return missing
+
+    @staticmethod
+    def _incomplete_skill_files(skills: dict) -> tuple:
+        _bad: list = []
+        _empty: list = []
+        for _name, files in skills.items():
+            if classify_skill_entry(files) == "empty":
+                _empty.append(_name)
+                continue
             _ok, _missing = validate_skill_files(files, _name)
             if not _ok:
                 _bad.append(f"{_name} missing {', '.join(_missing[:10])}")
-        return _bad
+        return _bad, _empty
 
     @staticmethod
     def _reference_only_reason(ref_keys: dict) -> str:
@@ -260,12 +495,14 @@ class SkillMaterializer:
 
     async def _degrade(self, task: dict, prompt: str, reason: str,
                        skill_names: list, written: dict | None = None,
-                       missing_refs: dict | None = None) -> str:
+                       missing_refs: dict | None = None,
+                       *, skill_id: int = 0, version: str = "") -> str:
         _skill_dir = self._skill_target_dir()
         _bound = str(task.get("skill") or "").strip()
         _settled = {n for n, rels in (written or {}).items() if SKILL_MD_FILENAME in rels}
         await self._progress(MaterializeStage.SKILL_MATERIALIZE_FAIL, reason)
         _marked: list = []
+        _missing = sorted({rel for refs in (missing_refs or {}).values() for rel in refs})
         for _name in dict.fromkeys([n for n in [*skill_names, _bound] if n]):
             try:
                 _safe_name = _normalize_rel_path(_name)
@@ -277,20 +514,25 @@ class SkillMaterializer:
                 await asyncio.to_thread(
                     self._sink.write_file, _skill_dir,
                     f"{_safe_name}/{FALLBACK_FILENAME}",
-                    skill_fallback_notice_text(_name, reason, "sandbox_materialize", _skill_dir))
+                    skill_fallback_notice_text(
+                        _name, reason, "sandbox_materialize", _skill_dir,
+                        skill_id=skill_id, version=version, missing=_missing))
                 _marked.append(_safe_name)
             except Exception as e:
                 log.warning(f"{self._log_tag}fallback notice write failed for {_name}: {e}")
         task["_skill_materialize"] = {"status": "degraded", "detail": reason,
-                                      "skill_dir": _skill_dir}
+                                      "skill_dir": _skill_dir,
+                                      "skill_id": int(skill_id or task.get("skill_id") or 0),
+                                      "version": version, "missing": _missing}
         return self._replace_skill_dir(prompt) + self._degrade_notice(
             _skill_dir, reason, _marked, _settled, set((missing_refs or {})),
-            skill_name=_bound)
+            skill_name=_bound, skill_id=skill_id, version=version)
 
     @staticmethod
     def _degrade_notice(skill_dir: str, reason: str, fallback_written: list,
                         entry_landed: set, refs_missing: set,
-                        skill_name: str = "") -> str:
+                        skill_name: str = "", *, skill_id: int = 0,
+                        version: str = "") -> str:
         _states = []
         if fallback_written:
             _states.append(
@@ -301,12 +543,29 @@ class SkillMaterializer:
             _states.append(
                 f"{SKILL_MD_FILENAME} landed for: {', '.join(_partial)}, but the references "
                 f"it declares are missing; do not follow the references in it.")
+        _entry_only = sorted(entry_landed - set(_partial))
+        if _entry_only:
+            _states.append(
+                f"{SKILL_MD_FILENAME} landed for: {', '.join(_entry_only)}, but the package "
+                f"is incomplete; some files failed to materialize.")
         if not _states:
             _states.append("No skill content was written to the skill directory.")
+        _ids = []
+        if int(skill_id or 0):
+            _ids.append(f"skill_id={int(skill_id)}")
+        if version:
+            _ids.append(f"version={version}")
+        _id_text = (" " + " ".join(_ids)) if _ids else ""
         _name = (skill_name or (fallback_written[0] if fallback_written else "")
                  or "<skill>")
-        return (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
-                f"(degraded): {reason}. {' '.join(_states)} "
+        _guidance = ""
+        if int(skill_id or 0):
+            _guidance = (f"Read the bound skill directly by id "
+                         f"(`grape skills detail --skill_id {int(skill_id)} --json-out`) "
+                         f"or resolve it by name (`grape skills search --q <skill> --json-out`) "
+                         f"before proceeding. ")
+        return (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
+                f"{_id_text} (degraded): {reason}. {' '.join(_states)} {_guidance}"
                 f"{skill_recovery_hint_text(_name, skill_dir)}")
 
     def _skill_target_dir(self) -> str:

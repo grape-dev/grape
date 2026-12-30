@@ -1,6 +1,7 @@
 from src.kernel.audit.decorators import audited
 from src.kernel.subgroup_routing import add_subgroup_routes
 
+import inspect
 import os
 
 import re
@@ -35,10 +36,19 @@ from src.kernel.profiling import feature_profile
 from src.kernel.db_errors import DB_ERRORS
 from src.kernel.id_gen import uuid7_str
 from src.kernel.issue_ident import (
-    native_issue_number, normalize_issue_ident, is_actionable_issue_number,
-    is_synthetic_card_ident, synthetic_card_kind,
+    SYNTHETIC_CARD_STAGE, native_issue_number, normalize_issue_ident,
+    is_actionable_issue_number, is_synthetic_card_ident, synthetic_card_kind,
 )  # Issue #3055
 from src.domains.runtime.text_integrity import assert_text_integrity
+from src.domains.runtime.search_policy import (
+    SearchTimeoutError as _SearchTimeoutError,
+    is_search_timeout_error as _is_search_timeout_error,
+    run_search as _run_search,
+    search_max_results as _search_max_results,
+    search_timeout_detail as _search_timeout_detail,
+    search_timeout_seconds as _search_timeout_seconds,
+)
+from src.domains.runtime.search_sql import issue_search_clause as _issue_search_clause
 
 
 _issues_write_total = None
@@ -653,11 +663,11 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-_PR_SUB_CACHE_TTL = _env_float("GRAPE_PR_SUB_CACHE_TTL", 5.0)
+_PR_SUB_CACHE_TTL = _env_float("GRAPE_PR_SUB_CACHE_TTL", 30.0)
 _PR_SUMMARY_REVIEW_QUERY_MAX_PRS = 100
 _PR_SUMMARY_DETAIL_QUERY_MAX_PRS = 200
 _PR_SUMMARY_SINGLE_FLIGHT_WAIT_SECONDS = _env_float(
-    "GRAPE_PR_SUMMARY_FLIGHT_TIMEOUT", _PR_SUB_CACHE_TTL)
+    "GRAPE_PR_SUMMARY_FLIGHT_TIMEOUT", 5.0)
 _PR_SUB_CACHE_MAX_KEYS = 64
 _PR_SUB_CACHE: dict = {}
 _PR_SUB_CACHE_LOCK = _th_cache.Lock()
@@ -1149,12 +1159,36 @@ def _pr_subscription_card(pr_num: int, ev: dict, *, task_status: str,
     }
 
 
+
+
 def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                                   event_seq: int = 0,
                                   cache: bool = False,
                                   light: bool = False,
                                   pr_numbers: "list[int] | None" = None,
                                   pr_number: int = 0) -> list[dict]:
+    """查 PR 订阅事件（issue_id LIKE '#pr_%'），按 PR 号聚合为伪卡片。
+
+    `scene_filter` / `event_seq` 只在诊断端点按所选失败轮次收窄事实；看板卡片
+    始终用缺省（最新失败）口径。
+
+    `pr_numbers` 给定时把过滤下推到 SQL（issue_id = '#pr_{n}' OR issue_id LIKE
+    '#pr|_{n}|_%' ESCAPE '|'），只取目标 PR 的轮次——诊断/处置端点与分页回填
+    不再全仓 IN 扫描（A4 #2403）。  CS4-03：LIKE 中 `_` 是单字符通配符，
+    `#pr_11_%` 会误匹配 `#pr_110_scene`（`_` 吃掉 `0`）；用 ESCAPE '|' 转义
+    字面下划线（mysql_compat 规则 3）。空列表明确返回空，不退化成全仓扫描。
+
+    `light=True`（Issue #7789）：跳过 result/failure_info/payload 读取、补偿归因、
+    审核点/介入票据/任务状态与失败诊断组装，只返回排序/过滤/查重所需的轻量卡片；
+    卡片状态仍按处置登记推导 disposed，排序与过滤口径不变。
+
+    结果可按入参元组做进程内缓存（`cache=True`，`GRAPE_PR_SUB_CACHE_TTL` 可调，<=0 关闭），
+    只给列表页这类「高频轮询 + 短 TTL 内卡片本来就允许滞后」的读路径开；处置/诊断端点
+    必须拿库里的最新轮次（同一请求里刚标记完就要看 remaining），一律走缺省不缓存。
+    空结果不缓存——读失败会落成空列表，缓存它会把一次瞬时故障放大成整个 TTL 的空白卡片。
+    命中时返回逐卡浅拷贝：调用方给卡片补 attachments/creator 之类的顶层键不会回写缓存，
+    卡片里的事件列表按只读使用。
+    """
     _narrowed_nums: list[int] = []
     if pr_numbers is not None:
         _narrowed_nums = sorted({int(n) for n in pr_numbers if int(n or 0) > 0})
@@ -1189,6 +1223,11 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
     items = []
     _degraded = False
     placeholders = ",".join("?" * len(repo_keys))
+    # 纯读出锁：PR 订阅事件是全仓扫描（实测 7k 行 + display_meta），原实现整段
+    # 持进程级 db_lock 2~4.5s，是本机所有路由排队的主因（见 db_read.py）。
+    # A4 收窄：pr_numbers 给定时 SQL 只取目标 PR 行，不再全仓 LIKE '#pr_%'。
+    # CS4-03：LIKE 下划线转义——`#pr|_11|_%` ESCAPE '|' 只匹配字面 `#pr_11_*`，
+    # 不再误命中 `#pr_110_*` 等前缀相同的兄弟 PR（mysql_compat 规则 3：ESCAPE '|' 双方言安全）。
     if _narrowed:
         _ev_cond = " OR ".join("(issue_id=? OR issue_id LIKE ? ESCAPE '|')" for _ in _narrowed_nums)
         _ev_params: list = []
@@ -1222,11 +1261,17 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                 (*repo_keys, *_ev_params))
             rows = c.fetchall()
             _observe_pr_summary_rows(len(rows))
+            # Issue #1938：补偿归因（PR 订阅卡片同口径标注「系统补偿，原始回报丢失」）
             _cascade_map = {}
             if rows and not light:
                 from src.domains.runtime.engine import cascade as _cascade
                 _cascade_map = _cascade.fetch_display_meta(
                     c, [r[0] for r in rows], {r[0]: (r[9] or "") for r in rows})
+            # Issue #5246：复用同一持锁块取 PR 订阅审核点载体行（不新增持锁查询）。
+            # A4 收窄：pr_numbers 给定时只取目标 PR 的载体行。
+            # CS3-08：issue_number 有两形态——锚点 `pr_{n}` 和载体 `pr_{n}_{scene}`；
+            # `issue_number=?` 只匹配锚点会漏载体行。改用 LIKE 'pr|_{n}|_%' ESCAPE
+            # '|' 同时匹配两种，且不误命中 `pr_{n}0_*` 等兄弟 PR（mysql_compat 规则 3）。
             if not light:
                 try:
                     if _narrowed:
@@ -1246,8 +1291,13 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                         (*repo_keys, *_iv_params))
                     _review_rows = c.fetchall()
                 except Exception:
+                    # 审核点载体行读失败 → 卡片 review_point 为空，属降级结果：
+                    # 打标后不进缓存，避免这次瞬时故障被放大成整个 TTL（NR 条件 2）。
                     _degraded = True
                     _review_rows = []
+            # Issue #6789：失败处置与介入建单票据。两张表只服务诊断，读失败只降级
+            # 诊断事实，不得清空 PR 订阅卡片（与上方事件查询分开守卫）。
+            # A4 收窄：pr_numbers 给定时只取目标 PR 的处置/票据行。
             try:
                 if _narrowed:
                     _pr_in = f" AND pr_number IN ({','.join('?' * len(_narrowed_nums))})"
@@ -1264,6 +1314,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                         f"FROM grape_t_pr_intervention_ticket WHERE repo_key IN ({placeholders}){_pr_in}",
                         (*repo_keys, *(_narrowed_nums if _narrowed else [])))
                     _ticket_rows = c.fetchall()
+                    # 关联介入单结论/证据：按介入单号取该单最近完成事件，供办结后自动带出。
                     _iv_nums = sorted({str(_t[2]) for _t in _ticket_rows if _t[2]})
                     if _iv_nums:
                         _iv_ph = ",".join("?" * len(_iv_nums))
@@ -1276,6 +1327,7 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                 log.warning("issues: PR failure disposition/ticket query failed", exc_info=True)
                 _degraded = True
                 _disposition_rows, _ticket_rows, _intervention_rows = [], [], []
+            # 任务是否实际启动：只读 agent_tasks 的 started_at/status，按事件 seq 归属。
             if not light:
                 _seqs = [int(r[0]) for r in rows] if rows else []
                 if _seqs:
@@ -1350,11 +1402,14 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
                     _ev["failure_info"] = {}
             elif not isinstance(_ev["failure_info"], dict):
                 _ev["failure_info"] = {}
+            # Issue #6789：从 payload/result 提取目标/受审版本，供版本变化判定；payload
+            # 只在本函数内解析，不写入事件字典，避免随 qa_history 下发撑大响应。
             _ev["_ver"] = _pr_versions_from_event(
                 r[15] if len(r) > 15 else "", _ev.get("result"), _ev.get("summary"))
         else:
             _ev["failure_info"] = {}
             _ev["_ver"] = {}
+        # Issue #1938：补偿记录显式标注，不计入 Agent 答复结论口径
         _cm = _cascade_map.get(r[0]) or {}
         _ev["cascade"] = _cm
         _ev["result_kind"] = _cm.get("result_kind", "agent")
@@ -1374,6 +1429,8 @@ def _query_pr_subscription_events(repo_keys: list[str], scene_filter: str = "",
 
     from src.domains.runtime.pipeline_status import derive_review_status as _derive_review_status
     _review_map = _pr_card_review_map(_review_rows)
+    # Issue #6441：触发人昵称按 actor 集合一次批量查（与 _query_tasks 同口径）；
+    # 无账号/无昵称为空串，前端回退账号名。详情路径经 _attach_person_nicknames 已有同源昵称。
     if light:
         _actor_nick_map = {}
     else:
@@ -2255,7 +2312,30 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
 _ATTACH_FLIGHT_WAIT_SECONDS = _env_float("GRAPE_ISSUE_ATTACH_FLIGHT_TIMEOUT", 5.0)
 _ATTACH_CACHE: dict[tuple, tuple[float, dict]] = {}
 _ATTACH_LOCK = __import__("threading").Lock()
-_ATTACH_TTL = 15.0
+_ATTACH_TTL = 30.0
+# Default 8 aligns with repo I/O concurrency precedents: GRAPE_LEDGER_MAX_WORKERS
+# (repogit.py:7818), repos.py:484, local_probe.py:140. See docs/issue-7793/pending-values.md.
+_ATTACH_LIST_CONCURRENCY = 8
+_ra_raw = os.environ.get("GRAPE_ISSUE_ATTACH_LIST_CONCURRENCY")
+if _ra_raw and str(_ra_raw).strip():
+    try:
+        _ra_val = int(float(_ra_raw))
+    except (TypeError, ValueError, OverflowError):
+        log.warning(f"GRAPE_ISSUE_ATTACH_LIST_CONCURRENCY={_ra_raw!r} 不是数值，回退默认 8")
+    else:
+        if _ra_val < 1:
+            log.warning(f"GRAPE_ISSUE_ATTACH_LIST_CONCURRENCY={_ra_raw!r} < 1，收敛到 1")
+            _ra_val = 1
+        _ATTACH_LIST_CONCURRENCY = _ra_val
+
+
+def _list_attach_prefix(storage, prefix: str) -> list[dict]:
+    items: list[dict] = []
+    cursor: str | None = ""
+    while cursor is not None:
+        page, cursor = storage.list_objects_with_meta(prefix, cursor=cursor, limit=1000)
+        items.extend(page or [])
+    return items
 
 
 def _attach_cache_clear() -> None:
@@ -2283,10 +2363,20 @@ def _issue_attachment_targets(repo_keys: list[str]) -> list[tuple[str, str]]:
 _ATTACH_INFLIGHT: dict[tuple, dict] = {}
 
 
-def _issue_attachments_batch(repo_keys: list[str]) -> dict[str, list[dict]]:
+def _normalized_attachment_numbers(numbers) -> "tuple[str, ...] | None":
+    """Normalize an optional issue-number page filter for attachment batch reads."""
+    if numbers is None:
+        return None
+    return tuple(sorted({str(n).strip() for n in numbers if str(n or "").strip()}))
+
+
+def _issue_attachments_batch(repo_keys: list[str], numbers=None) -> dict[str, list[dict]]:
     import copy as _copy
     import time as _time
-    _ck = (tuple(sorted(repo_keys or [])),)
+    _nums = _normalized_attachment_numbers(numbers)
+    _ck = (tuple(sorted(repo_keys or [])), _nums)
+    if _nums is not None and not _nums:
+        return {}
     _now = _time.time()
     _hit = _ATTACH_CACHE.get(_ck)
     if _hit and (_now - _hit[0]) < _ATTACH_TTL:
@@ -2311,15 +2401,16 @@ def _issue_attachments_batch(repo_keys: list[str]) -> dict[str, list[dict]]:
             log.warning(
                 f"issues: attachment batch single-flight timed out after "
                 f"{_ATTACH_FLIGHT_WAIT_SECONDS}s; serving uncached")
-            return _issue_attachments_batch_uncached(repo_keys)
+            return _issue_attachments_batch_uncached(repo_keys, numbers=_nums)[0]
         return _copy.deepcopy(flight["result"])
     try:
-        _fresh = _issue_attachments_batch_uncached(repo_keys)
-        with _ATTACH_LOCK:
-            _ATTACH_CACHE[_ck] = (_now, _copy.deepcopy(_fresh))
-            if len(_ATTACH_CACHE) > 32:
-                for _k in list(_ATTACH_CACHE)[:-32]:
-                    _ATTACH_CACHE.pop(_k, None)
+        _fresh, _degraded = _issue_attachments_batch_uncached(repo_keys, numbers=_nums)
+        if not _degraded:
+            with _ATTACH_LOCK:
+                _ATTACH_CACHE[_ck] = (_now, _copy.deepcopy(_fresh))
+                if len(_ATTACH_CACHE) > 32:
+                    for _k in list(_ATTACH_CACHE)[:-32]:
+                        _ATTACH_CACHE.pop(_k, None)
         flight["result"] = _fresh
         return _fresh
     except Exception as exc:
@@ -2331,8 +2422,25 @@ def _issue_attachments_batch(repo_keys: list[str]) -> dict[str, list[dict]]:
         flight["event"].set()
 
 
-def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[dict]]:
+def _issue_attachments_batch_uncached(repo_keys: list[str], numbers=None) -> tuple[dict[str, list[dict]], bool]:
+    """Issue #648 性能修复：按仓库前缀一次 ListObjects 拉全量附件清单，内存按 issue 编号分组。
+
+    原实现（_issue_attachments）逐卡调一次 OBS list（~16-110ms），几百卡串行 = 十几秒，
+    是需求中心列表接口慢的根因（#648 引入）。OBS/本地两种后端均走 storage 一次前缀枚举。
+    返回 {issue_number_str: [ {filename,url,size,is_image}, ... ]}，无附件的编号不在 map 中。
+    分页 cursor 循环拉全量（OBS 单次 max_keys=1000）。
+
+    Issue #7033：候选 repo_key 先经 `_issue_attachment_targets` 归并为唯一存储前缀，
+    多平台别名不再重复枚举同一批对象；附件判据走 `_attach_filename`，与清单接口同口径。
+    Issue #7789：`numbers` 非 None 时按当前页各 issue 编号构造各自
+    `{prefix}/{number}/` 前缀并发枚举（有限并发，受 GRAPE_ISSUE_ATTACH_LIST_CONCURRENCY 控制），
+    分页列表不再扫全仓附件前缀。
+    """
+    _nums = _normalized_attachment_numbers(numbers)
+    if _nums is not None and not _nums:
+        return {}, False
     result: dict[str, list[dict]] = {}
+    _degraded = False
     for owner, rname in _issue_attachment_targets(repo_keys):
         try:
             import os as _os
@@ -2345,36 +2453,57 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                 prefix_key = _attach_obs_key(owner, rname, "", "").rstrip("/")
                 _prefix = prefix_key.rsplit("issue_attachments/", 1)[-1]
                 _prefix = f"issue_attachments/{_prefix}".rstrip("/") + "/"
-                _prefixes = [_prefix]
-                _items: list[dict] = []
-                for _list_prefix in _prefixes:
-                    _cursor: str | None = ""
-                    while _cursor is not None:
-                        page, _cursor = storage.list_objects_with_meta(
-                            _list_prefix, cursor=_cursor, limit=1000)
-                        _items.extend(page or [])
-                for item in _items:
-                    rel = (item.get("key") or "")
-                    if rel.startswith(_prefix):
-                        rel = rel[len(_prefix):]
-                    if not _attach_filename(rel):
-                        continue
-                    parts = rel.split("/", 1)
-                    if len(parts) != 2 or not parts[0]:
-                        continue
-                    num, fname = parts
-                    ext = _os.path.splitext(fname)[1].lower()
-                    result.setdefault(num, []).append({
-                        "filename": fname,
-                        "url": _attach_url(owner, rname, num, fname, storage=storage),
-                        "size": item.get("size", 0),
-                        "is_image": ext in _ATTACH_IMAGE_EXTS,
-                    })
+                if _nums is not None:
+                    import concurrent.futures as _cf
+                    _num_prefixes = [(n, f"{_prefix}{n}/") for n in _nums]
+                    with _cf.ThreadPoolExecutor(
+                            max_workers=max(1, min(_ATTACH_LIST_CONCURRENCY, len(_num_prefixes)))) as _pool:
+                        _futs = {_pool.submit(_list_attach_prefix, storage, p): n
+                                 for n, p in _num_prefixes}
+                        for _fut in _cf.as_completed(_futs):
+                            _num = _futs[_fut]
+                            try:
+                                _items = _fut.result()
+                            except Exception as _fe:
+                                log.warning(f"issues: attachment enumerate failed issue #{_num} prefix={_prefix}: {_fe}")
+                                _degraded = True
+                                continue
+                            for item in _items:
+                                fname = (item.get("key") or "").rsplit("/", 1)[-1]
+                                if not _attach_filename(fname):
+                                    continue
+                                ext = _os.path.splitext(fname)[1].lower()
+                                result.setdefault(_num, []).append({
+                                    "filename": fname,
+                                    "url": _attach_url(owner, rname, _num, fname, storage=storage),
+                                    "size": item.get("size", 0),
+                                    "is_image": ext in _ATTACH_IMAGE_EXTS,
+                                })
+                else:
+                    _items = _list_attach_prefix(storage, _prefix)
+                    for item in _items:
+                        rel = (item.get("key") or "")
+                        if rel.startswith(_prefix):
+                            rel = rel[len(_prefix):]
+                        if not _attach_filename(rel):
+                            continue
+                        parts = rel.split("/", 1)
+                        if len(parts) != 2 or not parts[0]:
+                            continue
+                        num, fname = parts
+                        ext = _os.path.splitext(fname)[1].lower()
+                        result.setdefault(num, []).append({
+                            "filename": fname,
+                            "url": _attach_url(owner, rname, num, fname, storage=storage),
+                            "size": item.get("size", 0),
+                            "is_image": ext in _ATTACH_IMAGE_EXTS,
+                        })
             else:
                 from src.domains.runtime.issues_center import _attach_base_dir, _attach_url
                 base = _attach_base_dir(owner, rname, "")
                 if _os.path.isdir(base):
-                    _entries = _os.listdir(base)
+                    _entries = (_os.listdir(base) if _nums is None
+                                else [n for n in _nums if _os.path.isdir(_os.path.join(base, n))])
                     for num in _entries:
                         d = _os.path.join(base, num)
                         if not _os.path.isdir(d):
@@ -2392,8 +2521,9 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                             })
         except Exception as e:
             log.warning(f"issues: attachments batch failed repo={owner}/{rname}: {e}")
+            _degraded = True
             continue
-    return result
+    return result, _degraded
 
 def _issue_attachments(repo_keys: list[str], issue_number) -> list[dict]:
     if issue_number is None or str(issue_number).strip() == "":
@@ -3780,8 +3910,13 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         if not row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
         status, repo_key, issue_number = row[0], row[1], row[2]
+        if status == "processing":
+            return {"ok": True, "issue_id": issue_id, "resumed": False,
+                    "dispatch": "skipped", "status": status}
         if status not in RESUME_SOURCE_STATUSES:
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消、失败或等待输入的需求可恢复"})
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": f"仅已取消、失败或等待输入的需求可恢复（当前状态：{status}）"})
 
     out = await asyncio.to_thread(issue_resume_core, repo_key, issue_number, issue_id=issue_id)
     if out.get("dispatch") == "failed":
@@ -5802,10 +5937,35 @@ def _count_issues(where: str, params: list, label: str = "issues") -> int | None
             c.execute(sql, params)
             return c.fetchone()[0]
     except Exception as e:
+        if _is_search_timeout_error(e):
+            raise
         log.warning(f"{label}: count failed: {e} [{_count_failure_context()}]")
         return None
 
+
+def _search_timeout_guard(fn):
+    """Bounded server-side timeout for q search endpoints (Issue #7793)."""
+    _sig = inspect.signature(fn)
+
+    @_ft_cache.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            _q = str(_sig.bind_partial(*args, **kwargs).arguments.get("q") or "").strip()
+        except TypeError:
+            _q = ""
+        if not _q:
+            return fn(*args, **kwargs)
+        try:
+            return _run_search(lambda _dl: fn(*args, **kwargs), label=fn.__name__)
+        except _SearchTimeoutError as exc:
+            raise HTTPException(
+                status_code=504, detail=_search_timeout_detail(exc)) from exc
+
+    return wrapper
+
+
 @router.get("/mine", operation_id="issues_mine", summary="My issues (personal dimension)", description="My issues (issue-center personal dimension), enriched with scene/stage/is_running/agent_statuses. Issue #2082 paging (semantics unified with issues_list/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), is clamped to a max of 100 and 0 means explicit full list. With per_page>0 the response carries total/page/per_page/has_more (total counts the filtered set).")
+@_search_timeout_guard
 def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|disposed|)?$"),
                     repo_key: str = Query("", description="按仓库过滤"),
                     sort_order: str = Query("desc", pattern="^(desc|asc)$", description="按创建时间排序方向"),
@@ -5858,10 +6018,9 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     if isinstance(scene_id, str) and scene_id:
         clauses.append("scene_id=?")
         params.append(scene_id.strip())
-    _q = (q or "").strip()
-    if _q:
-        clauses.append("(title LIKE ? OR issue_number LIKE ?)")
-        params.extend([f"%{_q}%", f"%{_q}%"])
+    # Issue #926 / #7793：q 服务端过滤（FTS/FULLTEXT 索引，短词回退 LIKE）
+    _issue_search_clause(q, clauses, params)
+    # 组织隔离
     if _filter_org_id:
         clauses.append("org_id=?")
         params.append(_filter_org_id)
@@ -5873,6 +6032,9 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     if mode == "default":
         _order_by = f"{_status_order_sql()}, created_at {_order_dir}"
     page, per_page = resolve_issues_page_params(page, per_page)
+    _search_cap = _search_max_results() if str(q or "").strip() else None
+    if _search_cap is not None and per_page > 0:
+        per_page = min(per_page, _search_cap)
     if per_page > 0:
         _total = _count_issues(where, params, label="issues mine")
         issues_out = _query_tasks(where, params, _order_by, include_user_id=False,
@@ -5884,7 +6046,9 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
         return {"issues": issues_out, "sort_order": sort_order, "mode": mode,
                 "page": page, "per_page": per_page, "total": _total,
                 "has_more": (page - 1) * per_page + len(issues_out) < _total}
-    issues_out = _query_tasks(where, params, _order_by, include_user_id=False)
+    issues_out = _query_tasks(
+        where, params, _order_by, include_user_id=False,
+        **({"limit": _search_cap} if _search_cap is not None else {}))
     return {"issues": issues_out, "sort_order": sort_order, "mode": mode}
 
 _STATUS_PRIORITY = {"active": 0, "processing": 1, "awaiting_input": 2, "pending_review": 3, "failed": 4}
@@ -5941,7 +6105,25 @@ def _runtime_status_write_gen():
     return getattr(_main, "total_changes", None)
 
 
-def _issue_status_by_ids(ids: list[int]) -> dict:
+def _normalized_issue_stage(issue_number, stage) -> str:
+    if is_synthetic_card_ident(str(issue_number or "")):
+        return SYNTHETIC_CARD_STAGE
+    return (stage or "").strip() or "vod"
+
+
+def _snapshot_status(value):
+    if isinstance(value, tuple):
+        return value[0] if value else None
+    return value
+
+
+def _snapshot_stage(value):
+    if isinstance(value, tuple) and len(value) > 1:
+        return value[1]
+    return None
+
+
+def _issue_state_by_ids(ids: list[int]) -> dict:
     _ids = sorted({int(i) for i in ids})
     if not _ids:
         return {}
@@ -5959,25 +6141,28 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
             return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
     _queried = _missing if _reuse else _ids
 
-    def _read_status_rows(subset):
+    def _read_state_rows(subset):
         rows: list = []
         with runtime_read(_rt_db) as c:
             for _start in range(0, len(subset), _ISSUE_STATUS_REFRESH_CHUNK):
                 _part = subset[_start:_start + _ISSUE_STATUS_REFRESH_CHUNK]
                 c.execute(
-                    f"SELECT id, status FROM issue WHERE id IN ({','.join('?' * len(_part))})",
+                    f"SELECT id, status, stage, issue_number FROM issue WHERE id IN ({','.join('?' * len(_part))})",
                     _part)
                 rows.extend(c.fetchall())
         return rows
 
-    _rows = _read_status_rows(_queried)
+    _rows = _read_state_rows(_queried)
     _total_after = _runtime_status_write_gen()
     if _reuse and _total_after != _total and _queried != _ids:
-        _rows = _read_status_rows(_ids)
+        _rows = _read_state_rows(_ids)
         _total_after = _runtime_status_write_gen()
     _fresh = {i: None for i in _ids}
     for _r in _rows:
-        _fresh[int(_r[0])] = issue_status_text(_r[1])
+        _fresh[int(_r[0])] = (
+            issue_status_text(_r[1]),
+            _normalized_issue_stage(_r[3] if len(_r) > 3 else "", _r[2] if len(_r) > 2 else ""),
+        )
     with _issue_status_snapshot_lock:
         _stable = _total_after == _total
         if not _reuse:
@@ -5990,7 +6175,10 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
             return _fresh
         if _stable:
             for _r in _rows:
-                _issue_status_snapshot["data"][int(_r[0])] = issue_status_text(_r[1])
+                _issue_status_snapshot["data"][int(_r[0])] = (
+                    issue_status_text(_r[1]),
+                    _normalized_issue_stage(_r[3] if len(_r) > 3 else "", _r[2] if len(_r) > 2 else ""),
+                )
             for i in _queried:
                 if i not in _issue_status_snapshot["data"]:
                     _issue_status_snapshot["data"][i] = None
@@ -5999,9 +6187,22 @@ def _issue_status_by_ids(ids: list[int]) -> dict:
         return _fresh
 
 
+def _issue_status_by_ids(ids: list[int]) -> dict:
+    return {i: _snapshot_status(v) for i, v in _issue_state_by_ids(ids).items()}
+
+
+def _issue_stage_by_ids(ids: list[int]) -> dict:
+    return {i: _snapshot_stage(v) for i, v in _issue_state_by_ids(ids).items()}
+
+
 def _cached_list_is_current(payload) -> bool:
+    """Verify cached card status/stage still match authoritative issue rows."""
     try:
         _items = payload.get("issues") if isinstance(payload, dict) else None
+        if not isinstance(_items, list):
+            _cols = payload.get("columns") if isinstance(payload, dict) else None
+            _items = ([_it for _lst in _cols.values() if isinstance(_lst, list) for _it in _lst]
+                      if isinstance(_cols, dict) else None)
         if not isinstance(_items, list) or not _items:
             return True
         _pairs = []
@@ -6011,18 +6212,22 @@ def _cached_list_is_current(payload) -> bool:
             _id = _it.get("id")
             if _id is None or not str(_id).isdigit():
                 continue
-            _pairs.append((int(_id), issue_status_text(_it.get("status"))))
+            _pairs.append((int(_id), issue_status_text(_it.get("status")),
+                           _it.get("stage") if "stage" in _it else None))
         if not _pairs:
             return True
         _live = _issue_status_by_ids([p[0] for p in _pairs])
-        for _id, _cached in _pairs:
+        _live_stage = _issue_stage_by_ids([p[0] for p in _pairs]) if any(
+            p[2] is not None for p in _pairs) else {}
+        for _id, _cached, _cached_stage in _pairs:
             if _live.get(_id) is None or _live.get(_id) != _cached:
+                return False
+            if _cached_stage is not None and _live_stage.get(_id) != str(_cached_stage or ""):
                 return False
         return True
     except Exception as _e:
         log.warning(f"issues: cached list freshness check failed, recompute: {_e}")
         return False
-
 
 def _repo_live_keys(repo_keys: list[str]) -> list[str]:
     _keys = list(dict.fromkeys(str(k) for k in (repo_keys or []) if k))
@@ -6042,7 +6247,6 @@ def _repo_live_keys(repo_keys: list[str]) -> list[str]:
         log.debug(f"issues: live repo probe failed: {_e}")
     return _keys
 
-
 def _list_cache_predicate(predicate):
     def deco(fn):
         fn._list_cache_predicate = predicate
@@ -6050,7 +6254,7 @@ def _list_cache_predicate(predicate):
     return deco
 
 
-def _cached_repo_list(ttl: float = 5.0):
+def _cached_repo_list(ttl: float = 30.0):
     def deco(fn):
         _cache: dict = {}
         _inflight: dict = {}
@@ -6070,6 +6274,9 @@ def _cached_repo_list(ttl: float = 5.0):
                 return fn(*args, **kwargs)
             _u = kwargs.get("user") or {}
             _uid = (_u.get("id") if isinstance(_u, dict) else None) or ""
+            # 组织上下文参与缓存键：同一用户同一仓库在个人空间/不同团队组织下
+            # 看到的集合不同（org 过滤在函数内按 user["org_id"] 决定），漏掉会在
+            # 切组织后 30s 内复用上一组织的结果（跨仓/跨组织串数据）。
             _org_ctx = (
                 str(_u.get("org_id") or ""),
                 str(_u.get("org_role") or ""),
@@ -6086,6 +6293,8 @@ def _cached_repo_list(ttl: float = 5.0):
                 _uid,
                 _org_ctx,
                 _provider,
+                str(_search_max_results()),
+                str(_search_timeout_seconds()),
                 tuple(str(a) for a in args),
                 tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "user")),
             )
@@ -6186,6 +6395,7 @@ def create_production_release_endpoint(issue_id: int, body: _ProductionReleaseBo
     repo/候选SHA/目标环境/验收引用，parent=本需求），子单 stage=sre 直通标准流水线
     到 sre 执行部署，子单终态 release_result 即发布结果三分支；零状态机改动、零平行表。
 
+
     PR #799 R4 保留：本端点为同步 def（FastAPI 自动调度线程池执行）——派发链路
     （a2a_endpoint，60s 超时）不再阻塞事件循环，派发慢时全站 API 不受影响。
     """
@@ -6253,7 +6463,8 @@ def list_production_releases(issue_id: int, user: dict = Depends(require_no_sess
             "releases": releases, "total": len(releases)}
 
 @router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`. Issue #4923: `status` is an exact match on issue.status with no terminal bucket (completed/failed/cancelled are not merged), and the same single-status filter applies to PR pseudo-cards; `statuses` takes precedence when both `status` and `statuses` are given, so `status=<x>` and `statuses=<x>` return the same set. Issue #6550: synthetic subscription cards (`is_synthetic=true`, empty/zero issue_number) are excluded by default; pass `include_synthetic=1` to return them with `is_synthetic`/`synthetic_kind` marked; PR subscription pseudo-cards (`is_pr_event`) are unaffected.")
-@_cached_repo_list(5.0)
+@_search_timeout_guard
+@_cached_repo_list(30.0)
 @_list_cache_predicate(lambda *a, **k: k.get("fields", "full") != "basic")
 def list_repo_issues(owner: str, repo: str,
                      status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|disposed|)$"),
@@ -6271,6 +6482,32 @@ def list_repo_issues(owner: str, repo: str,
                      include_synthetic: int = Query(0, ge=0, le=1, description="Issue #6550：默认过滤合成订阅卡（is_synthetic=true，如 issue_number 为 0/空的 assignee 订阅卡）；1=审计模式返回并标记 is_synthetic/synthetic_kind。默认 0 只返回真实 Issue。"),
                      fields: str = Query("full", pattern="^(full|basic)$", description="Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。"),
                      user: dict = Depends(require_org_member)):
+    """仓库 Issue 列表（归一：收编原 repo/{owner}/{repo}，复用 _query_tasks 富化 + 事件聚合）。
+
+    - 按 owner/repo 定位仓库，返回全部卡片富化（scene/stage/is_running/agent_statuses）+ events_count/latest_event
+    - 排序按 created_at + 状态优先级（mode 可切换纯时间序）
+    - 行为对齐原 issues_list（仓库 public 读聚合，无显式仓库权限门禁）
+    - Issue #995 VCS 存在性过滤：默认隐藏「已确认删除」（vcs_exists=0 且
+      vcs_checked_at 已核验）的卡片，include_deleted=1 审计返回并标记
+      （vcs_check/is_vcs_deleted 回显）；未核验（vcs_checked_at 空）fail-open
+      不隐藏。过滤条件进同一 WHERE，分页 total/has_more 与过滤集合一致。
+    - Issue #542 三种模式：
+      * per_page>0：真分页（COUNT + LIMIT/OFFSET，响应含 total/page/per_page/has_more）
+        Issue #926：PR 伪卡片并入同一分页窗口（issue 行窗口取 offset+per_page+PR 数，
+        与全量 PR 卡按同排序键合并后切页；total 计入 PR 卡，滚动累计与 total 一致）
+      * 默认（per_page=0，无 status 过滤，recent_terminal>0）：非终态全量 + 终态最近 N 条
+        （分析文档第一步"数据截断"：前端不改也能先受益，翻页再拉走 per_page）
+      * recent_terminal=0 或显式 status 过滤：legacy 全量返回
+    - Issue #926：q（标题/编号 LIKE）与 statuses（逗号分隔多状态）为服务端过滤，
+      PR 伪卡片同口径过滤（statuses 匹配映射后的 task_status）。
+    - Issue #4923：单 status 亦为精确过滤（不并入终态桶），且同样压到 PR 伪卡片；
+      statuses 优先于 status，故 status=<x> 与 statuses=<x> 返回集合一致。
+    - Issue #6550：默认过滤合成订阅卡（is_synthetic=true，issue_number 为 0/空），
+      过滤进同一 WHERE，分页 total/has_more 与过滤后集合同口径；include_synthetic=1
+      审计旁路返回并标记 is_synthetic/synthetic_kind。PR 订阅伪卡片（is_pr_event）不受影响。
+    - Issue #7789：分页路径按当前页编号收窄附件与事件/stage 查询；PR 订阅卡先以轻量
+      投影参与合并排序，切页后只对页内 PR 补全重字段。fields=basic 提供查重轻量投影。
+    """
     from src.domains.runtime.issues_center import _query_tasks, _build_assignee_filter, _build_creator_filter, resolve_issues_page_params
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
@@ -6302,10 +6539,16 @@ def list_repo_issues(owner: str, repo: str,
     if isinstance(scene_id, str) and scene_id:
         clauses.append("scene_id=?")
         params.append(scene_id.strip())
-    if q:
-        clauses.append("(LOWER(title) LIKE ? OR CAST(issue_number AS TEXT) LIKE ?)")
-        _like = f"%{q.lower()}%"
-        params.extend([_like, _like])
+    # Issue #926 / #7793：q 搜索（FTS/FULLTEXT 索引，短词回退 LIKE）
+    _issue_search_clause(q, clauses, params)
+    from src.domains.mgmt.public import is_org_personal_read
+    _org_id = user.get("org_id", 0)
+    _is_personal = is_org_personal_read(_org_id) if _org_id else True
+    _filter_org_id = 0 if _is_personal else _org_id
+    # 组织隔离
+    if _filter_org_id:
+        clauses.append("org_id=?")
+        params.append(_filter_org_id)
     _build_assignee_filter(assignees, clauses, params)
     where = " AND ".join(clauses)
     _order_dir = "DESC" if sort_order == "desc" else "ASC"
@@ -6319,6 +6562,9 @@ def list_repo_issues(owner: str, repo: str,
     _per_page_explicit = per_page is not None
 
     page, per_page = resolve_issues_page_params(page, per_page)
+    _search_cap = _search_max_results() if str(q or "").strip() else None
+    if _search_cap is not None and per_page > 0:
+        per_page = min(per_page, _search_cap)
 
     if recent_terminal is None:
 
@@ -6327,6 +6573,12 @@ def list_repo_issues(owner: str, repo: str,
 
     _total = None
     _page_row_count = None
+    # Issue #926：PR 伪卡片先取（全量聚合，含 q/statuses 同口径过滤），
+    # 分页模式下并入统一 LIMIT/OFFSET 窗口。
+    # Issue #4923：单 status 也要压到 PR 伪卡片上（与 statuses 精确语义一致）。
+    # 此前 PR 卡只受 statuses 过滤，`--status cancelled` 会静默混入 status=completed/
+    # failed 的 PR 卡，total 随之虚高；单值/多值同口径后返回集合才与 statuses 一致。
+    # statuses 优先于 status（与 issue 行 where 子句的互斥判定保持同一优先级）。
     _basic = (fields == "basic")
     _pr_status_filter = statuses_set or ({status} if status else set())
     _pr_light = _basic or per_page > 0
@@ -6338,8 +6590,13 @@ def list_repo_issues(owner: str, repo: str,
         pr_items = _filter_pr_items(_pr_cards, q, _pr_status_filter, scene_id)
         for _pit in pr_items:
             _pit.setdefault("attachments", [])
+            # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
             _pit.setdefault("creator", "")
     if per_page > 0:
+        # ---- 真分页（Issue #926：PR 伪卡片并入统一窗口）----
+        # Issue #926 / #7793：q 走 FTS/FULLTEXT 索引后仍不返精确 total（total=null），
+        # has_more 按"本页是否满页"推断（最多多探一次空页，前端已按 has_more 终止）；
+        # 无 q 时 COUNT 走索引，保持精确值。
         _offset = (page - 1) * per_page
         if _offset > 20000:
             raise HTTPException(status_code=400, detail={
@@ -6347,7 +6604,6 @@ def list_repo_issues(owner: str, repo: str,
                 "message": f"深分页超过上限（偏移 {_offset} 条 > 20000），请用 q / statuses 收窄、调小 per_page 或使用 fields=basic 后再翻页"})
         issues = []
         _page_pr = []
-        _total = None
         _used_summary = False
         if _use_summary_window:
             try:
@@ -6451,6 +6707,11 @@ def list_repo_issues(owner: str, repo: str,
                 for _pit in pr_items:
                     _pit.setdefault("attachments", [])
                     _pit.setdefault("creator", "")
+            # Issue #926：窗口化取数（替代深页 0..offset+per_page+pr 全前缀拉取，O(page) 而非 O(offset)）。
+            # 合并序中 issue 行的全局位次 p 满足 seq-pr ≤ p ≤ seq（pr=PR 卡总数），故页窗口
+            # [_offset, _offset+per_page) 内的 issue 行其 seq 必落在 [max(0,_offset-pr), _offset+per_page)；
+            # 本地合并列表（窗口 issue 行 + 全部 PR 卡）排序后，前缀恰有 min(_offset, pr) 条
+            # 全局位次 < _offset 的多余项，从该位置切片即得全局页窗口。
             _pr_count = len(pr_items)
             _cnt = None if q else _count_issues(where, params)
             _total = None if q else ((0 if _cnt is None else _cnt) + _pr_count)
@@ -6484,28 +6745,47 @@ def list_repo_issues(owner: str, repo: str,
                     for _pit in _page_pr:
                         _pit.setdefault("attachments", [])
                         _pit.setdefault("creator", "")
+
     elif status or statuses_set or recent_terminal <= 0:
-        issues = _query_tasks(where, params, _order_by, include_user_id=True)
+        # ---- legacy 全量（显式 status 过滤 = 调用方明确要该状态全量）----
+        issues = _query_tasks(
+            where, params, _order_by, include_user_id=True,
+            **({"limit": _search_cap} if _search_cap is not None else {}))
     else:
         _nt_where = where + " AND status IN ('active','processing','awaiting_input','pending_review','failed')"
         _t_where = where + " AND status NOT IN ('active','processing','awaiting_input','pending_review','failed')"
-        issues = _query_tasks(_nt_where, params, _order_by, include_user_id=True)
+        _nt_limit = _search_cap
+        _t_limit = recent_terminal
+        if _search_cap is not None:
+            _t_limit = _search_cap if recent_terminal <= 0 else min(recent_terminal, _search_cap)
+        issues = _query_tasks(
+            _nt_where, params, _order_by, include_user_id=True,
+            **({"limit": _nt_limit} if _nt_limit else {}))
         _terminal = _query_tasks(_t_where, params, f"created_at {_order_dir}", include_user_id=True,
-                                 limit=recent_terminal)
+                                 limit=_t_limit if _t_limit > 0 else None)
         issues = issues + _terminal
         if mode == "time" and issues:
             issues.sort(key=lambda it: it.get("created_at") or "", reverse=(sort_order == "desc"))
 
+    # 事件聚合字段 + number/task_status/owner_agent 等别名（原 issues_list 字段兼容）
+    # Issue #542：聚合按返回集合收窄（只格式化返回卡片的 events，不扫全仓事件）。
+    # 空集合原样传下去（空列表 = 本页没有任何编号），不能 `or None`：筛不到任何卡片时
+    # 那一次请求会把该仓全部历史事件读出来分组（整仓 8.7 万行级别）。
     if not _basic:
         _numbers = [str(it.get("issue_number")) for it in issues if it.get("issue_number")]
         group_map = _list_events_by_issue(repo_keys, numbers=_numbers)
         stage_map = _issue_stage_map(repo_keys, numbers=_numbers)
 
-        _attach_map = _issue_attachments_batch(repo_keys)
+        # Issue #926 + #648：仓库级批量附件映射（避免逐卡 OBS list）；分页路径按当前页编号收窄（Issue #7789）
+        _attach_map = (_issue_attachments_batch(repo_keys, numbers=_numbers)
+                       if per_page > 0 else _issue_attachments_batch(repo_keys))
         for it in issues:
             _num = it.get("issue_number")
+            # Issue #6514：保留 _query_tasks 已回填的 number（合成卡为稳定引用）；仅在缺失时兜底。
             it["number"] = it.get("number") or _num
             it["task_status"] = it["task_status"] if "task_status" in it else it.get("status", "")
+            # Issue #6550：合成订阅卡标识（与 issues_center /mine 同源），
+            # 便于 include_synthetic=1 时显式识别；真实 Issue 为 false/空串。
             it["is_synthetic"] = is_synthetic_card_ident(_num)
             it["synthetic_kind"] = synthetic_card_kind(_num)
             _st = stage_map.get(str(_num or "")) or {}
@@ -6513,12 +6793,16 @@ def list_repo_issues(owner: str, repo: str,
             it.setdefault("assignee", _st.get("assignee", ""))
             it.setdefault("parent_issue_id", _st.get("parent_issue_id", ""))
             it.setdefault("is_subtask_mode", _st.get("is_subtask_mode") or 0)
+            # Issue #4341：卡片自带 repo_key 优先（多平台别名逐个构造候选键），
+            # 再退回请求级候选集——桶键为 `<provider>:<ident>`，不再按裸编号取。
             evs = _issue_group_events(
                 group_map, [rk for rk in ([it.get("repo_key") or ""] + repo_keys) if rk],
                 _num) or []
             it["events_count"] = len(evs)
+            # Issue #4162（QA round-14 N2②）：卡片层读失败可区分（不与「无事件」混淆）。
             if _group_read_failed(group_map):
                 it["events_read_error"] = True
+            # P1-E: Slim latest_event to essential fields (reduce response from ~713KB)
             _ev = evs[-1] if evs else None
             if _ev:
                 it["latest_event"] = {
@@ -6529,8 +6813,16 @@ def list_repo_issues(owner: str, repo: str,
                 }
             else:
                 it["latest_event"] = None
+            # P1-E: Remove heavy fields not needed in list view (detail page has /issues/{id}/pipeline)
             it.pop("agent_statuses", None)
             it.pop("task_description", None)
+            # Issue #648：统一列表卡片带附件清单（无附件为 []，前端附件区直接消费）
+            # PR 订阅伪卡片（is_pr_event）编号与 GitCode PR 对应，不是 issue 附件目录编号；
+            # PR 号与同仓 issue 号重合时会命中错误附件目录，显式置 [] 防错配
+            # Issue #926 + #648 合并口径：附件清单走仓库级批量映射（_attach_map，避免逐卡 OBS list）；
+            # 分页模式瘦身——不回 attachments 清单（仅 attachments_count），计数直接取批量映射长度
+            # （无需再走 _issue_attachments_count 的 URL 预签名/元数据构造成本），前端按 count
+            # 判定 count=0 免请求直渲 / count>0 走 /issues/{id}/attachments 异步填充。
             if it.get("is_pr_event"):
                 it["attachments"] = []
                 it["attachments_count"] = 0
@@ -6547,6 +6839,8 @@ def list_repo_issues(owner: str, repo: str,
     else:
         issues.extend(pr_items)
         _merge_sort_items(issues, mode, sort_order)
+        if _search_cap is not None and len(issues) > _search_cap:
+            issues = issues[:_search_cap]
 
     for it in issues:
         it.setdefault("is_synthetic", False)

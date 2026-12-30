@@ -87,6 +87,9 @@ def translate(resource: str, op: str, neutral: dict, ctx: dict) -> dict:
     return base.apply_rules(_RULES.get((resource, op), {}), neutral, ctx)
 
 
+PULL_IDENTITY_DIALECT = "github"
+
+
 def query_state(state: str) -> str:
     return _QUERY_STATE.get(state, state)
 

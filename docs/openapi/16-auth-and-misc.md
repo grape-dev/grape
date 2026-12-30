@@ -77,7 +77,9 @@
 | `type` | string | 否 | `all`（默认）/ `event` / `repo` / `agent` |
 
 | 出参 | `{events: [], repos: [], agents: []}`（仅当前用户有权限访问的仓库事件） |
-| 返回 | 200 |
+| 返回 | 200；504 `{code: "search_timeout", message, timeout_seconds, scope}`（事件/智能体搜索超时，受 `SEARCH_TIMEOUT_SECONDS` 约束） |
+
+> **Issue #7793**：事件、仓库与智能体结果受 `SEARCH_MAX_RESULTS` 上限约束（默认 100）；事件搜索保持 seq 倒序前 10 行候选窗口（可被 `SEARCH_MAX_RESULTS` 进一步压低）；MySQL 侧全文检索使用 ngram parser 并在候选集上叠加精确 LIKE 校验。
 
 ---
 

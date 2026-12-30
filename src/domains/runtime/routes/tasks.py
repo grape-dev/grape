@@ -807,6 +807,20 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
             "artifacts_warnings": _gate_warnings, **_handoff_kv, **_hop_kv}
 
 
+def _token_renew_rejected() -> HTTPException:
+    from src.kernel.auth_sdk.auth_token import (
+        SESSION_TOKEN_FAILURE_ACTIONS, SESSION_TOKEN_FAILURE_HINTS,
+        TOKEN_REVOKED_OR_TASK_FINISHED,
+    )
+    return HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": TOKEN_REVOKED_OR_TASK_FINISHED,
+        "auth_code": TOKEN_REVOKED_OR_TASK_FINISHED,
+        "action": SESSION_TOKEN_FAILURE_ACTIONS[TOKEN_REVOKED_OR_TASK_FINISHED],
+        "message": SESSION_TOKEN_FAILURE_HINTS[TOKEN_REVOKED_OR_TASK_FINISHED],
+    })
+
+
 @router.post("/{task_id}/token/renew", operation_id="tasks_token_renew", summary="Renew task session token (Agent runtime)", description="Rotates the task-level tk_ session token and writes the new value back to agent_tasks.env_extra snapshot. Accepts a valid session token, or an expired-but-unrotated session token (possession proves the session) so an execution that outlived its TTL can self-heal; user/API-key callers need repo ownership. Does not change task state or rerun the node.")
 @audited
 def renew_task_token(task_id: str, request: Request):
@@ -816,7 +830,8 @@ def renew_task_token(task_id: str, request: Request):
     from src.kernel.db_registry import cursor_for
     with cursor_for("runtime") as c:
         row = c.execute(
-            "SELECT repo_key, agent_type FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            "SELECT repo_key, agent_type, status FROM agent_tasks WHERE id=?",
+            (task_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
     task_repo = row[0] or ""
@@ -827,18 +842,16 @@ def renew_task_token(task_id: str, request: Request):
         raise HTTPException(status_code=401, detail={"code": 401,
                                                      "error_code": "NOT_LOGGED_IN",
                                                      "message": "缺少凭据"})
-    from src.kernel.auth_sdk.auth_token import (
-        SESSION_TOKEN_PREFIX, inspect_session_token, verify_session_token,
-    )
+    from src.kernel.auth_sdk.auth_token import SESSION_TOKEN_PREFIX, inspect_session_token
     if raw_token.startswith(SESSION_TOKEN_PREFIX):
-        info = verify_session_token(raw_token)
-        if not info:
-            state = inspect_session_token(raw_token) or {}
-            if state.get("status") != "expired":
-                raise HTTPException(status_code=401, detail={
-                    "code": 401, "error_code": "SESSION_TOKEN_INVALID",
-                    "message": "Invalid or expired session token"})
-            info = state.get("info") or {}
+        state = inspect_session_token(raw_token) or {}
+        if state.get("revoked"):
+            raise _token_renew_rejected()
+        if state.get("status") not in ("valid", "expired"):
+            raise HTTPException(status_code=401, detail={
+                "code": 401, "error_code": "SESSION_TOKEN_INVALID",
+                "message": "Invalid or expired session token"})
+        info = state.get("info") or {}
         if str(info.get("session_key") or "") != task_id:
             raise HTTPException(status_code=403, detail={
                 "code": 403, "message": "无权续签该任务（会话不匹配）"})
@@ -851,6 +864,10 @@ def renew_task_token(task_id: str, request: Request):
         if not is_worker_session(user):
             from src.domains.runtime.routes.repo_access import require_repo_access
             require_repo_access(user, task_repo)
+
+    from src.kernel.task_states import TERMINAL_TASK_STATUSES
+    if str(row[2] or "") in TERMINAL_TASK_STATUSES:
+        raise _token_renew_rejected()
 
     from src.domains.runtime.engine.service import renew_task_session_token
     result = renew_task_session_token(task_id, force=True)

@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 560,
-  "min_endpoint_count": 504,
+  "endpoint_count": 562,
+  "min_endpoint_count": 505,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "voice feedback (#8142) contract; sync dev (6101fbae95) into dev-ch and resolve frontend ratchet/openapi conflicts",
-  "source_commit": "6101fbae95"
+  "change_reason": "sync dev-ch with dev 00b0c7635c",
+  "source_commit": "cadbe41c4d"
 }

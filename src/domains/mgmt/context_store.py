@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import bisect
 import json
 import logging
 import math
@@ -409,6 +410,62 @@ class DbContextStore:
             (scope, version),
         )
         return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
+
+    def artifact_unit_keys_for(
+        self, scope: str, version: int, prefix: str, *, active_only: bool = True,
+    ) -> list[str]:
+        esc = _escape_like(str(prefix or ""))
+        sql = (
+            "SELECT DISTINCT unit_key FROM t_context_artifact "
+            "WHERE scope=? AND version=? AND unit_key>=? AND unit_key<=? "
+            + ("AND status='active' " if active_only else "")
+            + "AND unit_key LIKE ? ESCAPE '!' ORDER BY unit_key"
+        )
+        hi = esc + chr(0x10FFFF)
+        c = self._cursor()
+        try:
+            c.execute(sql, (scope, version, esc, hi, esc + "%"))
+            return [str(row[0]) for row in (c.fetchall() or [])]
+        finally:
+            c.close()
+
+    def published_scopes(
+        self, candidates: list[str], *, after: str = "", limit: int = 50,
+    ) -> tuple[list[tuple[str, str, Optional[int]]], bool]:
+        if not candidates or limit <= 0:
+            return [], False
+        wanted = sorted({str(s) for s in candidates if s})
+        start = bisect.bisect_right(wanted, str(after or ""))
+        if start >= len(wanted):
+            return [], False
+        bound = int(limit)
+        fetch_limit = bound + 1
+        rows: list[tuple[str, str, Optional[int]]] = []
+        c = self._cursor()
+        try:
+            for i in range(start, len(wanted), self.sql_chunk_size):
+                chunk = wanted[i:i + self.sql_chunk_size]
+                marks = ",".join("?" for _ in chunk)
+                c.execute(
+                    "SELECT scope, ceiling, current_version FROM t_context_scope "
+                    f"WHERE scope IN ({marks}) AND current_version IS NOT NULL",
+                    tuple(chunk),
+                )
+                for row in c.fetchall() or []:
+                    scope = str(row[0])
+                    rows.append((
+                        scope,
+                        str(row[1] or ""),
+                        int(row[2]) if row[2] is not None else None,
+                    ))
+                rows.sort(key=lambda row: row[0])
+                if len(rows) > fetch_limit:
+                    del rows[fetch_limit:]
+                if len(rows) >= fetch_limit:
+                    break
+        finally:
+            c.close()
+        return rows[:bound], len(rows) > bound
 
     def artifacts_for_units(
         self, scope: str, version: int, unit_keys: list[str]

@@ -393,7 +393,7 @@ def get_efficiency_flow_board(repo: str = "", weeks: int = 12,
                                bot_names=_efficiency_bot_usernames(),
                                delivery_group=_group)
     except Exception as e:
-        log.warning(f"Dashboard efficiency board failed: {e}")
+        log.error(f"Dashboard efficiency board failed: {e}", exc_info=True)
         return {
             "repo": repo_key_out, "empty": True, "error": "aggregation_failed",
             "summary": {}, "net_flow": {}, "throughput": {},

@@ -1505,39 +1505,37 @@ def save_runtime_plugin_credentials_api(name: str, body: dict, repo: str = "",
 @router.get("/{name}/config", operation_id="plugins_config_get", summary="Get my plugin param defaults",
              description="A4 配置继承链·个人档：读取当前用户对该插件的参数默认值（grape_t_plugin_config_overlays scope=personal）。未配置返回空对象。")
 def get_plugin_config(name: str, user: dict = Depends(get_current_user_or_api_key)):
-    from src.kernel.session_manager import db as _db, db_lock as _dblock
-    with _dblock:
-        row = _db.execute(
-            "SELECT config_json FROM grape_t_plugin_config_overlays WHERE scope='personal' AND scope_key=? AND plugin_id=?",
-            (str(user.get("id", 0)), name)).fetchone()
-    return {"plugin": name, "config": json.loads(row[0]) if row else {}}
+    from src.domains.mgmt.plugin_config.engine import ConfigInheritanceEngine
+    from src.domains.mgmt.plugin_config.mask import mask_config
+    engine = ConfigInheritanceEngine()
+    stored = engine.get_layer_overlay("personal", str(user.get("id", 0)), name)
+    return {"plugin": name, "config": mask_config(stored)}
 
 
 @router.put("/{name}/config", operation_id="plugins_config_put", summary="Save my plugin param defaults",
             description="A4 配置继承链·个人档：保存当前用户对该插件的参数默认值（仅写差异项，config 合并进既有 overlay）。任务运行时 Runner 从继承链现场解析。")
 @audited
 def put_plugin_config(name: str, body: dict, user: dict = Depends(get_current_user_or_api_key)):
-    from src.kernel.session_manager import db as _db, db_lock as _dblock
+    from src.domains.mgmt.plugin_config.engine import ConfigInheritanceEngine
+    from src.domains.mgmt.plugin_config.mask import drop_mask_placeholders, mask_config
     config = (body or {}).get("config")
     if not isinstance(config, dict):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "config 必须是对象（{参数名: 默认值}）"})
     cleaned = {str(k): ("" if v is None else str(v)) for k, v in config.items()}
-    with _dblock:
-        c = _db.cursor()
-        row = c.execute(
-            "SELECT config_json FROM grape_t_plugin_config_overlays WHERE scope='personal' AND scope_key=? AND plugin_id=?",
-            (str(user.get("id", 0)), name)).fetchone()
-        merged = json.loads(row[0]) if row else {}
-        merged.update(cleaned)
-        if row:
-            c.execute("UPDATE grape_t_plugin_config_overlays SET config_json=?, updated_by=? WHERE scope='personal' AND scope_key=? AND plugin_id=?",
-                      (json.dumps(merged, ensure_ascii=False), str(user.get("username") or ""), str(user.get("id", 0)), name))
-        else:
-            c.execute("INSERT INTO grape_t_plugin_config_overlays (id, scope, scope_key, plugin_id, config_json, updated_by) VALUES (?,'personal',?,?,?,?)",
-                      (uuid7_str(), str(user.get("id", 0)), name, json.dumps(merged, ensure_ascii=False), str(user.get("username") or "")))
-        _db.commit()
-    _audit_write("plugin_config_saved", user, plugin=name, keys=sorted(merged.keys()))
-    return {"message": "参数默认值已保存", "plugin": name, "config": merged}
+    engine = ConfigInheritanceEngine()
+    scope_key = str(user.get("id", 0))
+    existing = engine.get_layer_overlay("personal", scope_key, name)
+    merged = {**existing, **drop_mask_placeholders(cleaned, existing)}
+    try:
+        stored = engine.set_layer_overlay(
+            "personal", scope_key, name, merged,
+            updated_by=str(user.get("username") or ""))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": str(e) or "凭据句柄归属不匹配"})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
+    _audit_write("plugin_config_saved", user, plugin=name, keys=sorted(stored.keys()))
+    return {"message": "参数默认值已保存", "plugin": name, "config": mask_config(stored)}
 
 
 @router.get("/{name}/credentials", operation_id="plugins_runtime_get_credentials", summary="Plugin credential existence",

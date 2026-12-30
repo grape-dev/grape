@@ -6469,6 +6469,32 @@
             }
           }
         },
+        "x-session-token-write-fields": [
+          "assignee",
+          "body",
+          "labels",
+          "milestone_id"
+        ],
+        "x-session-token-user-only-fields": [
+          "state"
+        ],
+        "x-session-token-reopen-approval": {
+          "states": [
+            "reopen",
+            "open",
+            "opened"
+          ],
+          "status": "pending_approval",
+          "http_status": 202,
+          "response_fields": [
+            "request_id",
+            "status",
+            "approved",
+            "approve_url",
+            "expires_at"
+          ],
+          "approval": "Issue 归属人或 admin 在 approve_url 确认后，平台以该用户凭据一次性执行 reopen；未批准/超时保持 closed，agent 不接触用户令牌。"
+        },
         "security": [
           {
             "apiKey": []
@@ -7390,7 +7416,7 @@
           "git-repo"
         ],
         "summary": "Get pull request",
-        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.",
+        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7696: source_branch/target_branch/web_url are always present on the response, derived from the upstream PR object (head.ref/base.ref/html_url, with provider-native source_branch/target_branch/web_url fallback) so get is isomorphic with the three fields pulls create returns; each field is an explicit null (never an empty string) when upstream omits it. Issue #8177: sha is also always present on the response (head.sha/sha, with GitLab diff_refs.head_sha fallback), normalized together with source_branch/target_branch/web_url through the provider inbound mapping so get matches list/create; an omitted upstream value is an explicit null. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.",
         "operationId": "gitrepo_pulls_get",
         "parameters": [
           {
@@ -12798,7 +12824,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/agent-runtimes/{rid}": {
@@ -13427,6 +13453,80 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/settings/runtime-credentials/repo-options": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "List selectable repos for credential binding",
+        "description": "Returns the current user's visible managed repos grouped by project/org, optionally filtered to one project and annotated with the bound state of a credential.",
+        "operationId": "settings_runtime_credential_repo_options",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Id"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "cid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Cid"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -30466,6 +30566,79 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/context/scopes": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List readable context scopes (host discovery, paged)",
+        "operationId": "context_scopes",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/context/capabilities": {
       "get": {
         "tags": [
@@ -44995,10 +45168,44 @@
             "type": "string",
             "title": "Valid Until",
             "default": ""
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/CreateApiKeyGrant"
+            },
+            "type": "array",
+            "title": "Grants",
+            "default": []
           }
         },
         "type": "object",
         "title": "CreateApiKeyBody"
+      },
+      "CreateApiKeyGrant": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Capabilities",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "scope"
+        ],
+        "title": "CreateApiKeyGrant"
       },
       "CreateBranchRequest": {
         "properties": {
@@ -45565,6 +45772,11 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
           }
         },
         "type": "object",
@@ -45589,6 +45801,11 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
           }
         },
         "type": "object",
@@ -50300,6 +50517,11 @@
             "title": "Repo Keys",
             "default": []
           },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
+          },
           "cred_type": {
             "type": "string",
             "title": "Cred Type",
@@ -53756,6 +53978,7 @@
       "/api/context/resolve",
       "/api/context/restore-redaction",
       "/api/context/retire",
+      "/api/context/scopes",
       "/api/context/search",
       "/api/context/stage",
       "/api/context/upload",
@@ -53838,6 +54061,7 @@
       "/api/settings/agent-runtimes/{rid}/desired-plugins",
       "/api/settings/llm-credentials/system-status",
       "/api/settings/llm-credentials/{cred_id}/toggle",
+      "/api/settings/runtime-credentials/repo-options",
       "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
       "/api/settings/sandbox-templates/{tpl_id}/probe",
@@ -54069,7 +54293,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 560,
+  "x-endpoint-count": 562,
   "x-groups": [
     "a2a",
     "agents",
@@ -54116,6 +54340,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6101fbae95",
-  "x-generated-at": "2026-12-29T01:17:15.629904+00:00"
+  "x-source-commit": "bb3af78ab7",
+  "x-generated-at": "2026-12-30T03:17:21.874082+00:00"
 }

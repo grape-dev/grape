@@ -1,5 +1,5 @@
 {
-  "total": 264,
+  "total": 239,
   "items": {
     "src/domains/runtime/a2a_aggregate.py::dispatch_inflight_record_by_seq": 1,
     "src/domains/runtime/a2a_dispatch.py::_a2a_session_route": 1,
@@ -236,6 +236,9 @@
     "src/domains/runtime/storage/skill_sync.py::reapply_official_seed_meta": 1,
     "src/domains/runtime/vcs/unreachable_task_convergence.py::sweep_unreachable_repo_tasks_once": 1,
     "src/domains/runtime/webhook_inbox.py::inbox_metrics": 1,
-    "src/domains/runtime/webhook_inbox.py::inbox_stats": 1
+    "src/domains/runtime/webhook_inbox.py::inbox_stats": 1,
+    "src/domains/runtime/event_store.py::find_coding_dispatch_for_baseline_evidence": 1,
+    "src/domains/runtime/issue_intake.py::_close_process_followups_for_pr_impl": 1,
+    "src/domains/runtime/issue_intake.py::find_open_duplicate": 1
   }
 }

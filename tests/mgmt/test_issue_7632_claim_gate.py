@@ -62,6 +62,7 @@ def test_claim_forbidden_is_actionable_403(monkeypatch):
 def _patch_bot_token_owner(monkeypatch, *, host_uid: str, perm) -> "object":
     R, calls = _patch_override(monkeypatch, perm=perm)
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda u, rk: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **kw: None)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_host_user_id",
                         lambda rk: host_uid)
     return R, calls

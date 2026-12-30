@@ -1,4 +1,4 @@
-import os, tempfile, base64, io, time, json, subprocess, urllib.request, urllib.error
+import os, tempfile, base64, io, time, json, subprocess, urllib.request, urllib.error, shutil
 from src.kernel.config import log
 
 _ocr_engine = None
@@ -404,7 +404,8 @@ def _get_video_duration(video_path: str) -> float:
     return 0.0
 
 
-def _extract_keyframes(video_path: str, max_frames: int = _VIDEO_MAX_FRAMES) -> list[str]:
+def _extract_keyframes(video_path: str, max_frames: int = _VIDEO_MAX_FRAMES,
+                       tmp_dir: str = "") -> list[str]:
     duration = _get_video_duration(video_path)
     if duration <= 0:
         duration = _VIDEO_MAX_DURATION
@@ -419,27 +420,37 @@ def _extract_keyframes(video_path: str, max_frames: int = _VIDEO_MAX_FRAMES) -> 
         step = usable / max_frames
         timestamps = [margin + step * (i + 0.5) for i in range(max_frames)]
 
-    tmp_dir = tempfile.mkdtemp(prefix="video_frames_")
+    owns_tmp_dir = not tmp_dir
+    if owns_tmp_dir:
+        tmp_dir = tempfile.mkdtemp(prefix="video_frames_")
     frame_paths = []
+    failed = False
 
-    for i, ts in enumerate(timestamps):
-        out_path = os.path.join(tmp_dir, f"frame_{i:02d}.jpg")
-        try:
-            result = subprocess.run(
-                ["ffmpeg", "-ss", f"{ts:.2f}", "-i", video_path,
-                 "-frames:v", "1", "-vf", "scale=720:-1",
-                 "-q:v", "2", "-y", out_path],
-                capture_output=True, text=True, timeout=20,
-            )
-            if result.returncode == 0 and os.path.isfile(out_path):
-                frame_paths.append(out_path)
-                log.info(f"VideoUnderstanding: extracted frame {i} at {ts:.1f}s ({os.path.getsize(out_path)} bytes)")
-            else:
-                log.warning(f"VideoUnderstanding: ffmpeg frame {i} failed: {result.stderr[:200]}")
-        except Exception as e:
-            log.warning(f"VideoUnderstanding: frame {i} extraction error: {e}")
+    try:
+        for i, ts in enumerate(timestamps):
+            out_path = os.path.join(tmp_dir, f"frame_{i:02d}.jpg")
+            try:
+                result = subprocess.run(
+                    ["ffmpeg", "-ss", f"{ts:.2f}", "-i", video_path,
+                     "-frames:v", "1", "-vf", "scale=720:-1",
+                     "-q:v", "2", "-y", out_path],
+                    capture_output=True, text=True, timeout=20,
+                )
+                if result.returncode == 0 and os.path.isfile(out_path):
+                    frame_paths.append(out_path)
+                    log.info(f"VideoUnderstanding: extracted frame {i} at {ts:.1f}s ({os.path.getsize(out_path)} bytes)")
+                else:
+                    log.warning(f"VideoUnderstanding: ffmpeg frame {i} failed: {result.stderr[:200]}")
+            except Exception as e:
+                log.warning(f"VideoUnderstanding: frame {i} extraction error: {e}")
 
-    log.info(f"VideoUnderstanding: extracted {len(frame_paths)}/{max_frames} frames from {duration:.1f}s video")
+        log.info(f"VideoUnderstanding: extracted {len(frame_paths)}/{max_frames} frames from {duration:.1f}s video")
+    except Exception:
+        failed = True
+        raise
+    finally:
+        if owns_tmp_dir and (failed or not frame_paths):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     return frame_paths
 
 
@@ -522,12 +533,14 @@ def understand_video(video_path: str) -> str:
 
     log.info(f"VideoUnderstanding: analyzing {video_path} ({fsize // 1024}KB)")
 
-    frame_paths = _extract_keyframes(video_path)
-    if not frame_paths:
-        log.warning("VideoUnderstanding: no frames extracted")
-        return "无法从视频中提取帧，可能视频格式不支持或已损坏。"
-
+    tmp_dir = tempfile.mkdtemp(prefix="video_frames_")
+    frame_paths = []
     try:
+        frame_paths = _extract_keyframes(video_path, tmp_dir=tmp_dir)
+        if not frame_paths:
+            log.warning("VideoUnderstanding: no frames extracted")
+            return "无法从视频中提取帧，可能视频格式不支持或已损坏。"
+
         frame_descs = _describe_frames_with_vlm(frame_paths)
         if not frame_descs:
             log.warning("VideoUnderstanding: all frame analyses failed")
@@ -546,12 +559,7 @@ def understand_video(video_path: str) -> str:
                 os.unlink(fp)
             except OSError:
                 pass
-        tmp_dir = os.path.dirname(frame_paths[0]) if frame_paths else ""
-        if tmp_dir and tmp_dir.startswith(tempfile.gettempdir()):
-            try:
-                os.rmdir(tmp_dir)
-            except OSError:
-                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def understand_video_from_bytes(video_bytes: bytes, ext: str = ".mp4") -> str:

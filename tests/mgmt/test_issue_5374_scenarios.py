@@ -15,7 +15,9 @@ def _patch_mgmt_db(monkeypatch, *, setup_fail=(), setup_ok=77):
     def _setup(tok, owner, repo, url, **kw):
         calls["setup"].append((tok, kw))
         if tok in setup_fail:
-            raise RuntimeError("404 no admin")
+            err = RuntimeError("no admin")
+            err.status_code = 404
+            raise err
         return setup_ok
 
     cfg = {"remove_webhook": lambda tok, o, r, hid: calls["remove"].append(hid),
@@ -66,7 +68,7 @@ def test_s3_all_candidates_failed_marks_pending_without_secret(monkeypatch):
     out = align.align_webhook_secrets(
         rows_provider=lambda: rows,
         token_resolver=lambda rk: [("platform_column", "a"), ("repo_bot", "b")])
-    assert out["pending"] == 1 and out["aligned"] == 0
+    assert out["admin_required"] == 1 and out["pending"] == 0 and out["aligned"] == 0
     assert calls["added"] == [], "全部失败时不得写新密钥"
 
 
@@ -454,6 +456,12 @@ def test_s16_host_repo_path_a_persists_random_secret_without_clearing(monkeypatc
     monkeypatch.setattr(db, "get_managed_repo_owner_row_strict", lambda rk: None)
     monkeypatch.setattr(rm, "add_collaborator", lambda *a, **kw: (True, ""))
     monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
+    monkeypatch.setattr(rm, "ensure_bot_maintainer",
+                        lambda *a, **kw: {"ok": True, "access_level": 40})
+    monkeypatch.setattr(db, "update_managed_repo_bot_username",
+                        lambda *a, **kw: True)
+    monkeypatch.setattr(db, "set_repo_bot_credential_encrypted",
+                        lambda *a, **kw: True)
     monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})
     monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions", lambda *a, **kw: None)
     monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)
@@ -590,6 +598,12 @@ def test_s19_host_repo_path_b_permission_uses_owner_classifier(monkeypatch):
     monkeypatch.setattr(db, "get_managed_repo_owner_row_strict", lambda rk: None)
     monkeypatch.setattr(rm, "add_collaborator", lambda *a, **kw: (True, ""))
     monkeypatch.setattr(rm, "accept_invite_for_repo", lambda *a, **kw: True)
+    monkeypatch.setattr(rm, "ensure_bot_maintainer",
+                        lambda *a, **kw: {"ok": True, "access_level": 40})
+    monkeypatch.setattr(db, "update_managed_repo_bot_username",
+                        lambda *a, **kw: True)
+    monkeypatch.setattr(db, "set_repo_bot_credential_encrypted",
+                        lambda *a, **kw: True)
     monkeypatch.setattr(rm, "get_member_permission", lambda *a, **kw: {"access_level": 40})
     monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions", lambda *a, **kw: None)
     monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data", lambda *a, **kw: None)

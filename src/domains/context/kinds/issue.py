@@ -16,35 +16,7 @@ from src.domains.context.aci import (
     Visibility,
     contribution_from_plan,
 )
-
-
-def _issue_number_from_payload(payload: dict) -> str:
-    issue = payload.get("issue")
-    if isinstance(issue, dict):
-        number = issue.get("number") or issue.get("iid") or issue.get("id")
-        if number:
-            return str(number)
-    attrs = payload.get("object_attributes")
-    if isinstance(attrs, dict):
-        number = attrs.get("iid") or attrs.get("number") or attrs.get("id")
-        if number:
-            return str(number)
-    number = payload.get("number") or payload.get("issue_number")
-    return str(number) if number else ""
-
-
-def _is_issue_event(event_header: str, payload: dict) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    action = str(payload.get("action") or payload.get("object_kind") or "").lower()
-    header = str(event_header or "").lower()
-    if isinstance(payload.get("pull_request"), dict) or "merge_request" in action or "pull_request" in action:
-        return False
-    if isinstance(payload.get("issue"), dict):
-        return bool(_issue_number_from_payload(payload))
-    if "issue" in header or "issue" in action or payload.get("issue_number"):
-        return bool(_issue_number_from_payload(payload))
-    return False
+from .issue_events import is_issue_event, issue_number_from_payload
 
 
 class IssueKind:
@@ -56,8 +28,12 @@ class IssueKind:
     def unit_key(self, number: str) -> str:
         return f"issue:{number}"
 
+    @property
+    def unit_prefix(self) -> str:
+        return "issue:"
+
     def owns(self, unit_key: str) -> bool:
-        return str(unit_key or "").startswith("issue:")
+        return str(unit_key or "").startswith(self.unit_prefix)
 
     def _claim_id(self, unit: str, raw) -> str:
         raw_id = str(raw or "").strip()
@@ -68,9 +44,9 @@ class IssueKind:
         return f"claim:{unit}:{raw_id}"
 
     def unit_keys_from_event(self, event_header: str, payload: dict) -> tuple[str, ...]:
-        if not _is_issue_event(event_header, payload):
+        if not is_issue_event(event_header, payload):
             return ()
-        number = _issue_number_from_payload(payload)
+        number = issue_number_from_payload(payload)
         return (self.unit_key(number),) if number else ()
 
     @staticmethod
@@ -86,17 +62,40 @@ class IssueKind:
         source_text = snapshot.get("markdown") or ""
         summary_text = ""
         overview_text = ""
-        claims = [{"id": "claim:1"}]
+        claims: list[dict] = []
         if extracted:
             summary_text = str(extracted.get("summary") or "").strip()
             overview_text = str(extracted.get("overview") or "").strip() or summary_text
-            claims = list(extracted.get("claims") or claims)
-        contents = (
+            claims = [item for item in (extracted.get("claims") or ())
+                      if isinstance(item, dict) and str(item.get("id") or "").strip()]
+        citation_id = f"cite:{unit}:{snapshot_hash[:12]}"
+        claim_entities: list[Claim] = []
+        evidence_claims: list[dict] = []
+        for claim in claims:
+            raw_id = str(claim.get("id") or "").strip()
+            if not raw_id:
+                continue
+            claim_id = self._claim_id(unit, raw_id)
+            claim_entities.append(Claim(
+                id=claim_id,
+                state=ClaimState.ACTIVE,
+                evidence=(citation_id,),
+                unit_key=unit,
+            ))
+            statement = str(claim.get("statement") or "").strip()
+            if statement:
+                evidence_claims.append({"id": claim_id, "statement": statement})
+        evidence_text = (
+            json.dumps({"claims": evidence_claims}, ensure_ascii=False, indent=2)
+            if evidence_claims else ""
+        )
+        contents = [
             ContentDraft(view=View.SOURCE, content=source_text),
             ContentDraft(view=View.SUMMARY, content=summary_text),
             ContentDraft(view=View.OVERVIEW, content=overview_text),
-        )
-        citation_id = f"cite:{unit}:{snapshot_hash[:12]}"
+        ]
+        if evidence_text:
+            contents.append(ContentDraft(view=View.EVIDENCE, content=evidence_text))
         return ArtifactRecord(
             unit_key=unit,
             visibility=Visibility.TEAM,
@@ -108,15 +107,7 @@ class IssueKind:
                     verified=True,
                 ),
             ),
-            claims=tuple(
-                Claim(
-                    id=self._claim_id(unit, claim.get("id")),
-                    state=ClaimState.ACTIVE,
-                    evidence=(citation_id,),
-                    unit_key=unit,
-                )
-                for claim in claims
-            ),
+            claims=tuple(claim_entities),
             contents=contents,
         )
 

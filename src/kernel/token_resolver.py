@@ -120,8 +120,265 @@ CREDENTIAL_ATTRIBUTIONS = (CREDENTIAL_ATTRIBUTION_RESOLVED, CREDENTIAL_ATTRIBUTI
 
 EXPLICIT_REPO_BOT_LEVEL = "rc_bot"
 
+AGENT_IDENTITY_BOT = "bot"
+AGENT_IDENTITY_OWNER = "owner"
+
+
+def _provider_name(provider) -> str:
+    if isinstance(provider, str):
+        return provider.strip().lower()
+    return str(getattr(provider, "provider_name", "") or "").strip().lower()
+
+
+def _provider_status_meta_key(provider, name: str) -> str:
+    if not isinstance(provider, str):
+        try:
+            key = provider.global_bot_status_meta_key()
+            if key:
+                return str(key)
+        except Exception as e:
+            log.warning(f"provider status meta key lookup failed provider={name}: {e}")
+    return f"global_{name}_bot_token_status" if name else ""
+
+
+def _env_positive_float(name: str, fallback: float) -> float:
+    try:
+        raw = str(os.environ.get(name, "") or "").strip()
+        value = float(raw) if raw else fallback
+        return value if value > 0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _env_positive_int(name: str, fallback: int) -> int:
+    try:
+        raw = str(os.environ.get(name, "") or "").strip()
+        value = int(raw) if raw else fallback
+        return value if value > 0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _global_bot_config_cache_ttl(configured: bool) -> float:
+    _name = ("GRAPE_GLOBAL_BOT_CONFIG_CACHE_TTL" if configured
+             else "GRAPE_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL")
+    return _env_positive_float(_name, _REPO_BOT_CACHE_DEFAULT_TTL)
+
+
+def _global_bot_config_cache_max() -> int:
+    return _env_positive_int("GRAPE_GLOBAL_BOT_CONFIG_CACHE_MAX",
+                             _REPO_BOT_CACHE_MAX_ENTRIES)
+
+
+_GLOBAL_BOT_CONFIG_CACHE: dict = {}
+_GLOBAL_BOT_CONFIG_LOCK = threading.RLock()
+_GLOBAL_BOT_CONFIG_GEN = 0
+
+
+def clear_global_bot_config_cache() -> None:
+    global _GLOBAL_BOT_CONFIG_GEN
+    with _GLOBAL_BOT_CONFIG_LOCK:
+        _GLOBAL_BOT_CONFIG_CACHE.clear()
+        _GLOBAL_BOT_CONFIG_GEN += 1
+
+
+def _tokens_port_identity() -> int:
+    try:
+        from src.kernel.ports._base import get_binding
+        return id(get_binding("tokens"))
+    except Exception:
+        return 0
+
+
+def _global_bot_configured_uncached(provider, name: str) -> bool:
+    try:
+        source = getattr(_tokens, "global_bot_token_source", None)
+    except Exception:
+        return True
+    if callable(source):
+        try:
+            value = str(source(name) or "").strip()
+            if value and value != "none":
+                return True
+        except Exception:
+            return True
+    else:
+        try:
+            token = _tokens.get_global_bot_token_for(name)
+        except Exception:
+            return True
+        if str(token or "").strip():
+            return True
+        try:
+            decrypt_failed = getattr(_tokens, "global_bot_token_decrypt_failed", None)
+        except Exception:
+            return True
+        if callable(decrypt_failed):
+            try:
+                if decrypt_failed(name):
+                    return True
+            except Exception:
+                return True
+    status_key = _provider_status_meta_key(provider, name)
+    if status_key:
+        try:
+            if _tokens.get_meta_value(status_key) == "expired":
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def global_bot_configured(provider) -> bool:
+    """平台是否记录了全局 bot 配置（独立于 token 是否能解密/未过期）。"""
+    name = _provider_name(provider)
+    if not name:
+        return False
+    key = (name, _tokens_port_identity())
+    now = time.monotonic()
+    with _GLOBAL_BOT_CONFIG_LOCK:
+        entry = _GLOBAL_BOT_CONFIG_CACHE.get(key)
+        if entry and entry[0] > now:
+            return bool(entry[1])
+        gen = _GLOBAL_BOT_CONFIG_GEN
+    result = _global_bot_configured_uncached(provider, name)
+    ttl = _global_bot_config_cache_ttl(bool(result))
+    _max = _global_bot_config_cache_max()
+    with _GLOBAL_BOT_CONFIG_LOCK:
+        if gen != _GLOBAL_BOT_CONFIG_GEN:
+            result = _global_bot_configured_uncached(provider, name)
+            ttl = _global_bot_config_cache_ttl(bool(result))
+        if len(_GLOBAL_BOT_CONFIG_CACHE) >= _max:
+            _GLOBAL_BOT_CONFIG_CACHE.clear()
+        _GLOBAL_BOT_CONFIG_CACHE[key] = (time.monotonic() + ttl, bool(result))
+    return bool(result)
+
+
+def agent_credential_requires_bot(provider) -> bool:
+    return global_bot_configured(provider)
+
+
+def global_bot_identity_required(repo_key: str) -> bool:
+    """该仓库所属平台是否要求 Agent 使用 bot 身份（硬阻断口径）。"""
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        _prov = parse_repo_key(repo_key or "")[0]
+        if not _prov:
+            return False
+        return agent_credential_requires_bot(_prov)
+    except Exception:
+        return True
+
+
+def global_bot_identity_preferred(repo_key: str) -> bool:
+    """平台已配置全局 bot 时始终优先解析 bot。"""
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        _prov = parse_repo_key(repo_key or "")[0]
+        if not _prov:
+            return False
+        return global_bot_configured(_prov)
+    except Exception:
+        return False
+
+
+_USER_IDENTITY_AUDIT_AT: dict = {}
+_USER_IDENTITY_AUDIT_LOCK = threading.RLock()
+
+
+def _user_identity_audit_ttl() -> float:
+    return _env_positive_float("GRAPE_USER_IDENTITY_AUDIT_TTL",
+                               _REPO_BOT_CACHE_DEFAULT_TTL)
+
+
+def _user_identity_audit_max() -> int:
+    return _env_positive_int("GRAPE_USER_IDENTITY_AUDIT_MAX",
+                             _REPO_BOT_CACHE_MAX_ENTRIES)
+
+
+def clear_user_identity_audit_state() -> None:
+    with _USER_IDENTITY_AUDIT_LOCK:
+        _USER_IDENTITY_AUDIT_AT.clear()
+
+
+def _prune_user_identity_audit(now: float) -> None:
+    _ttl = _user_identity_audit_ttl()
+    stale = [k for k, ts in _USER_IDENTITY_AUDIT_AT.items()
+             if (now - ts) >= _ttl]
+    for k in stale:
+        _USER_IDENTITY_AUDIT_AT.pop(k, None)
+    _max = _user_identity_audit_max()
+    while len(_USER_IDENTITY_AUDIT_AT) >= _max:
+        _USER_IDENTITY_AUDIT_AT.pop(next(iter(_USER_IDENTITY_AUDIT_AT)), None)
+
+
+def _record_user_identity_audit(repo_key: str, provider_name: str) -> None:
+    _audit_identity_event(repo_key, provider_name, "user", "owner")
+
+
+def _audit_identity_event(repo_key: str, provider_name: str,
+                          credential_level: str, agent_identity: str) -> None:
+    """把凭据层级与身份写入现有 audit_logs.detail JSON（不新增表/字段）。"""
+    _key = (str(repo_key or ""), str(provider_name or ""),
+            str(credential_level or ""), str(agent_identity or ""))
+    _now = time.monotonic()
+    with _USER_IDENTITY_AUDIT_LOCK:
+        _last = _USER_IDENTITY_AUDIT_AT.get(_key)
+        if _last is not None and (_now - _last) < _user_identity_audit_ttl():
+            return
+        _prune_user_identity_audit(_now)
+        _USER_IDENTITY_AUDIT_AT[_key] = _now
+    try:
+        from src.kernel.security_audit import emit as _emit
+        _evt = ("repo_agent_identity_fallback"
+                if agent_identity == AGENT_IDENTITY_OWNER
+                else "repo_agent_identity_resolved")
+        _emit(_evt, {
+            "repo_key": str(repo_key or ""),
+            "provider": str(provider_name or ""),
+            "credential_level": str(credential_level or ""),
+            "agent_identity": str(agent_identity or ""),
+            "operation": "token_resolve",
+        })
+    except Exception as e:
+        log.warning(f"identity audit emit failed repo={repo_key}: {e}")
+
+
+def _agent_identity_for_level(level: str) -> str:
+    if level in (EXPLICIT_REPO_BOT_LEVEL, "repo_bot", "global_bot"):
+        return AGENT_IDENTITY_BOT
+    if level == "user":
+        return AGENT_IDENTITY_OWNER
+    return ""
+
 
 def get_bot_identity_token(repo_key: str) -> str:
+    """回帖/评论专用：只解析 **bot 身份** token（仓库 bot → 全局 bot），不落用户 token。
+
+    Agent 身份链不看 host_user_id：先仓库级 bot 行，再已配置的全局 bot；
+    两者都取不到即返回空串，由调用方按平台 bot 配置决定阻断或显式个人身份。
+    """
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    _prov = str(repo_key or "").split(":", 1)[0].strip().lower()
+    try:
+        with feature_span("repo.agent_identity.bot_identity_token",
+                          {"provider": _prov}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "bot_identity_token",
+                                 "provider": _prov}):
+            token = _get_bot_identity_token_impl(repo_key)
+            _outcome = "bot" if token else "missing"
+            return token
+    finally:
+        observe("token_resolve", outcome=_outcome, provider=_prov,
+                elapsed=time.monotonic() - _start)
+
+
+def _get_bot_identity_token_impl(repo_key: str) -> str:
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key(repo_key or "")
     if not rk:
@@ -131,14 +388,8 @@ def get_bot_identity_token(repo_key: str) -> str:
     except Exception as e:
         log.debug(f"get_bot_identity_token: provider 解析失败 ({repo_key}): {e}")
         return ""
-    _repo_strategy = RepoBotToken(provider, bypass_path_b=True)
-    try:
-        _path_b = bool(_repo_strategy._is_path_b(rk))
-    except Exception as e:
-        log.debug(f"get_bot_identity_token: path-B 判定失败 ({rk}): {e}")
-        _path_b = False
-    strategies = ([_repo_strategy] if _path_b
-                  else [_repo_strategy, GlobalBotToken(provider, bypass_path_b=True)])
+    strategies = [RepoBotToken(provider, bypass_path_b=True),
+                  GlobalBotToken(provider, bypass_path_b=True)]
     for strat in strategies:
         try:
             tok = strat.get_token(rk)
@@ -152,16 +403,23 @@ def get_bot_identity_token(repo_key: str) -> str:
 
 @dataclass
 class TokenResult:
-    token: str = ""
-    level: str = ""
-    provider: Optional[VCSProviderPort] = None
-    repo_key: str = ""
-    expired: bool = False
-    issue_id: str = ""
-    config_level: str = ""
-    stage: str = ""
-    attribution: str = ""
-    attribution_detail: str = ""
+    """token 获取结果，携带级别信息。"""
+    token: str = ""               # token 字符串（向后兼容：薄包装取 .token 返回 str）
+    level: str = ""               # "rc_bot" / "repo_bot" / "global_bot" / "user"（执行链实际生效级别，受过期短路影响）
+    credential_level: str = ""
+    agent_identity: str = ""
+    provider: Optional[VCSProviderPort] = None  # VCSProviderPort 实例
+    repo_key: str = ""            # 仓库标识
+    expired: bool = False         # 是否已标记过期（用户 token status=4 时 expired=True 但仍返回 token）
+    issue_id: str = ""            # R20.6.1: 自循环检测用——is_self_loop_actor 需要查 running task
+    config_level: str = ""        # FR-10.3: 配置级别（不受过期短路影响，供自循环检测读取）
+    stage: str = ""               # 显式失败分类（empty/undecryptable/expired），
+                                  # 空串 = 未失败。换券面渲染 424+stage，任务面渲染
+                                  # credential_<stage>（分类统一、渲染分离）。
+    attribution: str = ""         # 归因状态（CREDENTIAL_ATTRIBUTIONS）。
+                                  # resolved/no_credential 是「跑完了」，unavailable/unattributed
+                                  # 是「跑不了/没跑完」——后者严禁当成「没配凭据」。
+    attribution_detail: str = ""  # 归因不可用的原因（端口名/异常摘要），只用于日志与事实陈述。
 
 class TokenStrategy:
 
@@ -271,8 +529,8 @@ class ExplicitRepoBotToken(TokenStrategy):
                       credential_kind="repo_credentials",
                       executor_context="token_resolve",
                       operation="repo_bot_hit", repo_key=repo_key)
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"ExplicitRepoBotToken: audit hit failed repo={repo_key}: {e}")
 
     def expired(self, repo_key: str) -> bool:
         return self._is_expired(repo_key)
@@ -391,6 +649,10 @@ def _warn_rc_schema_missing(missing) -> None:
 
 
 class RepoBotToken(TokenStrategy):
+    """第 2 级：managed_repos.{token_storage_field}
+
+    仓库级 bot 优先参与所有身份解析；host_user_id 不再跳过本级。
+    """
 
     error_code = "REPO_TOKEN_EXPIRED"
 
@@ -406,9 +668,7 @@ class RepoBotToken(TokenStrategy):
         repo_key = self._normalize_repo_key(repo_key)
         if not repo_key:
             return ""
-        if self._is_path_b(repo_key) and not self.bypass_path_b:
-            return ""
-        field = self.provider.token_storage_field()
+        field = self.provider.token_storage_field()  # bot_gitcode_token / bot_github_token
         cache_key = (repo_key, field or "")
         cached = _repo_bot_cache_get(cache_key)
         if cached is not None:
@@ -500,6 +760,10 @@ class RepoBotToken(TokenStrategy):
         invalidate_repo_bot_token_cache(repo_key)
 
 class GlobalBotToken(TokenStrategy):
+    """第 3 级：全局 bot token（meta 表 {global_bot_meta_key}）
+
+    全局 bot 参与所有身份解析；host_user_id 不再跳过本级。
+    """
 
     error_code = "GLOBAL_TOKEN_EXPIRED"
 
@@ -512,8 +776,7 @@ class GlobalBotToken(TokenStrategy):
         return "global_bot"
 
     def _fetch(self, repo_key: str) -> str:
-        if self._is_path_b(repo_key) and not self.bypass_path_b:
-            return ""
+        # S87/D63：统一 get_global_bot_token_for（meta 派生键 + 存量两平台文件 fallback）
         token = _tokens.get_global_bot_token_for(self.provider.provider_name)
         if not token:
             self._warn_missing(repo_key)
@@ -634,6 +897,27 @@ def detect_and_mark_expired(repo_key: str) -> str:
 
 
 def resolve_exec_token(repo_key: str) -> TokenResult:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    _prov = str(repo_key or "").split(":", 1)[0].strip().lower()
+    try:
+        with feature_span("repo.agent_identity.token_resolve",
+                          {"provider": _prov}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "token_resolve",
+                                 "provider": _prov}):
+            res = _resolve_exec_token_impl(repo_key)
+            _outcome = str(res.agent_identity or res.stage or "none")
+            return res
+    finally:
+        observe("token_resolve", outcome=_outcome, provider=_prov,
+                elapsed=time.monotonic() - _start)
+
+
+def _resolve_exec_token_impl(repo_key: str) -> TokenResult:
     if not repo_key:
         return TokenResult(token="", level="", repo_key="",
                            attribution=CREDENTIAL_ATTRIBUTION_UNATTRIBUTED,
@@ -704,20 +988,43 @@ class TokenResolver:
                                    config_level=EXPLICIT_REPO_BOT_LEVEL, stage=stage,
                                    attribution=CREDENTIAL_ATTRIBUTION_RESOLVED)
             if explicit_token:
+                try:
+                    _audit_identity_event(repo_key, getattr(self.provider, "provider_name", ""),
+                                          EXPLICIT_REPO_BOT_LEVEL, AGENT_IDENTITY_BOT)
+                except Exception as e:
+                    log.warning(f"explicit repo bot identity audit failed repo={repo_key}: {e}")
                 return TokenResult(token=explicit_token, level=EXPLICIT_REPO_BOT_LEVEL,
+                                   credential_level=EXPLICIT_REPO_BOT_LEVEL,
+                                   agent_identity=AGENT_IDENTITY_BOT,
                                    provider=self.provider, repo_key=repo_key,
                                    config_level=EXPLICIT_REPO_BOT_LEVEL,
                                    attribution=CREDENTIAL_ATTRIBUTION_RESOLVED)
         for strategy in self.strategies:
             if strategy is head:
                 continue
+            if strategy.level == "user" and agent_credential_requires_bot(self.provider):
+                return TokenResult(token="", level="", provider=self.provider,
+                                   repo_key=repo_key, config_level="global_bot",
+                                   stage="bot_permission_required",
+                                   attribution=CREDENTIAL_ATTRIBUTION_RESOLVED)
             token = strategy.get_token(repo_key)
             if token:
-                return TokenResult(token=token, level=strategy.level,
+                _res = TokenResult(token=token, level=strategy.level,
                                    provider=self.provider, repo_key=repo_key,
                                    expired=strategy._is_expired(repo_key),
                                    config_level=strategy.level,
                                    attribution=CREDENTIAL_ATTRIBUTION_RESOLVED)
+                if strategy.level == "user":
+                    _res.credential_level = "user"
+                    _res.agent_identity = AGENT_IDENTITY_OWNER
+                    _record_user_identity_audit(repo_key, getattr(self.provider, "provider_name", ""))
+                else:
+                    _res.credential_level = strategy.level
+                    _res.agent_identity = AGENT_IDENTITY_BOT
+                    _audit_identity_event(repo_key, getattr(self.provider, "provider_name", ""),
+                                          strategy.level, AGENT_IDENTITY_BOT)
+                return _res
+        # 链跑完仍为空 = 确实没有可用凭据（这是「已完成归因」的结论，不是猜测）
         return TokenResult(token="", level="", provider=self.provider, repo_key=repo_key,
                            attribution=CREDENTIAL_ATTRIBUTION_NONE)
 
@@ -740,6 +1047,8 @@ class TokenResolver:
         for strategy in self.strategies:
             if strategy is head:
                 continue
+            if strategy.level == "user" and agent_credential_requires_bot(self.provider):
+                return ""
             token = strategy.get_token(repo_key)
             if token:
                 return token
@@ -776,16 +1085,27 @@ class TokenResolver:
                                    provider=self.provider, repo_key=repo_key,
                                    config_level=EXPLICIT_REPO_BOT_LEVEL, stage=stage)
             if explicit_token:
+                try:
+                    _audit_identity_event(repo_key, getattr(self.provider, "provider_name", ""),
+                                          EXPLICIT_REPO_BOT_LEVEL, AGENT_IDENTITY_BOT)
+                except Exception as e:
+                    log.warning(f"explicit repo bot identity audit failed repo={repo_key}: {e}")
                 return TokenResult(token=explicit_token, level=EXPLICIT_REPO_BOT_LEVEL,
+                                   credential_level=EXPLICIT_REPO_BOT_LEVEL,
+                                   agent_identity=AGENT_IDENTITY_BOT,
                                    provider=self.provider, repo_key=repo_key,
                                    config_level=EXPLICIT_REPO_BOT_LEVEL)
         for strategy in self.strategies:
             if strategy is head:
                 continue
+            if strategy.level == "user" and agent_credential_requires_bot(self.provider):
+                return TokenResult(token="", level="", provider=self.provider,
+                                   repo_key=repo_key, config_level="global_bot",
+                                   stage="bot_permission_required")
             token = strategy.get_token(repo_key)
             if token:
                 expired = strategy._is_expired(repo_key)
-                return TokenResult(
+                _res = TokenResult(
                     token=token,
                     level=strategy.level,
                     provider=self.provider,
@@ -793,6 +1113,17 @@ class TokenResolver:
                     expired=expired,
                     config_level=strategy.level,
                 )
+                if strategy.level == "user":
+                    _res.credential_level = "user"
+                    _res.agent_identity = AGENT_IDENTITY_OWNER
+                    _record_user_identity_audit(repo_key, getattr(self.provider, "provider_name", ""))
+                else:
+                    _res.credential_level = strategy.level
+                    _res.agent_identity = AGENT_IDENTITY_BOT
+                    _audit_identity_event(repo_key, getattr(self.provider, "provider_name", ""),
+                                          strategy.level, AGENT_IDENTITY_BOT)
+                return _res
+        # 全部策略未命中：config_level 取 resolve_config_level 结果
         _config_level = self.resolve_config_level(repo_key).level
         return TokenResult(token="", level="", provider=self.provider, repo_key=repo_key, config_level=_config_level)
 
@@ -804,6 +1135,10 @@ class TokenResolver:
         if not repo_key:
             return TokenResult(token="", level="", provider=self.provider, repo_key="")
         for strategy in self.strategies:
+            if strategy.level == "user" and agent_credential_requires_bot(self.provider):
+                return TokenResult(token="", level="", provider=self.provider,
+                                   repo_key=repo_key, config_level="global_bot",
+                                   stage="bot_permission_required")
             if hasattr(strategy, '_fetch_stored'):
                 token = strategy._fetch_stored(repo_key)
             else:
@@ -813,6 +1148,7 @@ class TokenResolver:
                 return TokenResult(
                     token=token,
                     level=strategy.level,
+                    agent_identity=_agent_identity_for_level(strategy.level),
                     provider=self.provider,
                     repo_key=repo_key,
                     expired=_expired,

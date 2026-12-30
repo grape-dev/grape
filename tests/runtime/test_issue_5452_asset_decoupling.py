@@ -36,9 +36,16 @@ class _RecordingSink:
         self.project_info_dir = project_info_dir
         self.knowledge_dir = knowledge_dir
         self.writes = []
+        self._files = {}
 
     def write_file(self, dest_dir, rel, content):
         self.writes.append((dest_dir, rel, content))
+        self._files[f"{dest_dir}/{rel}"] = content
+
+    def read_file(self, path):
+        if path in self._files:
+            return self._files[path]
+        raise FileNotFoundError(path)
 
     def upload_skill(self, obs_url):
         raise AssertionError("upload_skill should not be called")

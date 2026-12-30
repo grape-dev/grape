@@ -32,6 +32,7 @@ from src.kernel.issue_ident import (SYNTHETIC_CARD_STAGE, card_stage_for_new_iss
 from src.kernel.config import log, WORKSPACE_DIR
 
 from src.domains.runtime.db_read import runtime_read
+from src.domains.runtime.search_policy import is_search_timeout_error as _is_search_timeout_error
 from src.domains.runtime import issues_center_repo as _issue_repo
 from src.domains.runtime.text_integrity import assert_text_integrity
 
@@ -429,6 +430,19 @@ def _attribution_um_lookup(provider: str, norm: str, login: str, repo_key: str):
         return None, True
 
 
+def _attribution_pat_lookup(provider: str, norm: str, login: str):
+    try:
+        from src.domains.mgmt.public import resolve_user_id_by_pat_login
+        for _probe in (norm, login) if norm != login else (norm,):
+            _uid = resolve_user_id_by_pat_login(provider, _probe)
+            if _uid:
+                return _uid
+    except Exception as _e:
+        log.warning(f"_get_user_id_by_gitcode: pat credential lookup failed "
+                    f"(user={norm!r}, provider={provider!r}): {_e}")
+    return None
+
+
 def _attribution_record_miss(key: tuple, provider: str, norm: str, repo_key: str) -> None:
     _attribution_cache_store_miss(key)
     _record_attribution("miss", provider, repo_key)
@@ -474,6 +488,10 @@ def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None
     _bot_uid = _bot_actor_user_id(_provider, _norm, repo_key)
     if _bot_uid is not None:
         return _attribution_hit(_key, _bot_uid, "bot_hit", _provider, repo_key, _norm)
+
+    _pat_uid = _attribution_pat_lookup(_provider, _norm, _login)
+    if _pat_uid:
+        return _attribution_hit(_key, _pat_uid, "identity_hit", _provider, repo_key, _norm)
 
     _attribution_record_miss(_key, _provider, _norm, repo_key)
     return None
@@ -1566,7 +1584,8 @@ _REACTIVATE_IDEMPOTENT_STATUSES = ("active", "processing")
 
 def declare_issue_awaiting_input(repo_key: str, issue_number: int,
                                  questions: object = "", notify: bool = True,
-                                 issue_id: int = 0) -> dict:
+                                 issue_id: int = 0, actor: str = "",
+                                 reason: str = "") -> dict:
     """把需要用户判断的等待显式落到既有 ``awaiting_input`` 状态（唯一实现）。
 
     「提问即进入等待确认」的服务端落点，与 ``POST /api/issues/{id}/awaiting-input``
@@ -1655,6 +1674,9 @@ def declare_issue_awaiting_input(repo_key: str, issue_number: int,
         if changed:
             log.info(f"Issue awaiting-input declared: {repo_key}/#{num} -> awaiting_input "
                      f"issue={issue_id} (questions={text[:60]})")
+            _record_issue_status_transition(
+                repo_key, num, cur_status, "awaiting_input",
+                action="awaiting_input", actor=actor, reason=reason)
             if notify:
                 maybe_notify_review_point_status(repo_key, num, "awaiting_input", text)
             return {"changed": True, "status": status or "awaiting_input",
@@ -7617,6 +7639,8 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             _stage_idx = _col_idx.get("stage")
             _scene_idx = _col_idx.get("scene_id")
         except Exception as e:
+            if _is_search_timeout_error(e):
+                raise
             log.warning(f"Task query failed: {e}")
             rows = []
     if not rows:

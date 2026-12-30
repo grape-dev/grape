@@ -539,6 +539,7 @@ EXPECTED_PUBLIC = {
     "settings_runtime_credential_rename": ("put", "/api/settings/runtime-credentials/{cid}"),
     # Issue #6734：worker（凭据）维度总并发上限独立更新入口
     "settings_runtime_credential_max_concurrent": ("put", "/api/settings/runtime-credentials/{cid}/max-concurrent"),
+    "settings_runtime_credential_repo_options": ("get", "/api/settings/runtime-credentials/repo-options"),
     "settings_runtime_credential_revoke": ("post", "/api/settings/runtime-credentials/{cid}/revoke"),
     "settings_runtime_credential_scope": ("put", "/api/settings/runtime-credentials/{cid}/scope"),
     "settings_runtime_credentials": ("get", "/api/settings/runtime-credentials"),
@@ -727,6 +728,7 @@ EXPECTED_PUBLIC = {
     "context_resolve": ("post", "/api/context/resolve"),
     "context_restore_redaction": ("post", "/api/context/restore-redaction"),
     "context_retire": ("post", "/api/context/retire"),
+    "context_scopes": ("get", "/api/context/scopes"),
     "context_search": ("get", "/api/context/search"),
     "context_stage": ("post", "/api/context/stage"),
     "context_upload": ("post", "/api/context/upload"),

@@ -12,9 +12,16 @@ from src.domains.context.aci import (
     Visibility,
     WriteOp,
 )
-from src.kernel.repo_key import same_repo_key, to_repo_key
+from src.kernel.repo_key import parse_repo_key, same_repo_key, to_repo_key
 
-from ..domain.scope import repo_key_from_scope, scope_for_repo
+from ..domain.scope import (
+    SCOPE_ORG,
+    SCOPE_REPO,
+    org_id_from_scope,
+    repo_key_from_scope,
+    scope_for_repo,
+    scope_kind,
+)
 
 log = logging.getLogger("devops-bot")
 
@@ -39,11 +46,11 @@ def _principal_parts(principal: str) -> tuple[str, str, bool]:
     return principal, "", False
 
 
-class RepoPolicy:
+class ContextPolicy:
     def __init__(self, allow_services: tuple[str, ...] = ("context", "context-producer"), cache_ttl: Optional[float] = None) -> None:
         self.allow_services = set(allow_services)
         self.allow_services_review = {"context-review"}
-        self._cache: dict[tuple, tuple[float, bool]] = {}
+        self._cache: dict[tuple, tuple[float, object]] = {}
         self._cache_lock = threading.Lock()
         if cache_ttl is None:
             try:
@@ -80,49 +87,132 @@ class RepoPolicy:
         with self._cache_lock:
             self._cache.clear()
 
-    def _cached(self, key: tuple, fn) -> bool:
+    def _cached_value(self, key: tuple, fn):
         if self.cache_ttl <= 0:
-            return bool(fn())
+            return fn()
         now = time.monotonic()
         with self._cache_lock:
             entry = self._cache.get(key)
             if entry and entry[0] > now:
                 return entry[1]
-        value = bool(fn())
+        value = fn()
         with self._cache_lock:
             self._prune_locked(now)
             self._cache[key] = (now + self.cache_ttl, value)
         return value
 
-    def _authz_scope(self, repo_key: str) -> str:
-        from src.api.authz_pep_guard import resolve_repo_scope
-        return resolve_repo_scope(repo_key)
+    def _cached(self, key: tuple, fn) -> bool:
+        return bool(self._cached_value(key, fn))
 
     def _subject_for(self, uid: str, session_key: str, is_agent: bool) -> tuple[str, Optional[str], dict]:
         if is_agent:
             return f"agent:{session_key}", f"grape:{uid}", {"kind": "session", "tier": "write"}
         return f"grape:{uid}", None, {"kind": "jwt", "tier": "write"}
 
-    def _capability(self, uid: str, session_key: str, is_agent: bool, capability: str, repo_key: str) -> bool:
+    def _authz_scopes(self, scope: str) -> list[str]:
+        from src.api.authz_pep_guard import resolve_repo_scope
+
+        kind = scope_kind(scope)
+        if kind == SCOPE_ORG:
+            org_id = org_id_from_scope(scope)
+            return [f"org:{org_id}"] if org_id else []
+        if kind != SCOPE_REPO:
+            return []
+        repo_key = repo_key_from_scope(scope)
+        if not repo_key:
+            return []
+        scopes: list[str] = []
+        primary = resolve_repo_scope(repo_key)
+        if primary:
+            scopes.append(primary)
+        _provider, _owner, repo_name = parse_repo_key(to_repo_key(repo_key))
+        for org_id in self._repo_org_ids_cached(repo_key):
+            candidate = f"org:{org_id}/repo:{repo_name}"
+            if candidate not in scopes:
+                scopes.append(candidate)
+        return scopes
+
+    def _capability(self, uid: str, session_key: str, is_agent: bool, action: str, scope: str) -> bool:
         from src.api import authz_pep
+
         if authz_pep.mode() == "off":
             return False
-        scope = self._authz_scope(repo_key)
-        if not scope:
-            return False
+        prefix = "org" if scope_kind(scope) == SCOPE_ORG else "repo"
+        capability = f"{prefix}.context.{action}"
         subject, actor, credential = self._subject_for(uid, session_key, is_agent)
+        for authz_scope in self._authz_scopes(scope):
+            try:
+                allow, _res = authz_pep.authorize(
+                    subject=subject,
+                    capability=capability,
+                    scope=authz_scope,
+                    actor=actor,
+                    credential=credential,
+                )
+            except Exception as exc:
+                log.warning(f"context policy capability check failed cap={capability} scope={authz_scope}: {exc}")
+                continue
+            if allow:
+                return True
+        return False
+
+    def _org_role(self, uid: str, org_id: str) -> str:
+        if not uid or not org_id:
+            return ""
+        from src.domains.mgmt import public as mgmt
         try:
-            allow, _res = authz_pep.authorize(
-                subject=subject,
-                capability=capability,
-                scope=scope,
-                actor=actor,
-                credential=credential,
-            )
-            return bool(allow)
+            return str(mgmt.org_member_role(uid, org_id) or "")
         except Exception as exc:
-            log.warning(f"context policy capability check failed cap={capability} repo={repo_key}: {exc}")
+            log.warning(f"context policy org role check failed org={org_id}: {exc}")
+            return ""
+
+    def _scope_cache_key(self, scope: str) -> str:
+        if scope_kind(scope) == SCOPE_ORG:
+            return f"org:{org_id_from_scope(scope)}"
+        return repo_key_from_scope(scope) or scope
+
+    def _org_member(self, uid: str, org_id: str) -> bool:
+        return self._cached(("orgmember", uid, org_id), lambda: bool(self._org_role(uid, org_id)))
+
+    def _org_manager(self, uid: str, org_id: str) -> bool:
+        return self._cached(("orgmanager", uid, org_id),
+                            lambda: self._org_role(uid, org_id) in ("owner", "admin"))
+
+    def _repo_org_ids_cached(self, repo_key: str) -> tuple[str, ...]:
+        def _load() -> tuple[str, ...]:
+            from src.domains.mgmt import public as mgmt
+            try:
+                return tuple(mgmt.repo_org_ids(repo_key) or ())
+            except Exception as exc:
+                log.warning(f"context policy repo org lookup failed repo={repo_key}: {exc}")
+                return ()
+
+        return self._cached_value(("repoorg", repo_key), _load)
+
+    def _repo_manager(self, uid: str, repo_key: str) -> bool:
+        if not uid or not repo_key:
             return False
+        from src.domains.mgmt import public as mgmt
+        try:
+            if mgmt.user_can_manage_repo(uid, repo_key):
+                return True
+        except Exception as exc:
+            log.warning(f"context policy repo manager check failed repo={repo_key}: {exc}")
+        return any(self._org_manager(uid, org_id) for org_id in self._repo_org_ids_cached(repo_key))
+
+    def _scope_manager(self, uid: str, scope: str) -> bool:
+        kind = scope_kind(scope)
+        if kind == SCOPE_ORG:
+            return self._org_manager(uid, org_id_from_scope(scope))
+        if kind == SCOPE_REPO:
+            return self._repo_manager(uid, repo_key_from_scope(scope))
+        return False
+
+    def _scope_manager_for(self, uid: str, scope: str) -> bool:
+        return self._cached(
+            ("manage", uid, self._scope_cache_key(scope)),
+            lambda: self._scope_manager(uid, scope),
+        )
 
     def _repo_readable(self, uid: str, repo_key: str) -> bool:
         if not uid or not repo_key:
@@ -133,12 +223,11 @@ class RepoPolicy:
                 return True
             if mgmt.user_can_manage_repo(uid, repo_key):
                 return True
-            rows = mgmt.get_managed_repos(uid) or []
-            if any(same_repo_key(str(r.get("repo_key") or ""), repo_key) for r in rows):
-                return True
             if mgmt.repo_readable_by_membership(uid, repo_key):
                 return True
-            return bool(self._capability(uid, "", False, "repo.context.read", repo_key))
+            if any(self._org_member(uid, org_id) for org_id in self._repo_org_ids_cached(repo_key)):
+                return True
+            return bool(self._capability(uid, "", False, "read", scope_for_repo(repo_key)))
         except Exception as exc:
             log.warning(f"context policy repo read check failed repo={repo_key}: {exc}")
             return False
@@ -146,28 +235,12 @@ class RepoPolicy:
     def _repo_writable(self, uid: str, repo_key: str) -> bool:
         if not uid or not repo_key:
             return False
-        from src.domains.mgmt import public as mgmt
         try:
-            if mgmt.user_can_manage_repo(uid, repo_key):
+            if self._repo_manager(uid, repo_key):
                 return True
-            return bool(self._capability(uid, "", False, "repo.context.write", repo_key))
+            return bool(self._capability(uid, "", False, "write", scope_for_repo(repo_key)))
         except Exception as exc:
             log.warning(f"context policy repo write check failed repo={repo_key}: {exc}")
-            return False
-
-    def _repo_org_manager(self, uid: str, repo_key: str) -> bool:
-        if not uid or not repo_key:
-            return False
-        from src.domains.mgmt import public as mgmt
-        try:
-            if mgmt.user_can_manage_repo(uid, repo_key):
-                return True
-            org_id = str(mgmt.get_repo_org_id(repo_key) or "").strip()
-            if not org_id or org_id == "0":
-                return False
-            return str(mgmt.org_member_role(uid, org_id) or "") in ("owner", "admin")
-        except Exception as exc:
-            log.warning(f"context policy org manager check failed repo={repo_key}: {exc}")
             return False
 
     def _session_repo(self, session_key: str) -> str:
@@ -180,6 +253,21 @@ class RepoPolicy:
             log.warning(f"context policy session repo lookup failed: {exc}")
             return ""
 
+    def _session_bound_repo(self, session_key: str, repo_key: str) -> bool:
+        return self._cached(
+            ("session_bound", session_key, repo_key),
+            lambda: same_repo_key(self._session_repo(session_key), repo_key),
+        )
+
+    def _session_bound_org(self, session_key: str, org_id: str) -> bool:
+        def _check() -> bool:
+            bound_repo = self._session_repo(session_key)
+            if not bound_repo:
+                return False
+            return org_id in self._repo_org_ids_cached(bound_repo)
+
+        return self._cached(("session_org_bound", session_key, org_id), _check)
+
     def default_ceiling(self, envelope: Envelope, scope: str) -> Visibility:
         raw = str(os.environ.get("GRAPE_CONTEXT_DEFAULT_CEILING") or "team").strip().lower()
         try:
@@ -187,52 +275,121 @@ class RepoPolicy:
         except ValueError:
             return Visibility.TEAM
 
+    def _org_audience(self, uid: str, scope: str) -> bool:
+        if scope_kind(scope) == SCOPE_ORG:
+            return self._org_member(uid, org_id_from_scope(scope))
+        if scope_kind(scope) == SCOPE_REPO:
+            repo_key = repo_key_from_scope(scope)
+            return any(self._org_member(uid, org_id) for org_id in self._repo_org_ids_cached(repo_key))
+        return False
+
     def resolve_clearance(self, user: dict, scope: str, requested: Visibility) -> Visibility:
         auth = str(user.get("auth_type") or user.get("token_type") or "")
         if auth in ("internal", "admin") or user.get("is_platform_admin") or user.get("role") == "admin":
             return requested
+        uid = str(user.get("id") or "")
         if auth in ("session_token", "takeover"):
             if requested == Visibility.ORG:
                 return Visibility.TEAM
             return requested
-        uid = str(user.get("id") or "")
-        if requested != Visibility.ORG:
-            return requested
-        repo_key = repo_key_from_scope(scope)
-        if self._cached(("orgman", uid, repo_key), lambda: self._repo_org_manager(uid, repo_key)):
-            return Visibility.ORG
+        if not uid or not scope_kind(scope):
+            return Visibility.TEAM
+        if requested == Visibility.PRIV:
+            return Visibility.PRIV if self._scope_manager_for(uid, scope) else Visibility.TEAM
+        if requested == Visibility.ORG:
+            if self._scope_manager_for(uid, scope):
+                return Visibility.ORG
+            if self._cached(("orgaud", uid, scope), lambda: self._org_audience(uid, scope)):
+                return Visibility.ORG
+            return Visibility.TEAM
         return Visibility.TEAM
 
-    def allows_read_scope(self, envelope: Envelope, scope: str) -> bool:
-        if not scope.startswith("repo:"):
+    def _authorize(self, envelope: Envelope, scope: str, action: str) -> bool:
+        kind = scope_kind(scope)
+        if not kind:
             return False
+        if envelope.principal.startswith("service:"):
+            services = self.allow_services_review if action == "review" else self.allow_services
+            return envelope.principal.split(":", 1)[1] in services
+        uid, session_key, is_agent = _principal_parts(envelope.principal)
+        if not uid:
+            return False
+        if action == "review" and is_agent:
+            return False
+        if is_agent and not session_key:
+            return False
+        if kind == SCOPE_ORG:
+            org_id = org_id_from_scope(scope)
+            if not org_id:
+                return False
+            if is_agent:
+                in_org = self._session_bound_org(session_key, org_id)
+                if action == "read":
+                    if in_org and self._org_member(uid, org_id):
+                        return True
+                    return self._capability(uid, session_key, True, "read", scope)
+                if action in ("upload", "write"):
+                    if in_org and self._org_manager(uid, org_id):
+                        return True
+                    return self._capability(uid, session_key, True, "write", scope)
+                return self._capability(uid, session_key, True, "write", scope)
+            if session_key and not self._session_bound_org(session_key, org_id):
+                return False
+            if action == "read":
+                return self._org_member(uid, org_id) or self._capability(uid, "", False, "read", scope)
+            if action in ("upload", "write"):
+                return self._org_manager(uid, org_id) or self._capability(uid, "", False, "write", scope)
+            return self._org_manager(uid, org_id) or self._capability(uid, "", False, "review", scope)
         repo_key = repo_key_from_scope(scope)
         if not repo_key:
             return False
-        if envelope.principal.startswith("service:"):
-            return envelope.principal.split(":", 1)[1] in self.allow_services
-        uid, session_key, is_agent = _principal_parts(envelope.principal)
         if is_agent:
-            if not session_key:
+            bound = self._session_bound_repo(session_key, repo_key)
+            if action in ("read", "upload"):
+                if bound:
+                    return True
+                return self._capability(
+                    uid, session_key, True, "read" if action == "read" else "write", scope)
+            if bound:
                 return False
-            if self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
-                return True
-            return bool(self._cached(("cap", "agent", uid, session_key, "read", repo_key), lambda: self._capability(uid, session_key, True, "repo.context.read", repo_key)))
-        if session_key and not self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
+            return self._capability(uid, session_key, True, "write", scope)
+        if session_key and not self._session_bound_repo(session_key, repo_key):
             return False
-        return bool(self._cached(("readable", uid, repo_key), lambda: self._repo_readable(uid, repo_key)))
+        if action == "read":
+            return self._cached(("readable", uid, repo_key), lambda: self._repo_readable(uid, repo_key))
+        if action in ("upload", "write"):
+            return self._repo_writable(uid, repo_key)
+        return self._repo_manager(uid, repo_key) or self._capability(uid, "", False, "review", scope)
+
+    def allows_read_scope(self, envelope: Envelope, scope: str) -> bool:
+        return self._authorize(envelope, scope, "read")
+
+    def allows_discover_scope(self, envelope: Envelope, scope: str) -> bool:
+        uid, session_key, is_agent = _principal_parts(envelope.principal)
+        return self._cached(
+            ("discover", uid, session_key, is_agent, scope),
+            lambda: self._discover_scope_allowed(envelope, scope, uid, session_key, is_agent),
+        )
+
+    def _discover_scope_allowed(
+        self, envelope: Envelope, scope: str, uid: str, session_key: str, is_agent: bool,
+    ) -> bool:
+        if not self.allows_read_scope(envelope, scope):
+            return False
+        from src.api import authz_pep
+
+        if authz_pep.mode() == "off":
+            return True
+        if not uid:
+            return False
+        return self._capability(uid, session_key, is_agent, "read", scope)
 
     def readable_visibilities(self, envelope: Envelope) -> tuple[Visibility, ...]:
         uid, _session_key, is_agent = _principal_parts(envelope.principal)
         if is_agent:
             return (Visibility.TEAM, Visibility.ORG)
-        repo_key = repo_key_from_scope(envelope.scope)
-        from src.domains.mgmt import public as mgmt
-        try:
-            if self._cached(("manage", uid, repo_key), lambda: bool(mgmt.user_can_manage_repo(uid, repo_key))):
-                return (Visibility.PRIV, Visibility.TEAM, Visibility.ORG)
-        except Exception as exc:
-            log.warning(f"context policy priv read check failed repo={repo_key}: {exc}")
+        if self._scope_manager_for(uid, envelope.scope):
+            return (Visibility.PRIV, Visibility.TEAM, Visibility.ORG)
         return (Visibility.TEAM, Visibility.ORG)
 
     def allows_read(self, envelope: Envelope, artifact: Artifact) -> bool:
@@ -241,59 +398,16 @@ class RepoPolicy:
         return True
 
     def allows_upload(self, envelope: Envelope, scope: str) -> bool:
-        if not scope.startswith("repo:"):
-            return False
-        repo_key = repo_key_from_scope(scope)
-        if not repo_key:
-            return False
-        if envelope.principal.startswith("service:"):
-            return envelope.principal.split(":", 1)[1] in self.allow_services
-        uid, session_key, is_agent = _principal_parts(envelope.principal)
-        if is_agent:
-            if not session_key:
-                return False
-            if self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
-                return True
-            return bool(self._cached(("cap", "agent", uid, session_key, "write", repo_key), lambda: self._capability(uid, session_key, True, "repo.context.write", repo_key)))
-        if session_key and not self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
-            return False
-        return bool(self._repo_writable(uid, repo_key))
+        return self._authorize(envelope, scope, "upload")
 
     def allows_write(self, envelope: Envelope, op: WriteOp, scope: str) -> bool:
-        if not scope.startswith("repo:"):
+        if not scope_kind(scope):
             return False
-        repo_key = repo_key_from_scope(scope)
         if envelope.principal.startswith("service:"):
             return envelope.principal.split(":", 1)[1] in self.allow_services
         if op in (WriteOp.STAGE, WriteOp.PUBLISH):
             return False
-        uid, session_key, is_agent = _principal_parts(envelope.principal)
-        if is_agent:
-            if not session_key:
-                return False
-            if self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
-                return False
-            return bool(self._cached(("cap", "agent", uid, session_key, "write", repo_key), lambda: self._capability(uid, session_key, True, "repo.context.write", repo_key)))
-        if session_key and not self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
-            return False
-        return bool(self._repo_writable(uid, repo_key))
+        return self._authorize(envelope, scope, "write")
 
     def allows_review(self, envelope: Envelope, scope: str) -> bool:
-        repo_key = repo_key_from_scope(scope)
-        if not repo_key:
-            return False
-        if envelope.principal.startswith("service:"):
-            return envelope.principal.split(":", 1)[1] in self.allow_services_review
-        uid, session_key, is_agent = _principal_parts(envelope.principal)
-        if is_agent:
-            return False
-        if session_key and not self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
-            return False
-        from src.domains.mgmt import public as mgmt
-        try:
-            if bool(mgmt.user_can_manage_repo(uid, repo_key)):
-                return True
-            return bool(self._capability(uid, "", False, "repo.context.review", repo_key))
-        except Exception as exc:
-            log.warning(f"context policy review check failed repo={repo_key}: {exc}")
-            return False
+        return self._authorize(envelope, scope, "review")

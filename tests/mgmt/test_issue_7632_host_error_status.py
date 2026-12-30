@@ -1,3 +1,5 @@
+
+from src.domains.mgmt.user import hosting_repair as HR
 import types
 
 import pytest
@@ -33,10 +35,15 @@ def _patch_repair(monkeypatch, *, find=None, setup=None):
     monkeypatch.setattr("src.domains.mgmt.user.db.resolve_managed_repo_key",
                         lambda o, r: "gitcode:o/r")
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **kw: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **kw: None)
     monkeypatch.setattr("src.domains.mgmt.user.db.managed_repo_exists", lambda rk: True)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_managed_repo_owner_row_strict",
                         lambda rk: {})
     monkeypatch.setattr(R, "_claim_allowed", lambda user, repo_key: True)
+    monkeypatch.setattr(HR, "can_repair_hosting", lambda *a, **k: {
+        "allowed": True, "allowed_actions": ["repair"],
+        "reason_code": "HOST_SELF", "retryable": False,
+        "required_action": ""})
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **kw: "owner-token")
     monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                         lambda: "https://grape.example.com")
@@ -48,6 +55,12 @@ def _patch_repair(monkeypatch, *, find=None, setup=None):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
                         lambda p: cfg)
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager.bot_is_maintainer",
+                        lambda *a, **kw: True)
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager.ensure_bot_maintainer",
+                        lambda *a, **kw: {"ok": True, "access_level": 40})
+    monkeypatch.setattr("src.domains.mgmt.user.db.update_managed_repo_bot_username",
+                        lambda *a, **kw: True)
+    monkeypatch.setattr("src.domains.mgmt.user.db.set_repo_bot_credential_encrypted",
                         lambda *a, **kw: True)
     return R
 

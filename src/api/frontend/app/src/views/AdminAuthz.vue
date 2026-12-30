@@ -340,9 +340,9 @@ onMounted(load)
 .az-refresh, .az-link { border: 1px solid var(--glass-border); background: var(--c-bg-elevated); color: var(--c-text); border-radius: 8px; padding: 6px 11px; font-size: 12px; cursor: pointer; }
 .az-refresh:disabled { opacity: .55; cursor: default; }
 .az-link { border: 0; padding: 0; background: transparent; color: var(--c-accent); text-decoration: underline; }
-.az-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 14px; padding: 3px; border: 1px solid var(--glass-border); border-radius: 10px; background: var(--c-bg-elevated); }
+.az-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 14px; padding: 3px; border: 1px solid var(--glass-border); border-radius: 10px; background: var(--c, #fff); }
 .az-tabs button { border: 0; background: transparent; color: var(--c-text-2); border-radius: 7px; padding: 7px 12px; cursor: pointer; font-size: 12px; }
-.az-tabs button.act { background: var(--c-text); color: var(--c-bg-elevated); font-weight: 600; }
+.az-tabs button.act { background: var(--t, #1d1d1f); color: var(--c, #fff) !important; -webkit-text-fill-color: var(--c, #fff); font-weight: 600; }
 .az-hint { padding: 18px 4px; color: var(--c-text-2); font-size: 13px; }
 .az-err { color: var(--c-danger); }
 .az-notice { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--c-warning); border-radius: 9px; background: var(--c-warning-soft); color: var(--c-text-2); font-size: 12px; }
@@ -357,9 +357,9 @@ onMounted(load)
 .az-panel { border: 1px solid var(--glass-border); border-radius: 12px; padding: 16px; margin-top: 14px; background: var(--c-bg-elevated); }
 .az-panel h3 { margin: 0 0 8px; font-size: 13px; }
 .az-scroll { overflow: auto; max-height: 58vh; }
-.az-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+.az-tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
 .az-tbl th, .az-tbl td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--glass-border); vertical-align: top; }
-.az-tbl th { color: var(--c-text-2); font-weight: 600; font-size: 11px; background: var(--c-bg-elevated); position: sticky; top: 0; z-index: 2; }
+.az-tbl th { color: var(--t2, #5b667b); font-weight: 600; font-size: 11px; background: var(--c, #fff); position: sticky; top: 0; z-index: 5; box-shadow: 0 1px 0 var(--glass-border); }
 .az-empty { color: var(--c-text-2); text-align: center; padding: 16px 8px; }
 .az-sub { display: block; margin-top: 2px; color: var(--c-text-2); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .az-bundle-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }

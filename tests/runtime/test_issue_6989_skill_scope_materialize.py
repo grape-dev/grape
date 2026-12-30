@@ -24,14 +24,22 @@ class _RecordingSink:
         self.writes = []
         self.uploads = []
         self._fail_on = fail_on
+        self._files = {}
 
     def write_file(self, dest_dir, rel, content):
         if self._fail_on and rel.endswith(self._fail_on):
             raise RuntimeError(f"sandbox write refused: {rel}")
         self.writes.append((dest_dir, rel, content))
+        self._files[f"{dest_dir}/{rel}"] = content
 
     def upload_skill(self, obs_url):
         self.uploads.append(obs_url)
+        self._files[f"{self.asset_dir}/skills/repo-scope-skill/SKILL.md"] = "# s"
+
+    def read_file(self, path):
+        if path in self._files:
+            return self._files[path]
+        raise FileNotFoundError(path)
 
 
 class _Progress:
@@ -62,7 +70,10 @@ def test_obs_reference_without_signed_url_degrades_with_readable_reason():
     assert "skills/a.zip" in notice_body
     assert "grape skills search --q repo-scope-skill" in notice_body
     assert "grape skills detail --skill_id" in notice_body
-    assert "grape skills detail --skill repo-scope-skill" not in notice_body
+    assert "zip_url" in notice_body
+    assert "content" in notice_body
+    assert "files" in notice_body
+    assert "404" not in notice_body
     assert "__obs_key__" not in {rel for _, rel, _ in sink.writes}
     assert task["_skill_materialize"]["status"] == "degraded"
     assert "without a signed download URL" in task["_skill_materialize"]["detail"]
@@ -152,24 +163,31 @@ def test_reference_declared_by_skill_md_must_land():
     assert progress.stages[-1][0] == "skill_materialize_fail"
 
 
-def test_write_failure_withholds_skill_md_from_half_written_dir():
+def test_write_failure_keeps_skill_md_and_marks_degraded():
+    """条目写失败 → 仍落盘可读 SKILL.md 作为最小可用内容，Notice 说明引用缺失且带 skill_id。"""
     sink = _RecordingSink(asset_dir="/home/user/.grape-assets", fail_on="references/a.md")
     progress = _Progress()
     mat = SkillMaterializer(sink, env={}, progress=progress)
     files = {"repo-scope-skill": {"SKILL.md": "# s\n\nsee references/a.md",
                                   "references/a.md": "# a"}}
-    task = {"skill": "repo-scope-skill", "skill_files": json.dumps(files)}
+    task = {"skill": "repo-scope-skill", "skill_id": 6167,
+            "skill_files": json.dumps(files)}
 
     out = _run(mat, task)
 
     rels = [rel for _, rel, _ in sink.writes]
-    assert "repo-scope-skill/SKILL.md" not in rels
-    assert rels == [f"repo-scope-skill/{FALLBACK_FILENAME}"]
+    assert "repo-scope-skill/SKILL.md" in rels
+    assert rels == ["repo-scope-skill/SKILL.md"]
     assert task["_skill_materialize"]["status"] == "degraded"
     assert "write failed" in task["_skill_materialize"]["detail"]
-    assert "No usable skill content landed for: repo-scope-skill" in out
+    assert "references/a.md" in out
+    assert "skill_id=6167" in out
+    # 文案与目录实况一致：不声称没有可用内容，也不声称目录只有 FALLBACK.md
+    assert "No usable skill content landed for: repo-scope-skill" not in out
     assert "holds only" not in out
     assert "grape skills search --q" in out
+    assert "zip_url" in out
+    assert "preserving Unix permission bits" in out
 
 
 def test_cloud_result_carries_skill_materialize_status():

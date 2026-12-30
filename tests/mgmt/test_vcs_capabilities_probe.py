@@ -19,7 +19,7 @@ def test_permission_probe_capability_follows_adapter_port():
     assert caps.can_probe_permission("gitcode") is True
     assert caps.can_probe_permission("github") is True
     assert caps.can_probe_permission("gitee") is True
-    assert caps.can_probe_permission("gitlab") is False
+    assert caps.can_probe_permission("gitlab") is True
 
 
 def test_assignee_member_check_capability_follows_adapter_port():

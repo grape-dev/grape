@@ -69,11 +69,11 @@ def test_public_ip_base_gets_an_internal_sibling(monkeypatch):
 def test_local_private_ipv4_is_stdlib_only_and_filters(monkeypatch):
     import socket as _s
     monkeypatch.setattr(install, "_DETECT_LOCAL_IPS", True)
-    monkeypatch.setattr(install, "_default_route_ipv4", lambda: "10.1.2.3")
+    monkeypatch.setattr(install, "_default_route_ipv4", lambda: "192.0.2.85")
     monkeypatch.setattr(_s, "gethostbyname_ex",
-                        lambda h: (h, [], ["127.0.1.1", "10.1.2.3", "169.254.1.1", "8.8.8.8"]),
+                        lambda h: (h, [], ["127.0.1.1", "192.0.2.85", "169.254.1.1", "8.8.8.8"]),
                         raising=False)
-    assert install._local_private_ipv4() == ["10.1.2.3"]
+    assert install._local_private_ipv4() == ["192.0.2.85"]
 
 
 def test_default_route_ipv4_returns_a_local_address():
@@ -147,13 +147,13 @@ def test_domain_base_does_no_ip_juggling(monkeypatch):
 def test_private_ip_base_is_left_alone(monkeypatch):
     from src.kernel import config as kcfg
     monkeypatch.setattr(kcfg, "read_server_config", lambda: {
-        "server_base_url": "http://10.1.2.3:8080",
+        "server_base_url": "http://192.0.2.85:8080",
     }, raising=False)
     called = []
     monkeypatch.setattr(install, "_local_private_ipv4", lambda: called.append(1) or [])
-    assert install._install_base_urls() == ["http://10.1.2.3:8080"]
+    assert install._install_base_urls() == ["http://192.0.2.85:8080"]
     assert called == []
-    assert install._install_default_base() == "http://10.1.2.3:8080"
+    assert install._install_default_base() == "http://192.0.2.85:8080"
 
 
 def test_zero_config_derives_from_existing_keys(monkeypatch):
@@ -162,7 +162,7 @@ def test_zero_config_derives_from_existing_keys(monkeypatch):
         "server_base_url": "http://93.184.216.34:8080",
         "browser_callback_url": "http://192.0.2.85:8080",
     }, raising=False)
-    monkeypatch.setattr(install, "_local_private_ipv4", lambda: [])
+    monkeypatch.setattr(install, "_local_private_ipv4", list)
     monkeypatch.setattr(install, "_PROBE_LOCAL_PORTS", False)
     assert install._install_base_urls() == ["http://192.0.2.85:8080",
                                            "http://93.184.216.34:8080"]

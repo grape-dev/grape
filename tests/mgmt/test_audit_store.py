@@ -536,18 +536,19 @@ def test_mysql_chain_lock_uses_single_reentrant_advisory_lock():
         with store._chain_lock():
             pass
     entered = conn.log[before:]
-    gets = [(sql, params) for sql, params in entered if "GET_LOCK" in sql]
-    releases = [(sql, params) for sql, params in entered if "RELEASE_LOCK" in sql]
+    gets = [sql for sql, _params in entered if "GET_LOCK" in sql]
+    releases = [sql for sql, _params in entered if "RELEASE_LOCK" in sql]
     assert len(gets) == 1
     assert len(releases) == 1
-    assert gets[0][1] == ("grape_audit_logs_chain", 30)
-    assert releases[0][1] == ("grape_audit_logs_chain",)
+    assert "'grape_audit:mgmt'" in gets[0]
+    assert "'grape_audit:mgmt'" in releases[0]
 
 
-def test_sqlite_chain_lock_is_noop(tmp_path):
+def test_sqlite_chain_lock_begins_immediate_transaction(tmp_path):
     conn = sqlite3.connect(str(tmp_path / "audit.db"), check_same_thread=False)
     ensure_schema(conn, "sqlite")
     store = AuditStore(conn, dialect="sqlite")
     with store._chain_lock():
-        with store._chain_lock():
-            pass
+        assert conn.in_transaction
+    conn.rollback()
+    conn.close()

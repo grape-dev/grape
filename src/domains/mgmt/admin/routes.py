@@ -209,10 +209,12 @@ def get_config(admin: dict = Depends(require_admin)):
     from src.domains.mgmt.admin.config_store import read_public_config
     from src.domains.mgmt.user.db import get_meta_value
     config = read_public_config()
+    from src.domains.mgmt.auth.signup_policy import get_signup_mode
     return {
         "config": config,
         "oauth_status": config.get("oauth_status", {}),
         "pwd_initial": get_meta_value("admin_pwd_initial") == "1",
+        "signup_mode": get_signup_mode(),
     }
 
 
@@ -333,7 +335,8 @@ def admin_restore_user(user_id: str, admin: dict = Depends(require_admin)):
 @router.get("/signup-whitelist", operation_id="admin_signup_whitelist_list",
              summary="List signup whitelist")
 def admin_list_whitelist(admin: dict = Depends(require_admin)):
-    return {"whitelist": admin_db.list_signup_whitelist()}
+    from src.domains.mgmt.auth.signup_policy import get_signup_mode
+    return {"whitelist": admin_db.list_signup_whitelist(), "signup_mode": get_signup_mode()}
 
 
 @router.post("/signup-whitelist", operation_id="admin_signup_whitelist_add",

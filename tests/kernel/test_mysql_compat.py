@@ -532,6 +532,22 @@ class TestIssueStatusWriteGeneration:
             assert db.issue_status_write_generation == before, backend
 
 
+    @pytest.mark.parametrize("sql", [
+        "UPDATE issue SET stage=? WHERE id=?",
+        "UPDATE `rt_issue` SET stage=? WHERE id=?",
+        "UPDATE `grape_runtime`.`issue` SET status=?, stage=? WHERE id=?",
+    ])
+    def test_issue_stage_updates_detected(self, sql):
+        assert mc._is_issue_status_write(sql) is True, sql
+
+    def test_cursor_advances_generation_for_stage_updates(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+        monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+        db, cur, _raw = self._cursor_with_raw()
+        assert db.issue_status_write_generation == 0
+        cur.execute("UPDATE issue SET stage=? WHERE id=?", ("qa", 1))
+        assert db.issue_status_write_generation == 1
+
 class TestCompatDB:
     def test_raw_cursor_connects_on_first_use(self):
         db = mc.MySQLCompatDB(host="10.0.0.1", port=3306, user="u", password="p", database="d")

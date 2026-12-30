@@ -141,12 +141,19 @@ def prepare_mirror_rows(source_columns, source_rows, *, domain: str,
                 if protect
                 else {c: values[c] for c in ACCOUNT_COLUMNS if c in values}
             )
-        except Exception as exc:
+        except EncryptionKeyUnavailable as exc:
             skipped += 1
             errors.append({"id": rid, "reason": "encryption_unavailable"})
             log.warning(
                 f"account_mirror prepare skipped domain={domain} id={rid} "
                 f"reason=encryption_unavailable error={type(exc).__name__}"
+            )
+        except Exception as exc:
+            skipped += 1
+            errors.append({"id": rid, "reason": f"protect_failed:{type(exc).__name__}"})
+            log.warning(
+                f"account_mirror prepare skipped domain={domain} id={rid} "
+                f"reason=protect_failed error={type(exc).__name__}"
             )
     return prepared, errors, skipped
 

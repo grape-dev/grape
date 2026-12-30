@@ -22,7 +22,7 @@ MODES = ("off", "shadow", "enforce")
 EXEMPT_PREFIXES = (
     "/health", "/api/auth/", "/api/authz/", "/api/admin/", "/internal/",
     "/static/", "/assets/", "/docs", "/redoc", "/openapi", "/api/frontend/",
-    "/org-permissions", "/favicon", "/api/context/capabilities",
+    "/org-permissions", "/favicon", "/api/context/capabilities", "/api/context/scopes",
 )
 
 RESOURCE_MAP = {
@@ -344,12 +344,31 @@ def _scope(entry: Entry, params: dict, user: dict,
             raw = str(request.query_params.get("scope") or "").strip()
             if not raw:
                 raw = str(getattr(request.state, "context_scope", "") or "").strip()
-        if not raw.startswith("repo:"):
-            return ""
-        from src.api.authz_pep_guard import resolve_repo_scope
+        from src.domains.context.domain.scope import (
+            org_id_from_scope,
+            repo_key_from_scope,
+            is_valid_scope,
+        )
 
-        return resolve_repo_scope(raw[len("repo:"):])
+        if not is_valid_scope(raw):
+            return ""
+        repo_key = repo_key_from_scope(raw)
+        if repo_key:
+            from src.api.authz_pep_guard import resolve_repo_scope
+
+            return resolve_repo_scope(repo_key)
+        org_id = org_id_from_scope(raw)
+        return f"org:{org_id}" if org_id else ""
     return "platform"
+
+
+def _context_capability_for(entry: Entry, scope: str) -> str:
+    if (entry.scope_kind == "context"
+            and scope.startswith("org:")
+            and "/repo:" not in scope
+            and entry.capability.startswith("repo.context.")):
+        return "org.context." + entry.capability[len("repo.context."):]
+    return entry.capability
 
 
 def module_inventory(entries: list[Entry]) -> dict[str, dict]:
@@ -495,8 +514,9 @@ def _pdp_gate_response(entry, params, user: dict, entry_mode: str,
                            "message": "鉴权解析失败"}})
         return None
 
+    capability = _context_capability_for(entry, scope)
     try:
-        res = authz_pep.check(subject=subject, capability=entry.capability,
+        res = authz_pep.check(subject=subject, capability=capability,
                               scope=scope, actor=actor, credential=credential)
     except AuthzUnavailable as exc:
         if entry_mode == "enforce":
@@ -517,13 +537,13 @@ def _pdp_gate_response(entry, params, user: dict, entry_mode: str,
         if not res.get("allow"):
             log.warning(
                 f"[AUTHZ_GLOBAL] shadow deny subject={subject} "
-                f"cap={entry.capability} scope={scope} reason={res.get('reason')} path={path}"
+                f"cap={capability} scope={scope} reason={res.get('reason')} path={path}"
             )
         return None
     if not res.get("allow"):
         return JSONResponse(status_code=403, content={
             "detail": {"code": 403, "error_code": "PERMISSION_DENIED",
-                       "capability": entry.capability, "scope": scope,
+                       "capability": capability, "scope": scope,
                        "reason": res.get("reason") or "DENY"}})
     return None
 

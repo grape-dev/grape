@@ -72,7 +72,11 @@ class TestPermanentBranch:
 
     def test_reregister_cycle_403_marks_terminal_and_raises(self, caplog):
         async def rejected(client, installed, device_name, cli_version=""):
-            client.last_http_error = {"status": 403, "text": "forbidden"}
+            client.last_http_error = {
+                "status": 403,
+                "text": '{"detail":{"code":401,"error_code":"RUNTIME_CREDENTIAL_INVALID",'
+                        '"message":"runtime credential revoked or not found"}}',
+            }
             return None
 
         client = FakeClient()

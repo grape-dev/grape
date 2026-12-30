@@ -9,6 +9,7 @@ from src.domains.contracts.account_mirror_sql import (
     columns_of,
     ph_for,
     safe_rollback,
+    select_by_ids,
 )
 from src.kernel.account_mirror_fields import (
     ACCOUNT_COLUMNS,
@@ -18,7 +19,7 @@ from src.kernel.account_mirror_fields import (
     protect_mirror_row,
 )
 from src.kernel.config import log
-from src.kernel.crypto import EncryptionKeyUnavailable, MIRROR_ENC_PREFIX
+from src.kernel.crypto import EncryptionKeyUnavailable
 
 
 class RevertService:
@@ -69,29 +70,28 @@ class RevertService:
                     self._pending(rid, "pre_image_empty", pending)
                     continue
                 raw_values = {c: pre[c] for c in cols}
-                email_value = raw_values.get("email")
-                if (isinstance(email_value, str) and email_value
-                        and not email_value.startswith(MIRROR_ENC_PREFIX)):
-                    try:
-                        raw_values = protect_mirror_row(self.domain, rid, raw_values)
-                    except EncryptionKeyUnavailable:
-                        self._pending(rid, "encryption_unavailable", pending)
-                        continue
-                    except Exception as exc:
-                        log.warning(
-                            f"account_mirror revert domain={self.domain} skipped id={rid} "
-                            f"reason=pre_image_protect_failed error={type(exc).__name__}"
-                        )
-                        self._pending(rid, "pre_image_protect_failed", pending)
-                        continue
+                try:
+                    raw_values = protect_mirror_row(self.domain, rid, raw_values)
+                except EncryptionKeyUnavailable:
+                    self._pending(rid, "encryption_unavailable", pending)
+                    continue
+                except Exception as exc:
+                    log.warning(
+                        f"account_mirror revert domain={self.domain} skipped id={rid} "
+                        f"reason=pre_image_protect_failed error={type(exc).__name__}"
+                    )
+                    self._pending(rid, "pre_image_protect_failed", pending)
+                    continue
                 updates.append(RevertUpdatePlan(rid, cols, tuple(raw_values[c] for c in cols)))
             else:
                 deletes.append(RevertDeletePlan(rid))
         return updates, deletes, pending
 
-    def _existing_ids(self, cur) -> set[str]:
-        cur.execute(f"SELECT id FROM {self.account_table}")
-        return {str(row[0]) for row in cur.fetchall()}
+    def _existing_ids(self, cur, ids: set[str], ph: str) -> set[str]:
+        return {
+            str(row[0])
+            for row in select_by_ids(cur, self.account_table, "id", ids, ph)
+        }
 
     def _write_updates(self, cur, ph: str, updates: list[RevertUpdatePlan],
                        existing: set[str]) -> tuple[
@@ -143,27 +143,35 @@ class RevertService:
         ph = ph_for(target_db)
         cur = target_db.cursor()
         try:
-            raw_rows = self.ledger.load_revert_rows(cur, dry_run=dry_run)
-            target_cols = columns_of(cur, self.account_table) if raw_rows else []
-            updates, deletes, pending = self._plan(raw_rows, target_cols)
-            if dry_run:
-                restored = len(updates)
-                deleted = len(deletes)
-                update_ok: list[RevertUpdatePlan] = list(updates)
-                delete_ok: list[RevertDeletePlan] = list(deletes)
-            else:
-                existing = self._existing_ids(cur)
+            restored = 0
+            deleted = 0
+            skipped = 0
+            wrote = False
+            target_cols: list[str] | None = None
+            for raw_rows in self.ledger.iter_revert_rows(cur, dry_run=dry_run, ph=ph):
+                if target_cols is None:
+                    target_cols = columns_of(cur, self.account_table)
+                updates, deletes, pending = self._plan(raw_rows, target_cols)
+                if dry_run:
+                    restored += len(updates)
+                    deleted += len(deletes)
+                    skipped += len(pending)
+                    continue
+                needed = {rec.rid for rec in updates} | {rec.rid for rec in deletes}
+                existing = self._existing_ids(cur, needed, ph)
                 update_ok, update_pending = self._write_updates(cur, ph, updates, existing)
                 delete_ok, delete_pending = self._write_deletes(cur, ph, deletes, existing)
                 pending.extend(update_pending)
                 pending.extend(delete_pending)
-                restored = len(update_ok)
-                deleted = len(delete_ok)
+                restored += len(update_ok)
+                deleted += len(delete_ok)
+                skipped += len(pending)
                 success_ids = [rec.rid for rec in update_ok] + [rec.rid for rec in delete_ok]
                 self.ledger.finalize_revert(cur, ph, success_ids, pending)
                 if success_ids or pending:
-                    target_db.commit()
-            skipped = len(pending)
+                    wrote = True
+            if not dry_run and wrote:
+                target_db.commit()
             status = "dry_run" if dry_run else ("degraded" if skipped else "ok")
             return {
                 "status": status,

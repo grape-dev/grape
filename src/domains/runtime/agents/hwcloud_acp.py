@@ -400,6 +400,7 @@ class HwcloudACPBackend:
             stdout=proc.stdout,
             label=label,
             on_message=lambda msg_type, content: None,
+            workspace_root=cwd,
         )
         client.output_tail_lines = _output_tail_lines(env)
         client.no_wrap_all = _no_wrap_enabled(env)

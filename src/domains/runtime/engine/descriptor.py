@@ -252,6 +252,8 @@ def supports_session_resume(engine_name: str | None) -> bool:
 
 def get_registry() -> EngineDescriptorRegistry:
     global _singleton
+    if _singleton is not None:
+        return _singleton
     with _singleton_lock:
         if _singleton is None:
             _singleton = EngineDescriptorRegistry()
