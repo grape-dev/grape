@@ -1491,6 +1491,7 @@ def evaluate_joint_incident(now: Optional[datetime] = None, lock_lost=None) -> T
                 db.commit()
                 return stats, new_events
             link = _covering_issue_link(c, bucket_iso, inputs["first_upstream"])
+            _check_lease()
             c.execute(
                 "INSERT INTO obs_alert_events (rule_id, rule_name, level, severity, status,"
                 " source, metric, value, threshold, dim_key, repo_key, first_fired_at,"
@@ -1520,6 +1521,12 @@ def evaluate_joint_incident(now: Optional[datetime] = None, lock_lost=None) -> T
                     "detail": _joint_detail_text(inputs, dedup, link),
                     "first_fired_at": now_iso, "silenced_until": "",
                 })
+    except LeaseLostError:
+        try:
+            db.rollback()
+        except Exception as rb_err:
+            log.warning(f"obs joint evaluate rollback failed: {rb_err}")
+        raise
     except Exception as e:
         log.warning(f"obs joint evaluate failed: {e}")
     return stats, new_events
