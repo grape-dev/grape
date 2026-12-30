@@ -721,6 +721,74 @@ def test_fallback_recovery_guide_restores_tier_dir(skills_root, tmp_path, monkey
     assert os.path.isdir(legacy)
 
 
+def _recovery_script_from_notice(notice: str) -> str:
+    lines = notice.splitlines()
+    start = next(i for i, line in enumerate(lines)
+                 if line.strip() == "python3 - <<'PY'")
+    code_lines = []
+    for line in lines[start + 1:]:
+        if line.strip() == "PY":
+            break
+        code_lines.append(line[4:] if line.startswith("    ") else line)
+    return "\n".join(code_lines)
+
+
+def _run_recovery_script(script: str):
+    import subprocess
+    import sys
+
+    return subprocess.run([sys.executable, "-c", script],
+                          capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("kind", [
+    "top_level_name_mismatch",
+    "missing_skill_md",
+    "corrupt_zip",
+])
+def test_fallback_recovery_script_rejects_invalid_archive_preserving_fallback(
+        skills_root, tmp_path, monkeypatch, kind):
+    import io
+    import json
+    import zipfile
+
+    scope, owner = "repo", "gitcode:o/r"
+    detail_file = tmp_path / "detail.json"
+    monkeypatch.setattr(sm, "SKILL_DETAIL_FILE", str(detail_file))
+    assert sm.write_skill_fallback(
+        skills_root, "demo-skill", "obs down", "fetch",
+        scope=scope, owner_id=owner) is True
+    bound = sm.resolve_materialized_dir(
+        skills_root, "demo-skill", scope, owner, for_write=True)
+    with open(os.path.join(bound, sm.FALLBACK_FILENAME),
+              encoding="utf-8") as f:
+        notice = f.read()
+
+    zip_path = tmp_path / "demo-skill.zip"
+    if kind == "corrupt_zip":
+        zip_path.write_bytes(b"not a zip archive")
+    else:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            if kind == "top_level_name_mismatch":
+                zf.writestr("other-name/SKILL.md", "# other\n")
+                zf.writestr("other-name/references/runbook.md", "runbook")
+            else:
+                zf.writestr("demo-skill/references/runbook.md", "runbook")
+        zip_path.write_bytes(buf.getvalue())
+    detail_file.write_text(
+        json.dumps({"zip_url": zip_path.as_uri()}), encoding="utf-8")
+
+    proc = _run_recovery_script(_recovery_script_from_notice(notice))
+
+    assert proc.returncode != 0
+    assert os.listdir(bound) == [sm.FALLBACK_FILENAME]
+    sv = sm.verify_skill_execution_consistency(
+        "demo-skill", skills_root, scope=scope, owner_id=owner)
+    assert sv["ok"] is True
+    assert sv["source"] == "degraded_recovery"
+
+
 def test_prompt_recovery_hint_restores_bound_tier_and_clears_fallback(
         skills_root, tmp_path):
     """prompt 侧恢复指引与 FALLBACK.md 同指绑定档；按指引解压后门禁转 bound。"""
