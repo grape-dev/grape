@@ -54,12 +54,6 @@ def _compute_next_run(cron_expr: str) -> str:
     except Exception:
         return ""
 
-def _repo_forbidden() -> HTTPException:
-    return HTTPException(status_code=403,
-                         detail={"code": 403,
-                                 "message": "No permission to access this repository"})
-
-
 def _reject_blank_repo_key() -> None:
     raise HTTPException(status_code=400, detail={
         "code": 400,
@@ -75,19 +69,32 @@ def _caller_managed_repo_keys(user: dict) -> list[str] | None:
     return [r.get("repo_key") or "" for r in get_managed_repos(str(user.get("id") or ""))]
 
 
-def _check_repo_access(user: dict, repo_key: str,
-                       managed_repo_keys: list[str] | None = None) -> None:
+def _require_api_key_enforce_capability(user: dict, capability: str) -> None:
+    if str(user.get("auth_type") or "") != "api_key":
+        return
     from src.api import authz_pep
     from src.api.authz_context import current_capability
-    if str(user.get("auth_type") or "") == "api_key" and authz_pep.mode() == "enforce":
-        cap = str(current_capability.get() or "").strip()
-        if not cap:
-            raise HTTPException(status_code=403, detail={
-                "code": 403,
-                "error_code": "PERMISSION_DENIED",
-                "message": "API Key 需要显式能力绑定才能访问仓库",
-            })
+    if authz_pep.mode() != "enforce":
+        return
+    cap = str(current_capability.get() or "").strip()
+    if not cap or cap != capability:
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "error_code": "PERMISSION_DENIED",
+            "capability": capability,
+            "message": "API Key 缺少所需能力绑定",
+        })
+
+
+def _check_repo_access(user: dict, repo_key: str) -> None:
     check_repo_access(user, repo_key)
+
+
+def _task_row_exists(task_id: int) -> bool:
+    with db_lock:
+        c = db.cursor()
+        return bool(c.execute(
+            "SELECT 1 FROM autopilot_tasks WHERE id=?", (int(task_id),)).fetchone())
 
 
 def _task_not_found() -> HTTPException:
@@ -149,29 +156,19 @@ def _check_task_access(user: dict, task_id: int, write_capability: str = "") -> 
         _check_repo_access(user, task_repo_key)
     elif not _created_by_caller(user, row[2]):
         raise _task_not_found()
-    if write_capability:
-        if task_repo_key:
+    if task_repo_key:
+        if write_capability:
             check_repo_write_access(user, task_repo_key, write_capability)
-        elif str(user.get("auth_type") or "") == "api_key":
-            from src.api import authz_pep
-            from src.api.authz_context import current_capability
-            cap = str(current_capability.get() or "").strip()
-            if authz_pep.mode() == "enforce" and cap != write_capability:
-                raise HTTPException(status_code=403, detail={
-                    "code": 403,
-                    "error_code": "PERMISSION_DENIED",
-                    "capability": write_capability,
-                    "message": "API Key 缺少自动化任务写能力绑定",
-                })
+    else:
+        _require_api_key_enforce_capability(
+            user, write_capability if write_capability else "repo.autopilot.read")
     return {"id": row[0], "repo_key": task_repo_key}
 
 def _check_exec_access(user: dict, exec_id: int, write_capability: str = "") -> dict:
     _ex = _rt_ap.read_one_any("autopilot_execution_brief", (exec_id,))
     if not _ex:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "execution not found"})
-    _task = _check_task_access(user, int(_ex[1]))
-    if write_capability and (_task.get("repo_key") or "").strip():
-        check_repo_write_access(user, _task["repo_key"], write_capability)
+    _task = _check_task_access(user, int(_ex[1]), write_capability)
     return {"id": int(_ex[0]), "task_id": int(_ex[1]), "repo_key": _task["repo_key"]}
 
 
@@ -490,6 +487,8 @@ def list_tasks(
 ):
     if repo_key:
         _check_repo_access(user, repo_key)
+    else:
+        _require_api_key_enforce_capability(user, "repo.autopilot.read")
     sql = ("SELECT id, name, repo_key, agent_type, instruction, skill_name, "
            "cron, max_retry, enabled, last_run_at, next_run_at, created_at, updated_at, created_by, engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids, dispatch_state, dispatch_state_reason, dispatch_state_at "
            "FROM autopilot_tasks")
@@ -825,19 +824,15 @@ def list_executions(
     Issue #1546: 关联按 agent_task_id 直连优先，历史空值按 event_type + started_at 兜底，
     不再裸用 event_seq 反查。
     """
-    # 如果指定了 task_id，校验归属。执行页按 task 过滤是只读列表：任务行缺失时
-    # 仍按过滤器返回（200，通常为空集），但 409 空 repo_key 门禁与 403 越权继续抛出。
+    # 如果指定了 task_id，校验归属：任务不存在时返回空集，存在但无权访问时继续抛出 403/404。
     if task_id is not None:
-        with db_lock:
-            c = db.cursor()
-            _exists = c.execute(
-                "SELECT 1 FROM autopilot_tasks WHERE id=?", (int(task_id),)).fetchone()
-        if _exists:
+        if _task_row_exists(task_id):
             _check_task_access(user, task_id)
         else:
             log.info(f"Autopilot: executions filter task={task_id} missing row, return empty result")
         _scope = [int(task_id)]
     else:
+        _require_api_key_enforce_capability(user, "repo.autopilot.read")
         _scope = _visible_task_ids(user)
     _page = _rt_ap.list_autopilot_executions(status=status or "", limit=limit, offset=offset,
                                              task_ids=_scope)
@@ -1096,7 +1091,7 @@ def _check_subscription_table() -> bool:
 def subscribe_task(task_id: int, user: dict = Depends(require_no_session_token)):
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
-    _task = _check_task_access(user, task_id)
+    _task = _check_task_access(user, task_id, "repo.autopilot.subscribe")
     _inserted = False
     try:
         with db_lock:
@@ -1119,7 +1114,7 @@ def subscribe_task(task_id: int, user: dict = Depends(require_no_session_token))
 def unsubscribe_task(task_id: int, user: dict = Depends(require_no_session_token)):
     if not _check_subscription_table():
         raise HTTPException(status_code=500, detail={"code": 500, "message": "订阅表未初始化，请联系管理员"})
-    _task = _check_task_access(user, task_id)
+    _task = _check_task_access(user, task_id, "repo.autopilot.subscribe")
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM autopilot_subscriptions WHERE task_id=? AND user_id=?",

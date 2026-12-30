@@ -3,9 +3,10 @@
 契约（Spec v1）：
 1. 12 个用户配置端点换成 `require_no_session_token`：tk_/tko_ → 403
    `CAPABILITY_REQUIRED`，grape_ API Key 与 Web JWT 放行；
-   dispatch / polish 维持 JWT（`token_scope=None`，不进对外契约）。
-2. grape_（auth_type=api_key）通道在域内按 managed_repos 真实比对 repo_key 归属，
-   未命中 403——全局 `check_repo_access` 对 api_key 直接 return 的洞在本域补上。
+   dispatch / polish 保持既有 dual 通道，留在对外契约。
+2. grape_（auth_type=api_key）通道复用全局 `check_repo_access` /
+   `check_repo_write_access` 的归属与能力校验；enforce 模式下集合读与
+   repo-less 写同样要求已绑定对应能力。
 3. 6 个写端点各落一行 audit_logs（who/what/when），token 明文不落盘。
 """
 import asyncio
@@ -403,6 +404,21 @@ class TestExecutionListScope:
         out = ap.list_executions(user=alice, task_id=999999, status=None, limit=50, offset=0)
         assert out["executions"] == [] and out["total"] == 0
 
+    def test_list_without_task_id_requires_capability_in_enforce(self, scope, monkeypatch):
+        from src.api import authz_context
+
+        _, alice, _, _ = scope
+        monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
+        with pytest.raises(HTTPException) as ei:
+            ap.list_executions(user=alice, task_id=None, status=None, limit=50, offset=0)
+        assert ei.value.status_code == 403
+        tok = authz_context.set_current("repo.autopilot.read")
+        try:
+            out = ap.list_executions(user=alice, task_id=None, status=None, limit=50, offset=0)
+        finally:
+            authz_context.reset_current(tok)
+        assert out["total"] == 3
+
 
 class TestRepoLessTaskOwnership:
     """D2：repo_key 为空的任务没有仓库可比对归属，只归创建者。"""
@@ -425,6 +441,38 @@ class TestRepoLessTaskOwnership:
         _, alice, _, ids = scope
         ap.update_task(ids.alice_no_repo, ap.UpdateTaskBody(name="renamed"), alice)
         assert ap.get_task(ids.alice_no_repo, alice)["name"] == "renamed"
+
+    def test_list_tasks_without_repo_key_requires_capability_in_enforce(self, scope, monkeypatch):
+        from src.api import authz_context
+
+        _, alice, _, ids = scope
+        monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
+        with pytest.raises(HTTPException) as ei:
+            ap.list_tasks(user=alice, repo_key="", enabled=None)
+        assert ei.value.status_code == 403
+        tok = authz_context.set_current("repo.autopilot.read")
+        try:
+            out = ap.list_tasks(user=alice, repo_key="", enabled=None)
+        finally:
+            authz_context.reset_current(tok)
+        assert ids.alice_no_repo in {t["id"] for t in out["tasks"]}
+
+    def test_repo_less_dispatch_write_requires_capability_in_enforce(self, scope, monkeypatch):
+        from src.api import authz_context
+
+        _, alice, _, ids = scope
+        monkeypatch.setattr(ap._rt_ap, "read_one_any",
+                            lambda *a, **k: (8001, ids.alice_no_repo), raising=True)
+        monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
+        with pytest.raises(HTTPException) as ei:
+            ap._check_exec_access(alice, 8001, "repo.issue.create")
+        assert ei.value.status_code == 403
+        tok = authz_context.set_current("repo.issue.create")
+        try:
+            got = ap._check_exec_access(alice, 8001, "repo.issue.create")
+        finally:
+            authz_context.reset_current(tok)
+        assert got["task_id"] == ids.alice_no_repo
 
     def test_repo_less_api_key_write_requires_capability_in_enforce(self, scope, monkeypatch):
         from src.api import authz_context
