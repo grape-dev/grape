@@ -59,7 +59,10 @@ from src.domains.runtime.engine.acp_bootstrap import (
 # Issue #6187：探活缺省间隔的唯一来源（worker 周期探测 / server 新鲜窗口 / insight
 # 探活循环共用）——两侧缺省漂移会让「新鲜窗口(2×间隔) 短于间隔」重现 #700 healthy 抖动。
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
-from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
+from src.domains.runtime.engine.skill_materialize import (
+    resolve_skill_recovery_dst,
+    skill_recovery_hint_text,
+)
 from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 from src.domains.runtime.engine.repogit import (
     QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
@@ -4280,13 +4283,15 @@ def _worker_skill_materialize_zip(task: dict, env: dict, skill_dir: str,
         skill_meta, fb_source, skill_dir, task, env,
         scope=skill_scope, owner_id=owner_id)
     _sid_text = f" skill_id={skill_id}" if skill_id else ""
+    _recovery_dst = resolve_skill_recovery_dst(
+        skill_dir, _target_skill, skill_scope, owner_id)
     notes.append(
         f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
         f"{_sid_text} ({_fb_status.get('status')}): zip materialize failed "
         f"({_reason}); {_fb_status.get('detail', '')}."
         f"{_worker_skill_bound_id_hint(task)} If skill files under this path are missing, "
         f"recover the full skill package using the steps below. "
-        f"{skill_recovery_hint_text(_target_skill, skill_dir)}")
+        f"{skill_recovery_hint_text(_target_skill, skill_dir, dst=_recovery_dst)}")
     if _fb_status.get("status") == "degraded":
         _worker_skill_write_fallback(
             skill_meta, skill_dir, _target_skill,
@@ -4351,13 +4356,15 @@ def _worker_skill_materialize_files(task: dict, env: dict, skill_dir: str,
         skill_meta, fb_source, skill_dir, task, env,
         scope=skill_scope, owner_id=owner_id)
     _sid_text = f" skill_id={skill_id}" if skill_id else ""
+    _recovery_dst = resolve_skill_recovery_dst(
+        skill_dir, _skill_name, skill_scope, owner_id)
     notes.append(
         f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
         f"{_sid_text} ({_fb_status.get('status')}): skill_files materialize "
         f"failed ({_reason}); {_fb_status.get('detail', '')}."
         f"{_worker_skill_bound_id_hint(task)} If skill files under this path are missing, "
         f"recover the full skill package using the steps below. "
-        f"{skill_recovery_hint_text(_skill_name, skill_dir)}")
+        f"{skill_recovery_hint_text(_skill_name, skill_dir, dst=_recovery_dst)}")
     if _fb_status.get("status") == "degraded":
         _worker_skill_write_fallback(
             skill_meta, skill_dir, _skill_name, _reason, "skill_files", skill_id,
@@ -4627,6 +4634,8 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
                     f"{_authoritative_root}/{_eff_subdir}/SKILL.md directly.")
             return prompt
         _fallback_dir = _env_dir or skill_dir
+        _recovery_dst = resolve_skill_recovery_dst(
+            _fallback_dir, _skill_name, _tier_scope, _tier_owner)
         try:
             from src.domains.runtime.engine.skill_materialize import skill_detail_hint
             _id_hint = skill_detail_hint((task or {}).get("skill_id") or 0)
@@ -4638,7 +4647,7 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
             f"injected skill path or DEVOPS_SKILLS_DIR on this worker; the injected "
             f"path may point to a directory that was never materialized here.{_id_hint} "
             f"Recover the full skill package using the steps below. "
-            f"{skill_recovery_hint_text(_skill_name, _fallback_dir)}")
+            f"{skill_recovery_hint_text(_skill_name, _fallback_dir, dst=_recovery_dst)}")
         log.warning(f"[skill] #4186 no readable SKILL.md for '{_skill_name}' "
                     f"(skill_dir={skill_dir}, DEVOPS_SKILLS_DIR={_env_dir or 'unset'})")
         return prompt
@@ -4647,20 +4656,28 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
         try:
             _exc_dir = str((env or {}).get("DEVOPS_SKILLS_DIR") or "").strip() \
                 or skill_dir
+            try:
+                _exc_skill = str(task.get("skill") or "").strip()
+            except Exception:
+                _exc_skill = ""
             if "[Skill Materialization Notice]" not in prompt:
                 try:
                     from src.domains.runtime.engine.skill_materialize import skill_detail_hint
-                    _exc_skill = str(task.get("skill") or "").strip()
                     _id_hint = skill_detail_hint((task or {}).get("skill_id") or 0)
                 except Exception:
-                    _exc_skill = ""
                     _id_hint = ""
+                try:
+                    _exc_tier = _resolve_task_skill_tier(task or {})
+                except Exception:
+                    _exc_tier = {"scope": "", "owner_id": ""}
+                _exc_dst = resolve_skill_recovery_dst(
+                    _exc_dir, _exc_skill, _exc_tier["scope"], _exc_tier["owner_id"])
                 prompt += (
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={_exc_dir} "
                     f"(degraded): prompt skill path normalization failed "
                     f"({_e}); the injected skill path may be unreadable.{_id_hint} "
                     f"Recover the full skill package using the steps below. "
-                    f"{skill_recovery_hint_text(_exc_skill, _exc_dir)}")
+                    f"{skill_recovery_hint_text(_exc_skill, _exc_dir, dst=_exc_dst)}")
         except Exception as _e2:
             log.warning(f"[skill] #4186 degraded note append failed: {_e2}")
         return prompt

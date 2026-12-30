@@ -516,7 +516,8 @@ class SkillMaterializer:
                     f"{_safe_name}/{FALLBACK_FILENAME}",
                     skill_fallback_notice_text(
                         _name, reason, "sandbox_materialize", _skill_dir,
-                        skill_id=skill_id, version=version, missing=_missing))
+                        skill_id=skill_id, version=version, missing=_missing,
+                        dst=os.path.join(_skill_dir, _safe_name)))
                 _marked.append(_safe_name)
             except Exception as e:
                 log.warning(f"{self._log_tag}fallback notice write failed for {_name}: {e}")
@@ -564,9 +565,15 @@ class SkillMaterializer:
                          f"(`grape skills detail --skill_id {int(skill_id)} --json-out`) "
                          f"or resolve it by name (`grape skills search --q <skill> --json-out`) "
                          f"before proceeding. ")
+        # 云箱技能目录按 <root>/<name> 落盘，恢复落点与同处写下的 FALLBACK.md 同目录。
+        try:
+            _dst_name = _normalize_rel_path(_name)
+        except ValueError:
+            _dst_name = _name
+        _dst = os.path.join(skill_dir, _dst_name)
         return (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
                 f"{_id_text} (degraded): {reason}. {' '.join(_states)} {_guidance}"
-                f"{skill_recovery_hint_text(_name, skill_dir)}")
+                f"{skill_recovery_hint_text(_name, skill_dir, dst=_dst)}")
 
     def _skill_target_dir(self) -> str:
         if self._skill_dir is None:

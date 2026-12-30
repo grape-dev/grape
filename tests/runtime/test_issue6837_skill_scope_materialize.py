@@ -263,6 +263,8 @@ def test_bound_tier_primary_failure_degrades_without_official_fallback(
     bound_dir = sm.resolve_materialized_dir(skills_root, "demo-skill", scope, owner)
     assert os.path.isfile(os.path.join(bound_dir, sm.FALLBACK_FILENAME))
     assert not os.path.isfile(os.path.join(bound_dir, "SKILL.md"))
+    assert f"to restore `{bound_dir}`" in prompt
+    assert f"to restore `{skills_root}/demo-skill`" not in prompt
     assert not task.get("skill_fallback")
     assert not (task.get("_skill_materialize_meta") or {}).get("source")
 
@@ -717,3 +719,95 @@ def test_fallback_recovery_guide_restores_tier_dir(skills_root, tmp_path, monkey
     assert restored["reason"] == "bound skill materialized"
     assert os.path.isfile(os.path.join(bound, sm.FALLBACK_FILENAME)) is False
     assert os.path.isdir(legacy)
+
+
+def test_prompt_recovery_hint_restores_bound_tier_and_clears_fallback(
+        skills_root, tmp_path):
+    """prompt 侧恢复指引与 FALLBACK.md 同指绑定档；按指引解压后门禁转 bound。"""
+    import io
+    import json
+    import subprocess
+    import sys
+    import zipfile
+
+    from src.domains.runtime.engine import agent as runtime_agent
+
+    scope, owner = "repo", "gitcode:o/r"
+    task = {"skill": "demo-skill", "skill_scope": scope,
+            "skill_owner": owner}
+    detail_file = tmp_path / "detail.json"
+    old_detail_file = sm.SKILL_DETAIL_FILE
+    sm.SKILL_DETAIL_FILE = str(detail_file)
+    try:
+        bound = sm.resolve_materialized_dir(
+            skills_root, "demo-skill", scope, owner, for_write=True)
+        legacy = os.path.join(skills_root, "demo-skill")
+        assert sm.write_skill_fallback(
+            skills_root, "demo-skill", "obs down", "fetch",
+            scope=scope, owner_id=owner) is True
+        with open(os.path.join(bound, sm.FALLBACK_FILENAME),
+                  encoding="utf-8") as f:
+            notice = f.read()
+        assert f"Local directory: {bound}" in notice
+        assert f"(restores `{bound}`" in notice
+
+        prompt = runtime_agent._normalize_prompt_skill_path(
+            task, {}, "BASE", skills_root)
+        assert "(degraded)" in prompt
+        assert f"to restore `{bound}`" in prompt
+        assert f"to restore `{legacy}`" not in prompt
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("demo-skill/SKILL.md",
+                        "---\nname: demo-skill\n---\n# recovered\n")
+            zf.writestr("demo-skill/references/runbook.md", "runbook")
+        zip_path = tmp_path / "demo-skill.zip"
+        zip_path.write_bytes(buf.getvalue())
+        detail_file.write_text(
+            json.dumps({"zip_url": zip_path.as_uri()}), encoding="utf-8")
+
+        lines = prompt.splitlines()
+        start = next(i for i, line in enumerate(lines)
+                     if line.strip() == "python3 - <<'PY'")
+        code_lines = []
+        for line in lines[start + 1:]:
+            if line.strip() == "PY":
+                break
+            code_lines.append(line)
+        subprocess.run([sys.executable, "-c", "\n".join(code_lines)],
+                       check=True)
+    finally:
+        sm.SKILL_DETAIL_FILE = old_detail_file
+
+    restored = sm.verify_skill_execution_consistency(
+        "demo-skill", skills_root, scope=scope, owner_id=owner)
+    assert restored["ok"] is True
+    assert restored["source"] == "bound"
+    assert restored["reason"] == "bound skill materialized"
+    assert os.path.isfile(os.path.join(bound, sm.FALLBACK_FILENAME)) is False
+
+
+def test_skill_recovery_renderers_require_resolved_dst():
+    """恢复指引渲染器必须收到显式 dst，禁止空串静默回落旧 `<root>/<name>`。"""
+    import ast
+    import pathlib
+
+    repo_src = pathlib.Path(__file__).resolve().parents[2] / "src"
+    bare = []
+    for path in sorted(repo_src.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            name = (fn.id if isinstance(fn, ast.Name)
+                    else fn.attr if isinstance(fn, ast.Attribute) else "")
+            if name not in {"skill_recovery_hint_text",
+                            "skill_recovery_steps_text",
+                            "skill_fallback_notice_text"}:
+                continue
+            if "dst" in {k.arg for k in node.keywords}:
+                continue
+            bare.append(f"{path.relative_to(repo_src)}:{node.lineno}")
+    assert bare == []

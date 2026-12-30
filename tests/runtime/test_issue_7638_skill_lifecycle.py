@@ -126,8 +126,9 @@ def test_fallback_and_prompt_notices_give_zip_url_recovery_steps(tmp_path):
     # 在解压阶段才失败，所以在这里断言两者的落盘路径一致。
     reads_detail = f"json.load(open({SKILL_DETAIL_FILE!r}))"
 
+    dst = os.path.join(str(tmp_path), "grape-skill-pr-merge")
     fallback = skill_fallback_notice_text("grape-skill-pr-merge", "obs down",
-                                          "obs_url", str(tmp_path))
+                                          "obs_url", str(tmp_path), dst=dst)
     assert "`content`" in fallback and "`files` manifest" in fallback
     assert "skill name" in fallback
     assert "zip_url" in fallback
@@ -141,7 +142,8 @@ def test_fallback_and_prompt_notices_give_zip_url_recovery_steps(tmp_path):
     assert "DEVOPS_SKILLS_DIR" not in fallback
     assert "returns 404" not in fallback
 
-    hint = skill_recovery_hint_text("grape-skill-pr-merge", str(tmp_path))
+    hint = skill_recovery_hint_text("grape-skill-pr-merge", str(tmp_path),
+                                    dst=dst)
     assert "zip_url" in hint and "manifest" in hint and "`content`" in hint
     assert f"--json-out > {SKILL_DETAIL_FILE}" in hint
     assert reads_detail in hint
