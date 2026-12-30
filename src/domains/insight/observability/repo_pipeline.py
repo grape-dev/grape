@@ -3,7 +3,7 @@
 数值默认（均可用环境变量覆盖）：
 - ACCESS_TRIGGER_SEC=300、ACTIVE_REFRESH_SEC=1800、ACTIVE_WINDOW_SEC=86400、LOOP_TICK_SEC=60
 - VCS_MAX_PAGES=200、VCS_TIMEOUT=30、VCS_ERROR_MAX_LEN=500
-- EVENT_PAGE_SIZE=500、EVENT_MAX_ROWS=1000、EVENT_LOOKBACK_DAYS=2
+- EVENT_PAGE_SIZE=500、EVENT_MAX_ROWS=5000、EVENT_LOOKBACK_DAYS=2
 - OPEN_AGE_GE2_DAYS=2、OPEN_AGE_GE7_DAYS=7
 - MONTHLY_WINDOW_DAYS=30、MONTHLY_FUTURE_SKEW_DAYS=1、BATCH_PR_THRESHOLD=10
 - REFRESH_LOCK_TTL=600，刷新期间心跳续约，锁丢失时停止写入
@@ -216,7 +216,7 @@ def _event_page_size() -> int:
 
 
 def _event_max_rows() -> int:
-    return _env_int("OBS_REPO_PIPELINE_EVENT_MAX_ROWS", 1000, 1, 5000)
+    return _env_int("OBS_REPO_PIPELINE_EVENT_MAX_ROWS", 5000, 1, 20000)
 
 
 def _event_lookback_days() -> int:
@@ -589,17 +589,20 @@ def _query_today_events(repo_key: str, event_type: str, start: datetime,
     page_size = _event_page_size()
     max_rows = _event_max_rows()
     out: List[Dict[str, Any]] = []
-    last_seq = 0
+    last_seq: Optional[int] = None
     truncated = False
     while True:
         limit = min(page_size, max_rows + 1 - len(out))
         if limit <= 0:
             truncated = True
             break
-        where = f"{base_where} AND seq>?"
-        params = tuple(base_params) + (last_seq,)
+        where = base_where
+        params: Tuple[Any, ...] = tuple(base_params)
+        if last_seq is not None:
+            where = f"{base_where} AND seq<?"
+            params = tuple(base_params) + (last_seq,)
         rows = rt_public.query_events_any(cols, where, params,
-                                          order_by="seq ASC", limit=limit)
+                                          order_by="seq DESC", limit=limit)
         if not rows:
             break
         out.extend(dict(zip(keys, r)) for r in rows)
