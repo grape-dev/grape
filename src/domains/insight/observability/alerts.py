@@ -1641,9 +1641,16 @@ def count_firing_alert_events(ids: tuple[int, ...]) -> int:
     return int(row[0] or 0) if row else 0
 
 
-def evaluate_rules() -> Dict[str, Any]:
+def evaluate_rules(lock_lost=None) -> Dict[str, Any]:
     global _joint_fallback_last_hour, _repo_metrics_ok
     from src.kernel.owner_db import db_pair
+    from src.domains.insight.observability.loop_leader import LeaseLostError
+
+    def _check_lease() -> None:
+        if lock_lost is not None and lock_lost():
+            log.warning("obs alert evaluation aborted: leader lease lost")
+            raise LeaseLostError("obs alert evaluation lost leader lease")
+
     db, db_lock = db_pair("insight")
     now = _now()
     now_iso = _iso(now)
@@ -1674,6 +1681,7 @@ def evaluate_rules() -> Dict[str, Any]:
     with db_lock:
         c = db.cursor()
         for r in rules:
+            _check_lease()
             if (r.get("kind") or "metric") not in ("metric",):
                 continue
             name = r["name"]
@@ -1708,6 +1716,7 @@ def evaluate_rules() -> Dict[str, Any]:
             _evaluated_dims: set = set()
             _evaluated_dim_keys: set = set()
             for dim_key, repo_key in dims:
+                _check_lease()
                 if r.get("level") == "platform":
                     val = _dims_values.get(dim_key) if _dims_values else plat_m.get(metric)
                 else:
@@ -1852,6 +1861,7 @@ def evaluate_rules() -> Dict[str, Any]:
     if fired or resolved:
         log.info(f"obs alerts: evaluated={evaluated} fired={fired} resolved={resolved}")
 
+    _check_lease()
     gap_stats = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0}
     try:
         from src.domains.insight.observability import gap as _gap
@@ -1868,6 +1878,7 @@ def evaluate_rules() -> Dict[str, Any]:
     except Exception as e:
         log.warning(f"obs alert policy scan failed (gap): {e}")
 
+    _check_lease()
     joint_stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
                                     "alert_new": 0, "ledger_new": 0, "replay": 0}
     fallback_stats: Dict[str, Any] = {}

@@ -278,12 +278,15 @@ def _start_obs_alert_task():
     from src.kernel.config import log
     from src.domains.insight.observability import alerts as _obs_alerts
     from src.domains.insight.observability import slo as _obs_slo
-    from src.domains.insight.observability import loops as _obs_loops
     from src.domains.insight.observability.loop_leader import (
-        LeaderLease,
         OBS_ALERT_LOCK_KEY,
         OBS_ALERT_LOCK_TTL,
+        OBS_ALERT_TICK_SEC,
         obs_alert_enabled,
+    )
+    from src.domains.insight.observability.obs_loop_runner import (
+        obs_alert_tick,
+        run_leader_loop,
     )
 
     _obs_enabled = obs_alert_enabled()
@@ -291,139 +294,33 @@ def _start_obs_alert_task():
     _obs_slo_seeded = _obs_slo.seed_defaults() if _obs_enabled else 0
 
     async def _obs_alert_loop():
-        if not obs_alert_enabled():
-            log.info("Observability alert evaluator disabled by kill switch")
-            return
-        lease = LeaderLease(OBS_ALERT_LOCK_KEY, OBS_ALERT_LOCK_TTL)
-        lease.start_renewer()
-        _tick = 0
-        _slo_next = 0.0
-        _loop = asyncio.get_running_loop()
-        try:
-            while True:
-                await asyncio.sleep(30)
-                if not obs_alert_enabled():
-                    log.info("Observability alert evaluator stopped by kill switch")
-                    return
-                _tick += 1
-                try:
-                    if not await lease.acquire_or_renew():
-                        continue
-                    _r = await asyncio.to_thread(_obs_alerts.evaluate_rules)
-                    if _r.get("fired") or _r.get("resolved"):
-                        log.info(f"Observability alerts: "
-                                 f"{ {k: v for k, v in _r.items() if k != 'new_events'} }")
-                    _new = _r.get("new_events") or []
-                    if _new:
-                        _n = await _obs_alerts.notify_fired_events(_new)
-                        log.info(f"Observability alert notifications: {_n}")
-                    _a = await _obs_alerts.flush_aggregates()
-                    if _a.get("summaries"):
-                        log.info(f"Observability alert aggregates: {_a}")
-                    if _tick % 10 == 0:
-                        try:
-                            from src.domains.runtime import public as _rt_public
-                            await asyncio.to_thread(_rt_public.mark_silent_devices)
-                        except Exception as e:
-                            _obs_loops.fail("obs_alert", e)
-                            log.warning(f"Observability device lifecycle migrate failed: {e}")
-                    if _tick % 120 == 0:
-                        _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
-                        if _n2:
-                            log.info(f"Observability alert events cleaned: {_n2} rows")
-                        _sw = await asyncio.to_thread(_obs_alerts.resolve_stale_events)
-                        if _sw.get("total"):
-                            log.info(f"Observability alerts stale sweep: {_sw}")
-                        _obs_loops.beat("obs_alert_retention")
-                    if _loop.time() >= _slo_next:
-                        _slo_next = _loop.time() + _obs_slo.eval_interval_sec()
-                        try:
-                            _s = await asyncio.to_thread(_obs_slo.evaluate_all)
-                            if _s.get("firing") or _s.get("resolved"):
-                                log.info(f"Observability SLO: {_s}")
-                            if _s.get("cleaned"):
-                                log.info(f"Observability SLO snapshots cleaned: {_s['cleaned']} rows")
-                            _obs_loops.beat("obs_slo")
-                        except Exception as e:
-                            log.warning(f"Observability SLO loop failed: {e}")
-                    _obs_loops.beat("obs_alert")
-                except Exception as e:
-                    _obs_loops.fail("obs_alert", e)
-                    log.warning(f"Observability alert evaluation failed: {e}")
-        finally:
-            await lease.close()
+        await run_leader_loop("obs_alert", OBS_ALERT_LOCK_KEY, OBS_ALERT_LOCK_TTL,
+                              OBS_ALERT_TICK_SEC, obs_alert_enabled, obs_alert_tick)
 
     _t = asyncio.create_task(_obs_alert_loop())
-    log.info(f"Observability alert evaluator started (30s, seeded={_obs_seeded});"
+    log.info(f"Observability alert evaluator started ({OBS_ALERT_TICK_SEC}s, seeded={_obs_seeded});"
              f" SLO eval interval {_obs_slo.eval_interval_sec()}s (decoupled, Issue #437)")
     return _t
 
 def _start_obs_rollup_task():
     from src.kernel.config import log
-    from src.domains.insight.observability import metric_rollup as _obs_mrollup
-    from src.domains.insight.observability import broker_ctrl_audit as _broker_audit
-    from src.domains.runtime import llm_broker_revocations as _revocations
-    from src.domains.insight.observability import llm_usage as _obs_llm_usage
-    from src.domains.insight.observability import loops as _obs_loops
     from src.domains.insight.observability.loop_leader import (
-        LeaderLease,
         OBS_ROLLUP_LOCK_KEY,
         OBS_ROLLUP_LOCK_TTL,
+        OBS_ROLLUP_TICK_SEC,
         obs_rollup_enabled,
+    )
+    from src.domains.insight.observability.obs_loop_runner import (
+        obs_rollup_tick,
+        run_leader_loop,
     )
 
     async def _obs_rollup_loop():
-        if not obs_rollup_enabled():
-            log.info("Observability metric rollup disabled by kill switch")
-            return
-        lease = LeaderLease(OBS_ROLLUP_LOCK_KEY, OBS_ROLLUP_LOCK_TTL)
-        lease.start_renewer()
-        _tick = 0
-        try:
-            while True:
-                await asyncio.sleep(60)
-                if not obs_rollup_enabled():
-                    log.info("Observability metric rollup stopped by kill switch")
-                    return
-                _tick += 1
-                try:
-                    if not await lease.acquire_or_renew():
-                        continue
-                    _s = await asyncio.to_thread(_obs_mrollup.catch_up)
-                    if _s.get("minute_done") or _s.get("hour_done"):
-                        log.info(f"Observability metric rollup: {_s}")
-                    if _tick % 60 == 0:
-                        await asyncio.to_thread(_obs_mrollup.cleanup)
-                    if _tick % 1440 == 0:
-                        _ar = await asyncio.to_thread(_obs_llm_usage.archive_old_usage)
-                        if _ar.get("archived"):
-                            log.info(f"Observability usage archive: {_ar}")
-                        _obs_loops.beat("obs_usage_archive")
-
-                        try:
-                            await asyncio.to_thread(_broker_audit.purge_old_rows)
-                        except Exception as _pe:
-                            log.warning(f"broker ctrl audit purge failed: {_pe}")
-                        try:
-                            await asyncio.to_thread(_revocations.purge_old_rows)
-                        except Exception as _pe2:
-                            log.warning(f"broker revocations purge failed: {_pe2}")
-                        try:
-                            from src.domains.runtime import llm_broker_tokens as _bt
-                            _n = await asyncio.to_thread(_bt.purge_expired)
-                            if _n:
-                                log.info(f"llm-broker tokens purged rows={_n}")
-                        except Exception as _pe3:
-                            log.warning(f"broker tokens purge failed: {_pe3}")
-                    _obs_loops.beat("obs_rollup")
-                except Exception as e:
-                    _obs_loops.fail("obs_rollup", e)
-                    log.warning(f"Observability metric rollup failed: {e}")
-        finally:
-            await lease.close()
+        await run_leader_loop("obs_rollup", OBS_ROLLUP_LOCK_KEY, OBS_ROLLUP_LOCK_TTL,
+                              OBS_ROLLUP_TICK_SEC, obs_rollup_enabled, obs_rollup_tick)
 
     _t = asyncio.create_task(_obs_rollup_loop())
-    log.info("Observability metric rollup started (60s, minute 7d / hour 30d)")
+    log.info(f"Observability metric rollup started ({OBS_ROLLUP_TICK_SEC}s, minute 7d / hour 30d)")
     return _t
 
 def _start_obs_sample_task():
