@@ -380,7 +380,8 @@ def _paginate_vcs(fetch_page, per_page: int, max_pages: int) -> Tuple[List[Any],
             return items, False
     probe = fetch_page(max_pages + 1)
     if isinstance(probe, dict):
-        raise VcsFetchError(f"vcs probe page failed: {probe.get('error') or probe}")
+        log.warning(f"repo_pipeline vcs truncation probe failed: {probe.get('error') or probe}")
+        return items, True
     return items, bool(probe)
 
 
