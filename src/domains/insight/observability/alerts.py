@@ -1939,6 +1939,8 @@ def evaluate_rules(lock_lost=None) -> Dict[str, Any]:
             _joint_fallback_last_hour = _hour_key
             fallback_stats = fallback_scan_6h(now)
     except LeaseLostError:
+        if new_events:
+            defer_unnotified_events(new_events, now_iso)
         raise
     except Exception as e:
         log.warning(f"obs joint incident stage failed: {e}")
