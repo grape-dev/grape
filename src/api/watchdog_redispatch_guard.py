@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from src.kernel.config import log
 from src.kernel.db_errors import DB_ERRORS
 from src.kernel.issue_ident import is_native_issue_ident, normalize_issue_ident
+from src.domains.runtime.engine.provider_check import MANAGED_RUNTIME_TYPES
 from src.api.pipeline_constants import (
     PAUSED_ISSUE_STATUSES,
     QA_INFRA_ERROR_RETRY_REASON,
@@ -276,8 +277,12 @@ _AMBIGUOUS_EVICTION_MARKS = (
     "cause=unknown_termination", "host shutdown", "host_shutdown",
 )
 _LOCAL_SANDBOX_MARKS = frozenset({"", "bwrap", "local", "none", "disabled"})
-_MANAGED_RUNTIME_TYPES = frozenset(
-    {"cloud", "cloud_worker", "cloud-worker", "sandbox", "managed", "provider-managed"})
+# NOTE (QA F2, PR #5283): runtime_type values are a closed vocabulary shared
+# with provider_check.normalize_runtime_type(); import the single source of
+# truth instead of duplicating the set. `provider` / `sandbox_provider` is a
+# different, open-ended vocabulary (e.g. cubesandbox, s2, 88-sandbox, ...), so
+# it intentionally stays a local-mark blacklist: any unknown provider name is
+# treated as cloud evidence rather than silently falling back to local.
 _OOM_WORD_RE = re.compile(r"(?<![a-z])oom(?![a-z])")
 
 
@@ -287,7 +292,7 @@ def _task_sandbox_evidence(task) -> bool:
     if provider not in _LOCAL_SANDBOX_MARKS:
         return True
     runtime_type = str(t.get("runtime_type") or "").strip().lower()
-    if runtime_type in _MANAGED_RUNTIME_TYPES:
+    if runtime_type in MANAGED_RUNTIME_TYPES:
         return True
     raw = t.get("runtime_info")
     if isinstance(raw, str):
@@ -303,7 +308,8 @@ def _task_sandbox_evidence(task) -> bool:
 
 def _has_sandbox_evidence(failure_info, task=None, sandbox_record=None) -> bool:
     info = failure_info if isinstance(failure_info, dict) else {}
-    if str(info.get("sandbox_id") or "").strip():
+    sid = str(info.get("sandbox_id") or "").strip()
+    if sid and sid.lower() not in ("null", "none"):
         return True
     if _task_sandbox_evidence(task):
         return True
@@ -315,7 +321,8 @@ def _has_sandbox_evidence(failure_info, task=None, sandbox_record=None) -> bool:
             log.warning(f"[watchdog-redispatch] sandbox record evidence lookup failed "
                         f"task={_tid}: {type(e).__name__}: {e}")
             return False
-    return bool(sandbox_record)
+    # Non-callable truthy values are a caller mistake, not evidence (QA F3).
+    return False
 
 
 def classify_infra_failure(failure_info=None, exit_code=None, result="",

@@ -360,11 +360,20 @@ def correct_failed_tasks(runtime_ids: Optional[List[int]] = None, dry_run: bool 
     _tids = [str(tid) for tid, _s, _e, _r in rows if str(tid or "").strip()]
     for _i in range(0, len(_tids), 500):
         _chunk = _tids[_i:_i + 500]
-        with cursor_for("runtime") as c:
-            _q = ("SELECT DISTINCT task_id FROM grape_t_cloud_sandboxes "
-                  "WHERE task_id IN (" + ",".join("?" for _ in _chunk) + ")")
-            for (_tid,) in (c.execute(_q, tuple(_chunk)).fetchall() or []):
-                cloud_ids.add(str(_tid or "").strip())
+        try:
+            with cursor_for("runtime") as c:
+                _q = ("SELECT DISTINCT task_id FROM grape_t_cloud_sandboxes "
+                      "WHERE task_id IN (" + ",".join("?" for _ in _chunk) + ")")
+                for (_tid,) in (c.execute(_q, tuple(_chunk)).fetchall() or []):
+                    cloud_ids.add(str(_tid or "").strip())
+        except DB_ERRORS as e:
+            # Degrade in the same direction as _has_cloud_sandbox_record():
+            # a DB failure must not abort the whole correction batch; the
+            # affected chunk simply contributes no cloud-sandbox evidence.
+            log.warning(
+                f"sandbox_resource: batch cloud sandbox lookup failed "
+                f"chunk={_i // 500} size={len(_chunk)}: {type(e).__name__}: {e}")
+            continue
 
     pending: List[tuple] = []
     for tid, event_seq, errors_raw, row_rid in rows:

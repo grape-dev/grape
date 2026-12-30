@@ -254,3 +254,73 @@ def test_local_unknown_termination_fails_without_sandbox_message():
     assert ev[0] != "pending"
     assert "沙箱平台限流" not in (ev[1] or "")
     assert "沙箱平台限流" not in (row[3] or "")
+
+
+def test_managed_runtime_types_single_source_matches_provider_check():
+    from src.domains.runtime.engine import provider_check as pc
+    assert guard.MANAGED_RUNTIME_TYPES is pc.MANAGED_RUNTIME_TYPES
+    assert pc.normalize_runtime_type("cloud_worker") == "cloud"
+    for rt in pc.MANAGED_RUNTIME_TYPES:
+        assert guard._task_sandbox_evidence({"runtime_type": rt}) is True
+    assert pc.normalize_runtime_type("native") == "local"
+    # provider/sandbox_provider is a separate open-ended vocabulary (QA F2):
+    # unknown provider names still count as cloud evidence, while the
+    # runtime_type dimension shares the provider_check whitelist above.
+    assert guard._task_sandbox_evidence({"sandbox_provider": "native"}) is True
+    assert guard._task_sandbox_evidence(
+        {"sandbox_provider": "local", "runtime_type": "native"}) is False
+
+
+def test_null_sandbox_id_literal_is_not_evidence():
+    for literal in ("null", "none", " NULL "):
+        info = dict(UNKNOWN_INFO, sandbox_id=literal)
+        out = guard.classify_infra_failure(info, exit_code=-1, task=LOCAL_TASK)
+        assert out["infra"] is False
+
+
+def test_non_callable_sandbox_record_is_not_evidence():
+    out = guard.classify_infra_failure(UNKNOWN_INFO, exit_code=-1,
+                                       task=LOCAL_TASK, sandbox_record=True)
+    assert out["infra"] is False
+
+
+def test_correct_failed_tasks_degrades_when_cloud_lookup_raises(monkeypatch):
+    import sqlite3
+    from src.domains.runtime.engine import sandbox_resource as sr
+    import src.kernel.db_registry as reg
+
+    class _Cur:
+        def __init__(self, sql_raises):
+            self.sql_raises = sql_raises
+
+        def execute(self, sql, params=()):
+            if self.sql_raises and "grape_t_cloud_sandboxes" in sql:
+                raise sqlite3.OperationalError("no such table: grape_t_cloud_sandboxes")
+            if "FROM agent_tasks" in sql:
+                return _Res([(TID, SEQ, None, RID)])
+            return _Res([])
+
+    class _Res:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    class _Ctx:
+        def __init__(self):
+            self.cur = _Cur(True)
+
+        def __enter__(self):
+            return self.cur
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(reg, "cursor_for", lambda _domain: _Ctx())
+    out = sr.correct_failed_tasks(dry_run=True)
+    assert isinstance(out, dict)
+    assert out.get("corrected", 0) == 0

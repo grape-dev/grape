@@ -2784,7 +2784,7 @@ def _enqueue_target_is_sandbox(runtime_id, pool_engine_ids: str = "") -> bool:
             _ids = []
     if not _ids:
         return False
-    from src.domains.runtime.engine.provider_check import _MANAGED_RUNTIME_TYPES
+    from src.domains.runtime.engine.provider_check import MANAGED_RUNTIME_TYPES
     try:
         with db_lock:
             c = _rt_db.cursor()
@@ -2792,7 +2792,7 @@ def _enqueue_target_is_sandbox(runtime_id, pool_engine_ids: str = "") -> bool:
             _rows = c.execute(
                 f"SELECT COALESCE(runtime_type,'') FROM agent_runtimes WHERE id IN ({_ph})",
                 _ids).fetchall()
-        return any(str(r[0] or "").strip().lower() in _MANAGED_RUNTIME_TYPES
+        return any(str(r[0] or "").strip().lower() in MANAGED_RUNTIME_TYPES
                    for r in _rows)
     except Exception as e:
         log.warning(f"enqueue: sandbox runtime probe failed runtime_id={runtime_id}: {e}")
