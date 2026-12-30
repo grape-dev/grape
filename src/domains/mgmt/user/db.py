@@ -5125,6 +5125,10 @@ def _server_base_url_configured_value() -> str:
     except Exception:
         return ""
 
+
+def get_configured_server_base_url() -> str:
+    return _server_base_url_configured_value()
+
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1")
 
 def is_server_base_url_configured() -> bool:
@@ -5370,54 +5374,122 @@ def webhook_state(repo_key: str) -> str:
                                  provider=webhook_authority_provider(repo_key))
 
 
-def detect_webhook_from_host(host: str, forwarded_host: str = "", forwarded_proto: str = "") -> str:
-    """Issue #372 §14.2.2: 从入站请求头推导 webhook_url。
+_TRUSTED_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
-    支持nginx 代理场景：
-    - 优先用 forwarded_host（X-Forwarded-Host，nginx 配 $http_host 时含端口）
-    - fallback 到 host（Host 头，直连场景含端口）
-    - forwarded_proto（X-Forwarded-Proto）判断 https
 
-    安全约束：
-    - 排除 localhost / 127.0.0.1 / 0.0.0.0（本地开发不自动发现）
-    - 只在调用方确认请求已认证后才调用此函数
-    - Issue #372 §32: TRUSTED_HOSTS 白名单校验（如果配置了），防止伪造 Host 头
+def _parse_host_port(raw: str) -> tuple[str, str] | None:
+    import ipaddress
 
-    返回推导的 webhook_url（含 /webhook/gitcode 后缀），无效 host 返回空串。
-    """
-    # R11.1: 未设 TRUSTED_HOSTS 时不读 X-Forwarded-Host（防伪造）
-    _trusted = os.environ.get("TRUSTED_HOSTS", "").strip()
-    if _trusted:
-        # 已设白名单 → 可以信任 X-Forwarded-Host（经 nginx 设置）
-        raw = (forwarded_host or host or "").strip()
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    raw = raw.strip().lower()
+    if not raw or len(raw) > 300:
+        return None
+    if any(ch in raw for ch in ("@", "/", "\\", "?", "#", ",")):
+        return None
+    if any(ch.isspace() for ch in raw):
+        return None
+    host = ""
+    port = ""
+    if raw.startswith("["):
+        _m = re.fullmatch(r"\[([0-9a-f:.]+)\](?::(\d{1,5}))?", raw)
+        if not _m:
+            return None
+        try:
+            _ip = ipaddress.ip_address(_m.group(1))
+        except ValueError:
+            return None
+        if _ip.version != 6:
+            return None
+        host = f"[{_m.group(1)}]"
+        port = _m.group(2) or ""
     else:
-        # 未设白名单 → 仅读 Host header（不读 X-Forwarded-Host，防伪造）
-        raw = (host or "").strip()
-    if not raw:
+        if raw.count(":") > 1:
+            return None
+        if ":" in raw:
+            host, port = raw.split(":", 1)
+            if not port:
+                return None
+        else:
+            host = raw
+        if not host or len(host) > 253:
+            return None
+        for _label in host.split("."):
+            if not _TRUSTED_HOST_LABEL_RE.fullmatch(_label):
+                return None
+    if port:
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            return None
+        port = str(int(port))
+    return host, port
+
+
+def _is_loopback_host(host: str) -> bool:
+    import ipaddress
+
+    _h = (host or "").strip("[]").lower()
+    if _h == "localhost":
+        return True
+    try:
+        _ip = ipaddress.ip_address(_h)
+    except ValueError:
+        return False
+    return _ip.is_loopback or _ip.is_unspecified
+
+
+def _trusted_host_entries() -> list[tuple[str, str]]:
+    _trusted = os.environ.get("TRUSTED_HOSTS", "").strip()
+    if not _trusted:
+        return []
+    _entries = []
+    for _item in _trusted.split(","):
+        _parsed = _parse_host_port(_item)
+        if _parsed:
+            _entries.append(_parsed)
+    return _entries
+
+
+def resolve_trusted_base_url(host: str, forwarded_host: str = "",
+                             forwarded_proto: str = "") -> str:
+    _entries = _trusted_host_entries()
+    if not _entries:
         return ""
-    raw = raw.lower()
-    # 排除本地开发地址
-    _local = ("localhost", "127.0.0.1", "0.0.0.0", "::1")
-    for _lh in _local:
-        if raw == _lh or raw.startswith(_lh + ":"):
-            return ""
-    # Issue #372 §32: TRUSTED_HOSTS 白名单校验
-    # _trusted 已在上方读取（R11.1）
-    if _trusted:
-        _trusted_list = [h.strip().lower() for h in _trusted.split(",") if h.strip()]
-        _host_no_port = raw.split(":")[0]
-        _host_with_port = raw
-        _matched = any(_host_no_port == t or _host_with_port == t or
-                       _host_no_port.endswith("." + t) for t in _trusted_list)
-        if not _matched:
-            log.warning(f"detect_webhook_from_host: host '{raw}' not in TRUSTED_HOSTS, rejected")
-            return ""
-    # 协议：X-Forwarded-Proto 优先，无则默认 http
-    proto = (forwarded_proto or "").strip().lower()
+    raw = (forwarded_host or host or "")
+    _parsed = _parse_host_port(raw)
+    if not _parsed:
+        log.warning(f"resolve_trusted_base_url: invalid host header, rejected")
+        return ""
+    _host, _port = _parsed
+    if _is_loopback_host(_host):
+        return ""
+    _matched = False
+    for _t_host, _t_port in _entries:
+        if _host != _t_host:
+            continue
+        if _t_port and _t_port != _port:
+            continue
+        _matched = True
+        break
+    if not _matched:
+        log.warning(f"resolve_trusted_base_url: host '{_host}' not in TRUSTED_HOSTS, rejected")
+        return ""
+    proto = (forwarded_proto or "").split(",")[0].strip().lower()
     if proto not in ("http", "https"):
+        if proto:
+            log.warning(f"resolve_trusted_base_url: invalid proto '{proto}', rejected")
+            return ""
         proto = "http"
-    # host 可能含端口（如 1.2.3.4:3000），保留端口
-    return f"{proto}://{raw}/webhook/gitcode"
+    _authority = f"{_host}:{_port}" if _port else _host
+    return f"{proto}://{_authority}"
+
+
+def detect_webhook_from_host(host: str, forwarded_host: str = "", forwarded_proto: str = "") -> str:
+    _base = resolve_trusted_base_url(host, forwarded_host, forwarded_proto)
+    if not _base:
+        return ""
+    return f"{_base}/webhook/gitcode"
 
 def migrate_oauth_providers():
     """从配置文件同步 OAuth 配置到 meta 表——统一入口。

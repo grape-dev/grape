@@ -235,6 +235,7 @@ EVENT_TYPES = frozenset({
     "issue_review_decided",         # 审核决策留痕（Issue #4359：tko_ review_decide，detail 含 repo_key/issue_id/issue_number/decision/target/result/changed/auth_type/task_id，不含 secret）
     "issue_attachment_pre_uploaded",  # Issue #7503：建单前临时附件写入 pending（detail 含 repo_key/safe_name/original_name/size，不含文件内容）
     "issue_attachment_pre_deleted",   # Issue #7503：删除 pending 临时附件（detail 含 repo_key/filename，不含文件内容）
+    "issue_reopen_approval",        # Issue reopen 人工审批链（Issue #6633：request/approve/deny/execute，detail 含 approver/executor=platform/repo_key/issue_number/request_id/ts，不含用户令牌）
     "git_proxy_access",             # Git smart-HTTP 代理访问（P0-1：detail 含 repo_key/session_key/task_id/method/path/status，不含 token/PAT）
     "git_repo_write",               # Git 仓库写动作（P0-2 审计：detail 含 repo_key/session_key/method/path/result，不含 secret）
     "git_repo_bot_credential_used",   # 平台任务回落平台 bot PAT（api/git_repo_api.py::_audit_bot_credential；detail 含 repo_key/provider/session_key/task_id/agent_type/credential_source，不含 token）

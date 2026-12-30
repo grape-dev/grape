@@ -5702,11 +5702,11 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
     with _any_cursor() as c:
         if kind:
             c.execute(
-                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at "
+                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at, revoked_at "
                 "FROM session_api_tokens WHERE token_sha256=? AND kind=?", (token_sha256, kind))
         else:
             c.execute(
-                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at "
+                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at, revoked_at "
                 "FROM session_api_tokens WHERE token_sha256=?", (token_sha256,))
         return c.fetchone()
 
@@ -7076,6 +7076,19 @@ get_skill_path = skill_path
 get_server_base_url = server_base_url
 
 
+def get_configured_server_base_url() -> str:
+    from src.domains.mgmt.user.db import get_configured_server_base_url as _impl
+
+    return _impl()
+
+
+def resolve_trusted_base_url(host: str, forwarded_host: str = "",
+                             forwarded_proto: str = "") -> str:
+    from src.domains.mgmt.user.db import resolve_trusted_base_url as _impl
+
+    return _impl(host, forwarded_host, forwarded_proto)
+
+
 
 
 
@@ -7677,6 +7690,12 @@ def list_platform_links(grape_user_id: 'str | int', strict: bool = False,
 
 def resolve_user_id_by_platform_login(provider: str, platform_login: str) -> Any:
     from src.domains.mgmt.auth.grape_account_db import resolve_user_id_by_platform_login as _impl
+
+    return _impl(provider, platform_login)
+
+
+def resolve_user_id_by_pat_login(provider: str, platform_login: str) -> Any:
+    from src.domains.mgmt.auth.grape_account_db import resolve_user_id_by_pat_login as _impl
 
     return _impl(provider, platform_login)
 

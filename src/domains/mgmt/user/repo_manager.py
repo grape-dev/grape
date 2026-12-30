@@ -322,22 +322,68 @@ def _repo_key_from_api_url(url: str, provider: str) -> str:
         return ""
 
 
-def _audit_pat_scope_fallback(token, url: str, ok: bool, write: bool = False) -> None:
+def _audit_pat_scope_fallback(token, url: str, ok: bool, write: bool = False,
+                              status_code: int = 403) -> None:
     try:
         from src.kernel.persistence.credential_usage_log import log_usage
         log_usage(
             "",
             user_id=str(getattr(token, "user_id", "") or ""),
             credential_kind="user_credentials",
-            operation="pat_403_oauth_fallback_" + ("ok" if ok else "failed"),
-            
-            
-            
-            
+            operation=f"pat_{int(status_code or 403)}_oauth_fallback_" + ("ok" if ok else "failed"),
             executor_context="vcs_proxy_write" if write else "vcs_proxy",
             repo_key=_repo_key_from_api_url(url, "gitcode"))
     except Exception as e:  
         log.debug(f"pat_403_fallback audit skipped: {e}")
+
+
+def _pat_failure_code(status_code) -> int:
+    try:
+        return int(status_code or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_pat_token(token) -> bool:
+    return str(getattr(token, "credential_kind", "") or "") == "pat"
+
+
+def _mark_pat_fallback_outcome(token, status_code: int, outcome: str) -> None:
+    try:
+        token._pat_fb_status = status_code
+        token._pat_fb_attempted = outcome in ("ok", "failed")
+        token._pat_fb_ok = outcome == "ok"
+        token._pat_fb_outcome = outcome
+    except Exception:
+        pass
+
+
+def _record_pat_invalid_credential(token, status_code: int, fallback_outcome: str = "") -> None:
+    if _pat_failure_code(status_code) != 401 or not _is_pat_token(token):
+        return
+    try:
+        if getattr(token, "_pat_fb_health_recorded", False):
+            return
+        token._pat_fb_health_recorded = True
+    except Exception:
+        pass
+    uid = str(getattr(token, "user_id", "") or "").strip()
+    if not uid:
+        return
+    provider = str(getattr(token, "provider", "") or "").strip() or "gitcode"
+    if fallback_outcome == "ok":
+        reason = "上游 401（令牌失效或被吊销），已自动改用同账号 OAuth"
+    elif fallback_outcome == "failed":
+        reason = "上游 401（令牌失效或被吊销），同账号 OAuth 回退也失败"
+    elif fallback_outcome == "unavailable":
+        reason = "上游 401（令牌失效或被吊销），无可用的同账号 OAuth 回退"
+    else:
+        reason = "上游 401（令牌失效或被吊销）"
+    try:
+        from src.domains.mgmt.user.credential_health import record_credential_failure
+        record_credential_failure(uid, provider, "pat", 401, reason)
+    except Exception as e:
+        log.debug(f"pat_401_fallback health record skipped: {e}")
 
 
 def _note_unmatched(token, text: str) -> None:
@@ -360,100 +406,91 @@ def pat_403_fallback_token(token, status_code, message) -> str:
     if str(os.environ.get("GRAPE_PAT_403_OAUTH_FALLBACK", "1")).strip().lower() in (
             "0", "false", "off", "no"):
         return ""
-    try:
-        if int(status_code or 0) != 403:
-            return ""
-    except Exception:
+    _code = _pat_failure_code(status_code)
+    if _code not in (401, 403):
         return ""
-    if str(getattr(token, "credential_kind", "") or "") != "pat":
+    if not _is_pat_token(token):
         return ""
     text = str(message or "")
     try:
         from src.kernel.repo_archive import classify as _archive_classify
-        if _archive_classify(403, text):
+        if _archive_classify(_code, text):
             return ""
-    except Exception as e:  
+    except Exception as e:
         log.debug(f"pat_403_fallback: archive classify skipped: {e}")
     try:
         from src.kernel.account_security import is_account_security_blocked
-        if is_account_security_blocked(403, text):
+        if is_account_security_blocked(_code, text):
             return ""
-    except Exception as e:  
+    except Exception as e:
         log.debug(f"pat_403_fallback: account security classify skipped: {e}")
-    
-    
-    
     getter = getattr(token, "pat_fallback", None)
     if not callable(getter):
         return ""
-    _low = text.lower()
-    _signature = any(_hint in _low for _hint in _PAT_SCOPE_DENIED_HINTS) or (
-        any(_hint in text for _hint in _PAT_SCOPE_DENIED_WEAK_HINTS) and "403" in text)
-    if not _signature:
-        
-        
-        _note_unmatched(token, text)
-        return ""
+    if _code == 403:
+        _low = text.lower()
+        _signature = any(_hint in _low for _hint in _PAT_SCOPE_DENIED_HINTS) or (
+            any(_hint in text for _hint in _PAT_SCOPE_DENIED_WEAK_HINTS) and "403" in text)
+        if not _signature:
+            _note_unmatched(token, text)
+            return ""
     try:
         alt = str(getter() or "")
-    except Exception as e:  
+    except Exception as e:
         log.warning(f"pat_403_fallback: alternate token lookup failed: {e}")
         return ""
     return "" if not alt or alt == str(token) else alt
 
 
 def retry_pat_scope_403(method: str, url: str, token, resp, send):
+    _status = _pat_failure_code(getattr(resp, "status_code", 0))
     _alt = pat_403_fallback_token(token, resp.status_code, resp.text)
     if not _alt:
+        if _status == 401 and _is_pat_token(token):
+            _mark_pat_fallback_outcome(token, _status, "unavailable")
+            _record_pat_invalid_credential(token, _status, "unavailable")
         return None
     _path = str(url).split("?", 1)[0]
     _is_write = str(method).upper() != "GET"
-    
-    
     _first = _mark_first_fallback(token)
-    _line = (f"pat_403_fallback_oauth method={method} path={_path} status=403 "
+    _reason = "pat_expired" if _status == 401 else "pat_without_repo_scope"
+    _line = (f"pat_{_status}_fallback_oauth method={method} path={_path} status={_status} "
              f"write={1 if _is_write else 0} "
-             f"reason=pat_without_repo_scope user={getattr(token, 'user_id', '') or '-'}")
+             f"reason={_reason} user={getattr(token, 'user_id', '') or '-'}")
     if _first:
         log.warning(_line)
     else:
         log.debug(_line + " repeat=1")
+    _mark_pat_fallback_outcome(token, _status, "pending")
     try:
         _data = send(_alt)
-    except Exception as _fe:  
-        
-        
-        
-        log.warning(f"pat_403_fallback_failed method={method} path={_path} "
+    except Exception as _fe:
+        _mark_pat_fallback_outcome(token, _status, "failed")
+        _record_pat_invalid_credential(token, _status, "failed")
+        log.warning(f"pat_{_status}_fallback_failed method={method} path={_path} "
                     f"write={1 if _is_write else 0} "
                     f"err={type(_fe).__name__} status={getattr(_fe, 'status_code', '')} "
                     f"user={getattr(token, 'user_id', '') or '-'}")
         if _first:
-            _audit_pat_scope_fallback(token, url, ok=False, write=_is_write)
+            _audit_pat_scope_fallback(token, url, ok=False, write=_is_write, status_code=_status)
         _record_fallback_metric(ok=False, token=token)
         _orig = UpstreamAPIError(method, url, resp.status_code, resp.text,
                                  headers=getattr(resp, "headers", None))
-        
-        
-        
-        
-        
         _fe_status = getattr(_fe, "status_code", None)
         if str(method).upper() != "GET" and (_fe_status is None or int(_fe_status) >= 500):
             _orig.retry_uncertain = True
             _orig.retry_error = type(_fe).__name__
             _orig.retry_status = _fe_status if _fe_status is not None else 0
         raise _orig
+    _mark_pat_fallback_outcome(token, _status, "ok")
+    _record_pat_invalid_credential(token, _status, "ok")
     if _first:
-        _audit_pat_scope_fallback(token, url, ok=True, write=_is_write)
+        _audit_pat_scope_fallback(token, url, ok=True, write=_is_write, status_code=_status)
     _record_fallback_metric(ok=True, token=token)
-    
-    
-    
     try:
         from src.kernel.pat_fallback_notice import record_notice as _notice
         _notice(getattr(token, "user_id", ""))
-    except Exception as e:  
+    except Exception as e:
         log.debug(f"pat_403_fallback notice skipped: {e}")
     return _data
 

@@ -430,6 +430,19 @@ def _attribution_um_lookup(provider: str, norm: str, login: str, repo_key: str):
         return None, True
 
 
+def _attribution_pat_lookup(provider: str, norm: str, login: str):
+    try:
+        from src.domains.mgmt.public import resolve_user_id_by_pat_login
+        for _probe in (norm, login) if norm != login else (norm,):
+            _uid = resolve_user_id_by_pat_login(provider, _probe)
+            if _uid:
+                return _uid
+    except Exception as _e:
+        log.warning(f"_get_user_id_by_gitcode: pat credential lookup failed "
+                    f"(user={norm!r}, provider={provider!r}): {_e}")
+    return None
+
+
 def _attribution_record_miss(key: tuple, provider: str, norm: str, repo_key: str) -> None:
     _attribution_cache_store_miss(key)
     _record_attribution("miss", provider, repo_key)
@@ -475,6 +488,10 @@ def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None
     _bot_uid = _bot_actor_user_id(_provider, _norm, repo_key)
     if _bot_uid is not None:
         return _attribution_hit(_key, _bot_uid, "bot_hit", _provider, repo_key, _norm)
+
+    _pat_uid = _attribution_pat_lookup(_provider, _norm, _login)
+    if _pat_uid:
+        return _attribution_hit(_key, _pat_uid, "identity_hit", _provider, repo_key, _norm)
 
     _attribution_record_miss(_key, _provider, _norm, repo_key)
     return None

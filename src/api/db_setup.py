@@ -7248,6 +7248,12 @@ from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
 
 register_migration(**_M_ENCRYPT_REPO_SECRETS)
 
+from src.domains.mgmt.migrations.encrypt_plugin_credential_vault import (
+    MIGRATION as _M_ENCRYPT_PLUGIN_VAULT,
+)
+
+register_migration(**_M_ENCRYPT_PLUGIN_VAULT)
+
 from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
     MIGRATION as _M_SCRUB_RETIRED_SECRETS,
 )
@@ -12933,7 +12939,7 @@ from src.domains.mgmt.migrations.autopilot_orphan_task_owner import (
     run as _fn_autopilot_orphan_task_owner,
 )
 register_migration(
-    version="202612300001",
+    version="202612300002",
     name="issue7130-autopilot-orphan-task-owner-backfill",
     kind="backfill",
     domains=("mgmt",),

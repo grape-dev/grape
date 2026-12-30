@@ -70,24 +70,28 @@ class IssueAttachmentStaticFiles(StaticFiles):
         return await super().get_response(path, scope)
 
 
+_LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
+
+def _forwarded(request: Request) -> bool:
+    return bool(
+        request.headers.get("x-forwarded-for")
+        or request.headers.get("x-real-ip")
+    )
+
+
 def is_loopback(request: Request) -> bool:
     client = request.client
-    if client and client.host in ("127.0.0.1", "::1", "localhost"):
-        return True
-    xff = request.headers.get("x-forwarded-for", "")
-    if xff:
-        first = xff.split(",")[0].strip()
-        if first in ("127.0.0.1", "::1"):
-            return True
-    xri = request.headers.get("x-real-ip", "")
-    if xri in ("127.0.0.1", "::1"):
-        return True
-    return False
+    if not client or client.host not in _LOOPBACK_HOSTS:
+        return False
+    return not _forwarded(request)
 
 
 def is_direct_loopback(request: Request) -> bool:
     client = request.client
-    return bool(client and client.host in ("127.0.0.1", "::1", "localhost"))
+    if not client or client.host not in _LOOPBACK_HOSTS:
+        return False
+    return not _forwarded(request)
 
 
 def build_app(

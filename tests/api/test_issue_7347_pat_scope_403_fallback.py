@@ -107,7 +107,7 @@ def test_ident_token_propagates_pat_fallback():
 
 
 def test_fallback_guard_rejects_non_pat_and_other_status():
-    assert pat_403_fallback_token(_pat_token(), 401, _ACCESS_DENIED) == ""
+    assert pat_403_fallback_token(_pat_token(), 401, _ACCESS_DENIED) == _OAUTH
     assert pat_403_fallback_token(_pat_token(), 200, _ACCESS_DENIED) == ""
     assert pat_403_fallback_token("plain-pat", 403, _ACCESS_DENIED) == ""
     assert pat_403_fallback_token(

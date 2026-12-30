@@ -2079,6 +2079,16 @@ def credential_id_by_name_any(name: str) -> str | None:
     return str(row[0]) if row else None
 
 
+def credential_id_by_name_owned_any(name: str, owner_name: str, scope: str = "user") -> str | None:
+    _name = name or ""
+    _owner = (owner_name or "").strip()
+    _scope = (scope or "").strip()
+    if not _name or not _owner or not _scope:
+        return None
+    row = read_one_any("credential_id_by_name_owned", (_name, _owner, _scope))
+    return str(row[0]) if row else None
+
+
 def credential_id_by_uid_any(credential_uid: str) -> int | None:
     _uid = (credential_uid or "").strip()
     if not _uid:
@@ -2119,10 +2129,24 @@ def runtime_credential_owner_name(credential_id) -> str:
     return str(row[0]) if row else ""
 
 
-def purge_env_credential_any(env_name: str) -> dict[str, Any]:
+def purge_env_credential_any(env_name: str, owner_name: str = "",
+                             credential_id=None) -> dict[str, Any]:
     out: dict[str, Any] = {"found": False, "cid": "", "rids": [], "sessions": 0,
                            "caps": 0, "engines": 0, "deleted": 0}
-    cid = credential_id_by_name_any(env_name)
+    _owner = (owner_name or "").strip()
+    if not _owner:
+        return out
+    cid = ""
+    _cid = str(credential_id).strip() if credential_id is not None else ""
+    if _cid and _cid != "0":
+        row = read_one_any("runtime_credential_owner_scope_by_id", (_cid,))
+        if not row:
+            return out
+        if str(row[0] or "").strip() != _owner or str(row[1] or "").strip() != "user":
+            return out
+        cid = _cid
+    else:
+        cid = credential_id_by_name_owned_any(env_name, _owner, "user") or ""
     if not cid:
         return out
     out["found"] = True
@@ -3388,12 +3412,6 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
         return []
     from src.kernel.id_gen import uuid7_str
     with _any_cursor(write=True) as c:
-        if scope == "repo":
-            c.execute("SELECT COALESCE(repo_key,''), COALESCE(owner_id,'') "
-                      "FROM runtime_credentials WHERE id=?", (cid,))
-            row = c.fetchone()
-        else:
-            row = None
         c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?", (cid,))
         if scope == "repo":
             for _seq, key in enumerate(keys):
@@ -3402,10 +3420,37 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
                           (uuid7_str(), cid, key, _seq))
             if keys:
                 primary = keys[0]
-                if not row or (row[0] or "", row[1] or "") != (primary, primary):
-                    c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=?",
-                              (primary, primary, cid))
+                c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=? "
+                          "AND (COALESCE(repo_key,'')<>? OR COALESCE(owner_id,'')<>?)",
+                          (primary, primary, cid, primary, primary))
+                # Issue #6713：主仓变更同步引擎注册行（agent_runtimes.repo_key/owner_id），
+                # 否则删/换主仓后引擎仍指向已解绑仓库，派发与场景同步读到旧归属。
+                # 按引擎行自身值判断漂移：凭据行已对齐而引擎行指旧仓的存量行同样要被拉回。
+                c.execute("UPDATE agent_runtimes SET repo_key=?, owner_id=? "
+                          "WHERE credential_id=? "
+                          "AND (COALESCE(repo_key,'')<>? OR COALESCE(owner_id,'')<>?)",
+                          (primary, primary, cid, primary, primary))
     return keys if scope == "repo" else []
+
+
+def set_credential_org_id(credential_id: int, org_id: str) -> int:
+    """只更新凭据行与其引擎行的兼容列 `org_id`（不改 scope / 主仓 / 绑定集合）。
+
+    `org_id` 只是默认仓所属组织的展示沿用值，不参与授权；改绑定把它带到新组织时
+    不应借 scope 切换原语——那会改写 scope/主仓并对同凭据重名引擎行做合并删除。
+    返回被更新的凭据行数。
+    """
+    cid = int(credential_id or 0)
+    if cid <= 0:
+        return 0
+    _org = str(org_id or "")
+    with _any_cursor(write=True) as c:
+        c.execute("UPDATE runtime_credentials SET org_id=? WHERE id=? "
+                  "AND COALESCE(org_id,'')<>?", (_org, cid, _org))
+        changed = int(c.rowcount or 0)
+        c.execute("UPDATE agent_runtimes SET org_id=? WHERE credential_id=? "
+                  "AND COALESCE(org_id,'')<>?", (_org, cid, _org))
+    return changed
 
 
 def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> list[dict[str, Any]]:
@@ -3929,7 +3974,7 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_max_concurrent": (
         "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?"),
     "runtime_credential_scope_owner_status": (
-        "SELECT scope, owner_name, status FROM runtime_credentials WHERE id=?"),
+        "SELECT scope, owner_name, status, COALESCE(org_id,'') FROM runtime_credentials WHERE id=?"),
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
     "runtime_credentials_worker_active": (
         "SELECT id, name, device_name, scope, owner_name, status, cred_type, platform, "
@@ -4432,6 +4477,10 @@ _ANY_QUERIES: dict[str, str] = {
     "credential_health_rows": (
         "SELECT name, status, last_seen_at FROM runtime_credentials WHERE status != 'revoked'"),
     "credential_id_by_name": "SELECT id FROM runtime_credentials WHERE name=?",
+    "credential_id_by_name_owned": (
+        "SELECT id FROM runtime_credentials WHERE name=? AND owner_name=? AND scope=?"),
+    "runtime_credential_owner_scope_by_id": (
+        "SELECT owner_name, scope FROM runtime_credentials WHERE id=?"),
     "rollup_task_counts_by_created": (
         "SELECT repo_key, status, COUNT(*) FROM agent_tasks"
         " WHERE created_at >= ? AND created_at < ?"
@@ -8660,7 +8709,8 @@ def _cred_visibility_where(org_id: str = "", personal_org: bool = True,
         ph = ",".join(["?"] * len(_expanded))
         return (
             " AND (scope='global' OR (scope='user' AND owner_name=?)"
-            f" OR repo_key IN ({ph}) OR owner_id IN ({ph})"
+            f" OR (scope='repo' AND repo_key IN ({ph}))"
+            f" OR (scope='repo' AND owner_id IN ({ph}))"
             " OR id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
             f" WHERE repo_key IN ({ph}) AND runtime_credentials.scope='repo'))",
             [uname, *_expanded, *_expanded, *_expanded])

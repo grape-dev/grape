@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 
 from src.kernel.config import log
+from src.kernel.id_gen import uuid7_str
 from src.domains.mgmt.plugin_config.merge import merge_overlays
+from src.domains.mgmt.plugin_config.mask import MASK
 from src.domains.mgmt.auth.vault import CredentialVault, is_credential_name, is_handle
 from src.kernel.session_manager import db, db_lock
 
@@ -38,9 +40,9 @@ class ConfigInheritanceEngine:
             if row is None:
                 db.execute(
                     "INSERT INTO grape_t_plugin_config_overlays"
-                    " (scope, scope_key, plugin_id, config_json, updated_by)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (scope, scope_key, plugin_id, config_json, updated_by))
+                    " (id, scope, scope_key, plugin_id, config_json, updated_by)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (uuid7_str(), scope, scope_key, plugin_id, config_json, updated_by))
             else:
                 db.execute(
                     "UPDATE grape_t_plugin_config_overlays SET config_json=?, updated_by=?,"
@@ -89,28 +91,112 @@ class ConfigInheritanceEngine:
         return {"config_json": row[0]}
 
     def _swap_secrets_to_handles(self, config: dict, plugin_id: str,
-                                 provenance: str) -> dict:
-        return self._swap_walk(config, plugin_id, provenance)
+                                 provenance: str, *, dry_run: bool = False,
+                                 stats: dict | None = None) -> dict:
+        return self._swap_walk(config, plugin_id, provenance,
+                               dry_run=dry_run, stats=stats)
 
-    def _swap_walk(self, node, plugin_id: str, provenance: str):
+    def _swap_walk(self, node, plugin_id: str, provenance: str,
+                   *, dry_run: bool = False, stats: dict | None = None):
+        if stats is None:
+            stats = {}
+        if isinstance(node, str) and is_handle(node):
+            if not self._vault.verify_handle(
+                    node, expected_owner_id=provenance, expected_plugin_id=plugin_id):
+                raise PermissionError("凭据句柄归属不匹配或不存在")
+            return node
         if isinstance(node, dict):
             out = {}
             for key, value in node.items():
                 name = str(key)
                 if (isinstance(value, (dict, list)) and value
                         and is_credential_name(name)):
-                    out[key] = self._vault.put_secret(
-                        plugin_id, name,
-                        json.dumps(value, ensure_ascii=False),
-                        owner_id=provenance)
-                elif (isinstance(value, str) and value
+                    stats["pending"] = stats.get("pending", 0) + 1
+                    if dry_run:
+                        out[key] = value
+                    else:
+                        out[key] = self._vault.put_secret(
+                            plugin_id, name,
+                            json.dumps(value, ensure_ascii=False),
+                            owner_id=provenance)
+                elif (isinstance(value, str) and value and value != MASK
                         and not is_handle(value)
                         and is_credential_name(name)):
-                    out[key] = self._vault.put_secret(
-                        plugin_id, name, value, owner_id=provenance)
+                    stats["pending"] = stats.get("pending", 0) + 1
+                    if dry_run:
+                        out[key] = value
+                    else:
+                        out[key] = self._vault.put_secret(
+                            plugin_id, name, value, owner_id=provenance)
                 else:
-                    out[key] = self._swap_walk(value, plugin_id, provenance)
+                    out[key] = self._swap_walk(value, plugin_id, provenance,
+                                               dry_run=dry_run, stats=stats)
             return out
         if isinstance(node, list):
-            return [self._swap_walk(v, plugin_id, provenance) for v in node]
+            return [self._swap_walk(v, plugin_id, provenance,
+                                    dry_run=dry_run, stats=stats) for v in node]
         return node
+
+
+def migrate_plaintext_overlay_secrets(dry_run: bool = False) -> dict:
+    report = {
+        "dry_run": bool(dry_run),
+        "scanned": 0,
+        "pending": 0,
+        "encrypted": 0,
+        "skipped": 0,
+        "errors": 0,
+    }
+    try:
+        with db_lock:
+            rows = db.execute(
+                "SELECT id, scope, scope_key, plugin_id, config_json"
+                " FROM grape_t_plugin_config_overlays").fetchall()
+    except Exception as e:
+        log.info(f"plugin_config overlay migration skipped: {type(e).__name__}")
+        return report
+    engine = ConfigInheritanceEngine()
+    updates = []
+    for row_id, scope, scope_key, plugin_id, config_json in rows or []:
+        report["scanned"] += 1
+        try:
+            data = json.loads(config_json or "{}")
+        except Exception as e:
+            report["errors"] += 1
+            log.warning(
+                f"plugin_config overlay migration bad json id={row_id}: {type(e).__name__}")
+            continue
+        if not isinstance(data, dict):
+            report["skipped"] += 1
+            continue
+        stats: dict = {}
+        try:
+            migrated = engine._swap_secrets_to_handles(
+                data, plugin_id, f"{scope}:{scope_key}",
+                dry_run=dry_run, stats=stats)
+        except Exception as e:
+            report["errors"] += 1
+            log.warning(
+                f"plugin_config overlay migration row failed id={row_id}: {type(e).__name__}")
+            continue
+        if not stats.get("pending"):
+            report["skipped"] += 1
+            continue
+        report["pending"] += 1
+        if not dry_run:
+            updates.append((row_id, json.dumps(migrated, ensure_ascii=False)))
+    if dry_run:
+        return report
+    with db_lock:
+        for row_id, payload in updates:
+            db.execute(
+                "UPDATE grape_t_plugin_config_overlays SET config_json=? WHERE id=?",
+                (payload, row_id))
+        if updates:
+            db.commit()
+    report["encrypted"] = len(updates)
+    log.info(
+        f"plugin_config overlay migration scanned={report['scanned']}"
+        f" encrypted={report['encrypted']} skipped={report['skipped']}"
+        f" errors={report['errors']}")
+    return report
