@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 from .base import AgentRuntime
 from .finish_reason_terms import FINISH_PROVIDER_EMPTY_RESPONSE
-from .provider_check import is_empty_provider_response
+from .provider_check import extract_upstream_error_details, is_empty_provider_response
 from .session_tmpdir import ENV_STANDARD_TMP_KEYS
 
 
@@ -135,6 +135,7 @@ class AtomCodeRuntime(AgentRuntime):
             message = str(event.get("message") or kind)
             out = {"type": "error", "message": message,
                    "terminal": kind == "run.failed"}
+            out.update(extract_upstream_error_details(message))
             kind_tag = self._classify_provider_empty(event, message, structured=False)
             if kind_tag:
                 out.update(error_kind=kind_tag, retriable=True)
@@ -154,6 +155,7 @@ class AtomCodeRuntime(AgentRuntime):
                 out = {"type": "error", "terminal": not recoverable,
                        "recoverable": recoverable, "stop_reason": stop_reason,
                        "message": message, "usage_total": split_usage(event)}
+                out.update(extract_upstream_error_details(message))
                 kind_tag = self._classify_provider_empty(event, message)
                 if kind_tag:
                     out.update(error_kind=kind_tag, retriable=True)

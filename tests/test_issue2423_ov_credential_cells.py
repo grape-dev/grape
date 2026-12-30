@@ -115,7 +115,10 @@ class TestCredentialCellUnit:
         row = _cell_row(_member["id"], _org_id)
         assert row and "ov-key-member-1" not in str(row)
         vrow = _vault_row_by_ref(row[2])
-        assert vrow and vrow[0] == "ov-key-member-1"
+        assert vrow and vrow[0] != "ov-key-member-1"
+        from src.domains.mgmt.auth.credential_crypto import decrypt, is_ciphertext
+        assert is_ciphertext(vrow[0])
+        assert decrypt(vrow[0]) == "ov-key-member-1"
         revoke_cell(_member["id"], _org_id)
 
     def test_revoke_deletes_vault_and_cell_no_resurrect(self):

@@ -9,6 +9,7 @@ from src.domains.mgmt.user.org_db import db as org_db
 from src.domains.mgmt.user.org_db import db_lock as org_db_lock
 from src.domains.mgmt.user.org_db import get_org, is_org_personal
 from src.kernel.config import log
+from src.kernel.keyed_lock import KeyedLockRegistry
 from src.kernel.repo_key import parse_repo_key, to_repo_key
 
 SYNC_TABLE = "grape_t_org_repo_sync"
@@ -50,8 +51,7 @@ _DEFAULT_MAX_PAGES = 40
 _DEFAULT_TTL_SECONDS = 6 * 3600
 _DEFAULT_FAILURE_BACKOFF_SECONDS = 300
 
-_LOCKS: dict[str, threading.Lock] = {}
-_LOCKS_GUARD = threading.Lock()
+_LOCKS = KeyedLockRegistry()
 _INFLIGHT: set[str] = set()
 _INFLIGHT_GUARD = threading.Lock()
 _ENSURED_DB_KEYS: set[tuple] = set()
@@ -119,14 +119,8 @@ def backfill_min_age_seconds() -> int:
 
 
 
-def _org_lock(org_id: str) -> threading.Lock:
-    key = str(org_id)
-    with _LOCKS_GUARD:
-        lock = _LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _LOCKS[key] = lock
-        return lock
+def _org_lock(org_id: str):
+    return _LOCKS.handle(str(org_id))
 
 
 def _try_begin(org_id: str) -> bool:

@@ -449,6 +449,7 @@ def test_a4_narrowed_query_row_count_le_pr_rounds(_mock_db):
         (RK, f"#pr_{PR_NUM}_%")).fetchone()[0]
     cards = issues_mod._query_pr_subscription_events(
         ["gitcode:test/i6789", "test/i6789"], pr_numbers=[PR_NUM])
+    # the narrowed card's events_count must equal the direct count (not 5+more)
     card = next(it for it in cards if int(it["number"]) == PR_NUM)
     assert card["events_count"] == pr_count
     assert card["events_count"] <= pr_count
@@ -487,6 +488,9 @@ def test_a4_disposition_endpoint_uses_narrowed_scan(_mock_db):
 
 
 def test_cs4_03_narrowed_like_does_not_cross_match_pr(_mock_db):
+    """CS4-03: _query_pr_subscription_events(pr_numbers=[11]) must NOT return
+    events from PR 110/111/etc.  The LIKE pattern must escape `_` so it
+    matches literal underscores, not any single character."""
     conn = _mock_db
     with conn:
         conn.execute(

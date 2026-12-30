@@ -93,7 +93,10 @@ def record_reject(provider, reason) -> None:
 
 ALIGNMENT_OUTCOMES = ("aligned", "pending", "rebuilt", "cleared", "failed", "cooled",
                       "admin_required", "repo_moved", "repo_deleted", "credential_denied",
-                      "reconcile_reused", "reconcile_missing", "reconcile_unknown")
+                      "reconcile_reused", "reconcile_missing", "reconcile_unknown",
+                      "skipped_cross_org", "skipped_unowned", "skipped_cooldown",
+                      "skipped_lease_busy", "skipped_ownership_unknown",
+                      "lease_degraded", "cooldown_query_error", "cooldown_set_failed")
 
 
 def record_alignment(provider, outcome) -> None:

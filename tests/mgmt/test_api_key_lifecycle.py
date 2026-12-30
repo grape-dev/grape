@@ -131,8 +131,83 @@ def test_list_api_keys_time_field_shapes():
     assert target, f"norm key not found: {keys}"
     k = target[0]
 
-    assert k["last_used_at"] == raw_ts, k["last_used_at"]
+    assert k["last_used_at"] == "2026-11-07T23:33:07+00:00", k["last_used_at"]
     assert isinstance(k["created_at"], str) and k["created_at"].endswith("+00:00"), k["created_at"]
+
+
+def test_list_api_keys_zero_last_used_as_none():
+    user = _make_user()
+    created = client.post(
+        "/api/settings/api-keys",
+        json={"name": "zero", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert created.status_code == 200, created.text
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE api_tokens SET last_used_at=? WHERE user_id=?", ("0", user["id"])
+        )
+        db.commit()
+    resp = client.get(
+        "/api/settings/api-keys",
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert resp.status_code == 200
+    target = [k for k in resp.json()["keys"] if k["name"] == "zero"]
+    assert target and target[0]["last_used_at"] is None, target
+
+
+def test_list_api_keys_malformed_numeric_last_used_does_not_500():
+    user = _make_user()
+    created = client.post(
+        "/api/settings/api-keys",
+        json={"name": "weird", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert created.status_code == 200, created.text
+    for raw in ("²", "--1"):
+        with db_lock:
+            db.cursor().execute(
+                "UPDATE api_tokens SET last_used_at=? WHERE user_id=?", (raw, user["id"])
+            )
+            db.commit()
+        resp = client.get(
+            "/api/settings/api-keys",
+            headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+        )
+        assert resp.status_code == 200, (raw, resp.text)
+
+
+def test_verify_api_token_writes_utc_iso_last_used():
+    """使用 API Key 后 last_used_at 写入 UTC ISO，列表接口原样归一输出。"""
+    user = _make_user()
+    create_resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "touch", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert create_resp.status_code == 200, create_resp.text
+    plaintext = create_resp.json()["key"]
+
+    profile_resp = client.get(
+        "/api/auth/profile",
+        headers={"Authorization": f"Bearer {plaintext}"},
+    )
+    assert profile_resp.status_code == 200, profile_resp.text
+
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT last_used_at FROM api_tokens WHERE user_id=? AND name=?", (user["id"], "touch")
+        ).fetchone()
+    assert row and isinstance(row[0], str) and row[0].endswith("+00:00"), row
+
+    list_resp = client.get(
+        "/api/settings/api-keys",
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert list_resp.status_code == 200
+    target = [k for k in list_resp.json()["keys"] if k["name"] == "touch"]
+    assert target and target[0]["last_used_at"] == row[0], target
 
 
 def test_list_api_keys_unused_last_used_none():
@@ -331,3 +406,82 @@ def test_create_api_key_rejects_past_valid_until():
     )
     assert resp.status_code == 400
     assert resp.json()["detail"]["error_code"] == "VALID_UNTIL_INVALID"
+
+
+def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
+    from src.api import authz_local
+
+    user = _make_user()
+    role_calls = []
+    grant_calls = []
+
+    scope_calls = []
+
+    def fake_effective_capabilities(*, subject, scope, credential_kind="jwt", tier="write"):
+        scope_calls.append((subject, scope))
+        return {"repo.code.read"}
+
+    def fake_upsert_role(code, org_id, payload):
+        role_calls.append((code, org_id, payload["capabilities"]))
+
+    def fake_grant(**kwargs):
+        grant_calls.append(kwargs)
+
+    monkeypatch.setattr(authz_local, "effective_capabilities", fake_effective_capabilities)
+    monkeypatch.setattr(authz_local, "upsert_role", fake_upsert_role)
+    monkeypatch.setattr(authz_local, "grant", fake_grant)
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={
+            "name": "scoped-default",
+            "valid_until": _VALID_UNTIL,
+            "grants": [{
+                "org_id": "org-1",
+                "scope": "org:org-1/repo:demo",
+                "capabilities": ["repo.code.read", "repo.code.push"],
+            }],
+        },
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["permission_status"] == "granted"
+    assert data["grant_count"] == 1
+    assert data["granted_scopes"] == ["org:org-1/repo:demo"]
+    assert scope_calls == [(f"grape:{user['id']}", "org:org-1/repo:demo")]
+    assert len(role_calls) == 1 and role_calls[0][2] == ["repo.code.read"]
+    assert len(grant_calls) == 1
+    assert grant_calls[0]["scope"] == "org:org-1/repo:demo"
+    assert grant_calls[0]["subject"] == f"key:{data['id']}"
+
+
+def test_api_key_cannot_create_key_with_grants():
+    user = _make_user()
+    bootstrap_resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "bootstrap-actor", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert bootstrap_resp.status_code == 200
+    api_headers = {"Authorization": f"Bearer {bootstrap_resp.json()['key']}"}
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={
+            "name": "escalated",
+            "valid_until": _VALID_UNTIL,
+            "grants": [{
+                "org_id": "org-1",
+                "scope": "org:org-1/repo:demo",
+                "capabilities": ["repo.code.read"],
+            }],
+        },
+        headers=api_headers,
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == "API_KEY_MANAGEMENT_REQUIRES_JWT"
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT COUNT(*) FROM api_tokens WHERE user_id=? AND name='escalated'",
+            (user["id"],),
+        ).fetchone()
+    assert row[0] == 0

@@ -3,7 +3,7 @@
   <h1><a href="https://www.grapedev.cn/" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/grape-wordmark-dark.png"><img src="assets/grape-wordmark-light.png" alt="Grape" height="56"></picture></a></h1>
 
   <p>
-    <strong>AI Native DevOps —— Turn Any Git Project into an AI-Driven Development Workflow with One Click</strong>
+    <strong>AI Native DevOps —— Turn any Git project into AI-driven Loops with one click</strong>
     <br>
     People set requirements and review; agents do the delivery.
   </p>
@@ -13,12 +13,12 @@
   <p>
     <a href="https://www.grapedev.cn/">▶ Try it live</a> ·
     <a href="#5-quick-start">Quick start</a> ·
-    <a href="docs/README.md">Documentation</a> ·
+    <a href="docs/README.en.md">Documentation</a> ·
     <a href="https://github.com/grape-dev/grape/issues">Issues</a> ·
-    <a href="https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md">Contributing</a>
+    <a href="CONTRIBUTING.md">Contributing</a>
   </p>
   <p>
-    <a href="https://github.com/grape-dev/grape/%62lob/main/LICENSE"><img src="https://img.shields.io/github/license/grape-dev/grape?color=blue&style=flat-square" alt="License: MIT"></a>
+    <a href="LICENSE"><img src="assets/badges/license-mit.svg" alt="License: MIT"></a>
     <a href="https://github.com/grape-dev/grape/tags"><img src="https://img.shields.io/github/v/tag/grape-dev/grape?label=latest%20tag&labelColor=black&style=flat-square" alt="latest tag"></a>
     <a href="https://github.com/grape-dev/grape/issues"><img src="https://img.shields.io/github/issues/grape-dev/grape?style=flat-square" alt="Issues"></a>
     <a href="https://github.com/grape-dev/grape/commits/main"><img src="https://img.shields.io/github/last-commit/grape-dev/grape?style=flat-square" alt="Last commit"></a>
@@ -26,6 +26,7 @@
   </p>
 
   <p>
+    <a href="https://www.huaweicloud.com/solution/implementations/open-source-ai-native-devops-platform.html"><img src="assets/deploy-on-huawei-cloud.png" alt="Deploy on Huawei Cloud" height="30"></a>
     <a href="https://devstation.developer.huaweicloud.com/aidevspace?utm_source=grape&amp;dc=XM49SsRAGMbxq4SnzsJ-JbszrYXsAcRCtniTvNmNzLwzzCQpDAO2Wglews4LeJ14DsmWlg_84flNELIMjd-3z_nnNbsP5Dl75OrhhBz1EHtnuxfqOycRegJ1DY_RU83Lqq8kwgYaDY9snOeAHI2z1MmpgQYdy3VRHNv1dlvsd2VBu_1OHeigik2pSsXIYWiQ-gr9NMG70ENvlFIqnXMIc3PnpO2ChW7JRM4Re_bxFhuqbs_zx_f8_vUf7qwlWQTPrlqxjCtLQhcO2eCzy5IinVNKfwEAAP__&amp;dc_sign=98a24c0b6c5eb94b5e6d06d6847a150a5137930190d2e21dd0e9f8ed660286f0"><img src="assets/deploy-on-ai-devspace.png" alt="Deploy on AI DevSpace" height="30"></a>
     <a href="https://railway.com/deploy/grape-ai-native-devops"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="30"></a>
   </p>
@@ -40,45 +41,52 @@
 
 ## 1. What Grape is
 
-Grape turns any Git project into an autonomous AI development team: requirements, implementation, review and deployment are handed off along a single chain of agents, and people only write requirements and review.
+Grape turns any Git project into an autonomous AI development team. Work is organised as **Loops**: a Loop is one closed cycle of **understand → execute → verify → feedback**, made of reusable stages you pick from the Loop Marketplace or define yourself. The default Loop runs five agents in order — Aligner (align the requirement) → Planner (plan and assign) → Generator (implement and open a PR) → Validator (review and security scan) → Releaser (build, deploy, operate) — and stops at the merge gate for your approval. People write requirements and review; agents do the delivery.
 
-**In one line: turn your Git project into an AI-driven autonomous development team.**
+**In one line: turn your Git project into a team of AI agents that run your Loops.**
 
 <p align="center">
-  <img src="assets/screenshots/pipeline.png" alt="Grape pipeline dashboard: VOD -> Issue -> Coding -> QA stages (all done), with the issue/PR task table below showing duration, agents, stage, scene and owner">
+  <img src="assets/screenshots/loop-list.png" alt="Grape Loop page: Loop = Planner + Generator + Validator + Feedback, the Explore Loops banner leading to the Loop Marketplace, and 44 Loops in one workspace">
 </p>
 
-> **Three design principles**
+> **Four design principles**
 >
 > - **The repository is the source of truth** — requirements, decisions, review evidence and delivery records all live in the repo, so context survives personnel changes
 > - **AI is a participant in the process** — agents hold roles, context and artifacts, hand over via A2A, and people approve at key points
 > - **Experience is an asset** — every run distils experience, decisions and Q&A, recalled by later tasks
+> - **Loops are the unit of work** — a Loop is reusable, versioned and composable: you change one stage, not the whole team
 
 ## 2. What Grape can do
 
 | Capability | What you get |
 | --- | --- |
-| **Five-stage agent pipeline** | VOD collects voice and files issues → Issue triages and assigns → Coding implements and opens PRs → QA reviews and scans for security → SRE builds, deploys and operates; the Chat agent answers anytime. Any incoming event runs the whole chain automatically. |
-| **One-click hosting for any Git project** | Pick a template or point at an existing repo → the Agent × Skill scene is applied → async onboarding analyses the project and files trial-deployment and exploration issues → from then on every issue / PR is handled automatically. |
-| **Skills library** | 15+ official skills across the lifecycle (voice collection, issue management, implementation, PR review, build/deploy/ops, notifications, onboarding), plus custom skills at official / repository / personal level. |
-| **Multi-tenant and auditable** | GitHub/GitCode OAuth sign-up, login allowlist, per-user credentials; every agent run is logged (logs, duration, verdict) and traceable in the pipeline. |
-| **Pluggable engines** | opencode / codearts and more, chosen by online-healthy-installed. |
+| **Loops as the unit of work** | A Loop is one *understand → execute → verify → feedback* cycle. Pick a template from the Loop Marketplace (cloud-native, IaC, agent development …) or click **New Loop** and compose your own; every stage binds its own agent, skill and engine, and dozens of Loops can sit side by side in one project. |
+| **Default five-stage Loop** | The default Loop runs Aligner (aligns the demand, files issues) → Planner (plans and assigns) → Generator (implements, opens PRs) → Validator (reviews, security scan) → Releaser (builds, deploys, operates) and stops at the merge gate for your approval; the Chat agent answers anytime. Any incoming event runs the whole Loop. |
+| **One-click hosting for any Git project** | Pick a template or point at an existing repo → a Loop is applied to it and its stages are bound to agents, skills and engines → async onboarding analyses the project and files trial-deployment and exploration issues → from then on every issue / PR is handled by that Loop. |
+| **Skills library** | Preconfigured slots for six official skills (VOD / Issue / Coding / QA / SRE / Chat) plus one template, synced from the separate skills repository by the skill registry; the rest are distributed as official, repository-scoped or personal skills. |
+| **Multi-tenant and auditable** | GitHub/GitCode OAuth sign-up, login allowlist, per-user credentials; every agent run is logged (logs, duration, verdict) and traceable inside the Loop. |
+| **Pluggable engines** | opencode / hermes / codearts / codex / dsh / hwcloud, chosen by online-healthy-installed. |
+| **Plugin and skill marketplace** | Package a skill or plugin and publish it to the registry; it is validated against engine compatibility (the six engines above) and then distributed to a repository or to one person. |
 
 ## 3. The Problem
 
-Traditional DevOps relies heavily on manual effort across the pipeline: Issues need manual triage, code needs developers to write, PRs need human review, builds and deployments need manual triggers. More projects, more overhead.
+Traditional DevOps relies heavily on manual effort: issues need manual triage, code needs developers to write, PRs need human review, builds and deployments need manual triggers. More projects, more overhead.
 
 Grape's goal is to **AI-ify every one of these steps**, turning developers from executors into decision-makers — you define the direction, AI handles the rest.
 
-| Stage | Traditional | Grape AI Native |
+Each row below is one stage of the default Loop; your own Loop can swap, split or drop stages.
+
+| Loop stage | Traditional | Inside the Loop |
 |-------|-----------|-----------------|
-| Issue Triage | Manual classification & assignment | VOD / Issue Agent auto-classify & assign |
-| Implementation | Developer writes code | Coding Agent auto-implements & submits PR |
-| Code Review | Human review | QA Agent auto-review & security scan |
-| Build & Deploy | Manual / CI trigger | SRE Agent auto-build, deploy, monitor |
-| Requirements | Manual feedback collection | VOD Agent gathers developer voice, clusters insights |
+| Issue Triage | Manual classification & assignment | Aligner / Planner Agent auto-classify & assign |
+| Implementation | Developer writes code | Generator Agent auto-implements & submits PR |
+| Code Review | Human review | Validator Agent auto-review & security scan |
+| Build & Deploy | Manual / CI trigger | Releaser Agent auto-build, deploy, monitor |
+| Requirements | Manual feedback collection | Aligner Agent gathers developer voice, clusters insights |
 
 ## 4. Efficiency, Measured in Production
+
+Every number below is measured on the default five-stage Loop.
 
 ### 1. Organisation efficiency - output per unit time
 
@@ -96,17 +104,17 @@ Monthly average agent tasks per day: 171 -> 200 -> 901 -> 3,072, a further 3.4x 
   <img src="assets/metrics/en/speedup.svg" alt="Monthly average agent tasks per day 171 -> 200 -> 901 -> 3,072; task failure rate 9.1% -> 8.0%">
 </p>
 
-### 3. Where the gain originates - VOD clarification and QA verification
+### 3. Where the gain originates - Aligner clarification and Validator verification
 
-59% of agent tasks sit at the two ends of the pipeline: VOD converges a vague demand into an executable task (<=3 rounds) before handing it over via A2A, and QA verification must pass before merge (8,386 test cases, 90.3% task completion). Coding accounts for only 12%, which indicates the bottleneck is not code production but whether these two ends are delegated to agents.
+59% of agent tasks sit at the two ends of the default Loop: Aligner converges a vague demand into an executable task (<=3 rounds) before handing it over via A2A, and Validator verification must pass before merge (8,386 test cases, 90.3% task completion). Generator accounts for only 12%, which indicates the bottleneck is not code production but whether these two ends are delegated to agents.
 
 <p align="center">
-  <img src="assets/metrics/en/gate.svg" alt="Agent task mix: qa verify 16,545 (33%), vod clarify demand 13,019 (26%), issue 11,073, coding 6,217 (12%), sre 2,918; VOD and QA together 59%">
+  <img src="assets/metrics/en/gate.svg" alt="Agent task mix: validator verify 16,545 (33%), aligner clarify demand 13,019 (26%), planner 11,073, generator 6,217 (12%), releaser 2,918; aligner and validator together 59%">
 </p>
 
 ## 5. Quick Start
 
-Two install paths — pick one: hand it to an agent, or do it yourself.
+Two install paths — pick one: hand it to an agent, or do it yourself. Either way, step ③ applies your first Loop.
 
 ### ① Let an agent install it (recommended)
 
@@ -128,7 +136,7 @@ Execution engine and model configuration, hosting your first repository, the pre
 
 ### ② Run locally
 
-Install Git, Python ≥ 3.10 and Node.js with npm. We recommend Node.js 22.12 or later. Versions 20.19 through 20.x also work.
+Install Git, Python ≥ 3.10 and Node.js with npm (Node.js 22.12 or later — that is the version we test).
 
 **Clone the repository** in a terminal or Windows PowerShell. If you already have the source, open the project root and skip this step.
 
@@ -146,6 +154,8 @@ You can also use the [GitCode repository URL](https://gitcode.com/grape-dev/grap
 | Windows PowerShell | `python quickstart.py --foreground` |
 | macOS / Linux | `python3 quickstart.py --foreground` |
 
+With Docker, run `python3 quickstart.py --docker` instead (compose files ship in the repo); add `--production` for the production shape (3000 + 8080).
+
 The first launch creates `.venv`, installs dependencies and builds the frontend. Once the server is ready, open **[http://localhost:3000](http://localhost:3000)**. Press `Ctrl+C` to stop it. Subsequent launches reuse the build and rebuild automatically when frontend sources change or login assets are missing.
 
 <details>
@@ -160,6 +170,14 @@ The first launch creates `.venv`, installs dependencies and builds the frontend.
 
 See the [setup guide](SETUP.HUMAN.md) for first sign-in and deployment settings. Review the [deployment checklist](docs/0-to-1-checklist.md) before going live.
 
+### ③ Apply your first Loop
+
+Once the server is up, sign in and open **Loop** in the left navigation.
+
+1. Pick a template from **Explore Loops** (the Loop Marketplace — cloud-native, IaC, agent development and more) or click **New Loop** to compose your own.
+2. Point the Loop at a repository and confirm the stage bindings — each stage shows the agent, skill and engine it will use.
+3. File one requirement. The Loop runs Aligner → Planner → Generator → Validator → Releaser and stops at the merge gate for your approval.
+
 ### Two required steps (self-hosting)
 
 | Step | If skipped | How |
@@ -168,6 +186,8 @@ See the [setup guide](SETUP.HUMAN.md) for first sign-in and deployment settings.
 | **Configure the public base URL** | Falls back to `localhost:3000`; OAuth callbacks cannot reach the service and login/hosting fail | Set `server_base_url` and `webhook_url` in `configs/server-config.json` to the public address |
 
 ### Security configuration before production
+
+The repo ships only the template `configs/security.example.json`. Create your own copy first (the real file is gitignored on purpose): `cp configs/security.example.json configs/security.json`, then fill in the items below.
 
 When production signals are present (`"env": "production"` in `configs/security.json`, `GRAPE_HOST_ENV=production`, or a production database name/DSN), configure these before going live:
 
@@ -182,14 +202,13 @@ Upgrade order: **configure keys → upgrade code (keep the derived-read gate off
 ## Community
 
 - **Website**: [grapedev.cn](https://www.grapedev.cn/)
-- **Scenes and cases**: [community and use cases](https://www.grapedev.cn/community.html)
 - **Feedback**: [Issues](https://github.com/grape-dev/grape/issues)
 - **Chat**: <a href="https://www.grapedev.cn/community.html?cat=join" title="Join the community"><img src="assets/community/feishu.svg" width="18" height="18" alt="Feishu">&nbsp;Feishu</a> · <a href="https://www.grapedev.cn/community.html?cat=join" title="Join the community"><img src="assets/community/wechat.svg" width="18" height="18" alt="WeChat">&nbsp;WeChat</a>
-- **Contributing**: bug fixes, feature requests and new Skills are all welcome — see [CONTRIBUTING.md](https://github.com/grape-dev/grape/%62lob/main/CONTRIBUTING.md)
+- **Contributing**: bug fixes, feature requests and new Skills are all welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Security and privacy
 
-Vulnerability reporting and the security model of agent execution: [SECURITY.md](https://github.com/grape-dev/grape/%62lob/main/SECURITY.md).
+Vulnerability reporting and the security model of agent execution: [SECURITY.md](SECURITY.md).
 
 ## License
 

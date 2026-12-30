@@ -130,7 +130,7 @@ def test_cloud_worker_wires_the_state_channel():
     assert "_startup_credential_guard(worker_key)" in src, "启动闸门未挂——终态文件对 cloud worker 永不生效"
     assert "_clear_credential_terminal()" in src, "注册成功未清终态——撤销后恢复的 token 会被永久拦住"
     for marker in ("templates = await client.get_templates()",
-                   "ids, probe_url = await client.register("):
+                   "await _register_with_credential_retry("):
         i = src.rfind(marker)
         assert i > 0
         win = src[i:i + 900]

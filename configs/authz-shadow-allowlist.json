@@ -89,6 +89,11 @@
       "module": "repo.context",
       "reason": "项目上下文读写与治理能力经领域策略与统一 PEP 双校验，先 shadow 观察",
       "review_on": "2027-03-31"
+    },
+    {
+      "module": "org.context",
+      "reason": "组织上下文读写与治理能力经领域策略与统一 PEP 双校验，先 shadow 观察",
+      "review_on": "2027-03-31"
     }
   ]
 }

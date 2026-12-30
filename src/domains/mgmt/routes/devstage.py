@@ -1,10 +1,14 @@
-from src.kernel.audit.decorators import audited
-from fastapi import APIRouter, HTTPException, Depends
-import os
+import re
+import shlex
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+
 from src.api.deps import require_no_session_token
 from src.domains.mgmt.user import db as user_db
 from src.domains.runtime import public as _rt_devstage
+from src.kernel.audit.decorators import audited
 
 DevStageError = _rt_devstage.DevStageError
 _resolve_base_url = _rt_devstage.devstage_base_url
@@ -35,9 +39,10 @@ def _get_ak_sk(user: dict) -> tuple:
 def _annotate_worker_online(envs: list) -> None:
     if not envs:
         return
+    from datetime import datetime, timezone
+
     from src.domains.runtime import public as runtime_public
     from src.domains.runtime.public import derive_runtime_health
-    from datetime import datetime, timezone
     now_ts = datetime.now(timezone.utc).timestamp()
     cred_map: dict[str, str] = {}
     try:
@@ -65,6 +70,55 @@ class CreateEnvBody(BaseModel):
     name: str
     grape_server: str = ""
     grape_token: str = ""
+
+
+_ENV_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_GRAPE_TOKEN_RE = re.compile(r"^[a-zA-Z0-9._~-]{1,256}$")
+_GRAPE_SERVER_RE = re.compile(
+    r"^https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?$")
+
+
+def _validate_env_name(name: str) -> str:
+    if not _ENV_NAME_RE.fullmatch(name or ""):
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "name 仅允许 1-64 位字母、数字、点、下划线、连字符",
+        })
+    return name
+
+
+def _validate_grape_token(token: str) -> str:
+    if token and not _GRAPE_TOKEN_RE.fullmatch(token):
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "grape_token 含有不安全字符",
+        })
+    return token
+
+
+def _validate_grape_server(value: str) -> str:
+    raw = (value or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if not _GRAPE_SERVER_RE.fullmatch(raw):
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "grape_server 必须是合法的 http/https origin",
+        })
+    try:
+        parts = urlsplit(raw)
+        _ = parts.port  # 触发端口校验：非法端口会在此抛 ValueError
+    except ValueError:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "grape_server 端口不合法",
+        })
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "grape_server 必须是合法的 http/https origin",
+        })
+    return raw
 
 
 @router.get("/config", operation_id="devstage_config_get", summary="Get DevStage config", description="Gets the DevStage config state.")
@@ -102,7 +156,6 @@ def update_devstage_config(body: dict = {}, user: dict = Depends(require_no_sess
 @router.get("/templates", operation_id="devstage_templates", summary="List available templates", description="Lists available templates.")
 def list_templates(user: dict = Depends(require_no_session_token)):
     ak, sk = _get_ak_sk(user)
-    import json
     try:
         r = _request("GET", "/open-api-public/v1/templates", ak, sk)
         content = (r if isinstance(r, dict) else {}).get("content", [])
@@ -184,6 +237,9 @@ def list_environments(user: dict = Depends(require_no_session_token)):
 @router.post("/environments", operation_id="devstage_environment_create", summary="Create dev environment", description="Creates a dev environment (default AI DEVSPACE template; auto specs, auto power-on, auto credential injection).")
 @audited
 def create_environment(body: CreateEnvBody, user: dict = Depends(require_no_session_token)):
+    _validate_env_name(body.name)
+    grape_token = _validate_grape_token(body.grape_token)
+    grape_server = _validate_grape_server(body.grape_server)
     ak, sk = _get_ak_sk(user)
     _args = _create_env_call_args(body.model_dump())
     template_id = _args["template_id"]
@@ -194,14 +250,14 @@ def create_environment(body: CreateEnvBody, user: dict = Depends(require_no_sess
     try:
         env_vars = None
         init_scripts = None
-        if body.grape_server and body.grape_token:
+        if grape_server and grape_token:
             _server_base = ""
             try:
                 from src.domains.mgmt.user.db import get_worker_connect_url
                 _server_base = (get_worker_connect_url() or "").strip().rstrip("/")
             except Exception:
                 pass
-            _grape_server = (body.grape_server or "").strip().rstrip("/")
+            _grape_server = grape_server
             if _server_base and _grape_server != _server_base:
                 log.info(
                     f"devstage: grape_server overridden by worker_connect_url "
@@ -209,16 +265,16 @@ def create_environment(body: CreateEnvBody, user: dict = Depends(require_no_sess
                 _grape_server = _server_base
             env_vars = {
                 "GRAPE_DEV_SERVER": _grape_server,
-                "GRAPE_DEV_TOKEN": body.grape_token,
+                "GRAPE_DEV_TOKEN": grape_token,
                 "AK": ak,
                 "SK": sk,
             }
             init_scripts = [
-                {"command": f"curl -fsSL {_grape_server}/api/runtime/install -o /tmp/install.sh"},
+                {"command": f"curl -fsSL {shlex.quote(_grape_server + '/api/runtime/install')} -o /tmp/install.sh"},
                 {"command": (
-                    f"bash /tmp/install.sh --token {body.grape_token}"
-                    f" --server {_grape_server}"
-                    f" --device {body.name}"
+                    f"bash /tmp/install.sh --token {shlex.quote(grape_token)}"
+                    f" --server {shlex.quote(_grape_server)}"
+                    f" --device {shlex.quote(body.name)}"
                     f" --root"
                 )},
             ]
@@ -286,10 +342,12 @@ def delete_environment(devstage_id: str, user: dict = Depends(require_no_session
     if env_name:
         try:
             from src.domains.runtime import public as runtime_public
-            _purged = runtime_public.purge_env_credential_any(env_name)
+            _owner_name = str(user.get("username") or "").strip()
+            _purged = runtime_public.purge_env_credential_any(env_name, _owner_name)
             rids = [int(x) for x in (_purged.get("rids") or [])]
             if rids:
-                from src.kernel.session_manager import db as sm_db, db_lock as sm_lock
+                from src.kernel.session_manager import db as sm_db
+                from src.kernel.session_manager import db_lock as sm_lock
                 with sm_lock:
                     c = sm_db.cursor()
                     for _start in range(0, len(rids), 400):

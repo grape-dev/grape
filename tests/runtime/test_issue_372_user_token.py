@@ -208,6 +208,8 @@ class TestRegisterEmailScenarios:
         from src.api.main import app
         client = TestClient(app)
         with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
+             patch("src.domains.mgmt.routes.grape_auth.signup_policy.evaluate_signup_policy",
+                   return_value={"decision": "allowed", "mode": "open"}), \
              patch("src.domains.mgmt.routes.grape_auth.auth_verification.verify_code") as m_verify, \
              patch("src.domains.mgmt.routes.grape_auth.create_grape_account") as m_create:
             m_verify.return_value = {"ok": False, "message": "验证码错误"}
@@ -223,6 +225,8 @@ class TestRegisterEmailScenarios:
         from src.api.main import app
         client = TestClient(app)
         with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=False), \
+             patch("src.domains.mgmt.routes.grape_auth.signup_policy.evaluate_no_email_signup_policy",
+                   return_value={"decision": "allowed", "mode": "open"}), \
              patch("src.domains.mgmt.routes.grape_auth.auth_verification.verify_code") as m_verify, \
              patch("src.domains.mgmt.routes.grape_auth.create_grape_account") as m_create, \
              patch("src.domains.mgmt.routes.grape_auth.is_username_taken", return_value=False), \
@@ -245,15 +249,17 @@ class TestRegisterEmailScenarios:
         with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
              patch("src.domains.mgmt.routes.grape_auth.is_username_taken", return_value=False), \
              patch("src.domains.mgmt.routes.grape_auth.is_email_registered", return_value=False), \
-             patch("src.domains.mgmt.routes.grape_auth.signup_policy.check_signup_allowed", return_value=True), \
+             patch("src.domains.mgmt.routes.grape_auth.signup_policy.evaluate_signup_policy",
+                  return_value={"decision": "allowed", "mode": "open"}), \
              patch("src.domains.mgmt.routes.grape_auth.auth_verification.send_code") as m_send:
             m_send.return_value = {"ok": True, "message": ""}
             resp = client.post("/api/auth/register/send-code", json={
                 "username": "testuser", "email": "test@example.com", "password": "Test1234!"
             })
+            assert resp.status_code == 200
             m_send.assert_called_once()
 
-    def test_register_send_code_without_email_returns_hint(self):
+    def test_register_send_code_without_email_returns_503(self):
         from src.api.main import app
         client = TestClient(app)
         with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=False), \
@@ -262,7 +268,8 @@ class TestRegisterEmailScenarios:
                 "username": "testuser", "email": "test@example.com", "password": "Test1234!"
             })
             m_send.assert_not_called()
-            assert resp.status_code == 200
+            assert resp.status_code == 503
+            assert resp.json()["detail"]["error_code"] == "EMAIL_NOT_CONFIGURED"
 
 class TestForgotPasswordEmailScenarios:
 

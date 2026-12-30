@@ -49,7 +49,7 @@
           <span>{{ tb.label }}</span>
         </a>
       </nav>
-      <div id="accountTabContent" class="ac__content" :class="{ 'ac__content--wide': tab === 'im' }">
+      <div id="accountTabContent" class="ac__content" :class="{ 'ac__content--wide': tab === 'im', 'ac__content--keys': tab === 'apikeys' }">
         <TinyLoadingTip v-if="tabLoading" :text="t('loading')" />
         <div v-else-if="tabError" class="error">{{ tabError }}</div>
 
@@ -424,110 +424,11 @@
           </div>
         </template>
 
-        <!-- ═══ apikeys ═══ -->
-        <template v-else-if="tab === 'apikeys'">
-          <div class="cd">
-            <div class="cd-h">
-              <h2>API Keys</h2>
-              <div class="ac__keyactions">
-                <select v-model="newKeyValidity" class="ac__validity" :aria-label="t('validity_label')">
-                  <option value="today">{{ t('validity_today') }}</option>
-                  <option value="30">{{ t('validity_30') }}</option>
-                  <option value="90">{{ t('validity_90') }}</option>
-                  <option value="180">{{ t('validity_180') }}</option>
-                  <option value="365">{{ t('validity_365') }}</option>
-                  <!-- 新建 Key 必须设置有效期；存量永久 Key 的展示仍用 validity_forever -->
-                </select>
-                <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
-                  {{ t('generate_key_btn') }}
-                </button>
-                <button class="bt bt-s bt-o ac__keybtn" @click="openPermissionSettings">
-                  {{ t('permission_settings_btn') }}
-                </button>
-              </div>
-            </div>
-            <div v-if="!apiKeys.length" class="tx t2 ac__keyempty">
-              {{ t('no_api_keys_short') }}
-            </div>
-            <div v-for="k in apiKeys" :key="k.id" class="ac__keyrow">
-              <div class="ac__flex1 ac__min0">
-                <div class="ac__keyname">{{ k.name }}</div>
-                <div class="ac__keyprefix">{{ k.prefix }}</div>
-                <div class="ac__keymeta">
-                  {{ t('created') }}: {{ fmtKeyTime(k.created_at) }}
-                  <template v-if="k.last_used_at">
-                    · {{ t('last_used') }}: {{ fmtKeyTime(k.last_used_at) }}</template
-                  >
-                </div>
-                <div class="ac__keymeta">
-                  {{ t('valid_until') }}:
-                  {{ k.status === 'permanent' ? t('validity_forever') : fmtKeyTime(k.valid_until) }}
-                  <span v-if="k.status === 'expired'" class="ac__keyexpired">{{ t('expired') }}</span>
-                </div>
-                <div class="ac__keyperm">
-                  <template v-if="k.permission_status === 'ungranted'">
-                    <span class="ac__keyperm-warn">{{ t('permission_key_ungranted') }}</span>
-                    <a class="ac__keyperm-link" @click="configureKey(k)">{{ t('permission_configure') }}</a>
-                  </template>
-                  <span v-else class="ac__keyperm-ok">
-                    {{ t('permission_key_granted', { count: k.grant_count || 0 }) }}
-                  </span>
-                </div>
-              </div>
-              <button class="bt bt-s bt-r ac__revoke-btn" @click="revokeApiKey(k)">
-                {{ t('revoke') }}
-              </button>
-            </div>
-          </div>
-        </template>
+        <AccountApiKeys v-else-if="tab === 'apikeys'" />
 
 <!-- ═══ im（原 IM 渠道配置页，收进用户设置）═══ -->
         <template v-else-if="tab === 'im'">
           <ImChannel />
-        </template>
-        <template v-else-if="tab === 'permissions'">
-          <div class="cd">
-            <div class="cd-h">
-              <h2>{{ t('my_permissions_title') }}</h2>
-            </div>
-            <div v-if="personalOwnerState && personalOwnerState.needs_restore" class="ac__permrestore">
-              <p class="tx t2">{{ t('personal_owner_missing_hint') }}</p>
-              <button class="bt bt-p" :disabled="restoringOwner" @click="restorePersonalOwner">
-                {{ t('restore_personal_owner') }}
-              </button>
-            </div>
-            <div v-if="!myPermissions.length" class="tx t2 ac__keyempty">
-              {{ t('my_permissions_empty') }}
-            </div>
-            <template v-if="myPermissions.length">
-              <template v-for="(group, orgName) in myPermissionGroups" :key="orgName">
-                <div class="myperm-section">{{ orgName }}</div>
-                <details v-for="b in group.roles" :key="b.scope_ref + b.bundle_code" class="myperm-role">
-                  <summary class="myperm-role-name">
-                    {{ b.bundle_name || b.bundle_code }}
-                    <span class="myperm-source">{{ bindingSource(b.granted_by) }}</span>
-                    <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
-                  </summary>
-                  <div class="myperm-caps">
-                    <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ capName(c) }}</span>
-                  </div>
-                </details>
-                <template v-for="(items, repo) in group.repos" :key="repo">
-                  <div class="myperm-repo">{{ repo }}</div>
-                  <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
-                    <summary class="myperm-role-name">
-                      {{ b.bundle_name || b.bundle_code }}
-                      <span class="myperm-source">{{ bindingSource(b.granted_by) }}</span>
-                      <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
-                    </summary>
-                    <div class="myperm-caps">
-                      <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ capName(c) }}</span>
-                    </div>
-                  </details>
-                </template>
-              </template>
-            </template>
-          </div>
         </template>
       </div>
     </div>
@@ -557,27 +458,6 @@
     <Teleport to="body">
       <div v-if="modal.open" class="ac__modal-mask" @click.self="onModalMask">
         <div class="ac__modal" v-html="modal.html"></div>
-      </div>
-    </Teleport>
-
-    <!-- API key 明文弹窗 -->
-    <Teleport to="body">
-      <div v-if="apiKeyModal.open" class="ac__modal-mask" @click.self="apiKeyModal.open = false">
-        <div class="ac__modal">
-          <h3>{{ t('api_key_created_modal') }}</h3>
-          <p class="tx ac__keywarn">{{ t('api_key_copy_warning') }}</p>
-          <div class="ac__keybox">
-            <code>{{ apiKeyModal.key }}</code>
-          </div>
-          <p class="tx t2 ac__keyperm-hint">{{ t('api_key_permission_hint') }}</p>
-          <div class="ac__modal-btns">
-            <button class="bt bt-p" @click="copyApiKey(apiKeyModal.key)">{{ t('copy') }}</button>
-            <button v-if="apiKeyModal.id" class="bt bt-s" @click="configureApiKeyPermissions">
-              {{ t('permission_configure') }}
-            </button>
-            <button class="bt bt-o" @click="apiKeyModal.open = false">{{ t('close') }}</button>
-          </div>
-        </div>
       </div>
     </Teleport>
 
@@ -628,8 +508,15 @@
 // Issue #1477：API Key 时间统一走本地时区格式化（后端返回 UTC ISO 串）
 function fmtKeyTime(v) {
   if (!v) return '—'
+  if (G.fmtTimestamp8) {
+    try {
+      const s = G.fmtTimestamp8(v)
+      if (s) return s
+      if (typeof v === 'number' || /^-?\d+(\.\d+)?$/.test(String(v).trim())) return '—'
+    } catch (e) { /* fall through to fmtLocalTime */ }
+  }
   try {
-    return (G.fmtLocalTime && G.fmtLocalTime(v)) || String(v)
+    return (G.fmtLocalTime && G.fmtLocalTime(v)) || '—'
   } catch (e) {
     return String(v)
   }
@@ -642,6 +529,7 @@ import CredRepoRow from '../components/CredRepoRow.vue'
 import LlmCredManager from './LlmCredManager.vue'
 import ImChannel from './ImChannel.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import AccountApiKeys from './AccountApiKeys.vue'
 
 const G = globalThis
 
@@ -731,6 +619,7 @@ im_tab: 'IM设置',
   no_api_keys_short: '暂无 API 密钥',
   created: '创建',
   last_used: '最近使用',
+  last_used_never: '从未使用',
   revoke: '吊销',
   api_key_created_modal: 'API 密钥已创建',
   api_key_copy_warning: '请立即复制保存，此密钥仅显示一次！',
@@ -814,7 +703,6 @@ const tabs = [
   { id: 'appearance', label: t('appearance_tab') },
   { id: 'apikeys', label: 'API Keys' },
 { id: 'im', label: t('im_tab') },
-  { id: 'permissions', label: t('permissions_tab') },
 ]
 const tab = ref('profile')
 const tabLoading = ref(false)
@@ -2192,87 +2080,6 @@ function selectLang(l) {
     })
 }
 
-function capName(c) {
-  const en = G.I18N.getLang && G.I18N.getLang() === 'en'
-  return en ? (c.name_en || c.code) : (c.name_zh || c.code)
-}
-// ── apikeys ──
-const apiKeys = ref([])
-// 业务要求（2026-12-21 确认）：API Key 有效期默认 90 天。
-const newKeyValidity = ref('90')
-const apiKeyModal = reactive({ open: false, key: '', id: '', name: '', subject_ref: '' })
-function apiKeyValidUntil() {
-  const value = newKeyValidity.value
-  if (value === 'forever') return ''
-  const now = new Date()
-  if (value === 'today') {
-    const end = new Date(now)
-    end.setHours(23, 59, 59, 999)
-    return end.toISOString()
-  }
-  const days = Number(value)
-  if (!Number.isFinite(days) || days <= 0) return ''
-  return new Date(now.getTime() + days * 86400000).toISOString()
-}
-function showCreateApiKey() {
-  G.app.showPrompt({
-    title: t('enter_key_name_prompt'),
-    placeholder: t('enter_key_name_prompt'),
-    confirmText: t('confirm_create') || '确认',
-    validate: function (val) {
-      return !!val
-    },
-    onConfirm: function (name) {
-      G.API.post('/settings/api-keys', { name: name, valid_until: apiKeyValidUntil() })
-        .then(function (d) {
-          apiKeyModal.key = d.plaintext || d.key || ''
-          apiKeyModal.id = d.id || ''
-          apiKeyModal.name = d.name || name
-          apiKeyModal.subject_ref = d.subject_ref || (d.id ? 'key:' + d.id : '')
-          apiKeyModal.open = true
-          loadApiKeys()
-        })
-        .catch(function (e) {
-          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
-        })
-    },
-  })
-}
-function copyApiKey(key) {
-  if (G.window.navigator.clipboard) {
-    G.window.navigator.clipboard.writeText(key).then(function () {
-      G.app.showToast(t('copied'))
-    })
-  } else {
-    const ta = document.createElement('textarea')
-    ta.value = key
-    document.body.appendChild(ta)
-    ta.select()
-    try {
-      document.execCommand('copy')
-      G.app.showToast(t('copied'))
-    } catch (e) {
-      G.app.showToast(G.I18N.t('common.copy_failed'))
-    }
-    ta.remove()
-  }
-}
-function revokeApiKey(k) {
-  G.app.showConfirm(
-    t('revoke_key_confirm', { name: k.name }),
-    function () {
-      G.API.del('/settings/api-keys/' + k.id)
-        .then(function () {
-          G.app.showToast(t('revoked'))
-          loadApiKeys()
-        })
-        .catch(function (e) {
-          G.app.showToast(e.message || G.I18N.t('common.operation_failed'))
-        })
-    },
-    { danger: true }
-  )
-}
 
 // ── 通用 modal（等价老 _accountShowModal：innerHTML + 绑定回调）──
 const modal = reactive({ open: false, html: '', locked: false })
@@ -2424,131 +2231,11 @@ function loadTab() {
       ? G.app.getThemeMode()
       : G.window.localStorage.getItem('grapeThemeMode') || 'light'
     lang.value = G.I18N ? G.I18N.getLang() : G.window.localStorage.getItem('grapeLang') || 'zh'
-  } else if (tab.value === 'apikeys') {
-    loadApiKeys()
-} else if (tab.value === 'im') {
+  } else if (tab.value === 'im') {
     // IM 配置由 ImChannel 自行请求 /chat/config，外层不拉账号接口
     tabLoading.value = false
-  } else if (tab.value === 'permissions') {
-    loadMyPermissions()
   }
 }
-function openPermissionSettings() {
-  G.app.nav('permissions', 'personal')
-}
-function configureKey(k) {
-  if (!k || !k.id) return
-  try {
-    localStorage.setItem('permission_preselect_key', String(k.id))
-  } catch (e) { /* ignore */ }
-  G.app.nav('permissions', 'personal')
-}
-function configureApiKeyPermissions() {
-  configureKey({ id: apiKeyModal.id })
-  apiKeyModal.open = false
-}
-function orgNameOf(orgId) {
-  const id = String(orgId || '')
-  return id === 'platform' ? t('platform_scope') : id
-}
-const personalOwnerState = ref(null)
-const restoringOwner = ref(false)
-const myPermissions = ref([])
-const myPermissionGroups = computed(function () {
-  const groups = {}
-  const seen = {}
-  myPermissions.value.forEach(function (b) {
-    const scope = String(b.scope_ref || '')
-    const code = String(b.bundle_code || '')
-    const key = scope + '\u0000' + code
-    if (seen[key]) return
-    seen[key] = true
-    const orgName = String(b.scope_org || '').trim()
-      || (scope === 'platform' ? t('platform_scope') : orgNameOf(scope.startsWith('org:') ? scope.slice(4).split('/repo:')[0] : scope))
-    if (!groups[orgName]) groups[orgName] = { roles: [], repos: {} }
-    if (scope.indexOf('/repo:') >= 0) {
-      const repo = String(b.scope_repo || scope.split('/repo:')[1] || scope)
-      ;(groups[orgName].repos[repo] = groups[orgName].repos[repo] || []).push(b)
-    } else {
-      groups[orgName].roles.push(b)
-    }
-  })
-  return groups
-})
-function bindingSource(grantedBy) {
-  const g = String(grantedBy || '')
-  if (g === 'vcs-role-sync') return t('source_vcs')
-  if (g === 'link-org') return t('source_link_org')
-  if (g === 'personal-default') return t('source_personal')
-  if (g === 'system' || !g) return t('source_system')
-  return t('source_manual')
-}
-function currentPersonalOrgId() {
-  try {
-    return G.window.localStorage.getItem('current_org_id') || ''
-  } catch (e) {
-    return ''
-  }
-}
-function loadPersonalOwnerState() {
-  const orgId = currentPersonalOrgId()
-  if (!orgId) {
-    personalOwnerState.value = null
-    return Promise.resolve()
-  }
-  return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/personal-owner')
-    .then(function (d) {
-      personalOwnerState.value = d || null
-    })
-    .catch(function () {
-      personalOwnerState.value = null
-    })
-}
-function restorePersonalOwner() {
-  const orgId = currentPersonalOrgId()
-  if (!orgId || restoringOwner.value) return
-  restoringOwner.value = true
-  G.API.post('/orgs/' + encodeURIComponent(orgId) + '/personal-owner/restore', {})
-    .then(function () {
-      G.app.showToast(t('personal_owner_restored'))
-      return loadPersonalOwnerState().then(loadMyPermissions)
-    })
-    .catch(function (e) {
-      G.app.showToast((e && (e.message || e.error_code)) || t('load_failed'))
-    })
-    .finally(function () {
-      restoringOwner.value = false
-    })
-}
-function loadMyPermissions() {
-  tabLoading.value = true
-  tabError.value = ''
-  loadPersonalOwnerState()
-  G.API.get('/authz/my-bindings')
-    .then(function (d) {
-      myPermissions.value = (d && d.items) || []
-      tabLoading.value = false
-    })
-    .catch(function (e) {
-      tabError.value = e.message || t('load_failed')
-      tabLoading.value = false
-    })
-}
-function loadApiKeys() {
-  tabLoading.value = true
-  G.API.get('/settings/api-keys')
-    .then(function (data) {
-      let keys = (data && data.keys) || data || []
-      if (!Array.isArray(keys)) keys = []
-      apiKeys.value = keys
-      tabLoading.value = false
-    })
-    .catch(function (e) {
-      tabError.value = e.message || t('load_failed')
-      tabLoading.value = false
-    })
-}
-
 // app.js 契约：OAuth 回调页 (need_transfer) 延迟调 _accountShowTransferConfirm
 G.window._accountShowTransferConfirm = showTransferConfirm
 // app.js 契约：回调页 need_transfer 但 URL 不带票据 → 由本函数调接口取票（失败可见）
@@ -3110,5 +2797,17 @@ onMounted(function () {
 }
 .ac__disabled {
   background: var(--chip-bg);
+}
+
+
+.ac__content--keys {
+  box-sizing: border-box;
+  background: var(--c);
+  border: 1px solid var(--b);
+  border-radius: 16px;
+  padding: 18px 22px 16px;
+}
+@media (max-width: 767px) {
+  .ac__content--keys { padding: 16px 14px 14px; }
 }
 </style>

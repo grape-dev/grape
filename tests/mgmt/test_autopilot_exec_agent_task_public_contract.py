@@ -106,20 +106,26 @@ def test_public_exec_agent_task_none_when_no_match():
 
 
 
-def test_executions_resolves_legacy_agent_task_id_via_public_dict():
+def _stub_visible_tasks(monkeypatch, task_id):
+    monkeypatch.setattr(ap, "_visible_task_ids", lambda user: [task_id], raising=False)
+
+
+def test_executions_resolves_legacy_agent_task_id_via_public_dict(monkeypatch):
     exec_id = EXEC_BASE + 10
     _seed_task(ATID, exec_id)
     _seed_exec(exec_id, agent_task_id=None)
+    _stub_visible_tasks(monkeypatch, 1699)
 
     out = ap.list_executions(user={}, task_id=None, status=None, limit=50, offset=0)
 
     assert _find(out, exec_id)["agent_task_id"] == ATID
 
 
-def test_executions_prefers_direct_agent_task_id_column():
+def test_executions_prefers_direct_agent_task_id_column(monkeypatch):
     exec_id = EXEC_BASE + 11
     _seed_task(ATID + "_other", exec_id)
     _seed_exec(exec_id, agent_task_id=ATID)
+    _stub_visible_tasks(monkeypatch, 1699)
 
     out = ap.list_executions(user={}, task_id=None, status=None, limit=50, offset=0)
 

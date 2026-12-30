@@ -235,6 +235,7 @@ EVENT_TYPES = frozenset({
     "issue_review_decided",         # 审核决策留痕（Issue #4359：tko_ review_decide，detail 含 repo_key/issue_id/issue_number/decision/target/result/changed/auth_type/task_id，不含 secret）
     "issue_attachment_pre_uploaded",  # Issue #7503：建单前临时附件写入 pending（detail 含 repo_key/safe_name/original_name/size，不含文件内容）
     "issue_attachment_pre_deleted",   # Issue #7503：删除 pending 临时附件（detail 含 repo_key/filename，不含文件内容）
+    "issue_reopen_approval",        # Issue reopen 人工审批链（Issue #6633：request/approve/deny/execute，detail 含 approver/executor=platform/repo_key/issue_number/request_id/ts，不含用户令牌）
     "git_proxy_access",             # Git smart-HTTP 代理访问（P0-1：detail 含 repo_key/session_key/task_id/method/path/status，不含 token/PAT）
     "git_repo_write",               # Git 仓库写动作（P0-2 审计：detail 含 repo_key/session_key/method/path/result，不含 secret）
     "git_repo_bot_credential_used",   # 平台任务回落平台 bot PAT（api/git_repo_api.py::_audit_bot_credential；detail 含 repo_key/provider/session_key/task_id/agent_type/credential_source，不含 token）
@@ -253,6 +254,11 @@ EVENT_TYPES = frozenset({
     "repos_connection_clear",       # 平台 PAT 解绑（repos.py::delete_connection）
     "repos_unmanage",               # 解除托管 + 仓库级凭据清理（Issue #5464 审计补齐）
     "repos_bot_token_bind",         # 仓库级 bot token 显式绑定（Issue #3427：PUT /{owner}/{repo}/bot-token）
+    "repo_agent_identity_resolved",
+    "repo_agent_identity_fallback",
+    "repo_comment_owner_fallback",
+    "bot_permission_required",
+    "path_b_blocked",
     "repo_workflows_capability_set",  # 能力落键（Issue #4301：/repos/bot-token 与 /settings/gitcode-repo 两入口）
     "admin_repo_platform_bot_bind",   # 平台级 bot 置位/轮换（Issue #4301 审计补齐；仓库级已有 repos_bot_token_bind）
     "repos_vcs_health_reset",       # 运维清除仓库级 VCS 熔断台账（repos.py::reset_repo_vcs_health，detail 只含状态与计数，不含 token）
@@ -277,6 +283,12 @@ EVENT_TYPES = frozenset({
     "runtime_credential_force_revoke",  # 强制吊销沙箱凭据（Issue #4453 S-C7/C3：confirm=true 带活跃箱吊销，detail 只含凭据 id 与活跃数）
     "folded_issue_finalize",         # 折叠 Issue 终结留痕（Issue #2075 / 架构闸 C3：承载 PR 合入后终结被折叠 Issue；detail 含 repo_key/issue_number/carrier_pr/source/status，不含凭据）
     "authz_vcs_role_refresh",
+    "autopilot_task_create",
+    "autopilot_task_update",
+    "autopilot_task_delete",
+    "autopilot_task_trigger",
+    "autopilot_task_subscribe",
+    "autopilot_task_unsubscribe",
 
     "sandbox_ledger_purged",
     "engine_health_recalc",
@@ -293,6 +305,9 @@ EVENT_TYPES = frozenset({
     "runtime_credential_renamed",
     "devbox_credential_reissue_failed",
     "repos_host_takeover",
+    "repos_rehost_self",
+    "repos_host_user_bind",
+    "repo_host_requested",
     "notify_pref_repo_update",
     "repos_scene_recommend_config_set",
     "runtime_credential_max_concurrent_set",
@@ -354,29 +369,38 @@ def log_audit(
         log.warning(f"Unknown audit event type: {event_type}")
         return
 
-    try:
-        for attempt in range(3):
+    from src.domains.mgmt.audit.serial import (
+        AUDIT_WRITE_RETRIES,
+        acquire_audit_serial,
+        audit_dialect,
+        release_audit_serial,
+        sleep_audit_retry,
+    )
+    _dialect = audit_dialect(db)
+    _locked = False
+    for attempt in range(AUDIT_WRITE_RETRIES):
+        try:
             with db_lock:
-                c = db.cursor()
-                seq = _next_seq()
-                prev_hash = _get_last_hash()
-                created_at = _now_str()
-
-                
-                content = json.dumps({
-                    "seq": seq,
-                    "event_type": event_type,
-                    "user_id": user_id,
-                    "operator_id": operator_id,
-                    "ip": ip,
-                    "detail": detail or {},
-                    "prev_hash": prev_hash,
-                    "created_at": created_at,
-                }, sort_keys=True, ensure_ascii=False)
-                curr_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-
-                
                 try:
+                    c = db.cursor()
+                    _dialect = acquire_audit_serial(db, _dialect)
+                    _locked = True
+                    c.execute("SELECT seq, curr_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
+                    row = c.fetchone()
+                    seq = int(row[0]) + 1 if row and row[0] is not None else 1
+                    prev_hash = str(row[1] or "") if row else ""
+                    created_at = _now_str()
+                    content = json.dumps({
+                        "seq": seq,
+                        "event_type": event_type,
+                        "user_id": user_id,
+                        "operator_id": operator_id,
+                        "ip": ip,
+                        "detail": detail or {},
+                        "prev_hash": prev_hash,
+                        "created_at": created_at,
+                    }, sort_keys=True, ensure_ascii=False)
+                    curr_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
                     c.execute(
                         "INSERT INTO audit_logs "
                         "(seq, event_type, user_id, operator_id, ip, detail, "
@@ -387,19 +411,61 @@ def log_audit(
                          prev_hash, curr_hash, created_at),
                     )
                     db.commit()
-                    return  
-                except Exception as insert_err:
-                    db.rollback()
-                    if attempt < 2:
-                        
-                        continue
-                    raise insert_err  
+                    if _locked:
+                        release_audit_serial(db, _dialect)
+                        _locked = False
+                    return
+                except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    if _locked:
+                        try:
+                            release_audit_serial(db, _dialect)
+                        except Exception:
+                            pass
+                        _locked = False
+                    raise
+        except Exception as e:
+            if attempt < AUDIT_WRITE_RETRIES - 1:
+                sleep_audit_retry(attempt)
+                continue
+            log.warning(f"Audit log failed: {e}")
+            return
+
+
+def count_recent_events(event_type: str, since_seconds: float | None = None,
+                        repo_key: str = "") -> int:
+    try:
+        import time
+        with db_lock:
+            c = db.cursor()
+            if since_seconds:
+                cutoff = time.strftime(
+                    "%Y-%m-%d %H:%M:%S",
+                    time.localtime(time.time() - float(since_seconds)))
+                c.execute(
+                    "SELECT detail FROM audit_logs WHERE event_type=? AND created_at>=?",
+                    (event_type, cutoff))
+            else:
+                c.execute(
+                    "SELECT detail FROM audit_logs WHERE event_type=?",
+                    (event_type,))
+            rows = c.fetchall()
+        total = 0
+        for (raw,) in rows:
+            try:
+                detail = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                detail = {}
+            if repo_key and str((detail or {}).get("repo_key") or "") != str(repo_key):
+                continue
+            total += 1
+        return total
     except Exception as e:
-        log.warning(f"Audit log failed: {e}")
-
-
-
-
+        log.warning(f"count_recent_events failed: {e}")
+        return 0
 
 
 def mask_email(email: str) -> str:

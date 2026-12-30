@@ -683,7 +683,10 @@ def _repo_user_id(repo_key: str, issue_creator: str = "") -> int:
                 return _uid
             _uid = _mgmt_public.repo_user_id_by_platform_login(
                 _provider, issue_creator, repo, f"{_provider}:{repo}")
-            return _uid if _uid is not None else 0
+            if _uid:
+                return _uid
+            _uid = _mgmt_public.resolve_user_id_by_pat_login(_provider, issue_creator)
+            return _uid or 0
         _uid = _mgmt_public.first_join_user_id_by_repo(repo, f"gitcode:{repo}")
         return _uid if _uid is not None else 0
     except Exception:

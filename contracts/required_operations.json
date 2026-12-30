@@ -1116,6 +1116,126 @@
         "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
         "since": "2.3.1rc1",
         "pr": "#4365"
+      },
+      {
+        "operationId": "list_tasks_api_autopilot_tasks_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "create_task_api_autopilot_tasks_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "list_skill_candidates_api_autopilot_skill_candidates_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_task_api_autopilot_tasks__task_id__get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "update_task_api_autopilot_tasks__task_id__put",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "delete_task_api_autopilot_tasks__task_id__delete",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "trigger_task_api_autopilot_tasks__task_id__trigger_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "list_executions_api_autopilot_executions_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_findings_api_autopilot_executions__exec_id__findings_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "subscribe_task_api_autopilot_tasks__task_id__subscribe_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_subscription_api_autopilot_tasks__task_id__subscription_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
       }
     ]
   }

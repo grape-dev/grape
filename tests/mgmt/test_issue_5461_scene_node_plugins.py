@@ -34,6 +34,12 @@ def setup_module():
     with db_lock:
         c = db.cursor()
         c.execute(
+            "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?,?,?,?)", (_REPO, "org", "plugin-5461", "plugin-5461"))
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,1,1)", (_USER, _REPO, "org", "plugin-5461"))
+        c.execute(
             "INSERT OR REPLACE INTO grape_t_plugin_registry "
             "(id, name, version, display_name, description, status, source) "
             "VALUES (?,?,?,?,?,'installed','market')",
@@ -46,6 +52,8 @@ def teardown_module():
         c = db.cursor()
         c.execute("DELETE FROM grape_t_plugin WHERE name LIKE 'p5461-%'")
         c.execute("DELETE FROM grape_t_plugin_registry WHERE name LIKE 'p5461-%'")
+        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO,))
+        c.execute("DELETE FROM user_repos WHERE repo_key=?", (_REPO,))
         db.commit()
 
 

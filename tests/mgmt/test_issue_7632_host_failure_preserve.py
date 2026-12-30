@@ -128,7 +128,7 @@ class TestOrgBindingReclaimKeepsHook:
             assert row[0] == 321
             assert _secret(repo_key) == "s3cret"
             assert row[2] == ""
-            assert row[3] == "webhook_pending"
+            assert row[3] == ""
             assert row[4] == "org_reclaim"
             assert row[5]
         finally:
@@ -193,7 +193,7 @@ class TestFailureReconcile:
             row = _row(repo_key)
             assert row[0] == 321
             assert _secret(repo_key) == "s3cret"
-            assert row[3] == "webhook_pending"
+            assert row[3] == ""
             assert row[4] == "webhook_reconcile"
             assert "upstream 5xx" in row[5]
             assert row[6] == "scene-a"
@@ -514,7 +514,7 @@ class TestAlignFailureExitReconciled:
             assert _secret(repo_key) == "s3cret"
             assert row[6] == "scene-a"
             assert row[7] == "grape_bot"
-            assert row[3] == "webhook_pending"
+            assert row[3] == ""
         finally:
             _cleanup(repo_key)
 
@@ -543,7 +543,7 @@ class TestAlignFailureExitReconciled:
             row = _row(repo_key)
             assert row[0] == 321
             assert _secret(repo_key) == "s3cret"
-            assert row[3] == "webhook_pending"
+            assert row[3] == ""
         finally:
             _cleanup(repo_key)
 

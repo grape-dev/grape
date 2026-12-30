@@ -13,6 +13,8 @@ SETTINGS_VUE = ROOT / "src/api/frontend/app/src/views/SettingsView.vue"
 SHELL = ROOT / "src/api/frontend/shell/locales"
 DOC = ROOT / "help/api/02-repos.md"
 OWNERSHIP = ROOT / "src/domains/mgmt/user/repo_ownership.py"
+HOSTING_REPAIR = ROOT / "src/domains/mgmt/user/hosting_repair.py"
+HOSTING_PERMISSION = ROOT / "src/domains/mgmt/user/hosting_permission.py"
 
 ACTION_ENDPOINTS = (
     "rebuild_repo_webhook_action",
@@ -89,7 +91,8 @@ def _locales(name: str) -> tuple[dict, dict]:
 
 
 def _derived_per_entry() -> dict[str, set[str]]:
-    src = REPOS.read_text() + "\n\n" + OWNERSHIP.read_text()
+    src = (REPOS.read_text() + "\n\n" + OWNERSHIP.read_text() + "\n\n"
+           + HOSTING_REPAIR.read_text() + "\n\n" + HOSTING_PERMISSION.read_text())
     return {entry: _closure(src, entry)[1] for entry in ACTION_ENDPOINTS}
 
 
@@ -102,7 +105,9 @@ def test_every_endpoint_yields_codes_and_calls_shared_helpers():
                   "request_repo_host"):
         seen = _closure(src, entry)[0]
         assert "_resolve_repo_action_key" in seen, f"{entry} 闭包漏了仓库键解析"
-    assert "bind_repo_host_user" in _closure(src, "rehost_repo_with_current_user")[0], \
+    _rehost_seen = _closure(src, "rehost_repo_with_current_user")[0]
+    assert ("bind_repo_host_user" in _rehost_seen
+            or "_bind_repo_host_user_flow" in _rehost_seen), \
         "rehost 闭包漏了补绑入口"
     for entry in ("rebuild_repo_webhook_action", "generate_repo_webhook_secret_action",
                   "rehost_repo_with_current_user"):

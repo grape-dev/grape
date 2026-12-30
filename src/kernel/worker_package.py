@@ -76,6 +76,7 @@ MANIFEST = [
     "src/api/chat_session_env.py",
     "src/api/code_version.py",
     "src/api/contract_versioning.py",
+    "src/api/contract_headers.py",
     "src/api/errors.py",
     "src/api/event_rule.py",
     "src/api/exception_handlers.py",
@@ -102,6 +103,9 @@ MANIFEST = [
 _DEFAULT_MANIFEST = MANIFEST
 
 _build_lock = threading.Lock()
+# 进程内单飞状态：重活不持 _build_lock；同 variant 同时只允许一个构建线程，其余等待并复用结果。
+_build_sf_cond = threading.Condition()
+_build_sf_active: set[str] = set()
 
 
 @contextlib.contextmanager
@@ -1283,23 +1287,41 @@ def _rebuild_trigger_stamp() -> str:
     return h.hexdigest()[:16]
 
 
-def _stamp_marker_path() -> str:
-    return os.path.join(CACHE_DIR, ".rebuild-stamp")
+def _stamp_marker_path(variant: str = _VARIANT_DEFAULT) -> str:
+    if variant == _VARIANT_DEFAULT:
+        return os.path.join(CACHE_DIR, ".rebuild-stamp")
+    return os.path.join(CACHE_DIR, f".rebuild-stamp-{variant}")
+
+
+def _fresh_stamp_value() -> str:
+    return f"{_rebuild_trigger_stamp()}:{_compute_worker_code_version()}"
+
+
+def _write_stamp_marker(*, marker_path: str | None = None, value: str | None = None) -> None:
+    try:
+        if marker_path is None:
+            marker_path = _stamp_marker_path()
+        os.makedirs(os.path.dirname(marker_path) or CACHE_DIR, exist_ok=True)
+        with open(marker_path, "w", encoding="utf-8") as f:
+            f.write(value if value is not None else _fresh_stamp_value())
+    except Exception as e:
+        log.warning(f"worker_package: write stamp marker failed: {e}")
 
 
 def _current_stamp_value() -> str:
-    return f"{_rebuild_trigger_stamp()}:{worker_code_version()}"
+    return _fresh_stamp_value()
 
 
-def cache_stamp_stale() -> bool:
-    if not os.path.isfile(PKG_PATH):
+def cache_stamp_stale(variant: str = _VARIANT_DEFAULT) -> bool:
+    pkg_path, _ = _variant_artifact(variant)
+    if not os.path.isfile(pkg_path):
         return True
     try:
-        with open(_stamp_marker_path(), encoding="utf-8") as f:
+        with open(_stamp_marker_path(variant), encoding="utf-8") as f:
             cur = f.read().strip()
     except Exception:
         return True
-    return cur != _current_stamp_value()
+    return cur != _fresh_stamp_value()
 
 
 _bg_build_lock = threading.Lock()
@@ -1654,23 +1676,18 @@ def _verify_hook_dep_closure(pkg_path: str) -> None:
                 f"(rc={r.returncode}): {(r.stderr or r.stdout or '').strip()[-500:]}")
 
 
-def _cache_is_current() -> bool:
+def _cache_is_current(variant: str = _VARIANT_DEFAULT) -> bool:
+    # 缓存戳由构建成功路径写入，值里已包含 worker 代码版本。
+    # 这里不能再解包扫描 140MB tar.gz（之前每次下载都解压校验，拖死主控）。
+    pkg_path, _ = _variant_artifact(variant)
+    if not os.path.isfile(pkg_path):
+        return False
     try:
-        with open(_stamp_marker_path(), encoding="utf-8") as f:
+        with open(_stamp_marker_path(variant), encoding="utf-8") as f:
             cur = f.read().strip()
     except Exception:
         cur = ""
-    if not (os.path.isfile(PKG_PATH) and cur == _current_stamp_value()):
-        return False
-    _stamp = _cached_pkg_code_version()
-    _code = _compute_worker_code_version()
-    if not _stamp or _stamp != _code:
-        log.warning(
-            f"worker_package: cached package stamp mismatch "
-            f"(pkg={_stamp!r}, code={_code}), rebuilding"
-        )
-        return False
-    return True
+    return bool(cur) and cur == _fresh_stamp_value()
 
 
 def _pkg_file_token(path: str):
@@ -1707,6 +1724,36 @@ def _snapshot_dep_gaps(whl_snap: str, whl_dir: str,
 
 def build_package(*, validate_manifest: bool = True, platform: str | None = None) -> str:
     variant = normalize_variant(platform)
+    pkg_path, _ = _variant_artifact(variant)
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    if variant == _VARIANT_DEFAULT and _cache_is_current():
+        return pkg_path
+    # 进程内单飞：重活不持 _build_lock，等待者醒来后先复核缓存，命中就复用结果。
+    while True:
+        with _build_sf_cond:
+            if variant not in _build_sf_active:
+                _build_sf_active.add(variant)
+                claimed = True
+            else:
+                claimed = False
+                _build_sf_cond.wait(timeout=1.0)
+        if claimed:
+            break
+        if variant == _VARIANT_DEFAULT and _cache_is_current():
+            return pkg_path
+    try:
+        if variant == _VARIANT_DEFAULT and _cache_is_current():
+            return pkg_path
+        return _build_package_locked(
+            validate_manifest=validate_manifest, platform=platform)
+    finally:
+        with _build_sf_cond:
+            _build_sf_active.discard(variant)
+            _build_sf_cond.notify_all()
+
+
+def _build_package_locked(*, validate_manifest: bool = True, platform: str | None = None) -> str:
+    variant = normalize_variant(platform)
     bundles_py = _bundles_pythons(variant)
     pkg_path, version_path = _variant_artifact(variant)
     if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
@@ -1715,14 +1762,18 @@ def build_package(*, validate_manifest: bool = True, platform: str | None = None
         assert_worker_manifest_import_closure()
     os.makedirs(CACHE_DIR, exist_ok=True)
     if variant == _VARIANT_DEFAULT and _cache_is_current():
-        return PKG_PATH
+        return pkg_path
     import time as _time
     _t0 = _time.monotonic()
 
+    # 构建开始时固定本次戳值：包内 VERSION 与 marker 必须写同一个 code_ver，
+    # 不能在构建结束后重新采样当前文件系统（升级窗口期会写出旧包+新戳）。
+    built_trigger = _rebuild_trigger_stamp()
     pythons = _find_pythons() if bundles_py else {}
     jq_bins = _find_jq_binaries()
     ver = _package_version_for(variant, force=True)
     code_ver = _compute_worker_code_version()
+    built_stamp = f"{built_trigger}:{code_ver}"
 
     tmp = f"{pkg_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     members: list = []
@@ -1827,22 +1878,27 @@ def build_package(*, validate_manifest: bool = True, platform: str | None = None
             _write_sha256sums(tar, members)
         if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
             _verify_hook_dep_closure(tmp)
-        pkg_token = _pkg_file_token(PKG_PATH)
-        pkg_stamp = _cached_pkg_code_version()
-        if _pkg_file_token(PKG_PATH) != pkg_token:
-            pkg_token, pkg_stamp = None, ""
+        # 读旧包 VERSION 是重 IO，放在提交锁之外；锁内只做核对 + 原子替换。
+        pre_token = _pkg_file_token(pkg_path)
+        pre_stamp = _cached_pkg_code_version(pkg_path) if os.path.isfile(pkg_path) else ""
         with _build_lock, _crossproc_lock():
             _cleanup_stale_tmp(pkg_path)
-            if _cache_usable_cheap(ver, code_ver, pkg_stamp, pkg_token):
+            if (variant == _VARIANT_DEFAULT
+                    and _pkg_file_token(pkg_path) == pre_token
+                    and _cache_usable_cheap(ver, code_ver, pre_stamp, pre_token)):
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
-                return PKG_PATH
+                _write_stamp_marker(
+                    marker_path=_stamp_marker_path(variant), value=built_stamp)
+                return pkg_path
             os.replace(tmp, pkg_path)
             with open(version_path, "w", encoding="utf-8") as f:
                 f.write(ver)
-        return PKG_PATH
+            _write_stamp_marker(
+                marker_path=_stamp_marker_path(variant), value=built_stamp)
+        return pkg_path
     except BaseException as e:
         try:
             os.remove(tmp)

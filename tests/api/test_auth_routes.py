@@ -189,7 +189,8 @@ class TestOAuthCallback:
                    return_value=_FakeReqResp({"access_token": "at", "refresh_token": "rt"})), \
              patch("requests.get", return_value=_FakeReqResp({"id": gid, "login": uname, "nickname": "新用户"})), \
              patch("src.kernel.config.is_user_allowed", return_value=True), \
-             patch("src.domains.mgmt.auth.signup_policy.check_oauth_signup_allowed", return_value=True):
+             patch("src.domains.mgmt.auth.signup_policy.evaluate_oauth_signup_policy",
+                   return_value={"decision": "allowed", "mode": "open"}):
             r = client.get("/api/auth/callback/gitcode", params={"state": state, "code": "c"}, follow_redirects=False)
         assert r.status_code == 302
         assert "exchange_code=" in r.headers["location"]

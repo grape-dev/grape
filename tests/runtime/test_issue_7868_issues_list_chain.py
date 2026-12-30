@@ -601,3 +601,36 @@ def test_schema_invalidate_wakes_waiters_and_discards_old_flight():
     assert not first.is_alive()
     assert results == [True, True], results
     assert state["probes"] == 2, "失效后旧探测结果必须丢弃，等待者重新探测一次"
+
+
+def test_issue_state_by_ids_reads_status_and_stage_without_db_lock(env, monkeypatch):
+    from src.domains.runtime.routes import issues as ri
+    monkeypatch.setattr(ri, "_runtime_status_write_gen", lambda: 11)
+    ri._issue_status_snapshot.update({"ts": 0.0, "changes": -1, "data": {}})
+    with env.conn:
+        env.conn.execute(
+            "INSERT INTO issue (id, repo_key, issue_number, status, stage) VALUES "
+            "(1, ?, 11, 'active', 'coding')", (RK,))
+    env.sqls.clear()
+    held = _observe_real_db_lock(monkeypatch, [ri])
+    assert ri._issue_status_by_ids([1]) == {1: "active"}
+    assert ri._issue_stage_by_ids([1]) == {1: "coding"}
+    assert len([s for s in env.sqls if "FROM issue" in s]) == 1
+    assert held and not any(held)
+
+
+def test_cached_list_is_current_detects_stage_drift(env, monkeypatch):
+    from src.domains.runtime.routes import issues as ri
+    gen = {"n": 21}
+    monkeypatch.setattr(ri, "_runtime_status_write_gen", lambda: gen["n"])
+    ri._issue_status_snapshot.update({"ts": 0.0, "changes": -1, "data": {}})
+    with env.conn:
+        env.conn.execute(
+            "INSERT INTO issue (id, repo_key, issue_number, status, stage) VALUES "
+            "(1, ?, 11, 'active', 'coding')", (RK,))
+    payload = {"issues": [{"id": 1, "status": "active", "stage": "coding"}]}
+    assert ri._cached_list_is_current(payload) is True
+    with env.conn:
+        env.conn.execute("UPDATE issue SET stage='qa' WHERE id=1")
+    gen["n"] = 22
+    assert ri._cached_list_is_current(payload) is False

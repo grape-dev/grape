@@ -12,7 +12,7 @@ from src.api.db_setup import init_database
 from src.api import contracts_wiring
 from src.domains.context.aci import Envelope, Visibility, ClaimState, WriteOutcome, WriteOp
 from src.domains.context.adapters.policy import scope_for_repo
-from src.domains.context.adapters.source import IssueSourceAdapter
+from src.domains.context.adapters.source import IssueSourceAdapter, SourceRouter
 from src.domains.context.scheduler import ContextScheduler
 from src.domains.context.wiring import get_service
 from src.domains.mgmt.context_store import DbContextStore
@@ -53,10 +53,10 @@ def main() -> None:
     user = Envelope(principal="u:u1", scope=scope, purpose="e2e", clearance=Visibility.TEAM)
     reviewer = Envelope(principal="u:u2", scope=scope, purpose="e2e", clearance=Visibility.TEAM)
     service = get_service()
-    service.source = IssueSourceAdapter(
+    service.source = SourceRouter(issue_source=IssueSourceAdapter(
         token_resolver=lambda _repo_key: "token",
         client_factory=lambda _repo_key, _token: GitClient(git_base),
-    )
+    ))
 
     from src.domains.contracts.local.mgmt_local import MgmtServiceLocal
 

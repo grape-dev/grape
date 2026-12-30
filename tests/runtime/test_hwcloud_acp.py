@@ -238,7 +238,8 @@ class TestPermissionAutoApprove:
         }))
         resp = json.loads(client.stdin.written[0])
         assert resp["id"] == 10
-        assert resp["result"] == {"bytesWritten": 7, "change": "created"}
+        assert resp["result"] == {"_meta": {"grape": {
+            "bytesWritten": 7, "change": "created"}}}
         assert target.read_bytes() == b"written"
 
     def test_fs_read_missing_file_returns_error(self, tmp_path):

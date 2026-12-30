@@ -55,6 +55,7 @@ from src.kernel.pat_fallback_notice import (
 )
 from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
+from src.kernel.db_errors import DB_ERRORS as _DB_ERRORS
 from src.domains.insight.observability.logs import redact as _redact_credentials
 from src.domains.runtime import public as _runtime_public
 from src.domains.runtime.vcs.providers import (
@@ -136,6 +137,7 @@ from src.domains.mgmt.idempotency import (MSG_IDEMPOTENCY_IN_FLIGHT,
                                            MSG_IDEMPOTENCY_KEY_CONFLICT,
                                            IdempotentAPIRoute)
 from src.kernel.subgroup_routing import add_subgroup_routes as _add_subgroup_routes
+from src.domains.mgmt import approvals as _approvals
 
 _TAKEOVER_ALLOWED_MUTATIONS = (
     ("POST", re.compile(r"/pulls$"), PR_CREATE),
@@ -317,6 +319,23 @@ def _pulls_update_openapi_extra() -> dict:
     return _extra
 
 
+def _issue_update_openapi_extra() -> dict:
+    """`issues update` 契约：幂等键 + 会话 token 的 reopen 审批语义（Issue #6633）。"""
+    _extra = _write_idempotency_contract()
+    _extra["x-session-token-write-fields"] = ["assignee", "body", "labels", "milestone_id"]
+    _extra["x-session-token-user-only-fields"] = ["state"]
+    _extra["x-session-token-reopen-approval"] = {
+        "states": ["reopen", "open", "opened"],
+        "status": "pending_approval",
+        "http_status": 202,
+        "response_fields": ["request_id", "status", "approved", "approve_url", "expires_at"],
+        "approval": ("Issue 归属人或 admin 在 approve_url 确认后，平台以该用户凭据一次性执行 reopen；"
+                     "未批准/超时保持 closed，agent 不接触用户令牌。"),
+    }
+    return _extra
+
+
+# 完整 sha（40-hex，git object id）：tree 接口直连免存在性预校验（Issue #734）
 import re as _re
 
 import json
@@ -1090,6 +1109,7 @@ class _IdentToken(str):
     credential_kind: str
     pat_fallback: object
     user_id: str
+    provider: str
 
     def __new__(cls, token: str, ident: str = "", source: str = ""):
         _obj = super().__new__(cls, token)
@@ -1098,6 +1118,7 @@ class _IdentToken(str):
         _obj.credential_kind = str(getattr(token, "credential_kind", "") or "")
         _obj.pat_fallback = getattr(token, "pat_fallback", None)
         _obj.user_id = str(getattr(token, "user_id", "") or "")
+        _obj.provider = str(getattr(token, "provider", "") or "")
         return _obj
 
 
@@ -1281,13 +1302,227 @@ def _agent_issue_state_denied(number) -> HTTPException:
     return _agent_write_error(
         "issue_state_denied",
         f"会话 token 不能通过 PATCH 改 Issue #{number} 的 state：关闭请走专用端点 "
-        f"`grape git-repo issues close`；reopen 属治理动作，仍需用户级凭据。",
+        f"`grape git-repo issues close`；reopen 只能发起人工审批（state=reopen 返回 202 pending_approval）。",
         degradation=f"关闭用 `grape git-repo issues close --owner … --repo … --number {number}`；"
-                    f"重开请维护者用用户级凭据操作。")
+                    f"重开由该 Issue 归属人在 approve_url 确认，平台以用户凭据一次性代执行。")
+
+
+_REOPEN_DATA_ERRORS = (ImportError, KeyError) + _DB_ERRORS
+
+
+def _issue_owner_user_id(repo_key: str, number) -> str:
+    """Issue 归属人（``issue.user_id``）；无台账行/读失败返回空串。"""
+    try:
+        from src.domains.runtime.public import read_one_any
+
+        row = read_one_any("issue_owner_context_row", (repo_key, str(number)))
+        return str((row[0] if row else "") or "").strip()
+    except _REOPEN_DATA_ERRORS as e:
+        # 归属读失败保持空串（后续仅 admin 可批），但必须留可诊断告警，避免静默降级。
+        log.warning(f"reopen approval: issue owner lookup failed for {repo_key}#{number}: {e}")
+        return ""
+
+
+def _reopen_approve_url(request_id: str) -> str:
+    """确认入口：平台 web base 存在时给绝对地址，否则给本服务的详情端点。"""
+    base = ""
+    try:
+        from src.domains.mgmt.public import meta_value
+
+        base = str(meta_value("web_base_url") or "").strip().rstrip("/")
+    except (ImportError, AttributeError, TypeError, ValueError) as e:
+        log.warning(f"reopen approval: web_base_url lookup failed for {request_id}: {e}")
+    path = f"/api/git-repo/reopen-approvals/{request_id}"
+    return f"{base}{path}" if base else path
+
+
+def _request_reopen_approval(user: dict, provider: str, owner: str, repo: str,
+                             number, state: str) -> dict:
+    """为会话 token 的 reopen 请求登记人工审批单并产出 202 响应体。"""
+    from src.kernel.issue_ident import native_issue_number
+
+    repo_key = _repo_key_for(provider, owner, repo)
+    rec = _approvals.request(
+        repo_key, native_issue_number(number),
+        requester_session_key=str(user.get("session_key") or ""),
+        requester_user_id=str(user.get("id") or ""),
+        owner_user_id=_issue_owner_user_id(repo_key, number),
+        reason=f"agent state={state}")
+    _issue_number = rec["issue_number"]
+    if str(_issue_number).isdigit():
+        _issue_number = int(_issue_number)
+    return {
+        "request_id": rec["request_id"],
+        "status": "pending_approval",
+        "approved": None,
+        "reused": bool(rec.get("reused")),
+        "repo_key": rec["repo_key"],
+        "issue_number": _issue_number,
+        "approve_url": _reopen_approve_url(rec["request_id"]),
+        "expires_at": _approvals.expires_iso(rec),
+        "message": ("Issue reopen 属治理动作：已登记人工审批，等待该 Issue 归属人（或 admin）"
+                    "在 approve_url 确认；批准后平台以用户凭据一次性代执行，agent 不接触用户令牌。"),
+    }
+
+
+def _approval_or_admin(user: dict) -> bool:
+    return (has_capability(user, USER_SCOPE)
+            or bool(user.get("is_platform_admin"))
+            or str(user.get("token_type") or "") == "admin")
+
+
+def _require_reopen_approver(request: Request) -> dict:
+    """确认入口只接受人（JWT / 用户级 API Key / 平台管理员）；会话 token 拒绝。"""
+    from src.api.deps import _resolve_user_or_platform_admin
+
+    user = _resolve_user_or_platform_admin(
+        request, request.headers.get("authorization"))
+    if not _approval_or_admin(user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "human_approval_required",
+            "message": "Issue reopen 审批需要 Issue 归属人或 admin 的用户级身份，会话 token 不能批准。"})
+    return user
+
+
+def _can_decide_reopen(rec: dict, user: dict) -> bool:
+    if bool(user.get("is_platform_admin")) or str(user.get("token_type") or "") == "admin":
+        return True
+    uid = str(user.get("id") or "")
+    owner = str(rec.get("owner_user_id") or "")
+    if owner and uid == owner:
+        return True
+    try:
+        from src.domains.mgmt.public import get_repo_admin_identity
+
+        return get_repo_admin_identity(user, str(rec.get("repo_key") or "")) is not None
+    except (ImportError, AttributeError, TypeError, ValueError) as e:
+        log.warning(
+            f"reopen approval: repo admin check failed for request={rec.get('request_id')} "
+            f"repo={rec.get('repo_key')} user={user.get('id')}: {e}")
+        return False
+
+
+def _execute_issue_reopen(repo_key: str, number, user: dict) -> dict:
+    """以批准人的用户凭据对目标 Issue 执行一次 reopen（admin 无用户凭据时回落到仓库身份）。"""
+    from src.kernel.repo_key import parse_repo_key
+
+    provider, owner, repo = parse_repo_key(repo_key)
+    if not provider or not owner or not repo:
+        raise HTTPException(status_code=422, detail={
+            "code": 422, "error_code": "reopen_repo_key_invalid",
+            "message": f"审批单 repo_key 无法解析：{repo_key!r}"})
+    if has_capability(user, USER_SCOPE):
+        token = _repo_token(owner, repo, user, provider)
+    else:
+        from src.domains.mgmt.public import get_repo_token_with_refresh
+
+        token = get_repo_token_with_refresh(repo_key) or ""
+    if not token:
+        raise HTTPException(status_code=424, detail={
+            "code": 424, "error_code": "CREDENTIAL_NOT_CONFIGURED",
+            "message": "批准人未持有该仓库可用凭据，reopen 未能代执行；请人工用用户级凭据重开。"})
+    payload = translate_inbound(provider, "issues", "update", {"state": "reopen"},
+                                {"owner_repo": f"{owner}/{repo}"})
+    if _pflag(provider, "ISSUE_UPDATE_OWNER_PATH"):
+        payload.setdefault("repo", repo if _pflag(provider, "ISSUE_BODY_REPO_BARE")
+                           else f"{owner}/{repo}")
+        pre = _vcs_req(provider, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, provider),
+                       token)
+        title = str(pre.get("title") or "").strip() if isinstance(pre, dict) else ""
+        if not title:
+            raise HTTPException(status_code=502, detail={
+                "code": 502, "error_code": "reopen_title_readback_failed",
+                "message": f"reopen 前读取 Issue #{number} 标题失败，未执行上游写。"})
+        payload["title"] = title
+    return _vcs_req(provider, "PATCH", _issue_write_url(owner, repo, number, provider),
+                    token, payload)
 
 
 _AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body"})
 _AGENT_PR_USER_ONLY_FIELDS: Final[frozenset] = frozenset({"labels", "state", "allow_cross_issue"})
+
+
+# Issue #6633：reopen 人工审批确认入口。刻意不挂 _deny_takeover_mutations（其默认拒绝
+# 非 USER_SCOPE 身份）——审批人本身可以是平台 admin，且该路由只接受人。独立 router
+# 也不进对外 OpenAPI：确认入口由平台卡片/UI 承接，不在会话 token 的写契约面内。
+reopen_approval_router = APIRouter(prefix="/api/git-repo", tags=["git-repo"])
+
+
+@reopen_approval_router.get("/reopen-approvals/{request_id}")
+def get_reopen_approval(request_id: str, user: dict = Depends(_require_reopen_approver)):
+    rec = _approvals.get_request(request_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "reopen_approval_not_found", "message": "审批请求不存在。"})
+    if not _can_decide_reopen(rec, user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "reopen_approve_forbidden",
+            "message": "只有该 Issue 归属人或 admin 可以查看/裁决该审批。"})
+    out = dict(rec)
+    out["approve_url"] = _reopen_approve_url(request_id)
+    out["expires_at"] = _approvals.expires_iso(rec)
+    return out
+
+
+@reopen_approval_router.post("/reopen-approvals/{request_id}/approve")
+def approve_reopen(request_id: str, user: dict = Depends(_require_reopen_approver)):
+    rec = _approvals.get_request(request_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "reopen_approval_not_found", "message": "审批请求不存在。"})
+    if not _can_decide_reopen(rec, user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "reopen_approve_forbidden",
+            "message": "只有该 Issue 归属人或 admin 可以批准该 reopen。"})
+    try:
+        decided = _approvals.decide(request_id, str(user.get("id") or ""), True)
+    except _approvals.ReopenApprovalError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail())
+    if decided.get("already_decided"):
+        retryable = (
+            decided.get("status") == _approvals.STATUS_APPROVED
+            and decided.get("execution_result") == "failed"
+            and _approvals.claim_execution_retry(request_id)
+        )
+        if not retryable:
+            return {"request_id": request_id, "status": decided["status"],
+                    "approved": decided.get("approved"), "execution_result": decided.get("execution_result") or "",
+                    "already_decided": True,
+                    "message": "该审批已裁决，一次性消费，不会重复执行。"}
+    try:
+        resp = _execute_issue_reopen(rec["repo_key"], rec["issue_number"], user)
+        detail = str((resp or {}).get("state") or "") if isinstance(resp, dict) else ""
+        _approvals.mark_execution(request_id, "succeeded", detail)
+        return {"request_id": request_id, "status": "approved", "approved": True,
+                "execution_result": "succeeded", "issue_state": detail}
+    except HTTPException as e:
+        _approvals.mark_execution(request_id, "failed", str(e.detail))
+        raise
+    except Exception as e:  # noqa: BLE001 - 代执行失败须留痕并转人工
+        _approvals.mark_execution(request_id, "failed", str(e))
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "error_code": "reopen_execution_failed",
+            "message": f"审批通过但代执行 reopen 失败，已审计留痕；请人工用用户级凭据重开。{e}"})
+
+
+@reopen_approval_router.post("/reopen-approvals/{request_id}/deny")
+def deny_reopen(request_id: str, user: dict = Depends(_require_reopen_approver)):
+    rec = _approvals.get_request(request_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "reopen_approval_not_found", "message": "审批请求不存在。"})
+    if not _can_decide_reopen(rec, user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "reopen_approve_forbidden",
+            "message": "只有该 Issue 归属人或 admin 可以拒绝该 reopen。"})
+    try:
+        decided = _approvals.decide(request_id, str(user.get("id") or ""), False)
+    except _approvals.ReopenApprovalError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail())
+    return {"request_id": request_id, "status": decided["status"],
+            "approved": bool(decided.get("approved")),
+            "already_decided": bool(decided.get("already_decided")),
+            "execution_result": decided.get("execution_result") or ""}
 
 
 def _agent_pull_update_scope_note() -> str:
@@ -1975,6 +2210,15 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "",
         check_session_repo_scope(user, rk)
 
     _require_bot = str(identity or "").strip().lower() == "bot"
+    if (not _require_bot and not has_capability(user, USER_SCOPE)
+            and not is_takeover_session(user)
+            and user.get("agent_type") != "chat"):
+        try:
+            from src.kernel.token_resolver import global_bot_identity_required
+            _require_bot = bool(global_bot_identity_required(rk))
+        except Exception as e:
+            _require_bot = True
+            log.warning(f"git_repo_api: global bot identity probe failed repo={rk}: {type(e).__name__}: {e}")
     _resolve_errors = []
 
     def _bot():
@@ -4119,7 +4363,7 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
     return _attach_credential_notice(_normalize_issue_milestone(resp), user, p, owner, repo)
 
 
-@router.patch("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_update", summary="Update an issue", description="Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Read-back verification is response-shape independent: a 200 with an empty body, an array body or an error envelope is verified against the read-back issue as well, so a silently-ignored milestone can never come back as 200 (Issue #3613). Upstream real failures still return 5xx.", openapi_extra=_write_idempotency_contract())
+@router.patch("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_update", summary="Update an issue", description="Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Read-back verification is response-shape independent: a 200 with an empty body, an array body or an error envelope is verified against the read-back issue as well, so a silently-ignored milestone can never come back as 200 (Issue #3613). Upstream real failures still return 5xx.", openapi_extra=_issue_update_openapi_extra())
 @audited
 def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody,
                  user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
@@ -4129,8 +4373,33 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
                           operation_kind="issues_update", target_ident=str(number),
                           body=_body, allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
+    # 端到端全 AI：agent 只能改元数据 + 追加正文；state 变更与正文改写在本端点拒绝
+    # （关闭走 /issues/{n}/close 专用端点）；reopen 改为登记人工审批，不再裸 403。
     _is_agent = _is_agent_caller(user)
-    if _is_agent and str(body.state or "").strip():
+    _state_in = str(body.state or "").strip().lower()
+    if _is_agent and _state_in:
+        if _state_in in ("reopen", "open", "opened"):
+            _extra = set(body.model_dump(exclude_defaults=True)) - {"state", "allow_cross_issue"}
+            if _extra:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "error_code": "reopen_approval_exclusive",
+                    "message": f"reopen 审批请求只接受 state 字段，不能同时携带 {sorted(_extra)}；"
+                               "元数据请另发一次 PATCH。"})
+            from src.domains.runtime.vcs.release_guard import resolve_session_task_issue
+            from src.kernel.issue_ident import native_issue_number
+
+            _task_issue = resolve_session_task_issue(user)
+            _same_issue = (_task_issue is not None
+                           and str(native_issue_number(number)) == str(_task_issue))
+            if not _same_issue:
+                raise _agent_issue_state_denied(number)
+            try:
+                _approval_body = _request_reopen_approval(user, p, owner, repo, number, _state_in)
+            except _approvals.ReopenApprovalError as e:
+                raise HTTPException(status_code=e.status, detail=e.detail())
+            return Response(
+                content=json.dumps(_approval_body, ensure_ascii=False),
+                status_code=202, media_type="application/json")
         raise _agent_issue_state_denied(number)
     _delegated = _is_delegated_agent_caller(user)
     _delegated_fields = [name for name, val in (("labels", body.labels),
@@ -4904,10 +5173,20 @@ def _pull_base_ref(detail: dict) -> str:
 
 
 
+def _attach_pull_flat_refs(detail: dict, provider: str = "github") -> dict:
+    identity = _pull_branch_fields(detail, provider)
+    return {**detail, **identity,
+            "head_sha": str(identity.get("sha") or "").strip(),
+            "base_sha": str(identity.get("base_sha") or "").strip(),
+            "head_ref": str(identity.get("source_branch") or "").strip(),
+            "base_ref": str(identity.get("target_branch") or "").strip()}
 
 
 
 
+def _pull_branch_fields(detail: dict, provider: str = "github") -> dict:
+    from src.domains.runtime.vcs.providers import pull_identity_fields
+    return pull_identity_fields(provider, detail)
 
 
 
@@ -5059,7 +5338,8 @@ def _pr_read_note_recovery(rk: str, number, caller: str, operation: str) -> None
         log.debug(f"pulls read caller recovery skipped {rk}#{number}: {_rec_e}")
 
 
-@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.")
+
+@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7696: source_branch/target_branch/web_url are always present on the response, derived from the upstream PR object (head.ref/base.ref/html_url, with provider-native source_branch/target_branch/web_url fallback) so get is isomorphic with the three fields pulls create returns; each field is an explicit null (never an empty string) when upstream omits it. Issue #8177: sha is also always present on the response (head.sha/sha, with GitLab diff_refs.head_sha fallback), normalized together with source_branch/target_branch/web_url through the provider inbound mapping so get matches list/create; an omitted upstream value is an explicit null. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.")
 def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
              p: str = Depends(_provider)):
     _token = _repo_token(owner, repo, user, p)
@@ -5100,6 +5380,7 @@ def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_
         from src.api.merge_readiness import evaluate_merge_readiness
 
         _detail = {**_detail, "merge_readiness": evaluate_merge_readiness(_detail, p)}
+        _detail = _attach_pull_flat_refs(_detail, p)
     return _detail
 
 

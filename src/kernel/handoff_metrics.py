@@ -9,12 +9,16 @@ COMPENSATE_RESULTS = ("compensated", "idempotent", "disabled", "failed",
                       "skipped", "no_identity")
 RATE_LIMIT_RESULTS = ("admitted", "queued")
 DISPATCH_CANCEL_RESULTS = ("cancelled",)
+RESUME_RESULTS = ("started", "intermediate_limit", "session_busy",
+                  "handoff_ok", "requeue_failed", "status_not_active",
+                  "no_session", "engine_no_resume", "skipped")
 
 CHECK_TOTAL_METRIC = "grape_task_handoff_total"
 ALERT_TOTAL_METRIC = "grape_handoff_alert_total"
 COMPENSATE_TOTAL_METRIC = "grape_completed_no_handoff_total"
 RATE_LIMIT_TOTAL_METRIC = "grape_a2a_dispatch_rate_limit_total"
 DISPATCH_CANCEL_TOTAL_METRIC = "grape_a2a_dispatch_cancel_total"
+RESUME_TOTAL_METRIC = "grape_task_handoff_resume_total"
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
@@ -61,6 +65,15 @@ def install(registry: Any) -> bool:
                     DISPATCH_CANCEL_TOTAL_METRIC,
                     "A2A downstream dispatch cancellations by enum result "
                     "(cancelled).",
+                    ["result"],
+                    registry=registry,
+                ),
+                "resume": Counter(
+                    RESUME_TOTAL_METRIC,
+                    "Handoff resume outcomes by enum result "
+                    "(started/intermediate_limit/session_busy/handoff_ok/"
+                    "requeue_failed/status_not_active/no_session/"
+                    "engine_no_resume/skipped).",
                     ["result"],
                     registry=registry,
                 ),
@@ -113,4 +126,12 @@ def observe_dispatch_cancel(result) -> str:
     with _LOCK:
         for inst in _INSTALLS:
             inst["dispatch_cancel"].labels(result=r).inc()
+    return r
+
+
+def observe_resume(result) -> str:
+    r = _norm(result, RESUME_RESULTS)
+    with _LOCK:
+        for inst in _INSTALLS:
+            inst["resume"].labels(result=r).inc()
     return r

@@ -3,9 +3,10 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
+from src.kernel.config import log
 from src.kernel.sha_snapshot import (
     EMPTY_REPO_FIELD, ERROR_EMPTY_REPO, ERROR_NO_BASE_SHA,
-    ERROR_TARGET_BRANCH_UNRESOLVED, ERROR_VCS,
+    ERROR_TARGET_BRANCH_NOT_FOUND, ERROR_TARGET_BRANCH_UNRESOLVED, ERROR_VCS,
     SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD, SNAPSHOT_NOT_APPLICABLE_FIELD,
     SNAPSHOT_PR_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
     SOURCE_API, SOURCE_BRANCH_TIP, SOURCE_EXISTING_SNAPSHOT, SOURCE_OPEN_PR,
@@ -135,11 +136,11 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
     """按确定性优先级解析目标 base sha（Issue #6609 / #6874 / #7191）。
 
     优先级：PR ``base.sha`` → 同 Issue open PR 的 ``base.sha`` → open PR ``base.ref`` /
-    PR ``base.ref`` / 目标分支的 tip → 已有快照。命中返回 ``resolved_snapshot_fields``
-    （已清除 unresolved/error），并在来源 PR 可知时附带 ``target_base_sha_pr``；
-    全部失败把低层错误归并为 ``no_associated_pr`` / ``pr_base_missing`` / ``vcs_error``，
-    **不回落到仓库默认分支**；失败态若 ``target_base_ref`` 为空，用默认分支作候选提示
-    （sha 仍为空、unresolved 保持真）。
+    PR ``base.ref`` / 目标分支的 tip →（目标分支在仓库中不存在时）仓库默认分支 tip 或
+    main/master 别名分支 tip → 已有快照。命中返回 ``resolved_snapshot_fields``（已清除 unresolved/error），并在来源
+    PR 可知时附带 ``target_base_sha_pr``；全部失败把低层错误归并为
+    ``no_associated_pr`` / ``pr_base_missing`` / ``vcs_error``；失败态若
+    ``target_base_ref`` 为空，用默认分支作候选提示（sha 仍为空、unresolved 保持真）。
 
     ``not_applicable=True`` 时（非代码/文档类卡片，Issue #7177）直接返回显式
     not_applicable 字段并短路整条解析链；不进入 open PR / 分支 tip 查询。
@@ -209,6 +210,35 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
                 # Issue #7722：空仓是无引用合法初始态，不是 target_base_sha_unresolved。
                 return empty_repo_snapshot_fields(
                     str(tip.get("ref") or ref).strip(), stamp)
+            if branch_error == ERROR_TARGET_BRANCH_NOT_FOUND:
+                # 目标分支在仓库里不存在时兜底：回落仓库默认分支（如 main -> master），
+                # 并尝试 main/master 互为别名，避免基线 sha 解析卡死；
+                # 实际使用的分支写入 target_base_ref。
+                _fallbacks = []
+                if default_branch_resolver is not None:
+                    try:
+                        _default_ref = str(default_branch_resolver(repo_key) or "").strip()
+                    except Exception:
+                        _default_ref = ""
+                    if _default_ref and _default_ref != ref:
+                        _fallbacks.append(_default_ref)
+                _alias = {"main": "master", "master": "main"}.get(
+                    ref.strip().lower(), "")
+                if _alias and _alias != ref and _alias not in _fallbacks:
+                    _fallbacks.append(_alias)
+                for _fb_ref in _fallbacks:
+                    try:
+                        _fb_tip = _resolver(repo_key, _fb_ref) or {}
+                    except Exception as exc:
+                        _fb_tip = {"error": f"vcs_unreachable: {exc}"}
+                    _fb_sha = str(_fb_tip.get("sha") or "").strip()
+                    if _fb_sha:
+                        log.info(f"target branch {ref} not found repo={repo_key}, "
+                                 f"fallback to branch {_fb_ref}")
+                        _fb_src = str(_fb_tip.get("source") or SOURCE_BRANCH_TIP)
+                        return _with_source_pr(resolved_snapshot_fields(
+                            _fb_sha, str(_fb_tip.get("ref") or _fb_ref).strip(),
+                            _fb_src, stamp), source_pr, _fb_src)
     else:
         branch_error = ERROR_TARGET_BRANCH_UNRESOLVED
     existing = str(existing_base_sha or "").strip()

@@ -11,6 +11,17 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from src.api.deps import get_current_user_or_api_key, get_current_user_or_api_key_or_admin
+from src.kernel.archive_limits import (
+    PLUGIN_MAX_EXTRACT_BYTES,
+    PLUGIN_MAX_PACKAGE_ENTRIES,
+)
+from src.kernel.safe_zip import (
+    UnsafeZipEntryError,
+    ZipEntryLimitError,
+    ZipExtractLimitError,
+    safe_extract_zip,
+    validate_zip_entries,
+)
 from src.domains.mgmt.plugin_market.manifest import (
     DEFAULT_CATEGORY,
     ManifestValidationError,
@@ -32,8 +43,9 @@ from src.domains.mgmt.plugin_market.validator import (
 router = APIRouter(prefix="/api/plugin-market", tags=["plugin-market"])
 
 MAX_PACKAGE_BYTES = int(os.environ.get("PLUGIN_MAX_PACKAGE_BYTES", str(50 * 1024 * 1024)))
-MAX_EXTRACT_BYTES = int(os.environ.get("PLUGIN_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
+MAX_EXTRACT_BYTES = PLUGIN_MAX_EXTRACT_BYTES
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
+MAX_PACKAGE_ENTRIES = PLUGIN_MAX_PACKAGE_ENTRIES
 
 
 class ManifestValidateBody(BaseModel):
@@ -133,6 +145,25 @@ def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _zip_http_error(exc: Exception) -> HTTPException:
+    """把 zip 校验/解压异常统一映射为对外 HTTPException。"""
+    if isinstance(exc, UnsafeZipEntryError):
+        return HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "ZIP_UNSAFE_ENTRY",
+            "message": f"非法 zip 包：{exc.reason}（{exc.entry}）"})
+    if isinstance(exc, ZipEntryLimitError):
+        return HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"ZIP 条目数超过 {MAX_PACKAGE_ENTRIES} 上限"})
+    if isinstance(exc, ZipExtractLimitError):
+        return HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
+    return HTTPException(status_code=400, detail={
+        "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
+
+
 @router.post("/validate-package", operation_id="plugin_market_validate_package")
 @audited
 def validate_plugin_package(
@@ -150,22 +181,35 @@ def validate_plugin_package(
     content = _read_upload_limited(file, MAX_PACKAGE_BYTES)
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
-        if zf.testzip() is not None:
-            raise zipfile.BadZipFile("zip 内存在损坏条目")
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
-    with tempfile.TemporaryDirectory(prefix="plugin-validate-") as td:
-        total = sum((info.file_size or 0) for info in zf.infolist())
+    with zf:
+        infos = zf.infolist()
+        total = sum((info.file_size or 0) for info in infos)
         if total > MAX_EXTRACT_BYTES:
             raise HTTPException(status_code=400, detail={
                 "code": 400,
                 "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
-        zf.extractall(td)
         try:
-            return validate_for_publish(_locate_plugin_dir(td), probe=probe)
-        except SchemaDependencyUnavailable as e:
-            raise HTTPException(status_code=503, detail={"code": 503, **e.as_detail()})
+            validate_zip_entries(zf, max_entries=MAX_PACKAGE_ENTRIES)
+            if zf.testzip() is not None:
+                raise zipfile.BadZipFile("zip 内存在损坏条目")
+        except (UnsafeZipEntryError, ZipEntryLimitError, zipfile.BadZipFile) as e:
+            raise _zip_http_error(e)
+        with tempfile.TemporaryDirectory(prefix="plugin-validate-") as td:
+            try:
+                safe_extract_zip(
+                    zf, td,
+                    max_bytes=MAX_EXTRACT_BYTES,
+                    max_entries=MAX_PACKAGE_ENTRIES)
+            except (UnsafeZipEntryError, ZipEntryLimitError,
+                    ZipExtractLimitError, zipfile.BadZipFile) as e:
+                raise _zip_http_error(e)
+            try:
+                return validate_for_publish(_locate_plugin_dir(td), probe=probe)
+            except SchemaDependencyUnavailable as e:
+                raise HTTPException(status_code=503, detail={"code": 503, **e.as_detail()})
 
 
 

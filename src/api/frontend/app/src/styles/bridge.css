@@ -5,6 +5,8 @@
 :root {
   --c-bg: var(--bg, #f5f5f7);
   --c-bg-elevated: var(--c, #ffffff);
+  --c-card: var(--c, #ffffff);
+  --c-border: var(--b, #d2d2d7);
   --c-text: var(--t, #1d1d1f);
   --c-text-2: var(--t2, #6e6e73);
   --c-text-3: var(--t3, #86868b);
@@ -13,6 +15,7 @@
   --c-danger: var(--r, #ff3b30);
   --c-danger-soft: color-mix(in srgb, var(--r, #ff3b30) 12%, transparent);
   --c-success: var(--g, #34c759);
+  --c-success-soft: color-mix(in srgb, var(--g, #34c759) 12%, transparent);
   --c-warning: var(--y, #ff9f0a);
   --c-vod: #b07a8b;
   --c-issue: #b8857a;

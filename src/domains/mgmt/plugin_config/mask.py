@@ -20,6 +20,16 @@ def mask_config(obj: Any) -> Any:
     return obj
 
 
+def drop_mask_placeholders(config: dict, existing: dict | None) -> dict:
+    existing = existing if isinstance(existing, dict) else {}
+    result = {}
+    for key, value in config.items():
+        if value == MASK and _is_sensitive(str(key), existing.get(key)):
+            continue
+        result[key] = value
+    return result
+
+
 def _is_sensitive(key: Any, value: Any) -> bool:
     if is_credential_name(str(key)):
         return True

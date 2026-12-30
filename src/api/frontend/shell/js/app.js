@@ -2229,6 +2229,122 @@ function loadEngineMeta() {
     return true;
   }
 
+  function _orgMetaFor(orgId) {
+    var id = String(orgId || '');
+    if (!id) return null;
+    var list = window.__orgsList || [];
+    var found = list.find(function(o) { return String(o && o.id) === id; });
+    return found || (window._orgMetaById || {})[id] || null;
+  }
+
+  function _orgRepoBuckets(list, orgId) {
+    var id = String(orgId || '');
+    var orgRepo = null;
+    var linked = [];
+    (list || []).forEach(function(r) {
+      var st = _defaultRepoState(r);
+      if (!st) return;
+      st.orgId = id;
+      st.isOrgRepo = !!r.is_org_repo;
+      if (st.isOrgRepo) {
+        if (!orgRepo) orgRepo = st;
+      } else {
+        linked.push(st);
+      }
+    });
+    return { orgRepo: orgRepo, linked: linked };
+  }
+
+  var _orgLinkedRepoStates = {};
+
+  function _orgLinkedRepoPlaceholderHtml(orgId, linked, meta) {
+    var items = (linked || []).map(function(st) {
+      var key = st.repoKey || st.fullName;
+      return '<button type="button" class="btn-p wb-empty-btn" style="margin-top:0;width:100%"'
+        + ' onclick="app._enterOrgLinkedRepo(\'' + _escOpt(orgId) + '\',\'' + _escOpt(key) + '\')">'
+        + _escOpt(st.fullName) + '</button>';
+    }).join('');
+    var upgrade = '';
+    var legacy = !!(meta && (meta.org_mode === 'legacy' || meta.upgrade_required));
+    var canUpgrade = !!(meta && (meta.role === 'owner' || meta.role === 'admin'));
+    if (legacy && canUpgrade) {
+      upgrade = '<div class="wb-empty-d" style="margin-top:16px">'
+        + _escOpt(I18N.t('organizations.detail.upgrade_title')) + '</div>'
+        + '<div class="wb-empty-d">' + _escOpt(I18N.t('organizations.detail.upgrade_hint')) + '</div>'
+        + '<button type="button" class="btn-p wb-empty-btn"'
+        + ' onclick="app._upgradeLegacyOrgFromWorkbench(\'' + _escOpt(orgId) + '\')">'
+        + _escOpt(I18N.t('organizations.detail.upgrade_button')) + '</button>';
+    }
+    return '<div class="wb-empty">'
+      + '<div class="wb-empty-card">'
+      + '<div class="wb-empty-ic" aria-hidden="true">📦</div>'
+      + '<div class="wb-empty-t">'
+      + _escOpt(I18N.t('organizations.switch_org.org_repo_missing_title', { n: (linked || []).length }))
+      + '</div>'
+      + '<div class="wb-empty-d">'
+      + _escOpt(I18N.t('organizations.switch_org.org_repo_missing_hint'))
+      + '</div>'
+      + '<div style="margin-top:16px;display:flex;flex-direction:column;gap:8px;width:100%;max-width:340px">'
+      + items + '</div>'
+      + upgrade
+      + '<button type="button" class="btn-p wb-empty-btn" onclick="app.goToRepos()">'
+      + _escOpt(I18N.t('app.repo.back_to_select')) + '</button>'
+      + '</div>'
+      + '</div>';
+  }
+
+  function _multiLinkedFallbackFor(orgId, rawList) {
+    var id = String(orgId || '');
+    var meta = _orgMetaFor(id);
+    if (!meta || meta.is_personal) return null;
+    var scoped = _scopedRepoList(rawList || [], { id: id, isPersonal: false });
+    var buckets = _orgRepoBuckets(scoped, id);
+    if (buckets.orgRepo || buckets.linked.length <= 1) return null;
+    _orgLinkedRepoStates[id] = buckets.linked;
+    return {
+      orgId: id,
+      linked: buckets.linked,
+      meta: meta,
+      html: _orgLinkedRepoPlaceholderHtml(id, buckets.linked, meta)
+    };
+  }
+
+  function _enterOrgLinkedRepo(orgId, key) {
+    var id = String(orgId || '');
+    var k = String(key || '');
+    var list = _orgLinkedRepoStates[id] || [];
+    var state = list.find(function(st) {
+      return (st.repoKey || st.fullName) === k || st.fullName === k;
+    });
+    if (!state) return;
+    state.orgId = id;
+    state.isOrgRepo = false;
+    localStorage.setItem('current_org_id', id);
+    _applyRepoState(state, { keepOrgContext: true });
+    initSidebarRepos();
+    showToast(I18N.t('organizations.switch_org.success'));
+    nav('dash');
+  }
+
+  function _upgradeLegacyOrgFromWorkbench(orgId) {
+    var id = String(orgId || '');
+    if (!id) return;
+    var meta = _orgMetaFor(id);
+    if (meta && meta.role !== 'owner' && meta.role !== 'admin') {
+      showToast(I18N.t('organizations.detail.upgrade_admin_hint'));
+      return;
+    }
+    API.post('/orgs/' + encodeURIComponent(id) + '/provision/upgrade').then(function(res) {
+      if (res && String(res.provision_status || '') === 'failed') {
+        showToast(I18N.t('organizations.detail.upgrade_failed_fallback'));
+        return;
+      }
+      showToast(I18N.t('organizations.detail.upgrade_started'));
+    }).catch(function() {
+      showToast(I18N.t('organizations.detail.upgrade_failed_fallback'));
+    });
+  }
+
   // 空态占位统一 builder：组织空态（_renderOrgEmptyWorkspace）与仓库维度空态
   // （nav 的 _noRepoPlaceholder）共用同一张占位卡，样式在工作台视图样式表里。
   // I18N.t 未命中返回 key 本身，故不再拼不可达的 `|| '中文兜底'` 链。
@@ -2262,7 +2378,7 @@ function loadEngineMeta() {
     });
   }
 
-  function _renderOrgEmptyWorkspace(view) {
+  function _renderOrgEmptyWorkspace(view, html) {
     _clearRepoContextForEmpty();
     var sidebar = $('sidebar');
     var tb = $('tb');
@@ -2280,7 +2396,7 @@ function loadEngineMeta() {
     var rt = $('repoTitle');
     if (rt) rt.textContent = '';
     var pc = $('pageContent');
-    if (pc) pc.innerHTML = _orgEmptyPlaceholderHtml();
+    if (pc) pc.innerHTML = html || _orgEmptyPlaceholderHtml();
     if (view) window._currentView = view;
     _updateRepoOrgBadge();
     _updateTbOrgName();
@@ -2808,12 +2924,6 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         : _tSafe("organizations.switch_org.success"));
     }
 
-    // 切到团队组织：进入该组织的「组织仓库」工作台（/app/<owner>/<org-repo>/#dash）。
-    // 注意：只认 is_org_repo=1 的组织仓库，不自动选关联的其它仓库；组织仓库尚未
-    // provisioning 完成时才回落到组织详情页。
-    // 组织作用域过滤统一走 _scopedRepoList（不再保留第二份 _scopeRepos 判定）：
-    // - 个人组织：全部托管仓库都可选（含被团队组织关联的普通仓库），只排除组织自动仓库；
-    // - 团队组织：只保留本组织仓库。
     function _enterTeamOrgWorkbench() {
       sessionStorage.removeItem('currentRepo');
       sessionStorage.removeItem('_bindReturnView');
@@ -2821,30 +2931,42 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       API.get('/repos/managed').then(function(md) {
         var _teamCtx = { id: String(orgId), isPersonal: false };
         var list = _scopedRepoList((md && md.repos) || [], _teamCtx);
-        var orgRepo = list.find(function(r) { return !!r.is_org_repo; });
-        if (orgRepo && orgRepo.full_name) {
-          var parts = String(orgRepo.full_name).split('/');
-          var owner = orgRepo.repo_owner || parts[0] || '';
-          var name = orgRepo.repo_name || parts[1] || '';
-          if (owner && name) {
-            sessionStorage.setItem('currentRepo', JSON.stringify({
-              fullName: orgRepo.full_name, owner: owner, name: name,
-              repoKey: orgRepo.repo_key || '', isOrgRepo: true, orgId: orgId
-            }));
-            _syncAppPath(owner, name);
-            initSidebarRepos();
-            _switchToast();
-            nav('dash');
-            return;
-          }
+        var buckets = _orgRepoBuckets(list, orgId);
+        var orgRepo = buckets.orgRepo;
+        if (orgRepo) {
+          sessionStorage.setItem('currentRepo', JSON.stringify({
+            fullName: orgRepo.fullName, owner: orgRepo.owner, name: orgRepo.name,
+            repoKey: orgRepo.repoKey || '', isOrgRepo: true, orgId: String(orgId)
+          }));
+          _syncAppPath(orgRepo.owner, orgRepo.name);
+          initSidebarRepos();
+          _switchToast();
+          nav('dash');
+          return;
         }
-        // 组织仓库不存在（provisioning 未完成/失败）：停在目标空间的工作台空态，
-        // 不跳空间详情——详情只由「查看空间」入口进入。
+        var linked = buckets.linked;
+        if (linked.length === 1) {
+          delete _orgLinkedRepoStates[String(orgId)];
+          linked[0].isOrgRepo = false;
+          linked[0].orgId = String(orgId);
+          _applyRepoState(linked[0], { keepOrgContext: true });
+          initSidebarRepos();
+          _switchToast();
+          nav('dash');
+          return;
+        }
         initSidebarRepos();
         _updateRepoOrgBadge();
         if (typeof _loadOrgSection === 'function') _loadOrgSection();
         _switchToast();
         _syncAppPathToRoot();
+        if (linked.length > 1) {
+          _orgLinkedRepoStates[String(orgId)] = linked;
+          var html = _orgLinkedRepoPlaceholderHtml(orgId, linked, _orgMetaFor(orgId));
+          nav('dash', null, { orgEmpty: true, emptyHtml: html });
+          return;
+        }
+        delete _orgLinkedRepoStates[String(orgId)];
         nav('dash', null, { orgEmpty: true });
       }).catch(function() {
         initSidebarRepos();
@@ -3050,6 +3172,16 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       _renderOrgEmptyWorkspace(window._currentView || 'dash');
       return;
     }
+    if (!current) {
+      var _orgCtx0 = _orgContext();
+      if (_orgCtx0.meta && !_orgCtx0.isPersonal) {
+        var _fallback0 = _multiLinkedFallbackFor(_orgCtx0.id, _orgScoped);
+        if (_fallback0) {
+          _renderOrgEmptyWorkspace(window._currentView || 'dash', _fallback0.html);
+          return;
+        }
+      }
+    }
     // 后续工作台一律使用作用域内清单（默认仓选择不得跨组织）。
     managedRepos = _orgScoped;
     if (managedRepos.length > 0) _checkEngineBanner();
@@ -3156,11 +3288,15 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     // 落到别的组织）必须丢弃，交给作用域过滤后的列表重新选，绝不能跨组织补仓。
     if (cur && cur.fullName && _repoInScope(cur)) return Promise.resolve(cur);
     if (Array.isArray(repos)) {
+      var _fb0 = _multiLinkedFallbackFor(_orgContext().id, repos);
+      if (_fb0) return Promise.resolve({ _multiLinkedFallback: _fb0 });
       return Promise.resolve(_applyDefaultRepo(_pickDefaultRepo(_scopedRepoList(repos))));
     }
     return API.get('/repos/managed').then(function(d) {
       var list = (d && d.repos) || [];
       if (!_sidebarReposAll || !_sidebarReposAll.length) _sidebarReposAll = list;
+      var _fb1 = _multiLinkedFallbackFor(_orgContext().id, list);
+      if (_fb1) return Promise.resolve({ _multiLinkedFallback: _fb1 });
       return _applyDefaultRepo(_pickDefaultRepo(_scopedRepoList(list)));
     }).catch(function(e) {
       console.warn('[ensureCurrentRepo] /repos/managed failed:', e);
@@ -3993,7 +4129,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     if (opts && opts.orgEmpty && _repoDependentViews.indexOf(view) >= 0) {
       window._currentParam = param;
       _pushHistory(view, param);
-      _renderOrgEmptyWorkspace(view);
+      _renderOrgEmptyWorkspace(view, opts.emptyHtml || null);
       return;
     }
     if (!repo && _repoDependentViews.indexOf(view) >= 0) {
@@ -4016,6 +4152,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
+          if (picked && picked._multiLinkedFallback) {
+            _renderOrgEmptyWorkspace(view, picked._multiLinkedFallback.html);
+            return;
+          }
           // Issue #5483：当前组织作用域内无仓库 → 组织空态，不再提示 pick_first/跳大厅。
           if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
           showToast(_tSafe('app.repo.pick_first', null, '请先在仓库下拉里选择一个仓库'));
@@ -4027,6 +4167,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
+          if (picked && picked._multiLinkedFallback) {
+            _renderOrgEmptyWorkspace(view, picked._multiLinkedFallback.html);
+            return;
+          }
           // Issue #5483：当前组织作用域内无仓库 → 组织空态，不再提示 pick_first/跳大厅。
           if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
           showToast(_tSafe('app.repo.pick_first', null, '请先在仓库下拉里选择一个仓库'));
@@ -5965,15 +6109,21 @@ function submitBetaApply() {
       _showWhitelistGuidance(parts[1] || 'gitcode', parts[2] || '');
       return;
     }
-    // #4468：修复后 signup_closed 只可能在「平台未开放自助注册」时出现（未审批用户走
-    // 上面的 WHITELIST 分支带申请入口），单独给一个说明弹窗而不是一闪而过的 toast。
     if (decoded === 'signup_closed') {
-      _showSignupClosedGuidance();
+      showToast(_lt('app.login.oauth_error_signup_closed', null,
+        _langSafe() === 'en'
+          ? 'Account not activated yet; contact the administrator or apply for beta access.'
+          : '该账号尚未开通，请联系管理员或提交内测申请'), 6000);
       return;
     }
     var errorKey = 'app.login.oauth_error_' + decoded;
+    var errorFallback = decoded === 'email_not_allowed'
+      ? 'Current mailbox is not allowed for registration; an account cannot be created automatically'
+      : decoded === 'policy_unavailable'
+        ? 'Registration policy is temporarily unavailable; retry later or contact the administrator'
+        : '';
     var translated = _lt(errorKey);
-    showToast(translated && translated !== errorKey ? translated : decoded, 6000);
+    showToast(translated && translated !== errorKey ? translated : (errorFallback || decoded), 6000);
   }
 
   function _showWhitelistGuidance(platform, prefillTicket) {
@@ -6014,45 +6164,6 @@ function submitBetaApply() {
         + '<div style="display:flex;gap:8px;justify-content:center">'
           + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _lt('app.login.whitelist_apply_btn', null, _fb('申请内测', 'Apply for Beta')) + '</button>'
           + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, _fb('关闭', 'Close')) + '</button>'
-        + '</div>'
-      + '</div>';
-    document.body.appendChild(overlay);
-    overlay.addEventListener('click', function(e) { if (e.target === overlay) overlay.remove(); });
-  }
-
-  // #4468：自助注册未开放时的说明弹窗。修复后这条码只在「登录白名单开关关闭 + 注册策略
-  // 拒绝」时出现：白名单开着时，未审批的人走更早的 WHITELIST 分支（那里才有内测申请入口），
-  // 已审批的人直接建号。所以这里不能给「申请内测」按钮——白名单都没启用，批准也不生效；
-  // 只解释真实成因（注册关闭 / 邮箱不在允许范围）并指向管理员。原实现是 6s toast + 把原因
-  // 说成「域名不在白名单」，既无解释也无出口。
-  function _showSignupClosedGuidance() {
-    var _lt = function (key, vars, fallback) {
-      try {
-        if (typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') {
-          var _v = I18N.t(key, vars, fallback);
-          if (_v !== undefined && _v !== null) return _v;
-        }
-      } catch (e) {}
-      return fallback !== undefined ? fallback : '';
-    };
-    var _fb = function (zh, en) {
-      try {
-        var l = (typeof localStorage !== 'undefined' && localStorage) ? localStorage.getItem('grapeLang') : null;
-        if (!l) l = (typeof location !== 'undefined' && location && typeof location.pathname === 'string' && location.pathname.indexOf('/en') === 0) ? 'en' : 'zh';
-        return l === 'en' ? en : zh;
-      } catch (e) { return zh; }
-    };
-    var overlay = document.createElement('div');
-    overlay.id = 'signupClosedModal';
-    overlay.style.cssText = 'position:fixed;inset:0;z-index:10001;background:rgba(0,0,0,0.35);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center';
-    overlay.innerHTML =
-      '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
-        + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.signup_closed_title', null, _fb('暂未开放自助注册', 'Self-service sign-up is not available')) + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.oauth_error_signup_closed', null, _fb('当前环境未开放第三方登录自动建号：注册通道关闭，或所用邮箱不在允许注册范围内', 'Third-party sign-in cannot create an account in this environment: registration is closed, or this mailbox is outside the allowed range')) + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.signup_closed_hint', null, _fb('本环境无法自助注册，如需开通账号请联系管理员。', 'Self-registration is unavailable here; contact the administrator to have an account provisioned.')) + '</p>'
-        + '<div style="display:flex;justify-content:center">'
-          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, _fb('关闭', 'Close')) + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
@@ -6196,11 +6307,14 @@ function submitBetaApply() {
     var o = opts || {};
     var danger = !!o.danger;
     var hideActions = !!o.hideActions;
+    // 抽屉/浮层页内的确认框需要压过页面弹层（组件层 z-index 最高 2100）。
+    var CONFIRM_Z_TOP = 2200;
     var confirmText = o.confirmText || (_tSafe('common.confirm', null, '确认'));
     var cancelText = o.cancelText || (_tSafe('common.cancel', null, '取消'));
     var overlay = document.createElement('div');
     overlay.id = 'grapeConfirmOverlay';
     overlay.className = 'create-repo-overlay';
+    if (o.top) overlay.style.zIndex = String(CONFIRM_Z_TOP);
     var actionsHtml = hideActions ? '' :
       '<div class="confirm-modal-actions">' +
         '<button class="cr-btn cr-btn-ghost" id="grapeConfirmCancel">' + cancelText + '</button>' +
@@ -6232,7 +6346,7 @@ function submitBetaApply() {
       var o = opts || {};
       showConfirm(o.message || o.title || '', function () {
         if (typeof o.onConfirm === 'function') o.onConfirm();
-      }, { danger: !!o.danger, confirmText: o.confirmText, cancelText: o.cancelText });
+      }, { danger: !!o.danger, confirmText: o.confirmText, cancelText: o.cancelText, top: !!o.top });
     };
   }
 
@@ -6663,7 +6777,7 @@ function submitBetaApply() {
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
   _baConsumeVerifyParams();
-  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _closeUserMenus, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
+  return {nav, baVerifyAccount, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, toggleRepoPin, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _closeOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _closeUserMenus, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo, _enterOrgLinkedRepo, _upgradeLegacyOrgFromWorkbench};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */
@@ -6716,3 +6830,4 @@ function _showAppleConfirm(message, onConfirm, onCancel) {
 
 window.app = app; // Vue view chunks bridge (batch 2)
 window.fmtLocalTime = fmtLocalTime; window._vcsUrl = _vcsUrl; // Vue view chunks bridge (batch 6)
+window.fmtTimestamp8 = fmtTimestamp8;

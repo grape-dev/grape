@@ -1,3 +1,5 @@
+
+from src.domains.mgmt.user import hosting_repair as HR
 import uuid
 
 import pytest
@@ -142,10 +144,11 @@ class TestRepairHostUnbindResidue:
         repo_key = f"gitcode:{owner}/{repo_name}"
         add_managed_repo(repo_key, owner, repo_name, webhook_id=321)
         calls = {"find": 0, "remove": 0, "setup": 0}
+        state = {"created": False}
 
         def _find(token, o, r, url):
             calls["find"] += 1
-            return 321
+            return 654 if state["created"] else 321
 
         def _remove(token, o, r, hid):
             calls["remove"] += 1
@@ -154,11 +157,17 @@ class TestRepairHostUnbindResidue:
 
         def _setup(token, o, r, url, **kwargs):
             calls["setup"] += 1
+            state["created"] = True
             return 654
 
         monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **k: "owner-token")
         monkeypatch.setattr(repos_mod, "_claim_allowed", lambda *a, **k: True)
+        monkeypatch.setattr(HR, "can_repair_hosting", lambda *a, **k: {
+            "allowed": True, "allowed_actions": ["repair"],
+            "reason_code": "HOST_SELF", "retryable": False,
+            "required_action": ""})
         monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+        monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                             lambda: "https://grape.example.com/webhook/gitcode")
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_secret", lambda rk: "")
@@ -178,7 +187,7 @@ class TestRepairHostUnbindResidue:
                                            {"id": 999, "username": "repair-user"})
             assert result["status"] == "ok"
             assert result["webhook_id"] == 654
-            assert calls == {"find": 1, "remove": 1, "setup": 1}
+            assert calls == {"find": 2, "remove": 1, "setup": 1}
             assert managed_repo_exists(repo_key) is True
         finally:
             _cleanup(repo_key)
@@ -470,12 +479,20 @@ class TestRcBotPermissionState:
                                              "role": "maintainer", "access_level": 40})
         assert repos._rc_bot_permission_state("gitcode", "t", "o", "r", "grape_bot") == "valid"
 
+        # 200 + 写门槛以下 → invalid
+        monkeypatch.setattr(repo_manager, "vcs_user_permission_status",
+                            lambda *a, **k: {"state": "ok", "is_maintainer": False,
+                                             "role": "guest", "access_level": 20})
+        assert repos._rc_bot_permission_state("gitcode", "t", "o", "r", "grape_bot") == "invalid"
+
+        # 200 + Developer(30) 写有效 → valid（管理档另行复核）
         monkeypatch.setattr(repo_manager, "vcs_user_permission_status",
                             lambda *a, **k: {"state": "ok", "is_maintainer": False,
                                              "role": "developer", "access_level": 30})
-        assert repos._rc_bot_permission_state("gitcode", "t", "o", "r", "grape_bot") == "invalid"
+        assert repos._rc_bot_permission_state("gitcode", "t", "o", "r", "grape_bot") == "valid"
 
-        monkeypatch.undo()
+        # 上游确定性 404（旧适配器会吞成 None）→ denied → invalid
+        monkeypatch.undo()  # 清掉上面 vcs_user_permission_status 的打桩，改打真实适配器层
         monkeypatch.setattr(repo_manager, "get_member_permission_status",
                             lambda *a, **k: {"status": 404, "data": None})
         assert repo_manager.vcs_user_permission_status(
@@ -568,10 +585,11 @@ class TestRcBotPermissionState:
 
         def _probe(provider, token, owner, repo, login):
             seen["login"] = login
-            return {"state": "ok", "is_maintainer": False, "role": "developer", "access_level": 30}
+            return {"state": "ok", "is_maintainer": False, "is_writer": True,
+                    "role": "developer", "access_level": 30}
 
         monkeypatch.setattr(RM, "vcs_user_permission_status", _probe)
-        assert R._rc_bot_permission_state("gitcode", "tok", "o", "r", "") == "invalid"
+        assert R._rc_bot_permission_state("gitcode", "tok", "o", "r", "") == "valid"
         assert seen["login"] == "grape_bot", "应使用令牌 probe 出的 login 再查权限"
 
 class TestStaleRcFallbackBehavior:
@@ -764,9 +782,15 @@ class TestHostRepoStaleRcIntegration:
             return True, ""
 
         monkeypatch.setattr(RM, "add_collaborator", _add_collab)
-        monkeypatch.setattr(RM, "get_member_permission", lambda *a, **k: {"access_level": 50})
+        monkeypatch.setattr(RM, "accept_bot_invite", lambda *a, **k: True)
+        monkeypatch.setattr(RM, "vcs_user_permission",
+                            lambda *a, **k: {"is_maintainer": bool(seen["invites"]),
+                                             "access_level": 40 if seen["invites"] else 30})
+        monkeypatch.setattr(RM, "get_member_permission",
+                            lambda *a, **k: {"access_level": 50 if seen["invites"] else 0})
         monkeypatch.setattr(RM, "resolve_bot_username", lambda provider: "grape_bot")
-        monkeypatch.setattr(RM, "get_collaborator_funcs", lambda provider: (None, None))
+        monkeypatch.setattr(RM, "get_collaborator_funcs",
+                            lambda provider: (_add_collab, None))
 
         def _setup(token, owner, repo, url, secret="", **kw):
             seen["hooks"].append({"token": token, "secret": secret})

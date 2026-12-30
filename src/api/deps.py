@@ -3,12 +3,16 @@ import time
 
 import threading
 
+from typing import NamedTuple
+
 from fastapi import Header, HTTPException, Request, Depends
 
 from src.domains.mgmt import public as _mgmt_pub
 user_db = _mgmt_pub
 
 from src.kernel.config import log
+from src.kernel.keyed_lock import KeyedLockRegistry
+from src.kernel.ttl_cache import BoundedTTLCache
 from src.api.auth_caps import TAKEOVER
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session
@@ -60,9 +64,7 @@ def _pwd_change_required_403() -> HTTPException:
 
 _pending_active: set = set()
 
-_gitcode_refresh_locks: dict[int, threading.Lock] = {}
-
-_gitcode_refresh_locks_guard = threading.Lock()
+_gitcode_refresh_locks = KeyedLockRegistry()
 
 def mark_user_active(uid: str):
     _pending_active.add(uid)
@@ -103,13 +105,23 @@ def get_current_user(authorization: str = Header(None)) -> dict:
     return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_USER,
             "login_provider": login_provider}
 
-_user_status_cache: dict[int, tuple[int, int, str, float]] = {}
+# 维护人 2026-12-28 明确拍板保留 4096 条：沿用仓库同量级缓存上限先例
+# （src/api/session_repo_scope.py DEFAULT_CACHE_MAX=4096），限制无界增长；
+# 复核条件：活跃 uid 工作集或内存监控接近边界时重评；未新增 env 覆盖项。
+_USER_STATUS_CACHE_MAX_ENTRIES = 4096
+
+# 维护人 2026-12-28 明确拍板保留 5.0 秒：保持 origin/dev 原有缓存 TTL 行为不回退；
+# 复核条件：账号禁用/会话吊销可见延迟需求变化时重评；未新增 env 覆盖项。
+_USER_STATUS_CACHE_TTL_SECONDS = 5.0
+
+_user_status_cache = BoundedTTLCache(
+    max_entries=_USER_STATUS_CACHE_MAX_ENTRIES,
+    ttl=_USER_STATUS_CACHE_TTL_SECONDS)
 
 def get_user_status_cached(uid: str) -> tuple[int, int, str]:
     cached = _user_status_cache.get(uid)
-    now = time.time()
-    if cached and cached[3] > now:
-        return cached[0], cached[1], cached[2]
+    if cached is not None:
+        return cached
     from src.domains.mgmt.auth.grape_account_db import get_status_and_token_version
     info = get_status_and_token_version(uid)
     if info is not None:
@@ -118,7 +130,7 @@ def get_user_status_cached(uid: str) -> tuple[int, int, str]:
         db_ver = 0
         status = 0
         username = ""
-    _user_status_cache[uid] = (db_ver, status, username, now + 5)
+    _user_status_cache.set(uid, (db_ver, status, username))
     return db_ver, status, username
 
 def invalidate_user_cache(uid: str) -> None:
@@ -459,9 +471,121 @@ def _check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
                                                   "message": "仅引擎凭据所有者（本人/组织管理员）或平台管理员可修改角色标签"})
 
 
+def check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
+    return _check_runtime_owner_or_admin(runtime_id, user)
+
+
 def require_runtime_owner_or_admin(runtime_id: int,
                                    user: dict = Depends(_resolve_user_or_platform_admin)) -> dict:
     return _check_runtime_owner_or_admin(runtime_id, user)
+
+
+class _RuntimeVisibilityRow(NamedTuple):
+    credential_id: int
+    ar_scope: str
+    ar_owner_id: str
+    ar_repo_key: str
+    rc_scope: str
+    rc_owner_id: str
+    rc_owner_name: str
+    rc_repo_key: str
+
+
+def _unpack_runtime_visibility_row(row) -> _RuntimeVisibilityRow | None:
+    try:
+        return _RuntimeVisibilityRow(
+            credential_id=int(row[0] or 0),
+            ar_scope=str(row[1] or ""),
+            ar_owner_id=str(row[2] or ""),
+            ar_repo_key=str(row[3] or ""),
+            rc_scope=str(row[4] or ""),
+            rc_owner_id=str(row[5] or ""),
+            rc_owner_name=str(row[6] or ""),
+            rc_repo_key=str(row[7] or ""),
+        )
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _visibility_admin_allows(user: dict) -> bool:
+    try:
+        if _mgmt_pub.is_platform_admin_user(user):
+            return True
+    except Exception as exc:
+        log.warning(f"runtime visibility admin check failed: {exc}")
+        if user.get("is_platform_admin") or str(user.get("token_type") or "") == "admin":
+            return True
+    return False
+
+
+def _visibility_repo_keys_allow(uid: str, row: _RuntimeVisibilityRow) -> bool:
+    keys = [row.rc_repo_key.strip(), row.ar_repo_key.strip()]
+    try:
+        from src.domains.runtime.public import credential_repo_keys as _crk
+        keys.extend(_crk(row.credential_id))
+    except Exception as exc:
+        log.debug(f"runtime visibility credential repo keys failed cid={row.credential_id}: {exc}")
+    for rk in keys:
+        if not rk:
+            continue
+        if _mgmt_pub.has_user_repo_relation(uid, rk):
+            return True
+        if _mgmt_pub.repo_readable_by_membership(uid, rk):
+            return True
+    return False
+
+
+def _visibility_scope_allows(user: dict, row: _RuntimeVisibilityRow, scope: str) -> bool:
+    if scope == "global":
+        return True
+    if scope not in ("user", "repo"):
+        return False
+    uname = str(user.get("username") or "").strip()
+    uid = str(user.get("id") or "").strip()
+    owner_name = row.rc_owner_name.strip()
+    owner_id = (row.rc_owner_id or row.ar_owner_id).strip()
+    if _mgmt_pub.user_owns_identity(uname, uid, owner_name, owner_id):
+        return True
+    if scope == "user":
+        return False
+    return _visibility_repo_keys_allow(uid, row)
+
+
+def _runtime_visibility_allows(user: dict, row) -> bool:
+    if not isinstance(user, dict) or not row:
+        return False
+    if _visibility_admin_allows(user):
+        return True
+    unpacked = _unpack_runtime_visibility_row(row)
+    if unpacked is None:
+        return False
+    if unpacked.credential_id <= 0:
+        return True
+    scope = (unpacked.rc_scope or unpacked.ar_scope or "global").strip().lower()
+    return _visibility_scope_allows(user, unpacked, scope)
+
+
+def assert_runtime_visible(runtime_id: int, user: dict) -> dict:
+    from src.domains.runtime.public import read_one_any as _runtime_read_one
+    row = _runtime_read_one("runtime_visibility_any", (runtime_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
+    if not _runtime_visibility_allows(user, row):
+        raise HTTPException(status_code=403, detail={"code": 403,
+                                                      "message": "无权访问该引擎"})
+    return user
+
+
+def require_runtime_visible(runtime_id: int,
+                            user: dict = Depends(require_no_session_token)) -> dict:
+    return assert_runtime_visible(runtime_id, user)
+
+
+def require_platform_admin(
+        user: dict = Depends(get_current_user_or_api_key_or_admin)) -> dict:
+    if not _mgmt_pub.is_platform_admin_user(user):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "Admin only"})
+    return user
 
 
 def require_settings_runtime_owner_or_admin(rid: int,
@@ -555,11 +679,8 @@ def get_user_token(username: str) -> str:
 def get_user_github_token(username: str) -> str:
     return _get_oauth_token_from_identity(username, "github")
 
-def _get_user_refresh_lock(user_id: str) -> threading.Lock:
-    with _gitcode_refresh_locks_guard:
-        if user_id not in _gitcode_refresh_locks:
-            _gitcode_refresh_locks[user_id] = threading.Lock()
-        return _gitcode_refresh_locks[user_id]
+def _user_refresh_lock(user_id: str):
+    return _gitcode_refresh_locks.hold(user_id)
 
 def try_refresh_gitcode_token(user_id: str) -> str | None:
     try:
@@ -567,8 +688,7 @@ def try_refresh_gitcode_token(user_id: str) -> str | None:
         _lock_name = f"oauth_refresh:{user_id}:gitcode"
         if acquire_lock(_lock_name, ttl=30):
             try:
-                lock = _get_user_refresh_lock(user_id)
-                with lock:
+                with _user_refresh_lock(user_id):
                     return user_db.refresh_gitcode_oauth_token(user_id)
             finally:
                 release_lock(_lock_name)
@@ -586,8 +706,7 @@ def try_refresh_gitcode_token(user_id: str) -> str | None:
             return None
     except Exception as e:
         log.warning(f"try_refresh_gitcode_token: distributed lock failed: {e}")
-        lock = _get_user_refresh_lock(user_id)
-        with lock:
+        with _user_refresh_lock(user_id):
             return user_db.refresh_gitcode_oauth_token(user_id)
 
 def _try_refresh_github_token(user_id: str) -> str | None:
@@ -965,14 +1084,17 @@ class UserToken(str):
     pat_fallback: object
     identifier: str
     user_id: str
+    provider: str
 
     def __new__(cls, token: str, *, credential_kind: str = "",
-                pat_fallback=None, identifier: str = "", user_id: str = ""):
+                pat_fallback=None, identifier: str = "", user_id: str = "",
+                provider: str = ""):
         obj = super().__new__(cls, token or "")
         obj.credential_kind = credential_kind
         obj.pat_fallback = pat_fallback
         obj.identifier = identifier
         obj.user_id = str(user_id or "")
+        obj.provider = str(provider or "")
         return obj
 
 
@@ -1037,12 +1159,13 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
 
                 return UserToken(_pat, credential_kind="pat",
                                  pat_fallback=_pat_403_fallback, identifier=username,
-                                 user_id=user_id)
+                                 user_id=user_id, provider=provider)
         except Exception as e:
             log.warning(f"get_user_token_for: credential-domain PAT lookup failed "
                         f"(user={user_id}, provider={provider}): {e}")
     return UserToken(_resolve_oauth_token(username, user_id, provider),
-                     credential_kind="oauth", identifier=username, user_id=user_id)
+                     credential_kind="oauth", identifier=username, user_id=user_id,
+                     provider=provider)
 
 def get_user_token_with_refresh(username: str, user_id: int = 0) -> str:
     return get_user_token_for(username, user_id=str(user_id or ""), provider="gitcode")
@@ -1060,10 +1183,6 @@ def get_user_token_for_repo(repo_key: str, username: str, user_id: str = "") -> 
     from src.kernel.repo_key import parse_repo_key
     _provider = parse_repo_key(repo_key or "")[0]
     return get_user_token_for(username, user_id=user_id, provider=_provider)
-
-_gitcode_refresh_locks: dict[str, threading.Lock] = {}
-
-_user_status_cache: dict[str, tuple[int, int, str, float]] = {}
 
 _register_refresh_impl("gitcode", try_refresh_gitcode_token)
 

@@ -4,9 +4,11 @@ import os
 import threading
 
 from .adapters.extractor import LLMExtractor
-from .adapters.policy import RepoPolicy, scope_for_repo
-from .adapters.source import IssueSourceAdapter
+from .adapters.policy import ContextPolicy, scope_for_repo
+from .adapters.source import SourceRouter
 from .kinds.issue import IssueKind
+from .kinds.knowledge import KnowledgeKind
+from .triggers import IssueKnowledgeTrigger
 from .service import ContextService
 
 _service: ContextService | None = None
@@ -56,11 +58,14 @@ def build_service(*, store=None, policy=None, source=None, extractor=None, blobs
         blobs = build_blob_store(store)
     return ContextService(
         store,
-        policy=policy or RepoPolicy(),
+        policy=policy or ContextPolicy(),
         blobs=blobs,
-        source=source or IssueSourceAdapter(),
+        source=source or SourceRouter(),
         extractor=extractor or LLMExtractor(),
-        kinds={"issue": IssueKind()},
+        kinds={
+            "issue": IssueKind(),
+            "knowledge": KnowledgeKind(triggers=[IssueKnowledgeTrigger()]),
+        },
         hcap=int(os.environ.get("GRAPE_CONTEXT_MAX_HOPS", "2") or 2),
         max_budget=int(os.environ.get("GRAPE_CONTEXT_MAX_BUDGET", "32") or 32),
         max_search_limit=int(os.environ.get("GRAPE_CONTEXT_MAX_SEARCH", "64") or 64),

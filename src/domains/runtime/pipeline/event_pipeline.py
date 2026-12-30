@@ -1,5 +1,5 @@
 """事件处理管道：归一化 → 路由 → 存储 → Agent 执行"""
-import hashlib, json, os, re, time, uuid, threading
+import hashlib, json, os, re, sqlite3, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR, env_int
@@ -2103,6 +2103,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
+        _persist_event_a2a_baseline_payload(_snapshot_env, evt, seq, repo_key)
 # Issue #5999：direct 快照同样带 soul-only 标记（接管/重派按快照恢复 env 时，
         # worker 物化侧据此跳过技能物化与 agent_type 回退）。
         if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
@@ -3828,6 +3829,58 @@ def _mark_scene_recommend_work_branch_env(env: dict, evt, flag: bool = False) ->
         return
     env[WORK_BRANCH_NOT_APPLICABLE_ENV] = WORK_BRANCH_NOT_APPLICABLE_SCENE_RECOMMEND
     env.pop("GRAPE_WORK_BRANCH_MISSING", None)
+
+
+_A2A_BASELINE_EVENT_TYPES = ("a2a_event", "cross_scene_handoff")
+_DB_ERRORS: tuple = (sqlite3.Error,)
+try:
+    from pymysql import err as _pymysql_err
+    _DB_ERRORS = _DB_ERRORS + (_pymysql_err.MySQLError,)
+except Exception:
+    pass
+
+
+def _event_a2a_payload(evt: dict | None) -> dict:
+    if not isinstance(evt, dict):
+        return {}
+    _event_type = str(evt.get("type") or evt.get("event_type") or "").strip().lower()
+    if _event_type not in _A2A_BASELINE_EVENT_TYPES:
+        return {}
+    _payload = evt.get("payload")
+    return _payload if isinstance(_payload, dict) else {}
+
+
+def _persist_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
+                                     seq, repo_key: str = "") -> None:
+    if not seq:
+        return
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
+        return
+    _updates = {}
+    _sid = str(_payload.get("source_scene_id") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_WORK_BRANCH_SOURCE_SCENE_ID") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_SCENE_ID") or "").strip()
+    _wb = str(_payload.get("work_branch") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_WORK_BRANCH") or "").strip()
+    if _sid and not str(_payload.get("source_scene_id") or "").strip():
+        _payload["source_scene_id"] = _sid
+        _updates["source_scene_id"] = _sid
+    if _wb and not str(_payload.get("work_branch") or "").strip():
+        _payload["work_branch"] = _wb
+        _updates["work_branch"] = _wb
+    if _updates:
+        try:
+            from src.domains.runtime.event_store import merge_event_payload
+        except ImportError as _pe:
+            log.warning(f"Pipeline: a2a baseline payload sync skipped seq={seq} "
+                        f"repo={repo_key or '-'} exc={type(_pe).__name__}: {_pe}")
+        else:
+            try:
+                merge_event_payload(int(seq), _updates)
+            except (TypeError, ValueError, KeyError, *_DB_ERRORS) as _pe:
+                log.warning(f"Pipeline: a2a baseline payload sync failed seq={seq} "
+                            f"repo={repo_key or '-'} exc={type(_pe).__name__}: {_pe}")
 
 
 def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
@@ -8386,7 +8439,7 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
     deadline 取消」——后者不得落负缓存标记，否则一次临时 token 缺失或超时会把这些
     issue 锁 6h 不再重试。`submitted - attempted` 即被 deadline 取消、从未外呼的条数。
     """
-    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+    from concurrent.futures import wait, FIRST_COMPLETED
     # 总 deadline 从入口开始计时：token 解析 / 客户端构建也计入预算，避免刷新慢时
     # 穿透调用方传入的共享剩余时间（多组累计仍应 ≤ 请求级预算）。
     _deadline = max(0.1, float(deadline_seconds or _title_fetch_deadline()))
@@ -10333,6 +10386,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                       scene_id_override=_pr_sub_scene_id,
                       target_scene_id=_pr_target_scene_id,
                       target_scene_name=_pr_target_scene_name)
+    _persist_event_a2a_baseline_payload(env_extra, evt, seq, repo_key)
     # Issue #2266：组织聚合复核事件需要 DISPATCH_ID / ORG_ISSUE_NUMBER 供
     # org-aggregate-cli 读取（技能输入契约）；此前技能只能从文本里猜。
     try:
@@ -10642,6 +10696,7 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
         # 重复解析，否则同一份 ORG_ID/GRAPE_ORG_ID 会被写两次、口径分散。
         from src.kernel.scene_custom_env import (
             audit_custom_field_injection,
+            decrypt_custom_fields,
             is_upper_name,
             is_reserved_name,
             log_injection_audit,
@@ -10666,7 +10721,8 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 env_extra, repo_key=repo_key, issue_id=issue_id,
                 agent_type=agent_type, scene_id=scene_id, fields=[])
             return
-        fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
+        fields = decrypt_custom_fields(
+            [f for f in (opts.get("custom_fields", []) or []) if f.get("name")])
         _audited_fields = []
         _injected_custom = []
         # 收集绑定仓库（Issue #5221）：bind_repo 声明变量所属仓库
@@ -11161,6 +11217,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     # 自带 references、老场景无 Soul，均不进入本分支，保持既有行为逐字节不变。
     from src.domains.runtime.engine.skill_materialize import (
         SKILL_CONSISTENCY_KEY,
+        SKILL_MD_FILENAME,
         emit_cli_card_pointer,
         is_soul_only_task,
         verify_skill_execution_consistency,
@@ -11243,6 +11300,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
 
         if skill_name:
             from src.domains.runtime.engine.skill_materialize import (
+                SKILL_RECOVERY_HINT,
                 materialize_skill_with_fallback, write_skill_fallback)
 
             def _agent_type_checker_resolver(at):
@@ -11268,7 +11326,8 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 skill_dir, skill_name, _skill_primary,
                 agent_type=agent_type, agent_type_fallback=_agent_type_checker_resolver,
                 scope=lambda: _primary_meta.get("scope") or "",
-                skill_type=agent_type, skill_id=lambda: _primary_meta.get("skill_id") or 0)
+                skill_type=agent_type,
+                skill_id=lambda: _primary_meta.get("skill_id") or int(evt.get("_skill_id") or 0))
             # 降级标注写入 evt（_execute_agent_inner 落事件 agent_logs）
             evt["_skill_materialize"] = _mat
             # Issue #6695：官方包回退也失败 → 按注册源再拉一次（限速）。拉到即重新
@@ -11288,12 +11347,26 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                     evt["_skill_materialize"] = _mat
             if _mat.get("status") in ("fallback", "degraded"):
                 _id_hint = ""
-                if _mat.get("skill_id"):
-                    _id_hint = (f" (fallback checker: "
-                                f"`grape skills detail --skill_id {_mat.get('skill_id')}`)")
-                _note = (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
-                         f"({_mat.get('status')}): {_mat.get('detail')}.{_id_hint} "
-                         f"If skill files under this path are missing, fetch the skill via "
+                _bound_id = int(_mat.get("skill_id")
+                                or _primary_meta.get("skill_id")
+                                or evt.get("_skill_id") or 0)
+                _ver = str(_mat.get("version")
+                           or (_mat.get("source") or {}).get("version") or "")
+                if _ver == "unknown":
+                    _ver = ""
+                _id_parts = []
+                if _bound_id:
+                    _id_parts.append(f"skill_id={_bound_id}")
+                if _ver:
+                    _id_parts.append(f"version={_ver}")
+                _id_note = (" " + " ".join(_id_parts)) if _id_parts else ""
+                if _bound_id:
+                    _id_hint = (f" Bound skill_id={_bound_id}; read it directly with "
+                                f"`grape skills detail --skill_id {_bound_id} --json-out`.")
+                _note = (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
+                         f"{_id_note} ({_mat.get('status')}): {_mat.get('detail')}."
+                         f"{_id_hint} If skill files under this path are missing or the "
+                         f"{SKILL_MD_FILENAME} is empty, fetch the skill via "
                          f"`grape skills detail` or the platform skills API before proceeding.")
                 prompt += _note
                 log.warning(f"direct skill materialize {skill_name}: {_mat.get('status')} "
@@ -11302,7 +11375,9 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 # 与 worker 端兜底口径一致（grape skills detail 权威取回）。
                 if _mat.get("status") == "degraded":
                     write_skill_fallback(skill_dir, skill_name,
-                                         _mat.get("detail", ""), stage="direct")
+                                         _mat.get("detail", ""), stage="direct",
+                                         skill_id=_bound_id, version=_ver,
+                                         missing=_mat.get("missing") or [])
             else:
                 log.info(f"direct skill materialize {skill_name}: ok")
             # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责
@@ -12145,8 +12220,33 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
     阻止引擎/上游报错文本外泄）与「系统通知」（False，行为不变——D29/S49
     卡驱动语义，缺省 False 保持 weekly-08 原线调用形态兼容）。
     """
-    if not repository or not issue_number or not bot_token:
+    if not repository or not issue_number:
         return
+    # 回帖身份一律优先 bot（仓库 bot → 全局 bot）。调用方传入的 token
+    # 可能是 task 行/执行链里的 owner 个人 token，不能让结论以 owner 发出。
+    _rk_early = repo_key or repository
+    _bot_tok_issue = ""
+    try:
+        from src.kernel.token_service import get_bot_identity_token
+        _bot_tok_issue = get_bot_identity_token(_rk_early) or ""
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"Issue 回帖 bot 身份解析失败 ({_rk_early}): {_e}")
+    if _bot_tok_issue:
+        bot_token = _bot_tok_issue
+    elif _global_bot_identity_required(_rk_early):
+        _record_post_suppressed(task_id, seq, repo_key, issue_number, agent_type,
+                                "bot_identity_missing", result_text)
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type,
+                                      "bot_identity_missing")
+        return
+    if not bot_token:
+        _record_post_suppressed(task_id, seq, repo_key, issue_number, agent_type,
+                                "bot_identity_missing", result_text)
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type,
+                                      "bot_identity_missing")
+        return
+    if not _bot_tok_issue:
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type, "owner_allowed")
     # 跳过场景推荐结果（借 VOD 身份做的推荐，非真正工作产出，不应发到 Issue）
     try:
         import json as _json
@@ -12301,7 +12401,25 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
     PR 订阅的伪 issue_id（#pr_123_scene_id）不是真实 Issue，跳过 Issue 回帖。
     """
     _issue_num = _issue_num_from(issue_id)
-    if not (_issue_num and repo_gitcode_token):
+    if not _issue_num:
+        return
+    if not repo_gitcode_token:
+        _rk_early = repo_key or repository
+        try:
+            from src.kernel.token_service import get_bot_identity_token
+            repo_gitcode_token = get_bot_identity_token(_rk_early) or ""
+        except Exception:
+            repo_gitcode_token = ""
+    if not repo_gitcode_token:
+        _rk_early = repo_key or repository
+        if _global_bot_identity_required(_rk_early):
+            _record_post_suppressed(task_id, seq, repo_key, _issue_num, agent_type,
+                                    "bot_identity_missing", result_text)
+            _audit_comment_identity_block(_rk_early, _issue_num, agent_type,
+                                          "bot_identity_missing")
+        else:
+            _record_post_suppressed(task_id, seq, repo_key, _issue_num, agent_type,
+                                    "token_missing", result_text)
         return
     try:
         # 直连执行路径无结构化 agent_result：#1545 策略按无结论处理
@@ -12336,6 +12454,72 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
         # R20.3.3: 回帖失败不影响 task 状态（task 仍标记 completed）
 
 
+def _global_bot_identity_required(repo_key: str) -> bool:
+    try:
+        _raw = str(repo_key or "").strip()
+        from src.domains.platform.public import known_providers
+        _providers = tuple(known_providers() or ())
+        if any(_raw.startswith(p + ":") for p in _providers):
+            from src.kernel.token_resolver import global_bot_identity_required
+            return bool(global_bot_identity_required(_raw))
+        from src.kernel.token_resolver import global_bot_configured
+        return any(global_bot_configured(p) for p in _providers)
+    except Exception:
+        return True
+
+
+def _comment_audit_lookback_seconds() -> int:
+    try:
+        import os
+        return max(0, int(str(os.environ.get(
+            "GRAPE_COMMENT_AUDIT_LOOKBACK_SECONDS", "") or "").strip() or 86400))
+    except (TypeError, ValueError):
+        return 86400
+
+
+def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
+                                  reason: str = "bot_identity_missing") -> None:
+    _lookback = 0
+    _author_equals = False
+    if reason == "owner_allowed":
+        _issue_author = ""
+        _comment_author = ""
+        try:
+            _issue_author = str(_get_issue_creator(repo_key, str(ident)) or "").strip()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"comment identity audit: issue author lookup failed repo={repo_key}: {e}")
+        try:
+            from src.domains.mgmt.public import get_host_vcs_username
+            _comment_author = str(get_host_vcs_username(repo_key) or "").strip()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"comment identity audit: host author lookup failed repo={repo_key}: {e}")
+        _author_equals = bool(_issue_author and _comment_author
+                              and _issue_author.casefold() == _comment_author.casefold())
+        if _author_equals:
+            try:
+                from src.domains.mgmt.public import count_recent_events
+                _lookback = count_recent_events(
+                    "repo_comment_owner_fallback",
+                    since_seconds=_comment_audit_lookback_seconds(), repo_key=repo_key)
+            except Exception:
+                _lookback = 0
+            log.warning(
+                f"comment author equals issue author under owner identity "
+                f"repo={repo_key} number={ident} agent={agent_type or '-'} "
+                f"lookback_24h={_lookback}")
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("repo_comment_owner_fallback", detail={
+            "repo_key": repo_key, "number": str(ident or ""),
+            "agent_type": agent_type or "", "reason": reason,
+            "credential_level": "user" if reason == "owner_allowed" else "",
+            "agent_identity": "owner" if reason == "owner_allowed" else "blocked",
+            "author_equals_issue_author": _author_equals,
+            "lookback_24h": _lookback})
+    except Exception as e:
+        log.warning(f"comment identity audit failed repo={repo_key}: {e}")
+
+
 def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_token: str,
                         agent_type: str, repo_key: str = "", *, agent_result: bool = False,
                         task_id: str = "", seq=None):
@@ -12348,21 +12532,28 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
     （缺省 False = D29/S49 卡驱动旧行为，兼容 weekly-08 原线调用形态）。
     """
     if not repository or not pr_number:
-        return
+        return False
     _rk = repo_key or repository
     # 回帖身份：PR 评论同样必须来自 bot（路径 B 仓库的执行链 token 可能是用户 token）。
     # Issue #5981：先解析 bot 身份 token 再判空——direct 路径没有执行链 token（传 ""），
     # 旧顺序会在解析前就 return，导致兜底回帖 no-op 却被误报成功。
+    _bot_tok_pr = ""
     try:
         from src.kernel.token_service import get_bot_identity_token
         _bot_tok_pr = get_bot_identity_token(_rk) or ""
-        if _bot_tok_pr:
-            bot_token = _bot_tok_pr
     except Exception as _e:  # noqa: BLE001
         log.debug(f"PR 回帖 bot 身份解析失败 ({_rk}): {_e}")
+    if _bot_tok_pr:
+        bot_token = _bot_tok_pr
+    elif _global_bot_identity_required(_rk):
+        _record_post_suppressed(task_id, seq, repo_key, pr_number, agent_type,
+                                "bot_identity_missing", result_text)
+        _audit_comment_identity_block(_rk, pr_number, agent_type, "bot_identity_missing")
+        return False
     if not bot_token:
-        return
-    # 提取 conclusion
+        return False
+    if not _bot_tok_pr:
+        _audit_comment_identity_block(_rk, pr_number, agent_type, "owner_allowed")
     _conclusion = ""
     _parsed_out = None
     try:
@@ -13515,55 +13706,37 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
     if not _ident:
         _record_result_comment_skipped("non_numeric_ident", _rk, issue_num, "", "", None)
         return False
+    _bot_tok = ""
     try:
         from src.kernel.token_service import get_bot_identity_token
         _bot_tok = get_bot_identity_token(_rk) or ""
     except Exception as _e:  # noqa: BLE001
         _bot_tok = ""
         log.debug(f"bot identity token resolve failed for {_rk}: {_e}")
-    _caller_token = bot_token or ""
-    if _bot_tok:
+    if not _bot_tok:
+        if _global_bot_identity_required(_rk):
+            _record_result_comment_skipped("bot_identity_missing", _rk, issue_num, "", "", None)
+            _audit_comment_identity_block(_rk, issue_num, "", "bot_identity_missing")
+            return False
+        bot_token = bot_token or ""
+        if bot_token:
+            _audit_comment_identity_block(_rk, issue_num, "", "owner_allowed")
+    else:
         bot_token = _bot_tok
-    elif bot_token:
-        log.warning(
-            f"回帖未用 bot 身份（{_rk}）：未取到 bot token，回退调用方 token，"
-            f"该评论会以该 token 所属账号发出——请配置仓库 bot 凭据或 "
-            f"global_bot_<provider>_token")
-    # Issue #6026：降级发布链——优先机器人身份；机器人身份被账号安全策略拦截时，
-    # 再尝试调用方身份（若不同），仍失败由上层落平台内记录 + 事件链接。
-    _candidates = []
-    if _bot_tok:
-        _candidates.append(("bot", _bot_tok))
-    if _caller_token and _caller_token != _bot_tok:
-        _candidates.append(("caller", _caller_token))
-    if not _candidates:
-        _candidates.append(("auto", ""))
-    _last_resp = None
-    for _src, _tok in _candidates:
-        _c = create_client(_rk, _tok)
-        _resp = _c._request("POST", _c._generic_path(
-            f"/repos/{_c.owner}/{_c.repo}/issues/{_ident}/comments",
-            f"/issues/{_ident}/notes"), {"body": comment})
-        if isinstance(_resp, dict) and "error" not in _resp:
-            _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
-                                   _rk, repository, _ident, comment, _resp,
-                                   origin_task=origin_task)
-            return True
-        _last_resp = _resp
-        _is_security = False
-        try:
-            from src.kernel.account_security import is_account_security_blocked
-            _is_security = is_account_security_blocked(
-                (_resp or {}).get("status_code"), str((_resp or {}).get("detail") or _resp))
-        except Exception:
-            _is_security = False
-        if _is_security and (_src != _candidates[-1][0]):
-            log.warning(f"结果回帖被账号安全策略拦截（{_rk}，身份={_src}），"
-                        f"尝试降级身份继续发布")
-            continue
-        raise RuntimeError(f"post issue comment failed: {_resp}")
-    # 循环内要么 return 成功，要么 raise；此行为防御性兜底（不可达）。
-    raise RuntimeError(f"post issue comment failed: {_last_resp}")
+    if not bot_token:
+        _record_result_comment_skipped("bot_identity_missing", _rk, issue_num, "", "", None)
+        _audit_comment_identity_block(_rk, issue_num, "", "bot_identity_missing")
+        return False
+    _c = create_client(_rk, bot_token)
+    _resp = _c._request("POST", _c._generic_path(
+        f"/repos/{_c.owner}/{_c.repo}/issues/{_ident}/comments",
+        f"/issues/{_ident}/notes"), {"body": comment})
+    if isinstance(_resp, dict) and "error" not in _resp:
+        _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
+                               _rk, repository, _ident, comment, _resp,
+                               origin_task=origin_task)
+        return True
+    raise RuntimeError(f"post issue comment failed: {_resp}")
 
 
 def post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_token: str,

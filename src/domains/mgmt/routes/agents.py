@@ -26,6 +26,14 @@ router = APIRouter(prefix="/api/agents", tags=["agents"])
 
 AGENT_TYPES = [role_to_legacy(r) for r in ROLES]
 
+
+
+def _raise_search_timeout(exc: Exception, scope: str = "events") -> None:
+    detail = _rt_agents.search_timeout_detail(exc, scope)
+    if detail:
+        raise HTTPException(status_code=504, detail=detail) from exc
+
+# Issue #4240：事件统计卡状态集合（单一来源，前端 AgentView EVENT_STATUSES 与之对齐）
 EVENT_STATUSES = ("pending", "completed", "running", "failed", "cancelled")
 
 def _update_scene_engine_ids(repo_key: str, agent_type: str, engine_ids: list[int], user_id: int = 0):
@@ -260,11 +268,16 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
                 _target_page = _gs_svc_pre.event_seq_page(
                     _repo_keys, name, highlight_seq, keyword=keyword, page_size=page_size)
                 _page_resolved = True
-            except Exception as _ge_pre:
+            except Exception as _ge_pre:  # noqa: BLE001
+                _raise_search_timeout(_ge_pre)
                 log.debug(f"agents: provider event_seq_page failed, fallback: {_ge_pre}")
         if not _page_resolved:
-            _target_page = _rt_agents.event_seq_page(
-                _repo_keys, name, highlight_seq, keyword=keyword, page_size=page_size)
+            try:
+                _target_page = _rt_agents.event_seq_page(
+                    _repo_keys, name, highlight_seq, keyword=keyword, page_size=page_size)
+            except Exception as _ge_pre:  # noqa: BLE001
+                _raise_search_timeout(_ge_pre)
+                raise
         if _target_page:
             page = _target_page
 
@@ -281,7 +294,8 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
         try:
             _gs_ev_pre = _gs_svc_pre.search_events(
                 _repo_keys, name, keyword=keyword, page=page, page_size=page_size)
-        except Exception as _ge_pre:
+        except Exception as _ge_pre:  # noqa: BLE001
+            _raise_search_timeout(_ge_pre)
             log.debug(f"agents: provider search_events failed, fallback: {_ge_pre}")
 
     with db_lock:
@@ -362,6 +376,7 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
                 events_total, _rows_ev = _rt_agents.events_search(
                     _repo_keys, name, keyword=keyword, page=page, page_size=page_size)
         except Exception as e:
+            _raise_search_timeout(e)
             log.warning(f"agent events search failed (keyword={keyword!r}): {e}")
             events_total = 0
         try:

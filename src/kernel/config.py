@@ -33,6 +33,12 @@ task_id_var: contextvars.ContextVar = contextvars.ContextVar("task_id", default=
 runtime_id_var: contextvars.ContextVar = contextvars.ContextVar("runtime_id", default=0)
 trace_id_var: contextvars.ContextVar = contextvars.ContextVar("trace_id", default="")
 span_id_var: contextvars.ContextVar = contextvars.ContextVar("span_id", default="")
+grape_contract_version_var: contextvars.ContextVar = contextvars.ContextVar(
+    "grape_contract_version", default="")
+grape_app_id_var: contextvars.ContextVar = contextvars.ContextVar(
+    "grape_app_id", default="")
+grape_app_version_var: contextvars.ContextVar = contextvars.ContextVar(
+    "grape_app_version", default="")
 
 
 def _current_span_ids() -> tuple[str, str]:
@@ -60,6 +66,9 @@ class _RequestIdFilter(logging.Filter):
         _tid, _sid = _current_span_ids()
         record.trace_id = _tid or trace_id_var.get()
         record.span_id = _sid or span_id_var.get()
+        record.grape_contract_version = grape_contract_version_var.get()
+        record.grape_app_id = grape_app_id_var.get()
+        record.grape_app_version = grape_app_version_var.get()
         return True
 
 
@@ -69,6 +78,7 @@ class _JsonFormatter(logging.Formatter):
         "method", "path", "status", "duration_ms",
         "user_id", "repo_key", "issue_id", "seq",
         "trace_id", "span_id", "task_id", "runtime_id",
+        "grape_contract_version", "grape_app_id", "grape_app_version",
         "alias", "role", "hit_count",
         "event", "cache", "error_type", "error",
     )
@@ -99,15 +109,30 @@ class _JsonFormatter(logging.Formatter):
         return json.dumps(log_entry, ensure_ascii=False)
 
 
-def _parse_level(s: str) -> int:
+def _parse_level(s: str, default: int = logging.INFO) -> int:
     s = (s or "").strip().lower()
     if s == "debug":
         return logging.DEBUG
+    if s == "info":
+        return logging.INFO
     if s in ("warn", "warning"):
         return logging.WARNING
     if s == "error":
         return logging.ERROR
-    return logging.INFO
+    if s in ("critical", "fatal"):
+        return logging.CRITICAL
+    return default
+
+
+_LOG_LEVEL = _parse_level(os.environ.get("LOG_LEVEL", ""))
+LOG_QUIET = (os.environ.get("GRAPE_LOG_QUIET") or "").strip().lower() in (
+    "1", "true", "yes", "on")
+_LOG_STDERR_LEVEL_RAW = (os.environ.get("GRAPE_LOG_STDERR_LEVEL") or "").strip()
+if _LOG_STDERR_LEVEL_RAW:
+    _LOG_STDERR_LEVEL = _parse_level(
+        _LOG_STDERR_LEVEL_RAW, default=logging.ERROR if LOG_QUIET else _LOG_LEVEL)
+else:
+    _LOG_STDERR_LEVEL = logging.ERROR if LOG_QUIET else _LOG_LEVEL
 
 
 def _ensure_dir(path: str) -> str:
@@ -119,6 +144,8 @@ def _ensure_dir(path: str) -> str:
 
 
 def _warn_stderr(message: str) -> bool:
+    if LOG_QUIET and _LOG_STDERR_LEVEL > logging.WARNING:
+        return False
     try:
         sys.stderr.write(message)
         sys.stderr.flush()
@@ -127,7 +154,6 @@ def _warn_stderr(message: str) -> bool:
         return False
 
 
-_LOG_LEVEL = _parse_level(os.environ.get("LOG_LEVEL", ""))
 LOG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data/logs"))
 
 LOG_FILE_DEGRADED = False
@@ -160,7 +186,7 @@ if _log_dir_error:
 del _log_init_stage, _log_dir_error
 
 _stream_handler = logging.StreamHandler(sys.stderr)
-_stream_handler.setLevel(_LOG_LEVEL)
+_stream_handler.setLevel(_LOG_STDERR_LEVEL)
 _stream_handler.setFormatter(_JsonFormatter())
 _stream_handler.addFilter(_RequestIdFilter())
 

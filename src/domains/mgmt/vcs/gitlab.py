@@ -10,10 +10,12 @@ from .base import GenericVcsProvider, VCSProvider, _require_card
 
 class GitLabProvider(GenericVcsProvider):
 
+    # GitLab role enum Maintainer: Issue #8322 §4.1.1 (>=40 includes Maintainer).
     _GL_MAINTAINER = 40
 
     supports_fetch_archive = False
-    supports_permission_probe = False
+    supports_permission_probe = True
+    permission_probe_returns_role_dict = True
 
     def fetch_archive(self, owner, repo, branch="", token=""):
         return {"ok": False, "unsupported": True,
@@ -77,6 +79,9 @@ class GitLabProvider(GenericVcsProvider):
             return True
         except Exception:
             return False
+
+    def accept_collaborator_invite(self, bot_token, owner, repo) -> bool:
+        return True
 
     def list_create_spaces(self, api_token: str) -> "list[dict]":
         try:
@@ -177,6 +182,36 @@ class GitLabProvider(GenericVcsProvider):
                 "html_url": p.get("web_url", ""),
             })
         return out
+
+    host_roles = frozenset({"admin", "owner", "maintainer"})
+    admin_roles = frozenset({"admin", "owner", "maintainer"})
+
+    def is_upstream_repo_admin(self, api_token, owner, repo, username):
+        pre = self._upstream_admin_common(api_token, owner, username)
+        if pre is not None:
+            return pre
+        from .base import admin_probe_status_result, structured_http_status
+        try:
+            res = self.get_collaborator_permission(api_token, owner, repo, username)
+        except Exception as exc:
+            return admin_probe_status_result(structured_http_status(exc))
+        if not isinstance(res, dict):
+            return {"state": "unknown", "role": "", "access_level": 0,
+                    "reason": "no_permission_data", "upstream_status": 200}
+        try:
+            lvl = int(res.get("access_level") or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        perm = str(res.get("permission") or "").lower()
+        if lvl == 0 and not perm and not res.get("role"):
+            return {"state": "denied", "role": "", "access_level": 0,
+                    "reason": "not_repo_admin", "upstream_status": 200}
+        allowed = lvl >= self._GL_MAINTAINER or perm == "admin"
+        return {"state": "allowed" if allowed else "denied",
+                "role": "admin" if allowed else str(res.get("role") or ""),
+                "access_level": lvl,
+                "reason": "admin" if allowed else "not_repo_admin",
+                "upstream_status": 200}
 
     def get_collaborator_permission(self, api_token, owner, repo, username):
         users = self._http("GET", f"/users?username={username}", api_token)

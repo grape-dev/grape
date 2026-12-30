@@ -147,6 +147,9 @@ _install_issue_id_resolve_metrics(registry)
 from src.kernel.handoff_metrics import install as _install_handoff_metrics
 
 _install_handoff_metrics(registry)
+from src.domains.runtime.search_policy import install_metrics as _install_search_metrics
+
+_install_search_metrics(registry)
 from src.kernel.policy_metrics import install as _install_policy_metrics
 
 _install_policy_metrics(registry)
@@ -162,6 +165,9 @@ _install_provider_empty_metrics(registry)
 from src.kernel.repo_identity_metrics import install as _install_repo_identity_metrics
 
 _install_repo_identity_metrics(registry)
+from src.kernel.agent_identity_metrics import install as _install_agent_identity_metrics
+
+_install_agent_identity_metrics(registry)
 from src.kernel.webhook_metrics import install as _install_webhook_metrics
 
 _install_webhook_metrics(registry)
@@ -191,6 +197,9 @@ from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
 
 _install_vcs_token_metrics(registry)
 
+from src.kernel.qa_delta_metrics import install as _install_qa_delta_metrics
+
+_install_qa_delta_metrics(registry)
 from src.domains.insight.observability.process_memory import (
     install as _install_process_memory,
     collect_process_memory,

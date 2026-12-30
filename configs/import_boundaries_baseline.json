@@ -15,7 +15,7 @@
     "src/domains/runtime/engine/repogit.py": 3,
     "src/domains/runtime/engine/sandbox_resource.py": 1,
     "src/domains/runtime/engine/scheduler.py": 1,
-    "src/domains/runtime/engine/service.py": 20,
+    "src/domains/runtime/engine/service.py": 21,
     "src/domains/runtime/engine/skill_mismatch_converge.py": 1,
     "src/domains/runtime/engine/takeover.py": 5,
     "src/domains/runtime/engine/target_repo_dispatch.py": 2,
@@ -131,7 +131,12 @@
     "src/domains/runtime/vcs/providers/gitee.py": 1,
     "src/domains/runtime/vcs/providers/github.py": 1,
     "src/domains/runtime/vcs/providers/gitlab.py": 1,
-    "src/domains/runtime/vcs/release_guard.py": 1
+    "src/domains/runtime/vcs/release_guard.py": 1,
+    "src/domains/runtime/issue_intake.py": 2,
+    "src/domains/runtime/lock_store.py": 1,
+    "src/domains/runtime/migrations/search_fts_indexes.py": 1,
+    "src/domains/runtime/migrations/skill_agent_stats_index.py": 1,
+    "src/domains/runtime/vcs/pr_base_guard.py": 3
   },
   "alias_files": []
 }

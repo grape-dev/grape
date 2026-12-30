@@ -421,6 +421,20 @@ Issue 归属（`issue_url` 尾段 / `issue_number` / 内嵌 `issue.number`）等
 
 **返回（200）**：单个 PR 对象（结构同上）。**错误**：404。
 
+**Issue #7696 PR 标识三字段**：响应恒带 `source_branch` / `target_branch` / `web_url`，
+分别取上游 PR 对象的 `head.ref` / `base.ref` / `html_url`（provider 原生
+`source_branch` / `target_branch` / `web_url` 形态兼容读取），与 `pulls create`
+返回的三字段同口径。三字段均为可空 `string | null`：上游未给出或为空值时输出**显式
+`null`**（不出现空串），调用方无需回退到 create 返回值拼评论链接。
+
+**Issue #8177 分支与 sha 字段**：响应同时恒带 `sha`，取上游 PR 的 `head.sha`（GitLab 优先
+`head.sha`，缺失时依次回退顶层 `sha`/`head_sha` 与 `diff_refs.head_sha`），并与
+`source_branch` / `target_branch` / `web_url` 一起经 provider 入站映射归一；上述身份字段
+均为可空 `string | null`，上游未给出或为空值时输出**显式 `null`**，原有 `head` / `base`
+结构保持不变。`pulls get` 另从归一结果派生四个扁平字段：`head_sha`（= `sha`）、
+`base_sha`、`head_ref`（= `source_branch`）、`base_ref`（= `target_branch`），缺省时输出
+空串 `""`（与身份字段的显式 `null` 形态区分）。
+
 **Issue #6022 变更统计回填**：`changed_files`/`additions`/`deletions` 在上游未返回时由
 `pulls files` 分页汇总回填（GitCode 的 `/pulls/{number}` 不返回统计；上游已返回时**零额外调用**）。
 总数口径与 `pulls files` 同一规则：上游给总数→取上游值；出现短页（数据流结束）→收满条数即总数。
