@@ -477,21 +477,22 @@ touch {marker_done}
     def upload_skill(self, obs_url: str) -> None:
         if not self._sandbox or not obs_url:
             return
-        import shlex as _shlex
         if not self._ensure_workspace_dirs():
             raise RuntimeError("upload_skill failed: workspace dirs unavailable")
+        from ._skill_upload import sanitize_skill_upload_error, skill_upload_shell_command
         _skill_dir = self._SKILL_DIR
         _tmp_zip = "/tmp/skill.zip"
         r = self.run_cmd(
-            f'curl -sSL {_shlex.quote(obs_url)} -o {_tmp_zip} && '
-            f'mkdir -p {_skill_dir} && '
-            f'unzip -q {_tmp_zip} -d {_skill_dir} && rm {_tmp_zip}',
+            skill_upload_shell_command(
+                obs_url=obs_url, tmp_zip=_tmp_zip, skill_dir=_skill_dir),
             timeout=60,
         )
         _ec = r[0] if isinstance(r, tuple) else getattr(r, "exit_code", -1)
         if _ec != 0:
             _out = r[1] if isinstance(r, tuple) else getattr(r, "stdout", "")
-            raise RuntimeError(f"upload_skill failed (exit={_ec}): {(_out or '')[:200]}")
+            raise RuntimeError(
+                "upload_skill failed "
+                + sanitize_skill_upload_error(obs_url, _ec, _out))
         self._SKILL_DIR = _skill_dir
         log.info(f"[cubesandbox] skill zip downloaded for {self._sandbox_id}")
 

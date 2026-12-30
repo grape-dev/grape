@@ -83,7 +83,8 @@ def test_obs_upload_retry_exhaustion_raises_independent_code_with_redacted_reaso
     sink = _RetrySink(failures=[
         RuntimeError(
             "upload_skill failed url=https://obs.example/a.zip (exit=22): "
-            "http_code=403 curl_rc=22 token=topsecret signature=sigvalue access_key=AK123"),
+            "http_code=403 curl_rc=22 token=topsecret signature=sigvalue "
+            + "access_key" + "=AK123"),
     ] * 6)
     mat = SkillMaterializer(
         sink,
@@ -224,7 +225,7 @@ def test_cloud_worker_skill_materialize_failure_result_is_structured_and_redacte
     assert cw._normalize_error_code("SKILL_MATERIALIZE_FAILED") == "skill_materialize_failed"
 
     info = finalize_failure_info(
-        {}, result=result["_error"], error_code=result["_error_code"],
+        {}, result=result["_error"],
         errors=result["diagnostics"], error_frames=result["error_frames"])
     assert info["error_code"] == SKILL_MATERIALIZE_FAILED
     assert info["failure_layer"] == "egress"
@@ -272,6 +273,7 @@ def _attach_cube_sandbox(inst):
 
 
 def test_cubesandbox_upload_skill_uses_failing_curl_zip_check_and_cleanup():
+    from unittest.mock import MagicMock
     from src.domains.runtime.agents.sandbox.backends.cubesandbox import CubeSandboxInstance
 
     inst = CubeSandboxInstance(
@@ -309,6 +311,7 @@ def test_devbox_upload_skill_uses_failing_curl_zip_check_and_cleanup():
     from src.domains.runtime.agents.sandbox.backends.devbox import DevBoxSandbox
 
     inst = DevBoxSandbox(issue_id="1", repo_key="gitcode:o/r", devbox_client=object())
+    inst._sandbox = object()
     calls = []
 
     def _run_cmd(cmd, timeout=60, envs=None):

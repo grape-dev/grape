@@ -75,7 +75,7 @@ _worker_error_frame_empty_total = None
 _ERROR_CODE_ALLOWLIST = frozenset({
     "empty_payload", "engine_error", "timeout", "killed", "oom", "crash", "other",
     "credential_username_mismatch", "egress_blocked", "silent_timeout",
-    "no_progress", "llm_waf_blocked",
+    "no_progress", "llm_waf_blocked", "skill_materialize_failed",
 })
 
 
@@ -219,6 +219,50 @@ def _build_error_frame_result(data) -> dict:
 def _result_is_error(result) -> bool:
     from src.domains.runtime.engine.result_flags import result_is_error
     return result_is_error(result)
+
+
+def _sanitize_skill_materialize_detail(text) -> str:
+    import re as _re_sm
+    from src.domains.runtime.engine.payload_guard import redact as _redact
+    from src.domains.runtime.storage import sanitize_error_text as _sanitize
+    raw = str(text or "").strip()
+    raw = _re_sm.sub(r"(?i)(https?://[^\s?#]+)\?[^\s]*", r"\1", raw)
+    return _sanitize(_redact(raw), limit=500)
+
+
+def _build_skill_materialize_failure_result(exc) -> dict:
+    from src.domains.runtime.agents.materializer import SKILL_MATERIALIZE_FAILED
+    code = str(getattr(exc, "error_code", "") or SKILL_MATERIALIZE_FAILED)
+    detail = _sanitize_skill_materialize_detail(str(exc)) or "skill materialize failed"
+    frame = {
+        "frame_type": "error",
+        "error_code": code,
+        "error_type": "SkillMaterializeError",
+        "phase": "workspace",
+        "message": detail,
+        "error_source": "worker_materializer",
+        "error_kind": "skill_materialize_failed",
+    }
+    diag = {"error_code": code, "message": detail}
+    return {
+        "_error": f"skill materialize failed [{code}]: {detail}",
+        "_error_code": code,
+        "error_frames": [frame],
+        "diagnostics": [diag],
+    }
+
+
+def _apply_task_skill_obs_candidates(env, task):
+    if not isinstance(env, dict) or not isinstance(task, dict):
+        return env
+    raw = task.get("skill_obs_url_candidates")
+    if isinstance(raw, (list, tuple)):
+        value = ",".join(str(item).strip() for item in raw if str(item).strip())
+    else:
+        value = str(raw or "").strip()
+    if value:
+        env.setdefault("SKILL_OBS_URL_CANDIDATES", value)
+    return env
 
 
 def _sandbox_status_error_summary(result) -> str:
@@ -1778,6 +1822,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
 
     if task.get("skill_obs_url"):
         env["SKILL_OBS_URL"] = task["skill_obs_url"]
+    _apply_task_skill_obs_candidates(env, task)
 
 
     _cw_server = (os.environ.get("CLOUD_WORKER_SERVER_URL", "")
@@ -2227,8 +2272,16 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         try:
             prompt = await _materializer.materialize(task, prompt)
         except SkillMaterializeError as e:
-            await _log("skill_fail", f"err={e}")
-            return {"_error": f"skill materialize failed: {e}"}
+            _failure = _build_skill_materialize_failure_result(e)
+            _code = _failure["_error_code"]
+            _detail = _failure["diagnostics"][0]["message"]
+            task["_skill_materialize"] = {
+                "status": "failed",
+                "error_code": _code,
+                "detail": _detail,
+            }
+            await _log("skill_fail", f"err={_detail} code={_code}")
+            return _failure
         finally:
             _repo_state = await _cloud_repo_state(_sandbox)
             try:
