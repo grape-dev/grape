@@ -4,11 +4,12 @@ import sys
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, REPO_ROOT)
 
-SHIM_FILES = ("__init__.py", "agent.py", "cloud_worker.py")
+SHIM_FILES = ("runtime/__init__.py", "runtime/agent.py", "runtime/cloud_worker.py", "lock.py")
 SHIM_BODY = {
-    "__init__.py": '"""legacy shim"""\n',
-    "agent.py": "from src.domains.runtime.engine.agent import main\n",
-    "cloud_worker.py": "from src.domains.runtime.engine.agent import main\n",
+    "runtime/__init__.py": '"""legacy shim"""\n',
+    "runtime/agent.py": "from src.domains.runtime.engine.agent import main\n",
+    "runtime/cloud_worker.py": "from src.domains.runtime.engine.agent import main\n",
+    "lock.py": "import sys\n\nfrom src.kernel import lock as _lock\n\nsys.modules[__name__] = _lock\n",
 }
 
 
@@ -35,7 +36,7 @@ def test_install_state_fingerprint_equals_build_state(tmp_path, monkeypatch):
     _write(build_root, "src/kernel/config.py", "X = 1\n")
     legacy_src = build_root / "packaging" / "legacy-entry-src"
     for name in SHIM_FILES:
-        _write(legacy_src, os.path.join("runtime", name), SHIM_BODY[name])
+        _write(legacy_src, name, SHIM_BODY[name])
 
     _patch(monkeypatch, wp, build_root, manifest, legacy_src)
     build_fp = wp._manifest_version()
@@ -44,7 +45,7 @@ def test_install_state_fingerprint_equals_build_state(tmp_path, monkeypatch):
     _write(install_root, "src/__init__.py", "")
     _write(install_root, "src/kernel/config.py", "X = 1\n")
     for name in SHIM_FILES:
-        _write(install_root, os.path.join("src", "runtime", name), SHIM_BODY[name])
+        _write(install_root, os.path.join("src", name), SHIM_BODY[name])
 
     _patch(monkeypatch, wp, install_root, manifest, install_root / "packaging" / "legacy-entry-src")
     install_fp = wp._manifest_version()
@@ -64,7 +65,7 @@ def test_build_tree_residual_src_runtime_ignored(tmp_path, monkeypatch):
     _write(install_root, "src/__init__.py", "")
     _write(install_root, "src/kernel/config.py", "X = 1\n")
     for name in SHIM_FILES:
-        _write(install_root, os.path.join("src", "runtime", name), SHIM_BODY[name])
+        _write(install_root, os.path.join("src", name), SHIM_BODY[name])
     _patch(monkeypatch, wp, install_root, manifest, install_root / "packaging" / "legacy-entry-src")
     install_fp = wp._manifest_version()
 
@@ -73,8 +74,8 @@ def test_build_tree_residual_src_runtime_ignored(tmp_path, monkeypatch):
     _write(build_root, "src/kernel/config.py", "X = 1\n")
     legacy_src = build_root / "packaging" / "legacy-entry-src"
     for name in SHIM_FILES:
-        _write(legacy_src, os.path.join("runtime", name), SHIM_BODY[name])
-        _write(build_root, os.path.join("src", "runtime", name), "# stale leftover\n")
+        _write(legacy_src, name, SHIM_BODY[name])
+        _write(build_root, os.path.join("src", name), "# stale leftover\n")
     _patch(monkeypatch, wp, build_root, manifest, legacy_src)
     build_fp = wp._manifest_version()
 

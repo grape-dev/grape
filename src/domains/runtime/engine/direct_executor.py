@@ -722,13 +722,20 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             _sess_msg = (f"[engine_session_conflict] task {task_id} 会话启动被拒绝：{_sess_reason}"
                          + (f" ({_sess_detail})" if _sess_detail else ""))
             log.error(f"Exec agent: {_sess_msg}")
+            from src.domains.runtime.agents.failure_info import (
+                SESSION_PHASE, session_start_failure_entry_for_reason)
+            _sess_entry = session_start_failure_entry_for_reason(
+                _sess_reason, _sess_msg)
+            _sess_code = _sess_entry["error_code"]
+            _sess_msg = _sess_entry["message"]
             try:
                 from src.domains.runtime.engine.service import fail_task as _fail_sess
-                _fail_sess(task_id, _sess_msg, exit_code=1)
+                _fail_sess(task_id, _sess_msg, exit_code=1,
+                           error_code=_sess_code, task_errors=[_sess_entry])
             except Exception as _fs_e:
                 log.warning(f"Exec agent: fail_task for session conflict failed: {_fs_e}")
-            _fail_event(seq, _sess_msg, diag={"code": "ENGINE_SESSION_CONFLICT",
-                                            "phase": "session"})
+            _fail_event(seq, _sess_msg, diag={"code": _sess_code,
+                                            "phase": SESSION_PHASE})
             return
         _engine_session_id = str((_sess_res or {}).get("session_id") or "")
         if _engine_session_id:

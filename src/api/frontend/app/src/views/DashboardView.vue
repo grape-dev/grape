@@ -3781,7 +3781,13 @@ function engineHealthEntriesFor(node) {
   })
 }
 // Issue #3508：原因码集合（后端 health_reason 结构化字段，不按中文文案反推）
-const REASON_CODES = ['low_score', 'consecutive_failures', 'heartbeat_lost']
+const REASON_CODES = [
+  'low_score',
+  'consecutive_failures',
+  'heartbeat_lost',
+  'probe_failed',
+  'heartbeat_expired',
+]
 // Issue #6501：引擎侧接活原因码（后端 dispatch_block_reason，与认领链同尺子）。
 // 异常类用「拒派中」，容量/并发与执行器未就绪用「暂不可派」。
 const DISPATCH_BLOCK_ANOMALY = ['low_score', 'consecutive_failures', 'heartbeat_lost']
@@ -3884,6 +3890,9 @@ function candidateEngineHealth(e) {
   else if (hr === 'low_score') reason = t('engine_low_score')
   else if (hr === 'consecutive_failures') reason = t('engine_consecutive_failures')
   else if (hr === 'heartbeat_lost') reason = t('engine_heartbeat_lost')
+  else if (hr === 'probe_failed') reason = t('engine_probe_failed')
+  else if (hr === 'heartbeat_expired') reason = t('engine_heartbeat_expired')
+  else if (hr === 'engine_unhealthy') reason = t('engine_reason_engine_unhealthy')
   return {
     id: e.id,
     name: (mh && mh.engine_name) || '',

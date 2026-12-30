@@ -10584,6 +10584,22 @@ def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
     return _impl(credential_id, status, healthy, installed, last_seen_at, stale_seconds)
 
 
+def heartbeat_live(status: str, last_seen_at: str | None,
+                   stale_seconds: int | None = None) -> bool:
+    """远端引擎心跳存活判定的唯一真源（供 mgmt 区分失联与健康位判否，Issue #6556）。"""
+    from src.domains.runtime.engine.health import heartbeat_live as _impl
+
+    return _impl(status, last_seen_at, stale_seconds)
+
+
+def heartbeat_failure_reason(status: str, last_seen_at: str | None,
+                             stale_seconds: int | None = None) -> str:
+    """远端心跳失败原因码单一真源（heartbeat_lost / heartbeat_expired，Issue #6556）。"""
+    from src.domains.runtime.engine.health import (
+        heartbeat_failure_reason as _impl)
+    return _impl(status, last_seen_at, stale_seconds)
+
+
 def derive_runtime_health(status: str, last_seen_at: str | None,
                           now: float | None = None) -> str:
     from src.domains.runtime.engine.health import derive_runtime_health as _impl

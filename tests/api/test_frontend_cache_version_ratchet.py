@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '584',
+        'all-views.css': '585',
         'api.js': '47',
         'app.css': '33',
         'app.js': '413',
@@ -167,12 +167,8 @@ def test_register_and_forgot_agree():
 # 2026-12-28（同步 dev 77d25e0f51 并集）：dev 侧 view 样式改动与 492 档并集，再抬一档 492→493，重算指纹。
 # 2026-12-28（同步 dev 49ac40e637 并集）：dev 侧 TinyPager/分页器共享 CSS 与 PR 侧 ObservabilityView 样式并集，525→526，重算指纹。
 # 2026-12-29（第 6 轮复审整改）：删除 AccountView/AccountApiKeys 未引用模板与旧个人权限块，源指纹变化，抬一档 563→564，重算指纹。
-# 2026-12-30：自动化详情工作分支改为可搜索下拉（AGSearchSelect），组件样式进 ag-ui 聚合，源指纹变化，抬一档 579→580，重算指纹。
-# 2026-12-30：AGSearchSelect 弹层按实际高度翻转定位并去掉原生搜索清除按钮，源指纹变化，再抬一档 580→581，重算指纹。
-# 2026-12-30：对话页移除流式「思考中」气泡，删 ChatView 的 bubble 样式，源指纹变化，抬一档 581→582，重算指纹。
-# 2026-12-30：新建/编辑自动化弹窗的分支选择同样换成可搜索下拉，AGSearchSelect 弹层抬到模态之上，源指纹变化，抬一档 582→583，重算指纹。
-# 2026-12-30：AGSearchSelect 弹层宽度改为与触发器同宽，源指纹变化，抬一档 583→584，重算指纹。
-ALL_VIEWS = ('584', '026fd7e184aeb36d')
+# 2026-12-30（同步 gitcode/dev 并集）：dev 侧 view 样式改动与 PR 侧 AGSearchSelect/ChatView/RuntimesView 样式并集，再抬一档 584→585，重算指纹。
+ALL_VIEWS = ('585', '0dce26aea78a71a7')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

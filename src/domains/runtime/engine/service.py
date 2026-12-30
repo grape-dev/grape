@@ -2784,7 +2784,7 @@ def _enqueue_target_is_sandbox(runtime_id, pool_engine_ids: str = "") -> bool:
             _ids = []
     if not _ids:
         return False
-    from src.domains.runtime.engine.provider_check import _MANAGED_RUNTIME_TYPES
+    from src.domains.runtime.engine.provider_check import MANAGED_RUNTIME_TYPES
     try:
         with db_lock:
             c = _rt_db.cursor()
@@ -2792,7 +2792,7 @@ def _enqueue_target_is_sandbox(runtime_id, pool_engine_ids: str = "") -> bool:
             _rows = c.execute(
                 f"SELECT COALESCE(runtime_type,'') FROM agent_runtimes WHERE id IN ({_ph})",
                 _ids).fetchall()
-        return any(str(r[0] or "").strip().lower() in _MANAGED_RUNTIME_TYPES
+        return any(str(r[0] or "").strip().lower() in MANAGED_RUNTIME_TYPES
                    for r in _rows)
     except Exception as e:
         log.warning(f"enqueue: sandbox runtime probe failed runtime_id={runtime_id}: {e}")
@@ -7559,12 +7559,14 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                 log.warning(f"requeue_task: mark requeue guard failed for {task_id}: {_ge}")
         if ret and errors_extra:
             try:
+                from src.domains.runtime.agents.failure_info import (
+                    stamp_session_start_failures)
                 from src.domains.runtime.engine.transient_retry import (
                     parse_task_errors, _prune_task_errors)
                 _row = c.execute("SELECT errors FROM agent_tasks WHERE id=?",
                                  (task_id,)).fetchone()
                 _entries = parse_task_errors(_row[0] if _row else None)
-                for _e in errors_extra:
+                for _e in stamp_session_start_failures(errors_extra, row[2]):
                     if _e not in _entries:
                         _entries.append(_e)
                 c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
@@ -11497,6 +11499,7 @@ def _fail_task_skill_mismatch_converge(state):
 
 def _fail_task_errors_and_status_update(state):
     state.err_log, state.err_struct = _format_failure_error(state.error)
+    _started_at = str((state.task or {}).get("started_at") or "").strip()
     _new_err = str(state.error) if state.error else ""
     if state.err_struct is not None:
         _new_err = {"error_code": "WORKSPACE_BASELINE_MISMATCH",
@@ -11530,6 +11533,18 @@ def _fail_task_errors_and_status_update(state):
         # Issue #4767：无结构化异常对象时，worker 显式上报的 error_code 升级为
         # 结构化 errors 条目（与 TRANSIENT_RETRY_* 同构，可按 error_code 检索）。
         _new_err = {"error_code": str(state.error_code), "message": state.err_log}
+    from src.domains.runtime.agents.failure_info import (
+        SESSION_PHASE, SESSION_START_FAILURE_CODES, redact_failure_text)
+    if (isinstance(_new_err, dict)
+            and str(_new_err.get("error_code") or "").strip().lower()
+            in SESSION_START_FAILURE_CODES):
+        _session_code = str(_new_err.get("error_code") or "").strip().lower()
+        _new_err.setdefault("phase", SESSION_PHASE)
+        _new_err.setdefault("reason", _session_code)
+        _new_err["message"] = redact_failure_text(
+            _new_err.get("message") or state.err_log)
+        if _started_at:
+            _new_err.setdefault("started_at", _started_at)
     # Issue #6696：信号终止归因与重派判定落 agent_tasks.errors（只新增结构化条目）。
     _term_extra = []
     try:

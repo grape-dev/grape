@@ -6,7 +6,9 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
 from src.kernel.issue_ident import is_native_issue_ident, normalize_issue_ident
+from src.domains.runtime.engine.provider_check import MANAGED_RUNTIME_TYPES
 from src.api.pipeline_constants import (
     PAUSED_ISSUE_STATUSES,
     QA_INFRA_ERROR_RETRY_REASON,
@@ -264,18 +266,67 @@ UNREVIEWED_HEAD_REASON = "unreviewed_new_head"
 UNPROCESSED_REVIEW_REASON = "unprocessed_review"
 
 INFRA_EVICT_CAUSE = "sandbox_evict"
-_INFRA_EVICTION_ERROR_TYPES = frozenset(
-    {"sandboxevicted", "unknowntermination", "daemonshutdown"})
+_INFRA_EVICTION_ERROR_TYPES = frozenset({"sandboxevicted"})
+_AMBIGUOUS_EVICTION_ERROR_TYPES = frozenset({"unknowntermination", "daemonshutdown"})
 _INFRA_EVICTION_MARKS = (
     "sandbox_evict", "sandbox evict", "sandboxevicted", "sandbox evicted",
     "suspected oom", "oom-killer", "oom_reaper", "oom_killed", "oom killed",
     "out of memory", "killed by sigkill", "cause=sandbox_evict",
+)
+_AMBIGUOUS_EVICTION_MARKS = (
     "cause=unknown_termination", "host shutdown", "host_shutdown",
 )
+_LOCAL_SANDBOX_MARKS = frozenset({"", "bwrap", "local", "none", "disabled"})
+# NOTE (QA F2, PR #5283): runtime_type values are a closed vocabulary shared
+# with provider_check.normalize_runtime_type(); import the single source of
+# truth instead of duplicating the set. `provider` / `sandbox_provider` is a
+# different, open-ended vocabulary (e.g. cubesandbox, s2, 88-sandbox, ...), so
+# it intentionally stays a local-mark blacklist: any unknown provider name is
+# treated as cloud evidence rather than silently falling back to local.
 _OOM_WORD_RE = re.compile(r"(?<![a-z])oom(?![a-z])")
 
 
-def classify_infra_failure(failure_info=None, exit_code=None, result="") -> dict:
+def _task_sandbox_evidence(task) -> bool:
+    t = task if isinstance(task, dict) else {}
+    provider = str(t.get("sandbox_provider") or t.get("provider") or "").strip().lower()
+    if provider not in _LOCAL_SANDBOX_MARKS:
+        return True
+    runtime_type = str(t.get("runtime_type") or "").strip().lower()
+    if runtime_type in MANAGED_RUNTIME_TYPES:
+        return True
+    raw = t.get("runtime_info")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except (json.JSONDecodeError, TypeError, ValueError) as e:
+            log.debug(f"[watchdog-redispatch] runtime_info parse failed task={t.get('id')}: "
+                      f"{type(e).__name__}: {e}")
+            raw = {}
+    return isinstance(raw, dict) and any(
+        raw.get(k) for k in ("provider_id", "platform", "template_id"))
+
+
+def _has_sandbox_evidence(failure_info, task=None, sandbox_record=None) -> bool:
+    info = failure_info if isinstance(failure_info, dict) else {}
+    sid = str(info.get("sandbox_id") or "").strip()
+    if sid and sid.lower() not in ("null", "none"):
+        return True
+    if _task_sandbox_evidence(task):
+        return True
+    if callable(sandbox_record):
+        try:
+            return bool(sandbox_record())
+        except DB_ERRORS as e:
+            _tid = (task or {}).get("id") if isinstance(task, dict) else ""
+            log.warning(f"[watchdog-redispatch] sandbox record evidence lookup failed "
+                        f"task={_tid}: {type(e).__name__}: {e}")
+            return False
+    # Non-callable truthy values are a caller mistake, not evidence (QA F3).
+    return False
+
+
+def classify_infra_failure(failure_info=None, exit_code=None, result="",
+                           task=None, sandbox_record=None) -> dict:
     info = failure_info if isinstance(failure_info, dict) else {}
     error_type = str(info.get("error_type") or "").strip().lower()
     message = str(info.get("message") or "")
@@ -290,10 +341,18 @@ def classify_infra_failure(failure_info=None, exit_code=None, result="") -> dict
             return {"infra": True, "cause": "oom", "evidence": "text:oom"}
         return {"infra": True, "cause": INFRA_EVICT_CAUSE,
                 "evidence": f"error_type={info.get('error_type')}"}
+    if error_type in _AMBIGUOUS_EVICTION_ERROR_TYPES and _has_sandbox_evidence(
+            info, task=task, sandbox_record=sandbox_record):
+        return {"infra": True, "cause": INFRA_EVICT_CAUSE,
+                "evidence": f"error_type={info.get('error_type')}"}
     for mark in _INFRA_EVICTION_MARKS:
         if mark in text:
             cause = "oom" if "oom" in mark or "out of memory" in mark else INFRA_EVICT_CAUSE
             return {"infra": True, "cause": cause, "evidence": f"text:{mark}"}
+    for mark in _AMBIGUOUS_EVICTION_MARKS:
+        if mark in text and _has_sandbox_evidence(
+                info, task=task, sandbox_record=sandbox_record):
+            return {"infra": True, "cause": INFRA_EVICT_CAUSE, "evidence": f"text:{mark}"}
 
     code = exit_code
     if code is None:

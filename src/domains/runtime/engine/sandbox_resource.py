@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
 
 STATS_CODE = "SANDBOX_RESOURCE_STATS"
 CORRECTED_CODE = "SANDBOX_RESOURCE_CORRECTED"
@@ -64,8 +65,26 @@ def _marker(text: Any) -> str:
     return ""
 
 
+def _has_cloud_sandbox_record(task_id: Any) -> bool:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    try:
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT 1 FROM grape_t_cloud_sandboxes WHERE task_id=? LIMIT 1",
+                (tid,)).fetchone()
+        return bool(row)
+    except DB_ERRORS as e:
+        log.warning(f"sandbox_resource: cloud sandbox record lookup failed "
+                    f"task={tid}: {type(e).__name__}: {e}")
+        return False
+
+
 def classify_failure(failure_info: Optional[dict] = None, *,
-                     error: Any = "", exit_code: Any = None) -> Dict[str, Any]:
+                     error: Any = "", exit_code: Any = None,
+                     task: Optional[dict] = None, sandbox_record: Any = None) -> Dict[str, Any]:
     info = failure_info if isinstance(failure_info, dict) else {}
     _et = str(info.get("error_type") or "")
     _msg = str(info.get("message") or "")
@@ -73,7 +92,8 @@ def classify_failure(failure_info: Optional[dict] = None, *,
     if not _reason:
         try:
             from src.api.watchdog_redispatch_guard import classify_infra_failure
-            _ev = classify_infra_failure(info, exit_code=exit_code, result=str(error or ""))
+            _ev = classify_infra_failure(info, exit_code=exit_code, result=str(error or ""),
+                                        task=task, sandbox_record=sandbox_record)
         except Exception:
             _ev = {"infra": False}
         if _ev.get("infra"):
@@ -257,7 +277,9 @@ def _evict_attempts(task_id: str) -> int:
 
 def handle_task_failure(task_id: str, task: Optional[dict], *, failure_info: Optional[dict] = None,
                         error: Any = "", exit_code: Any = None) -> Optional[str]:
-    cls = classify_failure(failure_info, error=error, exit_code=exit_code)
+    cls = classify_failure(failure_info, error=error, exit_code=exit_code,
+                           task=task,
+                           sandbox_record=lambda: _has_cloud_sandbox_record(task_id))
     if not cls.get("infra"):
         return None
     status = str((task or {}).get("status") or "")
@@ -334,10 +356,30 @@ def correct_failed_tasks(runtime_ids: Optional[List[int]] = None, dry_run: bool 
                     log.debug(f"sandbox_resource: parse failure_info failed "
                               f"seq={_seq}: {_pe}")
 
+    cloud_ids: set = set()
+    _tids = [str(tid) for tid, _s, _e, _r in rows if str(tid or "").strip()]
+    for _i in range(0, len(_tids), 500):
+        _chunk = _tids[_i:_i + 500]
+        try:
+            with cursor_for("runtime") as c:
+                _q = ("SELECT DISTINCT task_id FROM grape_t_cloud_sandboxes "
+                      "WHERE task_id IN (" + ",".join("?" for _ in _chunk) + ")")
+                for (_tid,) in (c.execute(_q, tuple(_chunk)).fetchall() or []):
+                    cloud_ids.add(str(_tid or "").strip())
+        except DB_ERRORS as e:
+            # Degrade in the same direction as _has_cloud_sandbox_record():
+            # a DB failure must not abort the whole correction batch; the
+            # affected chunk simply contributes no cloud-sandbox evidence.
+            log.warning(
+                f"sandbox_resource: batch cloud sandbox lookup failed "
+                f"chunk={_i // 500} size={len(_chunk)}: {type(e).__name__}: {e}")
+            continue
+
     pending: List[tuple] = []
     for tid, event_seq, errors_raw, row_rid in rows:
         info = infos.get(event_seq) or {}
-        cls = classify_failure(info, error="", exit_code=info.get("exit_code"))
+        cls = classify_failure(info, error="", exit_code=info.get("exit_code"),
+                               sandbox_record=lambda _tid=tid: str(_tid or "").strip() in cloud_ids)
         if not cls.get("infra"):
             continue
         ids.append(tid)

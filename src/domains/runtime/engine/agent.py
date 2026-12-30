@@ -3055,15 +3055,14 @@ def backend_for_engine(engine_name: str | None = "") -> str:
 
 def _scan_local_skills() -> list[dict]:
     import os as _os
-    from src.domains.runtime.engine.os_adapter import engine_skill_dirs, extra_skill_dirs
+    from src.domains.runtime.engine.os_adapter import (
+        engine_skill_dirs, extra_skill_dirs, engine_skill_dir_keys,
+    )
 
-    engine_dirs = {
-        "hermes": engine_skill_dirs("hermes"),
-        "opencode": engine_skill_dirs("opencode"),
-        "codearts": engine_skill_dirs("codearts"),
-        "hwcloud": engine_skill_dirs("hwcloud"),
-        "aishell-dsh": engine_skill_dirs("dsh"),
-    }
+    # per-engine 专属 skill 目录（跨平台）——键由 os_adapter 统一登记表提供，
+    # 台账与详扫共用同一份键，禁止再内嵌手写副本（副本表曾漏 aishell-dsh，
+    # 见 Issue #6243 REQ-D14）。
+    engine_dirs = {k: engine_skill_dirs(k) for k in engine_skill_dir_keys()}
 
     extra_dirs = extra_skill_dirs()
 
@@ -3117,21 +3116,17 @@ def _scan_local_skills_with_detail(engine_type: str) -> list[dict]:
             skill_names = entry.get("skills") or []
             break
 
-    home = _os.path.expanduser("~")
-    engine_dirs = {
-        "hermes": [_os.path.join(home, ".hermes", "skills")],
-        "opencode": [_os.path.join(home, ".config", "opencode", "skills")],
-        "codearts": [_os.path.join(home, ".codeartsdoer", "cli-data", "system", "skills")],
-        "hwcloud": [_os.path.join(home, ".agents", "skills"),
-                    _os.path.join(home, ".hwcloud", "skills")],
-    }
-    extra = _os.environ.get("RUNTIME_EXTRA_SKILL_DIRS", "")
-    scan_dirs = list(engine_dirs.get(engine_key, []))
-    if extra:
-        for d in extra.split(":"):
-            d = d.strip()
-            if d and _os.path.isdir(d):
-                scan_dirs.append(d)
+    # 扫描根直接取 os_adapter.engine_skill_dirs 单一来源：详扫与 worker 台账
+    # 同口径，不在此维护手写副本表（副本表曾漏 opencode 的 ~/.agents/skills
+    # 与 aishell-dsh 整键，导致详扫解析不到实载技能，Issue #6243/#5235）。
+    # 额外目录复用 os_adapter.extra_skill_dirs()（os.pathsep 跨平台分隔），
+    # 禁止本地硬编码 ":"（Windows 会与 ";" 分叉）。
+    from src.domains.runtime.engine.os_adapter import (
+        engine_skill_dirs as _engine_skill_dirs,
+        extra_skill_dirs as _extra_skill_dirs,
+    )
+    scan_dirs = list(_engine_skill_dirs(engine_key))
+    scan_dirs.extend(_extra_skill_dirs())
 
     skill_details = []
     for sname in skill_names:
@@ -3283,8 +3278,76 @@ def take_task_term_cause(tid: str) -> dict | None:
     return _task_term_causes.pop(tid, None) if tid else None
 
 
+def register_result_term_cause(tid: str, result) -> None:
+    """done(exit<0) 上报前：执行结果机器字段转结构化 cause 登记（Issue #6094 F2）。
+
+    云沙箱静默超时等终止点在 done dict 携带 ``term_cause`` 机器字段
+    （TERM_CAUSES 之一）；此处转登记供 task_term_cause_report_prefix 优先消费，
+    文案推断退为最后兜底。非 dict / 无字段 / 非法标签 / 非负退出码一律跳过；
+    已有登记不覆盖（worker 侧终止点先到先得，如 watchdog 已登记 task_timeout）。
+    """
+    if not tid or not isinstance(result, dict):
+        return
+    try:
+        _exit = int(result.get("exit_code"))
+    except (TypeError, ValueError):
+        return
+    if _exit >= 0 or tid in _task_term_causes:
+        return
+    from src.domains.runtime.agents.failure_info import TERM_CAUSES
+    _cause = str(result.get("term_cause") or "").strip()
+    if _cause not in TERM_CAUSES:
+        return
+    _task_term_causes[tid] = {
+        "cause": _cause,
+        "detail": str(result.get("term_cause_detail") or "")[:200],
+    }
+
+
+_REPORT_TIMEOUT_STRONG_SIGNS = (
+    "timed out after", "silent timeout", "task timeout", "任务超时")
+
+
+def _infer_report_text_term_cause(exit_code, text: str = "") -> str:
+    """上报文本的受限 cause 推断（Issue #6094 F2：文案仅最后兜底）。
+
+    只认两类强证据：显式 ``cause=`` 标签（parse_term_cause 严格模式）与强超时
+    签名（timed out after / silent timeout / task timeout / 任务超时）＋原有
+    cancel/daemon 线索。弱 ``timeout`` 子串（connection timeout / 上游 RPC
+    timeout 等无关文案）不再归 task_timeout，防误归因污染超时统计。无强证据
+    返回空串（交 sandbox_evict 兜底）；非负 exit_code 一律空串。
+    """
+    try:
+        _code = int(exit_code)
+    except (TypeError, ValueError):
+        return ""
+    if _code >= 0:
+        return ""
+    from src.domains.runtime.agents.failure_info import parse_term_cause
+    _label = parse_term_cause(text)
+    if _label:
+        return _label
+    low = str(text or "").lower()
+    if any(k in low for k in _REPORT_TIMEOUT_STRONG_SIGNS):
+        return "task_timeout"
+    if "cancel" in low or "取消" in low or ("终止" in low and "人工" in low):
+        return "user_cancel"
+    if "daemon" in low or "shutdown" in low:
+        return "daemon_shutdown"
+    return ""
+
+
 def task_term_cause_report_prefix(tid: str, exit_code, text: str = "",
                                   errors=None) -> str:
+    """done(exit<0) 上报文本的 cause 前缀构造（取出即消费登记）。
+
+    - 结构化登记优先（worker 侧终止点 record / 执行结果机器字段转登记）；
+    - 无登记时文案推断仅作最后兜底并显式标注降级（且只认显式 cause= 标签与
+      强超时签名，弱 timeout 子串不归因——Issue #6094 F2）；
+    - 文本已携带 cause 标签 → 返回空串（不重复前缀）；
+    - 非负退出码一律返回空串（信号归因只对负数退出码有意义）；
+    - 无 text 时把 errors 头两条附进前缀（引擎侧归因一并上报，QA 验收：errors 可读）。
+    """
     from src.domains.runtime.agents.failure_info import build_term_cause_text
     try:
         _exit = int(exit_code)
@@ -3299,10 +3362,18 @@ def task_term_cause_report_prefix(tid: str, exit_code, text: str = "",
     if "cause=" in _joined:
         return ""
     rec = take_task_term_cause(tid) or {}
-    cause = rec.get("cause") or "unknown_termination"
+    cause = rec.get("cause")
+    _from_text = False
+    if not cause:
+        # Issue #6094：无登记时才做文案推断（最后兜底）；无强证据 → dev 兜底 unknown_termination。
+        cause = _infer_report_text_term_cause(_exit, _joined)
+        _from_text = bool(cause)
+        cause = cause or "unknown_termination"
     prefix = build_term_cause_text(cause, _exit)
     if rec.get("detail"):
         prefix += f" ({rec['detail']})"
+    elif _from_text:
+        prefix += " (inferred from error text)"
     _err_bits = [str(e or "").strip() for e in (errors or [])[:2] if str(e or "").strip()]
     if not str(text or "").strip() and _err_bits:
         prefix += " | " + "; ".join(_err_bits)
@@ -3600,14 +3671,26 @@ async def _stream_runtime_async(*args, **kwargs):
                         import time as _t
                         _t.sleep(0.001)
         except Exception as e:
+            from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure as _is_sf
+            from src.domains.runtime.agents.failure_info import (
+                SESSION_START_SPAWN_FAILED, session_start_failure_entry)
             _prefix = "engine stream crashed" if _yielded else "engine start failed"
             _reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             log.error(f"stream_runtime producer error: {_prefix}: {_reason}")
+            _msg = f"{_prefix}: {_reason}"
+            _code = ""
+            _diagnostics = []
+            if not _yielded and (_is_sf(e) or isinstance(e, OSError)):
+                _code = SESSION_START_SPAWN_FAILED
+                _diagnostics = [session_start_failure_entry(_code, _msg)]
+                _msg = _diagnostics[0]["message"]
             q.put(("done", {
-                "_error": f"{_prefix}: {_reason}",
+                "_error": _msg,
                 "exit_code": -1,
                 "text": "",
-                "errors": [f"{_prefix}: {_reason}"],
+                "errors": [_msg],
+                "_error_code": _code,
+                "diagnostics": _diagnostics,
             }))
         finally:
             q.put(sentinel)
@@ -5129,8 +5212,13 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 _res.dispose()
             except Exception:
                 pass
-            return {"_error": _sess_msg, "_error_code": "ENGINE_SESSION_CONFLICT",
-                    "_started": False}
+            from src.domains.runtime.agents.failure_info import (
+                session_start_failure_entry_for_reason)
+            _sess_entry = session_start_failure_entry_for_reason(
+                _sess_reason, _sess_msg)
+            return {"_error": _sess_entry["message"],
+                    "_error_code": _sess_entry["error_code"],
+                    "_started": False, "diagnostics": [_sess_entry]}
         _engine_session_id = str((_sess_res or {}).get("session_id") or "")
         if _engine_session_id:
             env["GRAPE_ENGINE_SESSION_ID"] = _engine_session_id
@@ -6754,8 +6842,27 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _errs = _result.get("errors") or []
                             _self_reported_error = bool(_result.get("self_reported_error"))
                             _task_errors_report = _report_error_evidence(_result)
+                            _session_exit_code = ""
+                            if (not str(_result.get("oc_session_id") or "").strip()
+                                    and _exit not in (0, None)
+                                    and not (int(_result.get("text_count") or 0)
+                                             + int(_result.get("tool_count") or 0))
+                                    and not (_result.get("error_code") or "")):
+                                from src.domains.runtime.agents.failure_info import (
+                                    SESSION_START_PROCESS_EXITED,
+                                    session_start_failure_entry)
+                                _session_exit_code = SESSION_START_PROCESS_EXITED
+                                _task_errors_report = list(_task_errors_report) + [
+                                    session_start_failure_entry(
+                                        _session_exit_code,
+                                        f"engine exited rc={_exit} before session start")]
+                            # Issue #6094 F2：执行结果携带的结构化终止原因机器字段
+                            # （云沙箱静默超时等终止点）→ 转登记，供下方
+                            # apply_term_cause_to_report 优先消费；文案推断退为兜底。
+                            register_result_term_cause(_tid, _result)
                             if _exit == 0 and not _text and _errs:
                                 await _do_report("failed", f"engine errors: {'; '.join(_errs[:3])}", _exit,
+                                                 error_code=_session_exit_code,
                                                  task_errors=_task_errors_report)
                             elif _exit != 0 and not _text:
                                 _stderr_hint = _failure_stderr_hint(_result)
@@ -6770,6 +6877,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 else:
                                     _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
                                 await _do_report("failed", _msg, _exit,
+                                                 error_code=_session_exit_code,
                                                  task_errors=_task_errors_report)
                             else:
                                 if _self_reported_error:

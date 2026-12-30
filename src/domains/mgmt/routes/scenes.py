@@ -864,13 +864,22 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     if row:
         name = row[0] or row[1] or name
         try:
-            from src.domains.runtime.public import engine_health_ok, derive_runtime_health
+            from src.domains.runtime.public import (
+                engine_health_ok, heartbeat_failure_reason)
             reachable = engine_health_ok(row[2], row[3], row[4], row[5], row[6])
             reachability = "reachable" if reachable else "unreachable"
             if not reachable:
-                _state = derive_runtime_health(row[3] or "", row[6])
-                reason = f"物理不可达（引擎状态：{_state}，心跳/探活失败）"
-                health_reason = "unreachable"
+                # Issue #6556 REQ-D14：原因码与 health_scorer 单一词表对齐——
+                # 心跳判据共用 heartbeat_failure_reason（失联 heartbeat_lost /
+                # 过期 heartbeat_expired），心跳达标却判否来自健康位或探活 →
+                # probe_failed。本机直连引擎不参与远端心跳（probe 周期长于阈值），
+                # 其 status 在线即按健康位判否归因。
+                if row[2]:
+                    health_reason = (heartbeat_failure_reason(
+                        row[3] or "", row[6]) or "probe_failed")
+                else:
+                    _online = (row[3] or "") in ("online", "active")
+                    health_reason = "probe_failed" if _online else "heartbeat_lost"
         except Exception as _he:
             # Issue #4506 复审 Optional：可达性派生失败同属健康数据缺失，
             # 必须与健康分读取失败同口径落入 degraded_nodes，不能被聚合判空。

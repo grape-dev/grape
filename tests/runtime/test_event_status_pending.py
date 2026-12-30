@@ -133,7 +133,7 @@ class TestHeartbeatLocalEngine:
     def _fetch(self, rid):
         with patch.object(health_scorer, "_db", lambda: db), \
              patch.object(health_scorer, "_lock", lambda: db_lock):
-            return health_scorer._fetch_heartbeat(rid)
+            return health_scorer._fetch_heartbeat(rid)[0]
 
     def test_local_engine_stale_heartbeat_still_alive(self):
         from datetime import datetime, timedelta
@@ -156,8 +156,8 @@ class TestHeartbeatLocalEngine:
     def test_engine_not_exist_lost(self):
         with patch.object(health_scorer, "_db", lambda: db), \
              patch.object(health_scorer, "_lock", lambda: db_lock):
-            result = health_scorer._fetch_heartbeat(969999)
-        assert result is False
+            result, reason = health_scorer._fetch_heartbeat(969999)
+        assert result is False and reason == "heartbeat_lost"
 
 
 class TestMigrateEventStatusPending:

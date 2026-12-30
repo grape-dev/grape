@@ -1,7 +1,7 @@
 import os
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -85,9 +85,59 @@ class TestPhysicallyUnreachable:
         assert status["all_offline"] is True
         entry = next(e for e in status["engines"] if e["id"] == rid)
         assert entry["reachability"] == "unreachable"
-        assert "物理不可达" in entry["reason"]
+        # 心跳超阈值/status 非在线 → 真失联，文案由前端词条渲染
+        assert entry["health_reason"] == "heartbeat_lost"
+        assert entry["reason"] == ""
+        # 健康分字段恒在（结构化返回 {health_score, reachability, reason}）
         assert entry["health_score"] == 100
         assert status["low_score_nodes"] == []
+
+
+class TestUnreachableReasonCodes:
+    """Issue #6556：不可达原因码按心跳事实分列，心跳达标不算失联。"""
+
+    def test_fresh_heartbeat_health_bit_denied_is_probe_failed(self, client):
+        """Issue #6556 REQ-D14：心跳达标但健康位判否 → probe_failed（不再出 engine_unhealthy）。"""
+        from src.domains.mgmt.routes.scenes import _engine_health_entry
+        from src.kernel.session_manager import db, db_lock
+        now = datetime.now(timezone.utc).isoformat()
+        with db_lock:
+            c = db.cursor()
+            c.execute("INSERT INTO agent_runtimes "
+                      "(name, display_name, credential_id, status, healthy, installed, last_seen_at) "
+                      "VALUES ('i3508-rt-unhealthy', '健康位判否', 1, 'online', 0, 1, ?)", (now,))
+            db.commit()
+            c.execute("SELECT id FROM agent_runtimes WHERE name='i3508-rt-unhealthy'")
+            rid = c.fetchone()[0]
+        entry = _engine_health_entry(rid, "qa")
+        assert entry["reachability"] == "unreachable"
+        assert entry["health_reason"] == "probe_failed"
+        assert entry["reason"] == ""
+
+    def test_stale_heartbeat_is_heartbeat_expired(self, client):
+        """Issue #6556 REQ-D14：心跳过期（status 在线但 last_seen 超阈值）→ heartbeat_expired。"""
+        from src.domains.mgmt.routes.scenes import _engine_health_entry
+        from src.kernel.session_manager import db, db_lock
+        stale = (datetime.now(timezone.utc)
+                 - timedelta(seconds=600)).isoformat()
+        with db_lock:
+            c = db.cursor()
+            c.execute("INSERT INTO agent_runtimes "
+                      "(name, display_name, credential_id, status, healthy, installed, last_seen_at) "
+                      "VALUES ('i3508-rt-expired', '心跳过期', 1, 'online', 1, 1, ?)", (stale,))
+            db.commit()
+            c.execute("SELECT id FROM agent_runtimes WHERE name='i3508-rt-expired'")
+            rid = c.fetchone()[0]
+        try:
+            entry = _engine_health_entry(rid, "qa")
+            assert entry["reachability"] == "unreachable"
+            assert entry["health_reason"] == "heartbeat_expired"
+        finally:
+            with db_lock:
+                c = db.cursor()
+                c.execute("DELETE FROM runtime_health_scores WHERE runtime_id=?", (rid,))
+                c.execute("DELETE FROM agent_runtimes WHERE id=?", (rid,))
+                db.commit()
 
 
 class TestHealthScoreLow:

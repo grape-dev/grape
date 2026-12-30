@@ -1734,6 +1734,13 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                       f"detached_from_scenes_at='' WHERE id IN ({ph}) AND credential_id=? "
                       f"AND COALESCE(installed,1)!=0",
                       [now] + body.runtime_ids + [credential_id])
+            # worker 上报的引擎探测结果写入 DB（probe_* 列已由 db_setup.py 自动迁移添加）
+            # Issue #490：按 last_probe 幂等去重——同一观测（相同 last_probe）重放只刷新状态，
+            # 失败重放不递增 probe_fail_count，避免心跳重放导致计数虚增与 Runtime 误摘除。
+            # Issue #6556：ok 重放与主观测 ok 同口径清零 probe_fail_count/probe_spawn_fail_count
+            # 并把 healthy 置回 1（幂等仅约束“重放当新观测”的累加语义）；healthy 是「当前可用性状态位」，
+            # 按本次观测真实结果落值（见重放分支），否则长任务期间 last_probe 不变 → 每次 ok
+            # 上报都被去重吃掉 → healthy 停在 0 且无自愈路径（健康分恒 0 + 误报 heartbeat_lost）。
             if body.probe_results:
                 for _pname, _pdata in body.probe_results.items():
                     _pstatus = (_pdata.get("status") or "pending") if isinstance(_pdata, dict) else "pending"
@@ -1761,12 +1768,29 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                         (_prid,)).fetchone()
                     _existing_last = (_existing_last[0] if _existing_last else "") or ""
                     if _plast and _plast == _existing_last:
-                        c.execute(
-                            "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, probe_last=?, "
-                            "probe_error=?, probe_reason=? "
-                            "WHERE id=?",
-                            (_pstatus, _platency, _plast, _perror, _preason, _prid)
-                        )
+                        # 相同观测重放：probe_* 字段值相同（幂等），不把重放当新观测累加连败；
+                        # 失败重放不升级健康位（重放单次 fail 不足以摘引擎，#3928）。
+                        # Issue #6556：ok 重放与主观测 ok 同口径清零失败计数——否则自愈后计数
+                        # 停在阈值前一位，下一条新 fail 即置 healthy=0，「连续 2 次」在自愈
+                        # 路径退化为 1 次。probe_ok_streak 只由新观测 ok 分支的 note_probe_ok
+                        # 推进：重放不是新探活，不能按心跳频率累计恢复次数，场景加回的推进
+                        # 路径仍是新观测。
+                        if _pstatus == "ok":
+                            c.execute(
+                                "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, "
+                                "probe_last=?, probe_error=?, probe_reason=?, "
+                                "probe_fail_count=0, probe_spawn_fail_count=0, "
+                                "healthy=CASE WHEN COALESCE(installed,1)=0 THEN healthy ELSE 1 END "
+                                "WHERE id=?",
+                                (_pstatus, _platency, _plast, _perror, _preason, _prid)
+                            )
+                        else:
+                            c.execute(
+                                "UPDATE agent_runtimes SET probe_status=?, probe_latency=?, "
+                                "probe_last=?, probe_error=?, probe_reason=? "
+                                "WHERE id=?",
+                                (_pstatus, _platency, _plast, _perror, _preason, _prid)
+                            )
                         continue
                     if _prid and not _concurrent:
                         try:
@@ -3527,9 +3551,13 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
     _active_whitelist_raw = set((body.active_task_ids if body else []) or [])
     from src.domains.runtime.agents.failure_info import (
         ENGINE_START_FAILURE_ERROR_TYPE, claim_no_session_fail_seconds,
-        engine_never_started, engine_start_failure_text)
+        engine_session_never_started, engine_start_failure_text,
+        session_start_failure_status)
     CLAIM_NO_SESSION_FAIL_SECONDS = claim_no_session_fail_seconds()
     RECENT_MESSAGE_ACTIVE_SECONDS = int(os.environ.get("RUNTIME_RECENT_MESSAGE_ACTIVE_SECONDS", "180"))
+    from src.domains.runtime.engine.no_session_redispatch import (
+        CLAIMED_TASK_STATUS_SQL, NoSessionFailureRecordError,
+        handle_no_session_eviction)
     recovered, skipped_active, force_failed, skipped_young = [], [], [], []
     _fail_reason_by_tid: dict[str, str] = {}
     _fail_error_type_by_tid: dict[str, str] = {}
@@ -3548,15 +3576,16 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
             "COALESCE(t.runtime_session_id,''), "
             "(SELECT MAX(m.created_at) FROM task_messages m WHERE m.task_id=t.id), "
             "COALESCE(t.pool_tag,''), COALESCE(t.pool_agent_type,''), "
-            f"COALESCE(t.agent_type,''), {_recovery_expr} "
-            "FROM agent_tasks t WHERE t.runtime_id=? AND t.status IN ('dispatched','running')",
+            f"COALESCE(t.agent_type,''), {_recovery_expr}, COALESCE(t.errors,'') "
+            f"FROM agent_tasks t WHERE t.runtime_id=? "
+            f"AND t.status IN ({CLAIMED_TASK_STATUS_SQL})",
             (runtime_id,))
         rows = c.fetchall()
         _seq_by_tid = {}
-        for tid, attempts, rid, ev_seq, _sa, _ca, _rs, _lm, _pt, _pat, _at, _rec in rows:
+        for tid, attempts, rid, ev_seq, _sa, _ca, _rs, _lm, _pt, _pat, _at, _rec, _errs in rows:
             _seq_by_tid[tid] = ev_seq
         for (tid, attempts, rid, _ev_seq, started_at, created_at, _rsid, _last_msg,
-             _pool_tag, _pool_type, _agent_type, _recovery) in rows:
+             _pool_tag, _pool_type, _agent_type, _recovery, _raw_errors) in rows:
             if tid in _active_whitelist:
                 skipped_active.append(tid)
                 skipped_active_reason[tid] = "active_whitelist"
@@ -3576,25 +3605,63 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
                     _age_seconds = (_now - _age_dt0).total_seconds()
                 except Exception:
                     _age_seconds = None
-            if engine_never_started(_rsid, _last_msg) and _age_seconds is not None \
-                    and _age_seconds >= CLAIM_NO_SESSION_FAIL_SECONDS:
-                _fail_txt = engine_start_failure_text(
-                    _age_seconds, CLAIM_NO_SESSION_FAIL_SECONDS)
-                _upd = c.execute(
-                    "UPDATE agent_tasks SET status='failed', attempts=?, "
-                    "result_text=?, completed_at=? WHERE id=? "
-                    "AND status IN ('dispatched','running') AND COALESCE(started_at,'')=?",
-                    ((attempts or 0) + 1, _fail_txt, _now.isoformat(), tid,
-                     started_at or ""))
-                if not (getattr(_upd, "rowcount", 0) or 0):
+            _session_status = session_start_failure_status(
+                _raw_errors, started_at=started_at)
+            _aged_no_session = (
+                engine_session_never_started(
+                    _rsid, _last_msg, _raw_errors, started_at)
+                and _age_seconds is not None
+                and _age_seconds >= CLAIM_NO_SESSION_FAIL_SECONDS)
+            if _session_status or _aged_no_session:
+                _detail = (
+                    f"task {tid} worker reported {_session_status}"
+                    if _session_status else
+                    f"task {tid} no engine session for "
+                    f">{CLAIM_NO_SESSION_FAIL_SECONDS}s")
+                try:
+                    _outcome = handle_no_session_eviction(
+                        c, tid, rid, _seq_by_tid.get(tid), _raw_errors,
+                        started_at=started_at, attempt=attempts or 0,
+                        detail=_detail)
+                except NoSessionFailureRecordError as _nfe:
+                    log.warning(
+                        f"recover-orphans: record no-session failure task "
+                        f"{tid} failed: {_nfe}")
+                    try:
+                        c.connection.rollback()
+                    except Exception as _rbe:
+                        log.warning(
+                            f"recover-orphans: rollback failed: {_rbe}")
+                    return {
+                        "message": "orphans recovery aborted: no-session "
+                                   "failure record failed",
+                        "recovered": [], "skipped_active": [],
+                        "skipped_active_reason": {}, "skipped_young": [],
+                        "force_failed": [],
+                        "error": "no_session_record_failed",
+                    }
+                if _outcome.get("evict"):
+                    if _outcome.get("redispatched"):
+                        recovered.append(tid)
                     continue
-                if rid and rid > 0:
-                    from src.domains.runtime.engine.service import release_busy_slot
-                    release_busy_slot(rid, cursor=c)
-                force_failed.append(tid)
-                _fail_reason_by_tid[tid] = _fail_txt
-                _fail_error_type_by_tid[tid] = ENGINE_START_FAILURE_ERROR_TYPE
-                continue
+                if _aged_no_session:
+                    _fail_txt = engine_start_failure_text(
+                        _age_seconds, CLAIM_NO_SESSION_FAIL_SECONDS)
+                    _upd = c.execute(
+                        "UPDATE agent_tasks SET status='failed', attempts=?, "
+                        "result_text=?, completed_at=? WHERE id=? "
+                        "AND status IN ('dispatched','running') AND COALESCE(started_at,'')=?",
+                        ((attempts or 0) + 1, _fail_txt, _now.isoformat(), tid,
+                         started_at or ""))
+                    if not (getattr(_upd, "rowcount", 0) or 0):
+                        continue
+                    if rid and rid > 0:
+                        from src.domains.runtime.engine.service import release_busy_slot
+                        release_busy_slot(rid, cursor=c)
+                    force_failed.append(tid)
+                    _fail_reason_by_tid[tid] = _fail_txt
+                    _fail_error_type_by_tid[tid] = ENGINE_START_FAILURE_ERROR_TYPE
+                    continue
             if _age_seconds is not None:
                 try:
                     _age_dt = datetime.fromisoformat(_age_base)

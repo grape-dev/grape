@@ -231,6 +231,10 @@ def _positive_float(raw: Any) -> Optional[float]:
     return v
 
 
+# 公共归一化别名：跨模块消费显式超时/静默窗口时不再引私有 _positive_float。
+normalize_positive_float = _positive_float
+
+
 def _task_env(task: Optional[Dict[str, Any]]) -> Dict[str, str]:
     if not isinstance(task, dict):
         return {}

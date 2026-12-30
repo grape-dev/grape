@@ -15,6 +15,7 @@ const path = require('path');
 
 const ROOT = path.resolve(__dirname, '../..');
 const VIEW = fs.readFileSync(path.join(ROOT, 'src/api/frontend/app/src/views/RuntimesView.vue'), 'utf8');
+const DASH = fs.readFileSync(path.join(ROOT, 'src/api/frontend/app/src/views/DashboardView.vue'), 'utf8');
 
 function fnBody(name) {
   const i = VIEW.indexOf('function ' + name + '(');
@@ -76,16 +77,32 @@ check('引擎卡与设备卡都渲染 ? 提示且走 i18n', function () {
   assert.ok(!/:title="healthHintKey\(/.test(VIEW), '不应把原始 key 直接当文案');
 });
 
-check('i18n 6 个 hint 键 zh/en 齐全', function () {
+check('i18n hint 键 zh/en 齐全（含 probe_failed/heartbeat_expired/engine_unhealthy）', function () {
   for (const lg of ['zh', 'en']) {
     const d = JSON.parse(
       fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales', lg, 'runtimes.json'), 'utf8'),
     );
     const hint = (d.health || {}).hint || {};
-    for (const k of ['consecutive_failures', 'heartbeat_lost', 'offline', 'recently_lost', 'about_to_gc', 'low_score']) {
+    for (const k of ['consecutive_failures', 'heartbeat_lost', 'engine_unhealthy', 'probe_failed', 'heartbeat_expired', 'offline', 'recently_lost', 'about_to_gc', 'low_score']) {
       assert.ok(hint[k] && String(hint[k]).trim().length, lg + ' 缺 hint.' + k);
     }
   }
 });
 
-console.log('\n#475 全部通过 (' + passed + '/4)');
+check('DashboardView 候选引擎健康覆盖 machine-health 新原因码并走 i18n', function () {
+  const i = DASH.indexOf('function candidateEngineHealth');
+  assert.ok(i >= 0, '应存在 candidateEngineHealth');
+  const b = DASH.slice(i, i + 1400);
+  assert.ok(/hr === 'probe_failed'/.test(b) && b.includes("t('engine_probe_failed')"), '应覆盖 probe_failed 文案');
+  assert.ok(/hr === 'heartbeat_expired'/.test(b) && b.includes("t('engine_heartbeat_expired')"), '应覆盖 heartbeat_expired 文案');
+  for (const lg of ['zh', 'en']) {
+    const d = JSON.parse(
+      fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales', lg, 'dashboard.json'), 'utf8'),
+    );
+    for (const k of ['engine_probe_failed', 'engine_heartbeat_expired']) {
+      assert.ok(d[k] && String(d[k]).trim().length, lg + ' 缺 ' + k);
+    }
+  }
+});
+
+console.log('\n#475 全部通过 (' + passed + '/5)');

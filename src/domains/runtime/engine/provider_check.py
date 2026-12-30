@@ -17,10 +17,13 @@ _ENV_KEY_NAMES = (
     "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
 )
 
-_MANAGED_RUNTIME_TYPES = (
+# Single source of truth for managed (cloud-side) runtime_type values.
+# Consumed by normalize_runtime_type() here, service.py enqueue probe, and
+# src/api/watchdog_redispatch_guard.py sandbox-evidence gate; keep one copy.
+MANAGED_RUNTIME_TYPES = frozenset({
     "cloud", "cloud_worker", "cloud-worker", "sandbox",
     "managed", "provider-managed",
-)
+})
 
 
 def _engine_family(engine_name: str) -> str:
@@ -34,7 +37,7 @@ def _engine_family(engine_name: str) -> str:
 
 def normalize_runtime_type(runtime_type: str | None) -> str:
     value = str(runtime_type or "").strip().lower()
-    if value in _MANAGED_RUNTIME_TYPES:
+    if value in MANAGED_RUNTIME_TYPES:
         return "cloud"
     return "local"
 

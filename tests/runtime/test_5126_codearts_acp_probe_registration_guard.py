@@ -186,7 +186,7 @@ class TestHealthScoreFollowsProbe:
             _runtime_row(0, "online", "2020-01-01T00:00:00+00:00", 1, 1, "ok"))
         with patch.object(health_scorer, '_db', mock_db), \
              patch.object(health_scorer, '_lock', mock_lock):
-            assert health_scorer._fetch_heartbeat(18052) is True
+            assert health_scorer._fetch_heartbeat(18052)[0] is True
 
     def test_local_direct_probe_failure_zero_score(self):
         mock_db, mock_lock = _patch_runtime_row(
@@ -195,7 +195,7 @@ class TestHealthScoreFollowsProbe:
              patch.object(health_scorer, '_lock', mock_lock), \
              patch.object(health_scorer, '_fetch_task_stats', return_value=_empty_stats()), \
              patch.object(health_scorer, '_persist_score'):
-            assert health_scorer._fetch_heartbeat(18056) is False
+            assert health_scorer._fetch_heartbeat(18056)[0] is False
             data = health_scorer._compute_and_persist(18056)
         assert data["heartbeat_alive"] is False
         assert data["health_score"] == 0
@@ -207,7 +207,7 @@ class TestHealthScoreFollowsProbe:
              patch.object(health_scorer, '_lock', mock_lock), \
              patch.object(health_scorer, '_fetch_task_stats', return_value=_empty_stats()), \
              patch.object(health_scorer, '_persist_score'):
-            assert health_scorer._fetch_heartbeat(18057) is False
+            assert health_scorer._fetch_heartbeat(18057)[0] is False
             data = health_scorer._compute_and_persist(18057)
         assert data["heartbeat_alive"] is False
         assert data["health_score"] == 0
@@ -217,4 +217,4 @@ class TestHealthScoreFollowsProbe:
         mock_db, mock_lock = _patch_runtime_row((1, "online", fresh))
         with patch.object(health_scorer, '_db', mock_db), \
              patch.object(health_scorer, '_lock', mock_lock):
-            assert health_scorer._fetch_heartbeat(18053) is True
+            assert health_scorer._fetch_heartbeat(18053)[0] is True

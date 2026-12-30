@@ -103,9 +103,12 @@
   "engine_reason_low_score": "Low health score (below dispatch threshold)",
   "engine_reason_consecutive_failures": "Too many consecutive failures",
   "engine_reason_heartbeat_lost": "Heartbeat lost",
+  "engine_reason_probe_failed": "Probe failed (machine heartbeat healthy, engine probe abnormal)",
+  "engine_reason_heartbeat_expired": "Heartbeat expired (marked offline)",
   "engine_reason_unreachable": "Unreachable (offline or heartbeat lost)",
   "engine_reason_engine_missing": "Engine missing or deleted",
   "engine_reason_health_unavailable": "Health data unavailable",
+  "engine_reason_engine_unhealthy": "Heartbeat healthy but probe failed (engine unavailable)",
   "retry": "Retry",
   "engine_health_checking": "Checking engine health...",
   "pr_intervention": {

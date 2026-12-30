@@ -122,6 +122,7 @@ PHASE_LABELS = {
     "stalled": "无进展挂起",
     "blocked_permission": "权限阻断",
     "recover": "孤儿任务回收",
+    "session": "引擎会话启动阶段",
     "cancelled": "人工终止",
     "unknown": "未知阶段",
 }
@@ -135,6 +136,18 @@ ENGINE_START_FAILURE_MESSAGE = (
     "claimed but the engine session never started "
     "(runtime_session_id empty; the worker never spawned the engine process)"
 )
+SESSION_PHASE = "session"
+SESSION_START_SPAWN_FAILED = "session_spawn_failed"
+SESSION_START_REGISTER_FAILED = "session_register_failed"
+SESSION_START_PROCESS_EXITED = "session_process_exited"
+SESSION_SPAWN_FAILED_REASON = "spawn_failed"
+SESSION_START_FAILURE_CODES = frozenset({
+    SESSION_START_SPAWN_FAILED,
+    SESSION_START_REGISTER_FAILED,
+    SESSION_START_PROCESS_EXITED,
+})
+NO_SESSION_REDISPATCH_CODE = "NO_SESSION_REDISPATCH"
+NO_SESSION_EVICT_REASON = "no_session_evict_threshold"
 
 
 def engine_start_failure_text(waited_seconds=None, threshold_seconds=None) -> str:
@@ -148,11 +161,104 @@ def engine_start_failure_text(waited_seconds=None, threshold_seconds=None) -> st
 def claim_no_session_fail_seconds() -> int:
     """无会话判死阈值：两条回收路径共用，调用时读 env，避免 import 固化后彼此分叉。"""
     return int(os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
-# Issue #6745：无进展挂起是独立失败形态——original task 无错误证据、事件仍在活跃时
-# 被判死，不能笼统归 ProcessExitError；error_kind 提供与 error_type 并行的机器可读码。
-def engine_never_started(runtime_session_id, last_message_at=None) -> bool:
-    return (not str(runtime_session_id or "").strip()) \
-        and not str(last_message_at or "").strip()
+
+
+def session_start_failure_entries(entries, started_at=None) -> list:
+    if isinstance(entries, str):
+        raw = entries.strip()
+        if not raw:
+            return []
+        try:
+            entries = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if isinstance(entries, dict):
+        entries = [entries]
+    if not isinstance(entries, (list, tuple)):
+        return []
+    _current_started = str(started_at or "").strip()
+    found = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        code = str(entry.get("error_code") or "").strip().lower()
+        if code not in SESSION_START_FAILURE_CODES:
+            continue
+        if _current_started:
+            if str(entry.get("started_at") or "").strip() != _current_started:
+                continue
+        found.append(entry)
+    return found
+
+
+def stamp_session_start_failures(entries, started_at) -> list:
+    if isinstance(entries, str):
+        try:
+            entries = json.loads(entries) or []
+        except (TypeError, ValueError):
+            return []
+    elif isinstance(entries, dict):
+        entries = [entries]
+    if not isinstance(entries, (list, tuple)):
+        return []
+    _started = str(started_at or "").strip()
+    if not _started:
+        return list(entries)
+    out = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            code = str(entry.get("error_code") or "").strip().lower()
+            if code in SESSION_START_FAILURE_CODES and not entry.get("started_at"):
+                entry = {**entry, "started_at": _started}
+        out.append(entry)
+    return out
+
+
+def session_start_failure_dict(entries, started_at=None) -> dict:
+    found = session_start_failure_entries(entries, started_at=started_at)
+    return dict(found[0]) if found else {}
+
+
+def session_start_failure_status(entries, started_at=None) -> str:
+    found = session_start_failure_dict(entries, started_at=started_at)
+    return str(found.get("error_code") or "").strip().lower()
+
+
+def session_start_failure_entry(code: str, message: str, *,
+                                reason: str = "") -> dict:
+    _code = str(code or "").strip().lower()
+    _reason = redact_failure_text(reason or _code, MAX_PHASE)
+    _text = redact_failure_text(message)
+    if _reason and _reason not in _text:
+        _text = f"{_reason}: {_text}" if _text else _reason
+    return {
+        "error_code": _code,
+        "phase": SESSION_PHASE,
+        "reason": _reason,
+        "message": _clip(_text, MAX_MESSAGE),
+    }
+
+
+def session_start_failure_entry_for_reason(reason: str, message: str) -> dict:
+    _reason = str(reason or "").strip()
+    _code = (SESSION_START_SPAWN_FAILED
+             if _reason == SESSION_SPAWN_FAILED_REASON
+             else SESSION_START_REGISTER_FAILED)
+    return session_start_failure_entry(_code, message, reason=_reason)
+
+
+def engine_never_started(runtime_session_id, last_message_at=None,
+                         session_start_status=None) -> bool:
+    return (not str(runtime_session_id or "").strip()
+            and not str(last_message_at or "").strip()
+            and not str(session_start_status or "").strip())
+
+
+def engine_session_never_started(runtime_session_id, last_message_at=None,
+                                 errors=None, started_at=None) -> bool:
+    return engine_never_started(
+        runtime_session_id, last_message_at,
+        session_start_failure_status(errors, started_at=started_at))
 NO_PROGRESS_HANG = "NoProgressHang"
 ERROR_KIND_NO_PROGRESS_HANG = "no_progress_hang"
 ERROR_KIND_PROCESS_EXIT = "process_exit"
@@ -1204,6 +1310,10 @@ def _redact_evidence_text(value) -> str:
     return _clip(text, MAX_EVIDENCE_TEXT)
 
 
+def redact_failure_text(value, limit: int = MAX_MESSAGE) -> str:
+    return _clip(_redact_evidence_text(value), limit)
+
+
 def sanitize_evidence(evidence) -> dict:
     """归一化失败证据区：只保留已知字段，文本脱敏/截断，标量原样。
 
@@ -1280,7 +1390,8 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        patch_delivery=None,
                        evidence=None, runtime_health: str = "",
                        attempt=None, secondary=None,
-                       timeout_snapshot=None, upstream_evidence=None) -> dict:
+                       timeout_snapshot=None, upstream_evidence=None,
+                       session_start_status: str = "") -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1451,6 +1562,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _rh = _clip(runtime_health, MAX_PHASE)
     if _rh:
         info["runtime_health"] = _rh
+    _sstatus = _clip(session_start_status, MAX_PHASE).lower()
+    if _sstatus:
+        info["session_start_status"] = _sstatus
     if attempt is not None:
         try:
             info["attempt"] = int(attempt)
@@ -1683,6 +1797,9 @@ def parse_failure_info(raw) -> dict:
     for key in _WORK_BRANCH_FAILURE_KEYS:
         if key in data:
             out[key] = _clip(data.get(key), MAX_ACTOR)
+    if data.get("session_start_status"):
+        out["session_start_status"] = _clip(
+            data.get("session_start_status"), MAX_PHASE).lower()
     return out
 
 
@@ -1810,6 +1927,7 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         attempt=info.get("attempt"),
         secondary=(info.get("secondary")
                    or engine_failure_secondary(error_frames=error_frames, errors=errors)),
+        session_start_status=info.get("session_start_status", ""),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
@@ -2207,6 +2325,20 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     _wb_attr = _work_branch_attribution(errors, error_frames)
     if _wb_attr:
         _info.update(_wb_attr)
+    _session_entry = (session_start_failure_dict(error_frames)
+                      or session_start_failure_dict(errors))
+    if _session_entry:
+        _session_code = str(_session_entry.get("error_code") or "").strip().lower()
+        _info.update({
+            "error_type": ENGINE_START_FAILURE_ERROR_TYPE,
+            "phase": SESSION_PHASE,
+            "phase_label": PHASE_LABELS.get(SESSION_PHASE, SESSION_PHASE),
+            "error_code": _session_code,
+            "session_start_status": _session_code,
+        })
+        _session_msg = redact_failure_text(_session_entry.get("message"))
+        if _session_msg:
+            _info["message"] = _session_msg
     return _info
 
 
