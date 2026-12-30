@@ -1481,16 +1481,24 @@ def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
         r = _run_git(["-C", issue_dir, "diff", "HEAD", "--binary"], token=token)
         if r is None or _is_git_timeout_result(r):
             raise RuntimeError("git diff HEAD failed")
+        dirty_part = ""
         if (r.stdout or "").strip():
-            parts.append("# --- git diff HEAD (tracked/staged) ---\n" + r.stdout + "\n")
+            dirty_part = "# --- git diff HEAD (tracked/staged) ---\n" + r.stdout + "\n"
+        unpushed_part = ""
         if log_range:
-            rl = _run_git(["-C", issue_dir, "log", "-p", "--binary",
+            rl = _run_git(["-C", issue_dir, "log", "-p", "--reverse", "--binary",
                            f"{log_range[0]}..{log_range[1]}"], token=token)
             if rl is None or rl.returncode != 0:
                 raise RuntimeError("git log -p failed")
             if (rl.stdout or "").strip():
-                parts.append(f"# --- unpushed commits {log_range[0]}..{log_range[1]} ---\n"
-                             + rl.stdout + "\n")
+                unpushed_part = (
+                    f"# --- unpushed commits {log_range[0]}..{log_range[1]} ---\n"
+                    + rl.stdout + "\n")
+        # unpushed commits replay before the dirty diff, which is relative to HEAD.
+        if unpushed_part:
+            parts.append(unpushed_part)
+        if dirty_part:
+            parts.append(dirty_part)
         untracked = _untracked_files(issue_dir, token=token, expand_dirs=True)
         if untracked:
             chunks, failed = [], []
@@ -1517,6 +1525,188 @@ def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
     except Exception as e:
         log.warning(f"workspace archive failed {issue_dir}: {e}")
         return ""
+
+
+_COMPLETE_ARCHIVE_PATCH_SUFFIXES = (
+    "-unpushed.patch", "-reuse-checkout-conflict.patch", "-reuse-refused.patch")
+
+
+def _is_complete_workspace_archive_patch(path: str) -> bool:
+    """含未推送提交或完整冲突快照的补丁；基础 dirty 补丁不在此列。"""
+    name = os.path.basename(str(path or ""))
+    return name.endswith(_COMPLETE_ARCHIVE_PATCH_SUFFIXES)
+
+
+def find_workspace_archive_patches(repo_key: str, issue_num, agent_type: str,
+                                    task_id: str = "") -> list[str]:
+    """定位任务归档落盘的 workspace 补丁，含未推送提交/重建冲突变体。
+
+    优先返回包含未推送提交或完整冲突快照的补丁（同时含 dirty 与 untracked 段，
+    单独回放即可恢复全部现场），基础补丁仅作兜底。
+    """
+    from src.kernel.repo_key import workspace_repo_dir
+    out: list[str] = []
+    try:
+        art_dir = os.path.join(workspace_repo_dir(repo_key), "artifacts")
+        label = _archive_workspace_label(issue_num, agent_type, task_id)
+        for suffix in ("-unpushed", "-reuse-checkout-conflict", "-reuse-refused", ""):
+            path = os.path.join(art_dir, f"workspace-{label}{suffix}.patch")
+            if os.path.isfile(path):
+                out.append(path)
+    except Exception as e:  # noqa: BLE001 - 查找失败按无归档处理
+        log.warning(f"workspace archive patch lookup failed {repo_key} "
+                    f"issue={issue_num} agent={agent_type}: {e}")
+    return out
+
+
+def workspace_resume_archive_evidence(repo_key: str, issue_num, agent_type: str,
+                                      task_id: str = "") -> dict:
+    """续跑恢复前可用的归档证据：reset 归档目录与 workspace 补丁候选。"""
+    out = {"has_archive": False, "reset_archive_dir": "",
+           "reset_archive_stale": False, "patches": []}
+    try:
+        from src.domains.runtime.engine.worktree_guard import load_reset_record
+        rec = load_reset_record(repo_key, issue_num, agent_type) or {}
+        archive_dir = str(rec.get("archive_dir") or "")
+        if archive_dir and os.path.isdir(archive_dir):
+            out["reset_archive_dir"] = archive_dir
+            out["reset_archive_stale"] = bool(rec.get("archive_stale"))
+            out["has_archive"] = True
+    except Exception as e:  # noqa: BLE001 - 记录读取失败仍尝试补丁证据
+        log.debug(f"workspace resume reset archive lookup skipped {repo_key} "
+                  f"issue={issue_num}: {e}")
+    patches = find_workspace_archive_patches(repo_key, issue_num, agent_type, task_id)
+    out["patches"] = patches
+    if patches:
+        out["has_archive"] = True
+    return out
+
+
+def restore_workspace_archive_changes(wt_dir: str, repo_key: str, issue_num,
+                                      agent_type: str, task_id: str = "",
+                                      token: str = "") -> dict:
+    """回放该 (repo, issue, agent) 归档的未提交/未跟踪改动与未推送提交快照。
+
+    先用 worktree_guard 的重置归档对账回放 dirty.patch 与 untracked 快照；对账
+    不完整时再按 workspace-*.patch 兜底。完整快照补丁（含未推送提交/冲突变体）
+    存在时失败即止，不回退基础 dirty 补丁冒充恢复成功。返回的 ok 仅在
+    现场确实回放成功时为 True，供上层区分「目录已重建」与「改动已恢复」。
+    """
+    out = {"ok": False, "source": "", "reason": "no_archive", "patch_path": "",
+           "replayed_files": [], "conflict_files": []}
+    if not wt_dir or not os.path.isdir(wt_dir):
+        out["reason"] = "no_worktree"
+        return out
+    ev = workspace_resume_archive_evidence(repo_key, issue_num, agent_type, task_id)
+    if ev.get("reset_archive_dir") and not ev.get("reset_archive_stale"):
+        try:
+            from src.domains.runtime.engine.worktree_guard import (
+                reconcile_archived_worktree_changes)
+            rr = reconcile_archived_worktree_changes(
+                wt_dir, repo_key, issue_num, agent_type, token=token) or {}
+            if rr.get("replay_ok"):
+                out.update(ok=True, source="reset_archive",
+                           reason="reset_archive_replayed",
+                           replayed_files=list(rr.get("replayed_files") or []))
+                return out
+            out["reason"] = ("reset_archive_replay_incomplete:"
+                             + str(rr.get("reason") or ""))[:200]
+            out["replayed_files"] = list(rr.get("replayed_files") or [])
+            out["conflict_files"] = list(rr.get("conflict_files") or [])
+        except Exception as e:  # noqa: BLE001 - 回放失败保留现场并继续补丁兜底
+            log.warning(f"workspace resume reset archive replay failed {wt_dir}: {e}")
+            out["reason"] = f"reset_archive_replay_error:{e}"[:200]
+    elif ev.get("reset_archive_stale"):
+        out["reason"] = "reset_archive_stale"
+    patches = list(ev.get("patches") or [])
+    complete = [p for p in patches if _is_complete_workspace_archive_patch(p)]
+    for patch_path in (complete or patches):
+        if apply_workspace_archive_patch(wt_dir, patch_path, token=token):
+            out.update(ok=True, source="workspace_patch", patch_path=patch_path,
+                       reason="workspace_patch_replayed")
+            return out
+        out["patch_path"] = patch_path
+    if patches and out["reason"] == "no_archive":
+        out["reason"] = "patch_replay_failed"
+    if not out["ok"]:
+        log.warning(f"workspace resume archive changes not restored {wt_dir} "
+                    f"repo={repo_key} issue={issue_num} agent={agent_type} "
+                    f"reason={out['reason']}")
+    return out
+
+
+_ARCHIVE_SECTION_RE = re.compile(
+    r"^# --- (git diff HEAD \(tracked/staged\)|"
+    r"unpushed commits [^\n]+|"
+    r"untracked file contents \(git diff --no-index --binary\)) ---$",
+    re.M)
+
+
+def _workspace_archive_patch_body(text: str) -> str:
+    """按回放顺序重组归档分段：未推送提交 → dirty diff（相对 HEAD）→ untracked。"""
+    matches = list(_ARCHIVE_SECTION_RE.finditer(text))
+    if not matches:
+        m = re.search(r"^diff --git ", text, flags=re.M)
+        return text[m.start():] if m else ""
+    sections = {"unpushed": [], "dirty": [], "untracked": []}
+    for i, m in enumerate(matches):
+        start = m.end()
+        if start < len(text) and text[start] == "\n":
+            start += 1
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        body = text[start:end].strip("\n")
+        if not body:
+            continue
+        marker = m.group(1)
+        if marker.startswith("unpushed commits"):
+            key = "unpushed"
+        elif marker.startswith("git diff HEAD"):
+            key = "dirty"
+        else:
+            key = "untracked"
+        sections[key].append(body + "\n")
+    return "".join(sections["unpushed"] + sections["dirty"] + sections["untracked"])
+
+
+def apply_workspace_archive_patch(wt_dir: str, patch_path: str, token: str = "") -> bool:
+    """把任务归档的 workspace-*.patch 回放到工作区（续跑恢复兜底）。
+
+    归档文件头部带 ``#`` 注释与分段说明；回放前按未推送提交→dirty→untracked
+    重排分段，整段交给 ``git apply`` 按序应用；已应用（反向校验通过）视为成功，
+    无 diff 段或应用失败返回 False（调用方保留现场并继续尝试其它候选）。
+    """
+    try:
+        if not wt_dir or not os.path.isdir(wt_dir) or not os.path.isfile(patch_path):
+            return False
+        with open(patch_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        body = _workspace_archive_patch_body(text)
+        if not body:
+            return False
+        fd, tmp = tempfile.mkstemp(prefix="grape-resume-patch-", suffix=".patch")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(body)
+            chk = _run_git(["-C", wt_dir, "apply", "--check", "--binary",
+                            "--whitespace=nowarn", tmp], token=token)
+            if chk is not None and chk.returncode == 0:
+                ap = _run_git(["-C", wt_dir, "apply", "--binary",
+                               "--whitespace=nowarn", tmp], token=token)
+                return ap is not None and ap.returncode == 0
+            rev = _run_git(["-C", wt_dir, "apply", "--reverse", "--check", "--binary",
+                            "--whitespace=nowarn", tmp], token=token)
+            if rev is not None and rev.returncode == 0:
+                return True
+            log.warning(f"repogit: workspace archive patch check failed {patch_path}")
+            return False
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError as e:
+                log.debug(f"repogit: resume patch temp cleanup skipped {tmp}: {e}")
+    except Exception as e:  # noqa: BLE001 - 归档回放失败不阻断续跑编排
+        log.warning(f"repogit: workspace archive patch apply failed {patch_path}: {e}")
+        return False
 
 
 def _platform_assets_present(issue_dir: str) -> list:

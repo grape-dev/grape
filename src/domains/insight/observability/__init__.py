@@ -147,6 +147,9 @@ _install_issue_id_resolve_metrics(registry)
 from src.kernel.handoff_metrics import install as _install_handoff_metrics
 
 _install_handoff_metrics(registry)
+from src.domains.runtime.search_policy import install_metrics as _install_search_metrics
+
+_install_search_metrics(registry)
 from src.kernel.policy_metrics import install as _install_policy_metrics
 
 _install_policy_metrics(registry)
