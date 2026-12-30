@@ -133,6 +133,13 @@ class TestPs1OfflineWheelAndTimeout:
         assert "TryParse($env:GRAPE_PIP_TIMEOUT_SEC" in content
         assert "and $parsedTimeout -gt 0" in content
 
+    def test_selfcheck_resolves_windows_venv_python(self):
+        sh = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "install-worker.sh")
+        content = open(sh, encoding="utf-8").read()
+        assert "_venv_py_bin" in content
+        assert "Scripts/python.exe" in content
+        assert '[ -x "$VENV/bin/python" ] || return 0' not in content
+
 
 class TestUpgradingHeartbeat:
     def test_heartbeat_upgrading_sets_status_and_restores_online(self):
@@ -235,6 +242,11 @@ class TestUpgradingHeartbeat:
                 chat_target_claimable_reason, _engine_claimable_now, claim)
             assert chat_target_claimable_reason(rid) == "upgrading"
             assert claim(rid) is None
+            from src.domains.runtime.engine.claim_gate import engine_claim_block
+            from src.kernel.session_manager import db as _cg_db, db_lock as _cg_lock
+            with _cg_lock:
+                _block = engine_claim_block(_cg_db.cursor(), rid, check_capacity=False)
+            assert _block.allowed is False and _block.reason == "upgrading", _block
 
             from src.domains.runtime.engine.engine_select import (
                 selector_candidate_engines, selector_enqueue_failure_reason)
@@ -329,8 +341,90 @@ class TestUpgradingHeartbeat:
         finally:
             _cleanup(cid)
 
+    def test_upgrading_heartbeat_skips_directed_wake(self, monkeypatch):
+        from fastapi.testclient import TestClient
+        from src.api.main import app
+        from src.domains.runtime.engine import local_claimer
+        calls = []
+        monkeypatch.setattr(local_claimer, "take_directed_wake",
+                            lambda rids: calls.append(list(rids)) or [])
+        cid, token, name = _make_credential()
+        try:
+            rid = _insert_runtime(cid, name)
+            client = TestClient(app)
+            headers = {"Authorization": f"Bearer {token}"}
+            r = client.post("/api/runtime/heartbeat", headers=headers,
+                            json={"runtime_ids": [rid], "upgrading": True})
+            assert r.status_code == 200, r.text
+            assert calls == []
+            r = client.post("/api/runtime/heartbeat", headers=headers,
+                            json={"runtime_ids": [rid], "upgrading": False})
+            assert r.status_code == 200, r.text
+            assert calls == [[rid]]
+        finally:
+            _cleanup(cid)
+
+    def test_local_upgrading_runtime_not_claimable(self):
+        from src.kernel.session_manager import db, db_lock
+        now = datetime.now(timezone.utc).isoformat()
+        name = f"upg-local-{uuid.uuid4().hex[:8]}"
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO agent_runtimes (name, display_name, credential_id, status, "
+                "last_seen_at, scope, owner_id, installed, healthy, probe_status, "
+                "worker_version, max_concurrent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (name, name, 0, "upgrading", now, "global", "", 1, 1, "ok", "v", 4))
+            rid = c.lastrowid
+            db.commit()
+        try:
+            from src.domains.runtime.engine.service import chat_target_claimable_reason
+            assert chat_target_claimable_reason(rid) == "upgrading"
+        finally:
+            with db_lock:
+                db.cursor().execute("DELETE FROM agent_runtimes WHERE id=?", (rid,))
+                db.commit()
+
+    def test_stale_upgrading_reaped_to_offline(self):
+        cid, _token, name = _make_credential()
+        try:
+            rid = _insert_runtime(cid, name, status="upgrading")
+            stale = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+            from src.kernel.session_manager import db, db_lock
+            with db_lock:
+                db.cursor().execute(
+                    "UPDATE agent_runtimes SET last_seen_at=? WHERE id=?", (stale, rid))
+                db.commit()
+            from src.domains.runtime.engine.service import reap_stale_runtimes
+            reap_stale_runtimes()
+            assert _status(rid) == "offline"
+        finally:
+            _cleanup(cid)
+
+    def test_missing_last_seen_column_compat_blocks_only_upgrading(self):
+        import sqlite3
+        from src.domains.runtime.engine.service import _runtime_upgrading_block_reason
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE agent_runtimes "
+                     "(id INTEGER PRIMARY KEY, status TEXT, credential_id INTEGER)")
+        conn.execute("INSERT INTO agent_runtimes VALUES (1, 'online', 9)")
+        assert _runtime_upgrading_block_reason(conn.cursor(), 1) == ""
+        conn.execute("UPDATE agent_runtimes SET status='upgrading' WHERE id=1")
+        assert _runtime_upgrading_block_reason(conn.cursor(), 1) == "upgrading"
+
 
 class TestAgentUpgradeState:
+    def test_default_upgrade_marker_scoped_to_process(self, monkeypatch):
+        from src.domains.runtime.agents import termination_attribution as ta
+        monkeypatch.delenv("GRAPE_UPGRADE_MARKER", raising=False)
+        monkeypatch.setattr(ta.os, "getpid", lambda: 111)
+        first = ta.upgrade_marker_path()
+        monkeypatch.setattr(ta.os, "getpid", lambda: 222)
+        second = ta.upgrade_marker_path()
+        assert first != second
+        assert first.endswith("upgrade_in_progress.111")
+        assert second.endswith("upgrade_in_progress.222")
+
     def test_worker_upgrading_follows_marker_lifecycle(self, monkeypatch, tmp_path):
         from src.domains.runtime.engine import agent as ra
         from src.domains.runtime.agents import termination_attribution as ta

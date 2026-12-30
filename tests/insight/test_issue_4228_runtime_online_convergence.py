@@ -141,7 +141,7 @@ def test_local_unconditional_online_bubble_is_gone():
                             "routes", "dashboard.py"), encoding="utf-8").read()
     assert '(cid or 0) == 0 or base_health == "online"' not in src
     assert 'runtimes_online = sum(1 for _rt in runtime_list' in src
-    assert "engine_health_ok" in src
+    assert "engine_claimable_ok" in src
 
 
 def test_probe_gate_maps_probe_status_to_backend_state():

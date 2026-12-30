@@ -4886,15 +4886,36 @@ def _runtime_upgrading_block_reason(cursor, runtime_id: int) -> str:
         is_upgrading_status as _is_upgrading_status,
         upgrading_claim_block_reason as _upgrading_block_reason,
     )
+    row = None
     try:
         row = cursor.execute(
             "SELECT COALESCE(status,''), last_seen_at, COALESCE(credential_id,0) "
             "FROM agent_runtimes WHERE id=?",
             (runtime_id,)).fetchone()
+        _compat_fallback = False
     except DB_ERRORS as _e:
-        log.warning(f"_runtime_upgrading_block_reason: DB error for "
-                    f"runtime={runtime_id}: {_e}, conservatively reject claim")
-        return "runtime_read_error"
+        if not _is_missing_column_error(_e):
+            log.warning(f"_runtime_upgrading_block_reason: DB error for "
+                        f"runtime={runtime_id}: {_e}, conservatively reject claim")
+            return "runtime_read_error"
+        # Old schema without last_seen_at: keep upgrading blocked, let the
+        # claim gate handle online/offline health with its own compat read.
+        _compat_fallback = True
+    if _compat_fallback:
+        try:
+            row = cursor.execute(
+                "SELECT COALESCE(status,''), COALESCE(credential_id,0) "
+                "FROM agent_runtimes WHERE id=?",
+                (runtime_id,)).fetchone()
+        except DB_ERRORS as _e:
+            log.warning(f"_runtime_upgrading_block_reason: compat read failed for "
+                        f"runtime={runtime_id}: {_e}, conservatively reject claim")
+            return "runtime_read_error"
+        if not row:
+            return ""
+        if _is_upgrading_status(row[0]):
+            return "upgrading"
+        return ""
     if not row:
         return ""
     if not (row[2] or 0):
@@ -12377,7 +12398,7 @@ def reap_stale_runtimes() -> dict:
         try:
             c.execute(
                 "SELECT id, name, credential_id, last_seen_at FROM agent_runtimes "
-                "WHERE status='online' AND credential_id > 0 "
+                "WHERE status IN ('online','upgrading') AND credential_id > 0 "
                 "AND (last_seen_at IS NULL OR last_seen_at='' OR last_seen_at < ?)",
                 (cutoff_iso,)
             )

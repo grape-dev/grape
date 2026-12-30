@@ -234,6 +234,20 @@ fi
 INSTALL_DIR="${INSTALL_DIR%/}"
 VENV="$INSTALL_DIR/.venv"
 
+# venv 解释器兼容 POSIX (bin/python) 与 Windows (Scripts/python.exe) 两种布局：
+# Git Bash/MSYS 下 Windows venv 没有 bin/python，自检不得因此被整段跳过（Issue #7819）。
+_venv_py_bin() {
+  if [ -x "$VENV/bin/python" ]; then
+    printf '%s\n' "$VENV/bin/python"
+    return 0
+  fi
+  if [ -x "$VENV/Scripts/python.exe" ]; then
+    printf '%s\n' "$VENV/Scripts/python.exe"
+    return 0
+  fi
+  return 1
+}
+
 # 配置目录与文件——[实例全量独立 v2] 沙箱模式配置就在实例目录内(不再
 # etc/workers 子目录); 普通 worker 不变(/etc/grape 或 ~/.grape)。
 if [ "$CRED_TYPE" = "sandbox" ]; then
@@ -643,12 +657,13 @@ rm -f "$TMP_PKG"
 # 依赖就绪的 worker venv 仍会 ModuleNotFoundError，导致全新安装/存量升级被误拒。
 # 埋点请用零第三方依赖的 canonical 入口 src.kernel.otel。
 _smoke_check() {
-[ -x "$VENV/bin/python" ] || return 0   # 防御：venv 不可用时跳过（正常调用点已后移至建 venv + 装依赖之后，见第 4 节末尾）
+_VPY="$(_venv_py_bin || true)"
+[ -x "$_VPY" ] || return 0   # 防御：venv 不可用时跳过（正常调用点已后移至建 venv + 装依赖之后，见第 4 节末尾）
   # Issue #2292（issue #2147 同根因）：pre-push 分支守卫在**钩子进程**里懒加载
   # src.kernel.lock / branch_guard，顶层 import agent 察觉不到缺这两个模块——
   # 坏包装上后所有 grape git push 都会 ImportError 被阻断（用户只能 --no-verify）。
   # 冒烟因此显式校验：canonical lock、存量别名 src.lock（老导入方）、新布局守卫。
-  if _smoke_err="$("$VENV/bin/python" - "$INSTALL_DIR" 2>&1 <<'PY'
+  if _smoke_err="$("$_VPY" - "$INSTALL_DIR" 2>&1 <<'PY'
 import importlib
 import sys
 
@@ -709,8 +724,10 @@ PY
 # 提前发现"安装包与运行时代码不一致"（缺模块/半旧包）导致的隐性降级。
 _version_consistency_check() {
   [ -f "$INSTALL_DIR/VERSION" ] || return 0
+  _vpy="$(_venv_py_bin || true)"
+  [ -x "$_vpy" ] || return 0
   _pkg_ver="$(cat "$INSTALL_DIR/VERSION" 2>/dev/null || true)"
-  _rt_ver="$("$VENV/bin/python" - "$INSTALL_DIR" 2>/dev/null <<'PY'
+  _rt_ver="$("$_vpy" - "$INSTALL_DIR" 2>/dev/null <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from src.kernel.worker_package import worker_code_version
@@ -757,9 +774,10 @@ _runtime_mode_env_selfcheck() {
 }
 
 _start_check() {
-  [ -x "$VENV/bin/python" ] || return 0   # venv 未建（首次安装）：由第 6 步启动验证兜底
+  _VPY="$(_venv_py_bin || true)"
+  [ -x "$_VPY" ] || return 0   # venv 未建（首次安装）：由第 6 步启动验证兜底
   _runtime_mode_env_selfcheck
-  ( cd "$INSTALL_DIR" && { if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; "$VENV/bin/python" -m src.domains.runtime.engine.agent --self-check; } >/tmp/.grape-self-check.$$ 2>&1 )
+  ( cd "$INSTALL_DIR" && { if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; "$_VPY" -m src.domains.runtime.engine.agent --self-check; } >/tmp/.grape-self-check.$$ 2>&1 )
   _sc_rc=$?
   if [ "$_sc_rc" -eq 0 ]; then
     log "New code startup self-check passed: $(tail -1 /tmp/.grape-self-check.$$ 2>/dev/null)"
@@ -781,7 +799,8 @@ _schema_flag_truthy() {
 }
 
 _db_schema_check() {
-  [ -x "$VENV/bin/python" ] || return 0
+  _VPY="$(_venv_py_bin || true)"
+  [ -x "$_VPY" ] || return 0
   _db_skip="${GRAPE_SKIP_DB_INIT:-}"
   if [ -f "$ENV_FILE" ]; then
     _env_skip="$(sed -n -e "s/^[[:space:]]*export[[:space:]]*GRAPE_SKIP_DB_INIT=//p" -e "s/^[[:space:]]*GRAPE_SKIP_DB_INIT=//p" "$ENV_FILE" 2>/dev/null | tail -1 | sed 's/#.*$//' | tr -d "\"' \t\r" || true)"
@@ -792,7 +811,7 @@ _db_schema_check() {
     return 0
   fi
   _db_rc=0
-  _db_out="$( ( if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; cd "$INSTALL_DIR" || exit 1; "$VENV/bin/python" -m src.domains.runtime.distributed_locks_schema --ensure ) 2>&1 )" || _db_rc=$?
+  _db_out="$( ( if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; cd "$INSTALL_DIR" || exit 1; "$_VPY" -m src.domains.runtime.distributed_locks_schema --ensure ) 2>&1 )" || _db_rc=$?
   if [ "$_db_rc" -eq 0 ]; then
     log "Database schema self-check passed: $_db_out"
     return 0
@@ -803,12 +822,13 @@ _db_schema_check() {
 }
 
 _lock_store_check() {
-  [ -x "$VENV/bin/python" ] || return 0
+  _VPY="$(_venv_py_bin || true)"
+  [ -x "$_VPY" ] || return 0
   _ls_db="$(read_env_flag DEVOPS_DB_PATH "${ENV_FILE:-}" 2>/dev/null || true)"
   _ls_out="$(
     cd "$INSTALL_DIR" || exit 0
     export DEVOPS_DB_PATH="${_ls_db:-$INSTALL_DIR/data/sessions.db}"
-    "$VENV/bin/python" - "$INSTALL_DIR" <<'PY'
+    "$_VPY" - "$INSTALL_DIR" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from src.domains.runtime.engine.dependency_check import (

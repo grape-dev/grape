@@ -81,6 +81,7 @@ def _read_capacity_compat_row(cursor, runtime_id: int):
 def _empty_probe_state(read_error: bool = False) -> dict:
     return {"probe_status": "", "credential_id": 0, "installed": False,
             "healthy": None, "backend_status": "", "worker_version": "",
+            "status": "", "last_seen_at": "",
             "circuit_open_until": "", "circuit_half_open": 0,
             "runtime_type": "", "runtime_info": "{}",
             "capacity_loaded": False, "session_loaded": False,
@@ -136,6 +137,20 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
         out["backend_status"] = row[4] or ""
     if len(row) > 5:
         out["worker_version"] = row[5] or ""
+    try:
+        srow = cursor.execute(
+            "SELECT COALESCE(status,''), last_seen_at FROM agent_runtimes WHERE id=?",
+            (runtime_id,)).fetchone()
+    except Exception as _uexc:
+        if _is_missing_column_error(_uexc, ("status", "last_seen_at")):
+            srow = None
+        else:
+            log.warning(f"claim gate: upgrade state read failed for {runtime_id}: {_uexc}")
+            out["read_error"] = True
+            srow = None
+    if srow and len(srow) > 1:
+        out["status"] = srow[0] or ""
+        out["last_seen_at"] = srow[1] or ""
     try:
         crow = cursor.execute(
             "SELECT COALESCE(circuit_open_until,''), COALESCE(circuit_half_open,0) "
@@ -209,6 +224,30 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
             st["backend_status"] = row[5] or ""
         if len(row) > 6:
             st["worker_version"] = row[6] or ""
+    try:
+        urows = cursor.execute(
+            "SELECT id, COALESCE(status,''), last_seen_at FROM agent_runtimes "
+            f"WHERE id IN ({marks})", tuple(ids)).fetchall() or []
+    except Exception as _uexc:
+        if _is_missing_column_error(_uexc, ("status", "last_seen_at")):
+            urows = []
+        else:
+            log.warning(f"claim gate: upgrade state bulk read failed for "
+                        f"{len(ids)} runtimes: {_uexc}")
+            for st in out.values():
+                st["read_error"] = True
+            urows = []
+    for urow in urows:
+        if not urow or len(urow) < 3:
+            continue
+        try:
+            _urid = int(urow[0] or 0)
+        except (TypeError, ValueError):
+            continue
+        st = out.get(_urid)
+        if st is not None:
+            st["status"] = urow[1] or ""
+            st["last_seen_at"] = urow[2] or ""
     try:
         crows = cursor.execute(
             "SELECT id, COALESCE(circuit_open_until,''), COALESCE(circuit_half_open,0) "
@@ -293,6 +332,17 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
     if not state.get("row_found"):
         return _block("runtime_missing",
                       detail=f"runtime {runtime_id} not found; claim denied (fail-closed)")
+    from src.domains.runtime.engine.health import (
+        is_upgrading_status as _is_upgrading_status,
+        upgrading_claim_block_reason as _upgrading_block_reason)
+    _upg_status = state.get("status") or ""
+    if _is_upgrading_status(_upg_status):
+        if not (state.get("credential_id") or 0):
+            return _block("upgrading", detail="local runtime is upgrading")
+        _upg_block = _upgrading_block_reason(
+            _upg_status, state.get("last_seen_at") or "")
+        if _upg_block:
+            return _block(_upg_block, detail="runtime is upgrading")
     _probe = half_open_probe_pending(state, now)
     if not check_executor:
         _probe = False
