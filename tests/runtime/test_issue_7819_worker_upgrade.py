@@ -136,8 +136,9 @@ class TestPs1OfflineWheelAndTimeout:
     def test_selfcheck_resolves_windows_venv_python(self):
         sh = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "install-worker.sh")
         content = open(sh, encoding="utf-8").read()
-        assert "_venv_py_bin" in content
         assert "Scripts/python.exe" in content
+        assert '[ -x "$VENV/bin/python" ]' in content
+        assert '[ -x "$VENV/Scripts/python.exe" ]' in content
         assert '[ -x "$VENV/bin/python" ] || return 0' not in content
 
 

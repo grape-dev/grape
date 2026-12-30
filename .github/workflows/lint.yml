@@ -711,6 +711,16 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_claim_health_gate_lockfree.py \
                             tests/runtime/test_claim_candidates_lockfree.py
+      - name: Agent runtimes health convergence regression (issue #7819)
+        # lint.yml 逐文件白名单、无目录兜底：upgrading 心跳按 last_seen 收敛为
+        # online/recently_lost、legacy health 回填幂等与 cred0 本机口径均由本套件守护，
+        # 未登记则这些行为在 CI 零命中。两项在基线 dev 即红且与本 PR 无关，先 deselect：
+        # 迁移唯一性断言撞历史重号 202612170003/202612180001；reap 静态断言仍按旧实现
+        # 直接找 apply_runtime_state 调用（现实现已改为批更新）。基线修复后删掉两条。
+        run: |
+          python -m pytest -q tests/runtime/test_agent_runtimes_health_convergence.py \
+                            --deselect tests/runtime/test_agent_runtimes_health_convergence.py::TestLegacyHealthBackfill::test_migration_registered_new_track \
+                            --deselect tests/runtime/test_agent_runtimes_health_convergence.py::TestApplyRuntimeState::test_reap_and_heartbeat_go_through_apply
       - name: Issue ident grouping (provider + full ident) regression (issue #4341)
         # Issue #4341 QA 审查（Required）：新增 tests/runtime/test_issue_4341_ident_grouping.py
         # 与受影套件此前未接入任何 CI workflow，PR 的「新用例全绿 / 零新增失败」无法在 CI

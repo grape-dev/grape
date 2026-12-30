@@ -3308,8 +3308,6 @@ def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送�
                repo_key: str = "", head_branch: str = "",
                missing_tables: list[str] | None = None) -> None:
     resolved_code = reason_code or "guard_error"
-    structured = _structured_degraded_alert(
-        resolved_code, port_name, stage=stage)
     exc_type = str(exception_type or "")
     fields = {}
     if resolved_code == REASON_CODE_LOCK_STORE_READONLY:
@@ -3318,6 +3316,8 @@ def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送�
         fields = _lock_store_diag_payload_fields(diag)
         if not exc_type:
             exc_type = str((diag or {}).get("exception_type", ""))
+    structured = _structured_degraded_alert(
+        resolved_code, port_name, stage=stage, exception_type=exc_type)
     alert = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
