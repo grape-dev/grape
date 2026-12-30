@@ -9,7 +9,10 @@
 - 续期间隔 = ttl / 3（下限 1.0s），与 repo_pipeline refresh_with_lock 心跳同口径；
   单次续期失败即置失主并中止后续写入（TTL 内同 holder 可重新接管），避免失租写窗口；
 - TTL/续期比例均可用环境变量覆盖：GRAPE_OBS_ALERT_LOCK_TTL、GRAPE_OBS_ROLLUP_LOCK_TTL、
-  GRAPE_OBS_LEADER_RENEW_DIVISOR。
+  GRAPE_OBS_LEADER_RENEW_DIVISOR；
+- 指标注册失败重试冷却 = rollup tick（默认 60s），与汇总周期同口径，环境变量
+  GRAPE_OBS_LEADER_METRICS_RETRY_SEC 可覆盖，避免 prometheus_client/registry 缺失时每 tick
+  重复导入与告警日志刷屏，故障恢复后在下一个冷却周期重新接入。
 """
 import asyncio
 import logging
@@ -31,9 +34,11 @@ OBS_LOOPS_ENABLED_ENV = "GRAPE_OBS_LOOPS_ENABLED"
 OBS_ALERT_ENABLED_ENV = "GRAPE_OBS_ALERT_ENABLED"
 OBS_ROLLUP_ENABLED_ENV = "GRAPE_OBS_ROLLUP_ENABLED"
 
+OBS_LEADER_METRICS_RETRY_SEC = env_positive_float(
+    "GRAPE_OBS_LEADER_METRICS_RETRY_SEC", float(OBS_ROLLUP_TICK_SEC))
+
 _METRICS = None
-_METRICS_RETRY_SEC = 60.0
-_METRICS_RETRY_AT = 0.0
+_METRICS_RETRY_AT = None
 
 
 class LeaseLostError(RuntimeError):
@@ -44,7 +49,7 @@ def _metrics():
     global _METRICS, _METRICS_RETRY_AT
     if _METRICS is not None:
         return _METRICS
-    if _METRICS_RETRY_AT and time.time() < _METRICS_RETRY_AT:
+    if _METRICS_RETRY_AT is not None and time.time() < _METRICS_RETRY_AT:
         return None
     try:
         from prometheus_client import Counter, Gauge
@@ -78,7 +83,7 @@ def _metrics():
     except Exception as e:
         log.warning(f"obs loop leader metrics wiring failed: {e}")
         _METRICS = None
-        _METRICS_RETRY_AT = time.time() + _METRICS_RETRY_SEC
+        _METRICS_RETRY_AT = time.time() + OBS_LEADER_METRICS_RETRY_SEC
     return _METRICS
 
 
