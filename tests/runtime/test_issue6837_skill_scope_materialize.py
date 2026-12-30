@@ -543,3 +543,96 @@ def test_gate_rematerialize_reverify_keeps_bound_tier(skills_root, tmp_path, mon
         skills_root, "demo-skill", "repo", "gitcode:o/r")
     assert os.path.isfile(os.path.join(bound_dir, "SKILL.md"))
     assert "skill_materialize_timeout" not in faults
+
+
+@pytest.mark.parametrize("scope,owner", [("repo", "gitcode:o/r"), ("user", "1001")])
+def test_claim_blocks_official_fallback_for_bound_tier(
+        tmp_path, monkeypatch, scope, owner):
+    from src.domains.runtime.routes import runtime as runtime_mod
+    from src.domains.runtime import storage as runtime_storage
+
+    official_md = _official_pack(tmp_path)
+    official_zip = os.path.join(os.path.dirname(official_md), "demo-skill.zip")
+    monkeypatch.setattr("src.domains.mgmt.public.get_skill_by_id",
+                        lambda sid: {"id": sid, "scope": scope,
+                                     "owner_id": owner, "file_path": ""})
+    monkeypatch.setattr("src.domains.mgmt.public.resolve_official_checker_skill",
+                        lambda *_a, **_k: {"id": 0, "skill_name": "demo-skill",
+                                           "file_path": official_zip})
+
+    class _FakeStorage:
+        def temporary_url(self, key, expires=0):
+            return f"url:{key}"
+
+    monkeypatch.setattr(runtime_storage, "get_storage", lambda: _FakeStorage())
+    task = {"skill": "demo-skill", "skill_id": 4711, "skill_scope": scope,
+            "skill_owner": owner, "agent_type": "coding"}
+
+    runtime_mod._attach_skill_obs(task)
+
+    assert not task.get("skill_fallback")
+    assert "skill_key" not in task
+    assert "skill_obs_url" not in task
+    assert task.get("mode") != "obs"
+
+
+@pytest.mark.parametrize("scope", ["official", ""])
+def test_claim_allows_official_fallback_for_official_or_untiered(
+        tmp_path, monkeypatch, scope):
+    from src.domains.runtime.routes import runtime as runtime_mod
+    from src.domains.runtime import storage as runtime_storage
+
+    official_md = _official_pack(tmp_path)
+    official_zip = os.path.join(os.path.dirname(official_md), "demo-skill.zip")
+    monkeypatch.setattr("src.domains.mgmt.public.get_skill_by_id",
+                        lambda sid: {"id": sid, "scope": scope or "official",
+                                     "owner_id": "", "file_path": ""})
+    monkeypatch.setattr("src.domains.mgmt.public.resolve_official_checker_skill",
+                        lambda *_a, **_k: {"id": 0, "skill_name": "demo-skill",
+                                           "file_path": official_zip})
+
+    class _FakeStorage:
+        def temporary_url(self, key, expires=0):
+            return f"url:{key}"
+
+    monkeypatch.setattr(runtime_storage, "get_storage", lambda: _FakeStorage())
+    task = {"skill": "demo-skill", "skill_id": 4711, "agent_type": "coding"}
+    if scope:
+        task["skill_scope"] = scope
+
+    runtime_mod._attach_skill_obs(task)
+
+    assert task["skill_fallback"] == {"skill_name": "demo-skill", "skill_id": 0}
+    assert task["skill_key"] == official_zip
+    assert task["skill_obs_url"] == f"url:{official_zip}"
+    assert task["mode"] == "obs"
+
+
+@pytest.mark.parametrize("scope,owner", [("repo", "gitcode:o/r"), ("user", "1001")])
+def test_requeue_not_ready_when_only_official_fallback_for_bound_tier(
+        skills_root, scope, owner):
+    from src.domains.runtime.engine import scheduler
+
+    ok, r = sm.materialize_skill_files_atomic(
+        skills_root, "checker-x", _files("official"), scope=sm.SCOPE_OFFICIAL)
+    assert ok, r
+    scheduler._write_skill_fallback(skills_root, "demo-skill", "checker-x")
+
+    assert scheduler._skill_materialized_ready(
+        skills_root, "demo-skill", scope=scope, owner_id=owner) is False
+    assert scheduler._skill_materialized_ready(
+        skills_root, "demo-skill", fallback_name="checker-x",
+        scope=scope, owner_id=owner) is False
+    assert scheduler._skill_materialized_ready(
+        skills_root, "demo-skill", fallback_name="checker-x",
+        scope=sm.SCOPE_OFFICIAL) is True
+    assert scheduler._assert_requeue_workspace_ready(
+        os.path.dirname(skills_root), is_git=False, skill_root=skills_root,
+        skill_name="demo-skill", skill_fallback="checker-x",
+        scope=scope, owner_id=owner) == [".skills/demo-skill"]
+
+    ok_b, r_b = sm.materialize_skill_files_atomic(
+        skills_root, "demo-skill", _files("bound"), scope=scope, owner_id=owner)
+    assert ok_b, r_b
+    assert scheduler._skill_materialized_ready(
+        skills_root, "demo-skill", scope=scope, owner_id=owner) is True

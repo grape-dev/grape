@@ -143,6 +143,7 @@ dev = [
     # 同时跑 `python3 scripts/check_f811.py --update-baseline` 收紧/校准基线。
     "ruff>=0.6,<0.18",
     "promql-parser>=0.6",
+    "zstandard>=0.22",
 ]
 # All optional features (equivalent to old requirements.txt)
 all = [
