@@ -246,6 +246,19 @@ class TestUpgradingHeartbeat:
                 {"tags": [tag]}, "coding")
 
             from src.domains.runtime.engine import service as svc
+            with db_lock:
+                _c = db.cursor()
+                _facts = svc._engine_facts_uncached(
+                    _c, rid, tag, "", 0, require_broadcast=False)
+                assert _facts is not None
+                assert _facts["health_ok"] is False
+                assert _facts["physical"] is False
+                assert _facts["usable"] is False
+                assert svc._classify_unclaimed_reason(
+                    _c, [rid], tag, "", 0,
+                    require_broadcast=False) == "physically_unreachable"
+            assert svc._check_pool_engines_reachable(
+                [rid], tag, require_broadcast=False) is False
             monkeypatch.setattr(svc, "_check_pool_engines_reachable",
                                 lambda *a, **k: True)
             monkeypatch.setattr(svc, "_engine_has_free_slot", lambda *a, **k: True)
@@ -280,9 +293,14 @@ class TestUpgradingHeartbeat:
                 repo_key="gitcode:o/r")
             assert "qa" in status_view["selector_offline_nodes"]
             assert "qa" not in status_view["selector_dead_nodes"]
+            assert "coding" in status_view["offline_nodes"]
+            assert "coding" not in status_view["low_score_nodes"]
+            assert status_view["all_offline"] is True
             _entry = [e for e in status_view["engines"] if e["id"] == rid]
             assert _entry and _entry[0]["dispatch_blocked"] is True
             assert _entry[0]["dispatch_block_reason"] == "upgrading"
+            assert _entry[0]["reachability"] == "unreachable"
+            assert _entry[0]["health_reason"] == "upgrading"
         finally:
             _cleanup(cid)
 

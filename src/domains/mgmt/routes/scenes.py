@@ -818,7 +818,7 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     """单引擎结构化健康条目（Issue #3508）：{id, name, health_score, reachability, reason, node}。
 
     双指标口径（与 Spec 对齐）：
-    - reachability（物理可达性）：复用唯一判定真源 engine_health_ok（health.py）；
+    - reachability（物理可达性）：复用唯一判定真源 engine_claimable_ok（health.py），升级中的引擎与认领链同口径判不可认领；
     - health_score（健康分）：读 health_scorer（表即缓存，runtime_health_scores）；
     - reason：可读异常原因——物理不可达 / 健康分不足 / 查询降级，其余为空串。
 
@@ -866,9 +866,9 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
         name = row[0] or row[1] or name
         try:
             from src.domains.runtime.public import (
-                engine_health_ok, heartbeat_failure_reason,
+                engine_claimable_ok, heartbeat_failure_reason,
                 upgrading_claim_block_reason)
-            reachable = engine_health_ok(row[2], row[3], row[4], row[5], row[6])
+            reachable = engine_claimable_ok(row[2], row[3], row[4], row[5], row[6])
             _upg_block = upgrading_claim_block_reason(row[3] or "", row[6])
             reachability = "reachable" if reachable else "unreachable"
             if not reachable:
@@ -877,7 +877,9 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                 # 过期 heartbeat_expired），心跳达标却判否来自健康位或探活 →
                 # probe_failed。本机直连引擎不参与远端心跳（probe 周期长于阈值），
                 # 其 status 在线即按健康位判否归因。
-                if row[2]:
+                if _upg_block:
+                    health_reason = _upg_block
+                elif row[2]:
                     health_reason = (heartbeat_failure_reason(
                         row[3] or "", row[6]) or "probe_failed")
                 else:

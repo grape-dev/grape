@@ -261,15 +261,15 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
             base["dispatch_block_detail"] = {"runtime_id": rid}
         return base
 
-    from src.domains.runtime.engine.health import engine_health_ok, upgrading_claim_block_reason
+    from src.domains.runtime.engine.health import engine_claimable_ok, upgrading_claim_block_reason
     heartbeat = _heartbeat_snapshot(row, th)
     _stale = int(th.get("heartbeat_stale_seconds") or 0)
     _upgrading_block = upgrading_claim_block_reason(
         row.get("status"), row.get("last_seen_at"), stale_seconds=_stale)
-    reachable = engine_health_ok(
+    reachable = engine_claimable_ok(
         row.get("credential_id") or 0, row.get("status"), row.get("healthy"),
         row.get("installed"), row.get("last_seen_at"),
-        stale_seconds=_stale) and not _upgrading_block
+        stale_seconds=_stale)
 
     base.update({
         "name": row.get("name") or f"引擎#{rid}",

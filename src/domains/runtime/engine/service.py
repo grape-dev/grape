@@ -477,7 +477,7 @@ def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0
 
 def _engine_facts_uncached(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0,
                            *, require_broadcast: bool = True):
-    from src.domains.runtime.engine.health import engine_health_ok as _health_ok_fn
+    from src.domains.runtime.engine.health import engine_claimable_ok as _health_ok_fn
     _has_broadcast_col = True
     try:
         c.execute(
