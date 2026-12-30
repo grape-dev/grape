@@ -92,13 +92,13 @@ The engine persists the ACI objects as bounded rows, not as one manifest documen
 |---|---|---|
 | `t_context_scope` | `scope`, `ceiling`, `current_version`, `next_version` | One row per scope; pointer advanced by compare-and-set |
 | `t_context_version` | `scope`, `version`, `ceiling`, `manifest_hash`, `created_at` | Immutable version header; unique on `(scope, version)` |
-| `t_context_artifact` | `scope`, `version`, `unit_key`, `view`, `visibility`, `status`, `content_hash` | Unique on `(scope, version, unit_key, view)` |
+| `t_context_manifest_artifact` | `scope`, `unit_key`, `view`, `valid_from_version`, `valid_to_version`, `visibility`, `status`, `content_hash` | Version-interval rows: a version resolves rows with `valid_from_version <= version` and `valid_to_version` NULL or >= version |
 | `t_context_content` | `content_hash`, `encoding`, `content` | Content-addressed text/bytes, deduplicated across versions and scopes |
 | `t_context_search_term` | `content_hash`, `term`, `tf` | Token index over content-addressed text used by `Search`; terms are lowercased words and CJK bigrams |
 | `t_context_search_doc` | `content_hash`, `doc_len` | Document token length for BM25 ranking; shared across versions through content-addressed hashes |
-| `t_context_claim` | `scope`, `version`, `claim_id`, `unit_key`, `state`, `evidence_json` | One row per claim per version; `unit_key` binds each claim to its owning unit so `Cite` queries the unit structurally |
-| `t_context_citation` | `scope`, `version`, `citation_id`, `source_ref`, `source_hash`, `verified` | One row per citation per version |
-| `t_context_edge` | `scope`, `version`, `src`, `rel`, `dst` | Indexed by source unit for bounded navigation |
+| `t_context_manifest_claim` | `scope`, `claim_id`, `valid_from_version`, `valid_to_version`, `unit_key`, `state`, `evidence_json` | Version-interval rows across the manifest; unchanged claims keep their interval and state changes open a new interval, so `Cite` queries the unit structurally without copying every claim per version |
+| `t_context_manifest_citation` | `scope`, `citation_id`, `valid_from_version`, `valid_to_version`, `source_ref`, `source_hash`, `verified` | Version-interval rows; unchanged citations keep their interval |
+| `t_context_manifest_edge` | `scope`, `src`, `rel`, `dst`, `valid_from_version`, `valid_to_version` | Version-interval rows; indexed by source unit for bounded navigation |
 | `t_context_idem` | `scope`, `idem_key`, `payload_hash`, `version` | Unique on `(scope, idem_key)`; `payload_hash` is the idempotency digest: manifest content hash for `Publish`, canonical logical payload digest for producer facades |
 | `t_context_approval` | global `approval_id`, `scope`, `action`, `target_hash`, `requester`, `approver`, `state` | State machine transitions with compare-and-set |
 | `t_context_redaction` | `scope`, `content_hash`, `action`, `reason`, `approval_id`, `actor`, `version` | Append-only ledger |
@@ -142,6 +142,8 @@ Publish transaction order:
 8. On any failure, roll back and leave the previous state unchanged.
 
 `t_context_version` is immutable. Older versions remain readable even after a new version is published; redaction is evaluated globally against the active redaction ledger.
+
+Each version resolves to a complete logical `Manifest`: rows in the manifest tables whose `valid_from_version <= version` and `valid_to_version` is NULL or >= `version` form the artifacts, claims, citations, and edges of that version. A publish runs a merge diff against the open interval rows (the rows with `valid_to_version IS NULL`): unchanged entries keep their existing interval open, changed or removed entries close at the previous version, and new entries open at the new version. Historical versions are therefore retained in full and reconstruct to the same canonical manifest hash, while unchanged content is stored once across versions instead of being copied per version (`Verify` still recomputes `manifest_hash` over the reconstructed manifest and compares it with `t_context_version.manifest_hash`). The `t_context_manifest_*` tables are the version-interval storage; the `t_context_artifact`, `t_context_claim`, `t_context_citation`, and `t_context_edge` tables are the legacy per-version layout, migrated by the `202612300003` backfill when present. When upgrading by wiping the legacy tables, the operator first copies them to `t_context_*_copy`, drops the `t_context_*` tables, upgrades, and then restores each scope's current version into the interval tables at version 0 with the manual migration script. The storage switch is not a rolling migration: old and new layouts must not share a scope while publishing.
 
 ### 5.2 Authorization
 

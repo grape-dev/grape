@@ -1188,15 +1188,16 @@ CREATE TABLE IF NOT EXISTS t_context_version (
 )
 """,
     """
-CREATE TABLE IF NOT EXISTS t_context_artifact (
+CREATE TABLE IF NOT EXISTS t_context_manifest_artifact (
     scope VARCHAR(191) NOT NULL,
-    version INTEGER NOT NULL,
     unit_key VARCHAR(191) NOT NULL,
     view VARCHAR(32) NOT NULL,
+    valid_from_version INTEGER NOT NULL,
+    valid_to_version INTEGER NULL,
     visibility VARCHAR(16) NOT NULL,
     status VARCHAR(16) NOT NULL,
     content_hash VARCHAR(128) NOT NULL,
-    PRIMARY KEY (scope, version, unit_key, view)
+    PRIMARY KEY (scope, unit_key, view, valid_from_version)
 )
 """,
     """
@@ -1221,35 +1222,38 @@ CREATE TABLE IF NOT EXISTS t_context_search_doc (
 )
 """,
     """
-CREATE TABLE IF NOT EXISTS t_context_claim (
+CREATE TABLE IF NOT EXISTS t_context_manifest_claim (
     scope VARCHAR(191) NOT NULL,
-    version INTEGER NOT NULL,
     claim_id VARCHAR(191) NOT NULL,
+    valid_from_version INTEGER NOT NULL,
+    valid_to_version INTEGER NULL,
     unit_key VARCHAR(191) NOT NULL DEFAULT '',
     state VARCHAR(32) NOT NULL,
     evidence_json TEXT NOT NULL,
-    PRIMARY KEY (scope, version, claim_id)
+    PRIMARY KEY (scope, claim_id, valid_from_version)
 )
 """,
     """
-CREATE TABLE IF NOT EXISTS t_context_citation (
+CREATE TABLE IF NOT EXISTS t_context_manifest_citation (
     scope VARCHAR(191) NOT NULL,
-    version INTEGER NOT NULL,
     citation_id VARCHAR(191) NOT NULL,
+    valid_from_version INTEGER NOT NULL,
+    valid_to_version INTEGER NULL,
     source_ref VARCHAR(512) NOT NULL,
     source_hash VARCHAR(128) NOT NULL,
     verified INTEGER NOT NULL,
-    PRIMARY KEY (scope, version, citation_id)
+    PRIMARY KEY (scope, citation_id, valid_from_version)
 )
 """,
     """
-CREATE TABLE IF NOT EXISTS t_context_edge (
+CREATE TABLE IF NOT EXISTS t_context_manifest_edge (
     scope VARCHAR(191) NOT NULL,
-    version INTEGER NOT NULL,
     src VARCHAR(191) NOT NULL,
     rel VARCHAR(191) NOT NULL,
     dst VARCHAR(191) NOT NULL,
-    PRIMARY KEY (scope, version, src, rel, dst)
+    valid_from_version INTEGER NOT NULL,
+    valid_to_version INTEGER NULL,
+    PRIMARY KEY (scope, src, rel, dst, valid_from_version)
 )
 """,
     """
@@ -1379,12 +1383,14 @@ CREATE TABLE IF NOT EXISTS t_context_delivery (
 )
 
 _CONTEXT_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS idx_context_artifact_lookup ON t_context_artifact (scope, version, unit_key)",
-    "CREATE INDEX IF NOT EXISTS idx_context_artifact_content ON t_context_artifact (scope, version, content_hash)",
-    "CREATE INDEX IF NOT EXISTS idx_context_artifact_scope_content ON t_context_artifact (scope, content_hash)",
-    "CREATE INDEX IF NOT EXISTS idx_context_claim_unit ON t_context_claim (scope, version, unit_key)",
+    "CREATE INDEX IF NOT EXISTS idx_context_manifest_artifact_version ON t_context_manifest_artifact (scope, valid_from_version, valid_to_version)",
+    "CREATE INDEX IF NOT EXISTS idx_context_manifest_artifact_content ON t_context_manifest_artifact (scope, content_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_context_manifest_claim_version ON t_context_manifest_claim (scope, valid_from_version, valid_to_version)",
+    "CREATE INDEX IF NOT EXISTS idx_context_manifest_claim_unit ON t_context_manifest_claim (scope, unit_key, valid_from_version, valid_to_version)",
+    "CREATE INDEX IF NOT EXISTS idx_context_manifest_citation_version ON t_context_manifest_citation (scope, valid_from_version, valid_to_version)",
+    "CREATE INDEX IF NOT EXISTS idx_context_manifest_edge_version ON t_context_manifest_edge (scope, valid_from_version, valid_to_version)",
+    "CREATE INDEX IF NOT EXISTS idx_context_manifest_edge_src ON t_context_manifest_edge (scope, src, valid_from_version, valid_to_version)",
     "CREATE INDEX IF NOT EXISTS idx_context_search_term ON t_context_search_term (term, content_hash)",
-    "CREATE INDEX IF NOT EXISTS idx_context_edge_src ON t_context_edge (scope, version, src)",
     "CREATE INDEX IF NOT EXISTS idx_context_audit_scope ON t_context_audit (scope, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_context_access_scope ON t_context_access (scope, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_context_access_operation ON t_context_access (operation, created_at)",
