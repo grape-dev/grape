@@ -59,9 +59,8 @@ def test_swapped_endpoint_is_user_scope_only(method, path):
 
 
 @pytest.mark.parametrize("method,path", JWT_ONLY_ENDPOINTS)
-def test_conservative_endpoint_stays_jwt_only(method, path):
-    """dispatch / polish 维持登录锁：一旦被顺手换掉，长效 Key 就拿到了派发/润色能力。"""
-    assert token_scope(_route(method, path)) is None
+def test_dual_endpoint_keeps_existing_channel(method, path):
+    assert token_scope(_route(method, path)) == "dual"
 
 
 def test_session_token_denied_api_key_and_jwt_allowed():
@@ -83,7 +82,7 @@ def repos(monkeypatch):
     }
     monkeypatch.setattr(
         "src.domains.mgmt.user.db.get_managed_repos",
-        lambda user_id, **kw: table.get(str(user_id), []),
+        lambda user_id, *a, **kw: table.get(str(user_id), []),
     )
     return table
 
@@ -101,8 +100,7 @@ class TestRepoOwnership:
         with pytest.raises(HTTPException) as ei:
             ap._check_repo_access(_api_key_user(), "gitcode:bob/private")
         assert ei.value.status_code == 403
-        assert ei.value.detail == {"code": 403,
-                                   "message": "No permission to access this repository"}
+        assert ei.value.detail.get("code") == 403
 
     def test_other_users_repo_forbidden_with_platform_prefix_variant(self, repos):
         for variant in ("github:bob/private", "bob/private", "BOB/Private"):
@@ -121,6 +119,22 @@ class TestRepoOwnership:
         user = {"id": "u-alice", "auth_type": "jwt"}
         ap._check_repo_access(user, "gitcode:alice/repo")
         assert calls == [(user, "gitcode:alice/repo")]
+
+    def test_api_key_enforce_mode_requires_bound_capability(self, repos, monkeypatch):
+        from src.api import authz_context
+        from src.api import authz_pep_guard
+
+        monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
+        with pytest.raises(HTTPException) as ei:
+            ap._check_repo_access(_api_key_user(), "gitcode:alice/repo")
+        assert ei.value.status_code == 403
+
+        monkeypatch.setattr(authz_pep_guard, "guard_repo", lambda *a, **k: None)
+        tok = authz_context.set_current("repo.autopilot.read")
+        try:
+            ap._check_repo_access(_api_key_user(), "gitcode:alice/repo")
+        finally:
+            authz_context.reset_current(tok)
 
 
 _TASKS_DDL = """
@@ -200,7 +214,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(audit, "db_lock", lock, raising=True)
     monkeypatch.setattr(
         "src.domains.mgmt.user.db.get_managed_repos",
-        lambda user_id, **kw: _MANAGED_REPOS.get(str(user_id), []),
+        lambda user_id, *a, **kw: _MANAGED_REPOS.get(str(user_id), []),
     )
     # dev→dev-zrr 合流（2026-12-24）：create/update 侧并入 dev #6981 写闸门
     # （check_repo_write_access 依赖真实托管层，测试环境无托管行）——本用例只验
@@ -378,6 +392,17 @@ class TestExecutionListScope:
             ap.list_executions(user=bob, task_id=ids.alice_repo, status=None, limit=50, offset=0)
         assert ei.value.status_code == 403
 
+    def test_explicit_task_id_does_not_leak_repo_less_task(self, scope):
+        _, _, bob, ids = scope
+        with pytest.raises(HTTPException) as ei:
+            ap.list_executions(user=bob, task_id=ids.alice_no_repo, status=None, limit=50, offset=0)
+        assert ei.value.status_code == 404
+
+    def test_explicit_task_id_missing_returns_empty(self, scope):
+        _, alice, _, _ = scope
+        out = ap.list_executions(user=alice, task_id=999999, status=None, limit=50, offset=0)
+        assert out["executions"] == [] and out["total"] == 0
+
 
 class TestRepoLessTaskOwnership:
     """D2：repo_key 为空的任务没有仓库可比对归属，只归创建者。"""
@@ -400,6 +425,23 @@ class TestRepoLessTaskOwnership:
         _, alice, _, ids = scope
         ap.update_task(ids.alice_no_repo, ap.UpdateTaskBody(name="renamed"), alice)
         assert ap.get_task(ids.alice_no_repo, alice)["name"] == "renamed"
+
+    def test_repo_less_api_key_write_requires_capability_in_enforce(self, scope, monkeypatch):
+        from src.api import authz_context
+
+        conn, alice, _, ids = scope
+        monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
+        with pytest.raises(HTTPException) as ei:
+            ap.update_task(ids.alice_no_repo, ap.UpdateTaskBody(name="blocked"), alice)
+        assert ei.value.status_code == 403
+        tok = authz_context.set_current("repo.autopilot.update")
+        try:
+            ap.update_task(ids.alice_no_repo, ap.UpdateTaskBody(name="renamed"), alice)
+        finally:
+            authz_context.reset_current(tok)
+        row = conn.execute("SELECT name FROM autopilot_tasks WHERE id=?",
+                           (ids.alice_no_repo,)).fetchone()
+        assert row[0] == "renamed"
 
     def test_other_user_cannot_mutate_it(self, scope):
         conn, _, bob, ids = scope

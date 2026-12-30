@@ -32921,7 +32921,7 @@
         ],
         "summary": "List autopilot tasks",
         "description": "Scheduled autopilot tasks, optionally filtered by repo_key (owner/repo or provider:owner/repo) and enabled state (0/1). Only tasks whose repository belongs to the caller are returned.",
-        "operationId": "autopilot_tasks_list",
+        "operationId": "list_tasks_api_autopilot_tasks_get",
         "parameters": [
           {
             "name": "repo_key",
@@ -32993,7 +32993,7 @@
         ],
         "summary": "Create an autopilot task",
         "description": "Create a scheduled task: name, instruction or skill_name, 5-field cron, max_retry 0-10, optional engine bindings and custom fields. Returns the new task id and its next run time.",
-        "operationId": "autopilot_task_create",
+        "operationId": "create_task_api_autopilot_tasks_post",
         "requestBody": {
           "required": true,
           "content": {
@@ -33045,7 +33045,7 @@
         ],
         "summary": "List skill candidates for an autopilot task",
         "description": "Skill choices for a scheduled task in repo_key: that repository's skills plus official skills and the caller's own user skills. An empty repo_key returns an empty list.",
-        "operationId": "autopilot_skill_candidates_list",
+        "operationId": "list_skill_candidates_api_autopilot_skill_candidates_get",
         "parameters": [
           {
             "name": "repo_key",
@@ -33125,7 +33125,7 @@
         ],
         "summary": "Get one autopilot task",
         "description": "One scheduled task by id, including its engine bindings and detached-engine hints. The caller must own the task's repository.",
-        "operationId": "autopilot_task_detail",
+        "operationId": "get_task_api_autopilot_tasks__task_id__get",
         "parameters": [
           {
             "name": "task_id",
@@ -33176,7 +33176,7 @@
         ],
         "summary": "Update an autopilot task",
         "description": "Partial update of a scheduled task: only submitted fields change. Saving an empty instruction marks the task not dispatchable until an instruction is filled.",
-        "operationId": "autopilot_task_update",
+        "operationId": "update_task_api_autopilot_tasks__task_id__put",
         "parameters": [
           {
             "name": "task_id",
@@ -33237,7 +33237,7 @@
         ],
         "summary": "Delete an autopilot task",
         "description": "Delete a scheduled task together with its execution records.",
-        "operationId": "autopilot_task_delete",
+        "operationId": "delete_task_api_autopilot_tasks__task_id__delete",
         "parameters": [
           {
             "name": "task_id",
@@ -33290,7 +33290,7 @@
         ],
         "summary": "Trigger an autopilot task now",
         "description": "Run one execution of the task immediately, regardless of its cron schedule. Returns 409 when the scheduler rejects the trigger.",
-        "operationId": "autopilot_task_trigger",
+        "operationId": "trigger_task_api_autopilot_tasks__task_id__trigger_post",
         "parameters": [
           {
             "name": "task_id",
@@ -33343,7 +33343,7 @@
         ],
         "summary": "List autopilot executions",
         "description": "Execution log of scheduled tasks, optionally filtered by task_id and status and paged by limit/offset. Each row carries the linked agent task ids.",
-        "operationId": "autopilot_executions_list",
+        "operationId": "list_executions_api_autopilot_executions_get",
         "parameters": [
           {
             "name": "task_id",
@@ -33446,7 +33446,7 @@
         ],
         "summary": "Get the findings of one execution",
         "description": "Parsed findings of one execution: result text, summary and the finding list the run produced.",
-        "operationId": "autopilot_execution_findings",
+        "operationId": "get_findings_api_autopilot_executions__exec_id__findings_get",
         "parameters": [
           {
             "name": "exec_id",
@@ -33492,6 +33492,68 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/autopilot/executions/{exec_id}/dispatch": {
+      "post": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Dispatch Finding",
+        "operationId": "dispatch_finding_api_autopilot_executions__exec_id__dispatch_post",
+        "parameters": [
+          {
+            "name": "exec_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Exec Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispatchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/autopilot/tasks/{task_id}/subscribe": {
       "post": {
         "tags": [
@@ -33499,7 +33561,7 @@
         ],
         "summary": "Subscribe to task notifications",
         "description": "Subscribe the caller to notifications for the task. Idempotent: subscribing twice keeps a single subscription.",
-        "operationId": "autopilot_task_subscribe",
+        "operationId": "subscribe_task_api_autopilot_tasks__task_id__subscribe_post",
         "parameters": [
           {
             "name": "task_id",
@@ -33550,7 +33612,7 @@
         ],
         "summary": "Unsubscribe from task notifications",
         "description": "Remove the caller's subscription for the task. Idempotent: unsubscribing without a subscription still succeeds.",
-        "operationId": "autopilot_task_unsubscribe",
+        "operationId": "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete",
         "parameters": [
           {
             "name": "task_id",
@@ -33603,7 +33665,7 @@
         ],
         "summary": "Get the caller's subscription state",
         "description": "Whether the caller is subscribed to notifications for the task.",
-        "operationId": "autopilot_task_subscription",
+        "operationId": "get_subscription_api_autopilot_tasks__task_id__subscription_get",
         "parameters": [
           {
             "name": "task_id",
@@ -33647,6 +33709,57 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/autopilot/polish": {
+      "post": {
+        "tags": [
+          "autopilot"
+        ],
+        "summary": "Polish Instruction",
+        "operationId": "polish_instruction_api_autopilot_polish_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolishBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/admin/sandbox/audit/{task_id}": {
@@ -53730,7 +53843,9 @@
       "/api/authz/simulate-role",
       "/api/authz/subjects/upsert",
       "/api/autopilot/executions",
+      "/api/autopilot/executions/{exec_id}/dispatch",
       "/api/autopilot/executions/{exec_id}/findings",
+      "/api/autopilot/polish",
       "/api/autopilot/skill-candidates",
       "/api/autopilot/tasks",
       "/api/autopilot/tasks/{task_id}",
@@ -54069,17 +54184,136 @@
         "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
         "since": "2.3.1rc1",
         "pr": "#4365"
+      },
+      {
+        "operationId": "list_tasks_api_autopilot_tasks_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "create_task_api_autopilot_tasks_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "list_skill_candidates_api_autopilot_skill_candidates_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_task_api_autopilot_tasks__task_id__get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "update_task_api_autopilot_tasks__task_id__put",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "delete_task_api_autopilot_tasks__task_id__delete",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "trigger_task_api_autopilot_tasks__task_id__trigger_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "list_executions_api_autopilot_executions_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_findings_api_autopilot_executions__exec_id__findings_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "subscribe_task_api_autopilot_tasks__task_id__subscribe_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_subscription_api_autopilot_tasks__task_id__subscription_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
       }
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 559,
+  "x-endpoint-count": 561,
   "x-groups": [
     "a2a",
     "agents",
     "auth",
     "authz",
-    "autopilot",
     "categories",
     "chat",
     "context",
@@ -54121,8 +54355,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "49a836e77f",
-  "x-generated-at": "2026-12-30T02:22:27.947469+00:00",
-  "change_reason": "8142 voice feedback baseline; Issue #7130: autopilot user config endpoints user_scope authz",
-  "updated_at": "2026-12-30T02:23:07.471977+00:00"
+  "x-source-commit": "90a94de2ca",
+  "x-generated-at": "2026-12-30T02:44:13.873397+00:00",
+  "change_reason": "8142 voice feedback baseline; Issue #7130/#904: autopilot user endpoints user_scope authz",
+  "updated_at": "2026-12-30T02:44:54.018211+00:00"
 }
