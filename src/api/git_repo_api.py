@@ -55,6 +55,7 @@ from src.kernel.pat_fallback_notice import (
 )
 from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
+from src.kernel.db_errors import DB_ERRORS as _DB_ERRORS
 from src.domains.insight.observability.logs import redact as _redact_credentials
 from src.domains.runtime import public as _runtime_public
 from src.domains.runtime.vcs.providers import (
@@ -1306,6 +1307,9 @@ def _agent_issue_state_denied(number) -> HTTPException:
                     f"重开由该 Issue 归属人在 approve_url 确认，平台以用户凭据一次性代执行。")
 
 
+_REOPEN_DATA_ERRORS = (ImportError, KeyError) + _DB_ERRORS
+
+
 def _issue_owner_user_id(repo_key: str, number) -> str:
     """Issue 归属人（``issue.user_id``）；无台账行/读失败返回空串。"""
     try:
@@ -1313,7 +1317,9 @@ def _issue_owner_user_id(repo_key: str, number) -> str:
 
         row = read_one_any("issue_owner_context_row", (repo_key, str(number)))
         return str((row[0] if row else "") or "").strip()
-    except Exception:  # noqa: BLE001 - 归属解析失败时由 admin 兜底批准
+    except _REOPEN_DATA_ERRORS as e:
+        # 归属读失败保持空串（后续仅 admin 可批），但必须留可诊断告警，避免静默降级。
+        log.warning(f"reopen approval: issue owner lookup failed for {repo_key}#{number}: {e}")
         return ""
 
 
@@ -1324,8 +1330,8 @@ def _reopen_approve_url(request_id: str) -> str:
         from src.domains.mgmt.public import meta_value
 
         base = str(meta_value("web_base_url") or "").strip().rstrip("/")
-    except Exception:  # noqa: BLE001 - 链接派生失败不影响审批单
-        pass
+    except (ImportError, AttributeError, TypeError, ValueError) as e:
+        log.warning(f"reopen approval: web_base_url lookup failed for {request_id}: {e}")
     path = f"/api/git-repo/reopen-approvals/{request_id}"
     return f"{base}{path}" if base else path
 
@@ -1389,7 +1395,10 @@ def _can_decide_reopen(rec: dict, user: dict) -> bool:
         from src.domains.mgmt.public import get_repo_admin_identity
 
         return get_repo_admin_identity(user, str(rec.get("repo_key") or "")) is not None
-    except Exception:  # noqa: BLE001 - 仓库 admin 判定失败按非 admin
+    except (ImportError, AttributeError, TypeError, ValueError) as e:
+        log.warning(
+            f"reopen approval: repo admin check failed for request={rec.get('request_id')} "
+            f"repo={rec.get('repo_key')} user={user.get('id')}: {e}")
         return False
 
 
