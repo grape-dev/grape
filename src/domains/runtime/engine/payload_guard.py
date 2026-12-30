@@ -628,7 +628,7 @@ _PRINTF_MODELED_CONVERSIONS = frozenset("sbc%")
 
 
 def _command_basename(tok: str) -> str:
-    return shell_lex.undouble_quotes(tok).strip().rsplit("/", 1)[-1]
+    return shell_lex.strip_quotes(tok).rsplit("/", 1)[-1]
 
 
 def _split_command(tokens: list[str]) -> tuple[str, list[str]]:

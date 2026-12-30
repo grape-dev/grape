@@ -25,9 +25,12 @@
 
 - `_command_index` 与 `_segment_command_parts` 改用 `word_tokens` 切词、`strip_quotes`
   还原命令词与启动器词，命令名与 `payload_guard` 其余还原入口同口径。
-- `_strip_quotes` 委派到 `undouble_quotes(...).strip()`，消除三处还原对同一词给出不同结果。
+- `_strip_quotes` 委派到 `strip_quotes`：先 `undouble_quotes(...).strip()`，再剥除残余未配对
+  的边沿引号（`strip("\"'")`），消除三处还原对同一词给出不同结果。
 - `unwrap_quotes` 不再固定三层：循环剥离直到首尾不再成对，终止由串长严格递减保证。
 - `_inline_script` 的内联脚本还原改用 `undouble_quotes`，与词法还原口径一致。
+- `_command_basename` 改走 `shell_lex.strip_quotes(tok).rsplit("/", 1)[-1]`，与
+  `_segment_command_parts` 的命令词还原同口径。
 - `_fetch_output_files` / `_python_readonly` / 操作数识别统一走 `strip_quotes`，选项判断
   先还原再判前缀。
 
@@ -43,4 +46,6 @@
 
 - 三处还原入口对多层引号包裹的同一命令名给出一致结果；
 - 多层引号/相邻引号拼接/ANSI-C 引用的 `curl` 下载后执行场景命中 `remote_fetch_exec`；
+- 内联脚本下相邻引号拼接与未配对引号命令名的正向用例，`_command_basename` 与
+  `_segment_command_parts` 对同一命令词还原一致；
 - 引号内仅为文本的负向守卫不误杀。

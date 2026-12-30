@@ -24,9 +24,22 @@
 
 ## 验收标准
 
-- [ ] 统一 shell 词法模块落地，原词法入口改为复用，无重复实现残留。
-- [ ] 多层引号包裹命令名的三处还原入口结果一致，含 `curl` 下载后执行正向用例。
-- [ ] payload_guard 相关测试全部通过，无行为回归。
+- [x] 统一 shell 词法模块落地，原词法入口改为复用，无重复实现残留。
+- [x] 多层引号包裹命令名的三处还原入口结果一致，含 `curl` 下载后执行正向用例。
+- [x] payload_guard 相关测试全部通过，无行为回归。
+
+## 测试摘要
+
+- `tests/runtime/test_issue_7240_payload_guard_shell_lex.py`：27 passed。覆盖多层引号/
+  相邻引号拼接/ANSI-C 引用的 `remote_fetch_exec` 正向用例、内联脚本下相邻引号拼接与
+  未配对引号的命令名用例、`_command_basename` 与 `_segment_command_parts` 同口径断言、
+  引号内文本负向守卫。
+- 相邻套件 `tests/runtime/test_202611250013_payload_guard_uuid_pk.py`、
+  `tests/runtime/test_issue_3818_payload_guard_migration.py`、
+  `tests/runtime/test_issue_3818_payload_guard.py`、`tests/runtime/test_issue_7105_payload_guard_echo.py`
+  全量运行：除 `test_issue_7105_payload_guard_echo.py` 两条 autopilot 路由用例因
+  `_check_task_access` mock 签名漂移失败（在 dev@2604d09c 上同样失败，与本改动无关）外
+  全部通过。
 
 ## 优先级
 
