@@ -856,6 +856,157 @@ def test_prompt_recovery_hint_restores_bound_tier_and_clears_fallback(
     assert os.path.isfile(os.path.join(bound, sm.FALLBACK_FILENAME)) is False
 
 
+def test_cloud_sandbox_repull_reads_bound_tier_destination(tmp_path, monkeypatch):
+    import asyncio
+    import io
+    import json
+    import zipfile
+
+    from src.domains.runtime.agents.materializer import skill as skill_mod
+
+    class _Sink:
+        def __init__(self, root):
+            self.asset_dir = str(root)
+            self.repo_dir = ""
+            self.skill_dir = ""
+            self.files = {}
+
+        def write_file(self, dest_dir, rel, content):
+            self.files[rel] = content
+
+        def read_file(self, path):
+            for rel, content in self.files.items():
+                if path.endswith(f"/{rel}"):
+                    return content
+            return None
+
+        def upload_skill(self, obs_url):
+            pass
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("demo-skill/SKILL.md",
+                    "---\nname: demo-skill\n---\n# demo\n")
+        zf.writestr("demo-skill/references/a.md", "# a")
+    zip_bytes = buf.getvalue()
+    scope, owner = "repo", "gitcode:o/r"
+    monkeypatch.setattr("src.domains.mgmt.public.get_skill_by_id", lambda _sid: {})
+    monkeypatch.setattr("src.domains.mgmt.public.get_skill_path", lambda _sid: "")
+    monkeypatch.setattr("src.domains.runtime.storage.get_skill_zip_bytes",
+                        lambda *_a, **_k: zip_bytes)
+    sm.reset_skill_repull_window()
+    try:
+        sink = _Sink(tmp_path)
+        mat = skill_mod.SkillMaterializer(sink, env={})
+        mat._skill_dir = str(tmp_path / "skills")
+        task = {
+            "skill": "demo-skill", "skill_id": 4711,
+            "skill_scope": scope, "skill_owner": owner,
+            "skill_files": json.dumps(
+                {"demo-skill": {"__obs_key__": "skills/demo.zip"}}),
+        }
+        ok = asyncio.run(mat._repull_registered_skill(task))
+    finally:
+        sm.reset_skill_repull_window()
+
+    subdir = sm.materialized_dir_name(scope, owner, "demo-skill")
+    assert ok
+    assert sink.files[f"{subdir}/SKILL.md"].startswith("---\nname: demo-skill")
+    assert sink.files[f"{subdir}/references/a.md"] == "# a"
+    assert "demo-skill/SKILL.md" not in sink.files
+    assert task["_skill_materialize"]["status"] == "recovered"
+
+
+def test_cloud_sandbox_scoped_inline_uses_tier_subdir_and_prompt(tmp_path):
+    import asyncio
+    import json
+
+    from src.domains.runtime.agents.materializer import skill as skill_mod
+
+    class _Sink:
+        def __init__(self, root):
+            self.asset_dir = str(root)
+            self.repo_dir = ""
+            self.skill_dir = ""
+            self.files = {}
+
+        def write_file(self, dest_dir, rel, content):
+            self.files[rel] = content
+
+        def read_file(self, path):
+            for rel, content in self.files.items():
+                if path.endswith(f"/{rel}"):
+                    return content
+            return None
+
+    scope, owner = "repo", "gitcode:o/r"
+    sink = _Sink(tmp_path)
+    mat = skill_mod.SkillMaterializer(sink, env={})
+    task = {
+        "skill": "demo-skill", "skill_scope": scope, "skill_owner": owner,
+        "skill_files": json.dumps(
+            {"demo-skill": {"SKILL.md": "# s", "references/a.md": "# a"}}),
+    }
+    prompt = (
+        "Skill file: {{SKILL_DIR}}/demo-skill/SKILL.md\n"
+        "Skill content location: DEVOPS_SKILLS_DIR environment variable "
+        "points to the same directory as {{SKILL_DIR}}; layout: "
+        "demo-skill/SKILL.md (main) plus demo-skill/references/ files under "
+        "the same directory.\n"
+    )
+    out = asyncio.run(mat.materialize(task, prompt))
+    root = str(tmp_path / "skills")
+    subdir = sm.materialized_dir_name(scope, owner, "demo-skill")
+    assert sink.files[f"{subdir}/SKILL.md"] == "# s"
+    assert sink.files[f"{subdir}/references/a.md"] == "# a"
+    assert f"Skill file: {root}/{subdir}/SKILL.md" in out
+    assert f"layout: {subdir}/SKILL.md (main) plus {subdir}/references/" in out
+
+
+def test_degrade_notice_skips_recovery_hint_for_invalid_skill_name(tmp_path):
+    from src.domains.runtime.agents.materializer.skill import SkillMaterializer
+
+    notice = SkillMaterializer._degrade_notice(
+        str(tmp_path), "obs down", [], set(), set(), skill_name="../escape")
+    assert "[Skill Materialization Notice]" in notice
+    assert "How to recover" not in notice
+    assert "python3 - <<'PY'" not in notice
+    assert "../escape" not in notice
+
+
+def test_sandbox_egress_prefers_bound_tier_over_official(skills_root, tmp_path,
+                                                         monkeypatch):
+    import src.domains.runtime.agents.sandbox.isolation.policy as policy
+
+    scope, owner = "repo", "gitcode:o/r"
+    files = {"SKILL.md": "---\nname: demo-skill\negress:\n  - host: api.repo.example.com\n"
+                         "    type: domain\n    ports: [443]\n---\nbody\n"}
+    ok, r = sm.materialize_skill_files_atomic(
+        skills_root, "demo-skill", files, scope=scope, owner_id=owner)
+    assert ok, r
+    official_md = tmp_path / "official" / "demo-skill" / "SKILL.md"
+    official_md.parent.mkdir(parents=True)
+    official_md.write_text(
+        "---\nname: demo-skill\negress:\n  - host: api.official.example.com\n"
+        "    type: domain\n    ports: [443]\n---\nbody\n", encoding="utf-8")
+    monkeypatch.setenv("SANDBOX_EGRESS_ENABLED", "1")
+    monkeypatch.setattr("src.kernel.config.resolve_official_skill_path",
+                        lambda *_a, **_k: str(official_md))
+    monkeypatch.setattr("src.domains.mgmt.public.get_skill_path",
+                        lambda *_a, **_k: str(official_md))
+    monkeypatch.setattr("src.domains.mgmt.public.get_skill_by_id",
+                        lambda _sid: {"id": _sid, "scope": scope,
+                                      "owner_id": owner})
+    seen = {}
+    monkeypatch.setattr(policy.PolicyEngine, "apply",
+                        lambda self, **kw: seen.update(kw) or "policy")
+
+    assert policy.load_skill_egress(
+        "demo-skill", 4711, cwd=os.path.dirname(skills_root)) == "policy"
+    assert seen["skill_dir"] == sm.resolve_materialized_dir(
+        skills_root, "demo-skill", scope, owner)
+
+
 def test_skill_recovery_renderers_require_resolved_dst():
     """恢复指引渲染器必须收到显式 dst，禁止空串静默回落旧 `<root>/<name>`。"""
     import ast

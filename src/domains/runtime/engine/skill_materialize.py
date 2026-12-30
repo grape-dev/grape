@@ -296,7 +296,6 @@ def resolve_materialized_dir(skills_root: str, skill_name: str, scope: str = "",
 
 def resolve_skill_recovery_dst(skills_root: str, skill_name: str,
                                scope: str = "", owner_id: str = "") -> str:
-    """降级恢复落点单点：与 `write_skill_fallback` 的写入目标同一解析（for_write）。"""
     return resolve_materialized_dir(skills_root, skill_name, scope, owner_id,
                                     for_write=True)
 
@@ -746,7 +745,6 @@ SKILL_DETAIL_FILE = "/tmp/skill-detail.json"
 
 def _skill_recovery_target(skill_name: str, skill_dir: str,
                            dst: str) -> tuple[str, str]:
-    """返回 (skills_root, 技能目录)：恢复落点由调用方经 `resolve_skill_recovery_dst` 解析传入。"""
     if not (dst or "").strip():
         raise ValueError("skill recovery destination must be resolved")
     root = (skill_dir or "").strip()
@@ -803,7 +801,6 @@ def _skill_zip_extract_script(skill_name: str = "", skill_dir: str = "",
 
 def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "",
                               *, dst: str) -> str:
-    """降级恢复步骤（FALLBACK.md 与 prompt 降级说明共用的单一来源）；dst 由 `resolve_skill_recovery_dst` 解析传入。"""
     name = skill_name or "<skill>"
     root, dst = _skill_recovery_target(skill_name, skill_dir, dst)
     q_name = shlex.quote(skill_name) if skill_name else "<skill>"
@@ -831,7 +828,6 @@ def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "",
 
 def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "",
                              *, dst: str) -> str:
-    """prompt 降级说明用的紧凑恢复指引；dst 与 FALLBACK.md 写入目标同源。"""
     name = skill_name or "<skill>"
     root, dst = _skill_recovery_target(skill_name, skill_dir, dst)
     q_name = shlex.quote(skill_name) if skill_name else "<skill>"
@@ -1059,6 +1055,8 @@ def repull_registered_skill(skills_root: str, skill_name: str, *,
     out["source"] = source
     if ok:
         out["cause"] = ""
+        out["skill_dir"] = resolve_materialized_dir(
+            skills_root, name, out["scope"], owner_id, for_write=True)
     _log_fallback.warning(
         f"[skill] re-pull {'ok' if ok else 'failed'}: skill={name} "
         f"skill_id={out['skill_id']} scope={out['scope'] or '-'} "
