@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 561,
-  "min_endpoint_count": 504,
+  "endpoint_count": 562,
+  "min_endpoint_count": 505,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312); context scope discovery endpoint (context_scopes); Issue #7789 add optional fields query parameter to issues_list; Issue #7793 search index and server-side timeout; Issue #7776 structured cross_channel_active response",
-  "source_commit": "ff75a3db67"
+  "change_reason": "sync dev-ch with dev 24feaea6da",
+  "source_commit": "bb3af78ab7"
 }
