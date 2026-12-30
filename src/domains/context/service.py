@@ -382,12 +382,19 @@ class ContextService:
             permanent = attempts >= self._max_attempts()
             self.queue.job_fail(job_id, "extractor failure", attempts, self._retry_at(attempts), permanent=permanent)
             return
-        plan = kind_impl.plan(
-            snapshot,
-            extracted,
-            snapshot_hash=source_hash,
-            existing_units=self._owned_units(kind_impl, scope),
-        )
+        try:
+            plan = kind_impl.plan(
+                snapshot,
+                extracted,
+                snapshot_hash=source_hash,
+                existing_units=self._owned_units(kind_impl, scope),
+            )
+        except Invalid as exc:
+            metrics.observe_evaluate("failed")
+            self.queue.job_fail(job_id, f"invalid production plan: {exc}",
+                                int(job.get("attempts") or 1),
+                                self._retry_at(int(job.get("attempts") or 1)), permanent=True)
+            return
         if not self._plan_owned(kind_impl, plan):
             metrics.observe_evaluate("failed")
             self.queue.job_fail(job_id, "plan exceeds kind ownership",
@@ -410,9 +417,10 @@ class ContextService:
             if any(sr.content_hash != h for sr, (h, _d) in zip(staged_results, ordered)):
                 raise Invalid("staged content hash mismatch")
         contribution = kind_impl.resolve_plan(staged, plan)
-        if not contribution.artifacts:
-            metrics.observe_evaluate("failed")
-            self.queue.job_fail(job_id, "empty production contribution", int(job.get("attempts") or 1), self._retry_at(int(job.get("attempts") or 1)), permanent=True)
+        if not (contribution.artifacts or contribution.claims or contribution.citations
+                or contribution.edges or contribution.retire or contribution.drop_edges):
+            self.queue.source_hash_set(scope, unit_key, source_hash)
+            self.queue.job_complete(job_id, 0)
             return
         payload = {
             "idem_key": uuid.uuid4().hex,

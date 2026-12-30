@@ -365,13 +365,21 @@ class ContextPolicy:
         return self._authorize(envelope, scope, "read")
 
     def allows_discover_scope(self, envelope: Envelope, scope: str) -> bool:
+        uid, session_key, is_agent = _principal_parts(envelope.principal)
+        return self._cached(
+            ("discover", uid, session_key, is_agent, scope),
+            lambda: self._discover_scope_allowed(envelope, scope, uid, session_key, is_agent),
+        )
+
+    def _discover_scope_allowed(
+        self, envelope: Envelope, scope: str, uid: str, session_key: str, is_agent: bool,
+    ) -> bool:
         if not self.allows_read_scope(envelope, scope):
             return False
         from src.api import authz_pep
 
         if authz_pep.mode() == "off":
             return True
-        uid, session_key, is_agent = _principal_parts(envelope.principal)
         if not uid:
             return False
         return self._capability(uid, session_key, is_agent, "read", scope)

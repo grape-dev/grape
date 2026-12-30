@@ -320,6 +320,16 @@ def test_scope_directory_pages_readable_scopes(tmp_path):
         assert directory.list_scopes("u3") == ([], None, False)
         org_only = directory.list_scopes("u2", kind="org")[0]
         assert [it["scope"] for it in org_only] == [f"org:{org_id}"]
+        all_scopes = sorted({f"org:{org_id}", *(f"repo:{r}" for r in repos)})
+        allowed = set(all_scopes[1:])
+        filtered_items: list[dict] = []
+        cursor = ""
+        more = True
+        while more:
+            page, cursor, more = directory.list_scopes(
+                "u2", limit=2, cursor=cursor, scope_filter=lambda scope: scope in allowed)
+            filtered_items.extend(page)
+        assert [it["scope"] for it in filtered_items] == sorted(allowed)
         with pytest.raises(InvalidCursor):
             directory.list_scopes("u2", cursor="!!!")
         with pytest.raises(ValueError):
