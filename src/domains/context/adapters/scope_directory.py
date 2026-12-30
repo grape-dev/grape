@@ -107,28 +107,33 @@ class ScopeDirectory:
         candidates = self._candidate_scopes(uid, wanted_kind)
         if not candidates:
             return [], None, False
-        items: list[dict] = []
+        accepted: list[tuple[str, str, Optional[int]]] = []
         has_more = False
         while True:
-            page_rows, has_more = self.store.published_scopes(
-                candidates, after=after, limit=bounded)
-            scan = page_rows
-            if scope_filter is not None:
-                scan = [row for row in page_rows if scope_filter(row[0])]
-            for scope, ceiling, current_version in scan:
-                items.append({
-                    "scope": scope,
-                    "kind": scope_kind(scope),
-                    "current_version": current_version,
-                    "ceiling": ceiling,
-                })
-                if len(items) >= bounded:
-                    break
-            if len(items) >= bounded or not has_more:
+            page_rows, page_more = self.store.published_scopes(
+                candidates, after=after, limit=bounded + 1)
+            for row in page_rows:
+                if scope_filter is not None and not scope_filter(row[0]):
+                    continue
+                accepted.append(row)
+            if len(accepted) > bounded:
+                has_more = True
+                accepted = accepted[:bounded]
+                break
+            if not page_more:
                 break
             advanced = page_rows[-1][0] if page_rows else after
             if advanced <= after:
                 break
             after = advanced
+        items = [
+            {
+                "scope": scope,
+                "kind": scope_kind(scope),
+                "current_version": current_version,
+                "ceiling": ceiling,
+            }
+            for scope, ceiling, current_version in accepted
+        ]
         next_cursor = encode_cursor(items[-1]["scope"]) if has_more and items else None
         return items, next_cursor, has_more

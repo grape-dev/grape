@@ -150,3 +150,52 @@ class IssueSourceAdapter:
         status, snapshot = self.fetch_result(scope, unit_key)
         return snapshot if status == "ok" else None
 
+
+class KnowledgeSourceAdapter:
+    def __init__(self, sources: Optional[dict[str, object]] = None, *,
+                 issue_source=None) -> None:
+        self.sources: dict[str, object] = dict(sources or {})
+        if issue_source is not None:
+            self.sources["issue"] = issue_source
+
+    def register(self, source_type: str, source) -> None:
+        kind = str(source_type or "").strip()
+        if not kind:
+            raise ValueError("source_type is required")
+        self.sources[kind] = source
+
+    def fetch_result(self, scope: str, unit_key: str) -> tuple[str, Optional[dict]]:
+        key = str(unit_key or "")
+        if not key.startswith("knowledge:"):
+            return "invalid", None
+        source_key = key[len("knowledge:"):].strip()
+        source_type, sep, rest = source_key.partition(":")
+        if not sep or not source_type or not rest:
+            return "invalid", None
+        source = self.sources.get(source_type)
+        if source is None:
+            return "invalid", None
+        status, snapshot = source.fetch_result(scope, source_key)
+        if status == "ok" and snapshot is not None:
+            snapshot = dict(snapshot)
+            snapshot["source_key"] = source_key
+            snapshot["source_type"] = source_type
+        return status, snapshot
+
+
+class SourceRouter:
+    def __init__(self, issue_source=None, knowledge_source=None) -> None:
+        self.issue_source = issue_source or IssueSourceAdapter()
+        self.knowledge_source = knowledge_source or KnowledgeSourceAdapter(
+            issue_source=self.issue_source)
+
+    def register(self, source_type: str, source) -> None:
+        self.knowledge_source.register(source_type, source)
+
+    def fetch_result(self, scope: str, unit_key: str) -> tuple[str, Optional[dict]]:
+        key = str(unit_key or "")
+        if key.startswith("knowledge:"):
+            return self.knowledge_source.fetch_result(scope, key)
+        if key.startswith("issue:"):
+            return self.issue_source.fetch_result(scope, key)
+        return "invalid", None
