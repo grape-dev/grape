@@ -947,13 +947,12 @@ def _collect_refresh_data(repo_key: str, window: _Window,
         prev_payload = _payload_from_row(old_row)
         if not vcs_failed:
             vcs_ok, vcs_error, vcs_failed_at = _previous_vcs_fields(old_row)
-        else:
-            vcs_truncated = bool(prev_payload.get("vcs_truncated"))
+        vcs_truncated = bool(vcs_truncated or prev_payload.get("vcs_truncated"))
+        events_truncated = bool(events_truncated or prev_payload.get("events_truncated"))
         if not review_done:
-            events_truncated = bool(prev_payload.get("events_truncated"))
             rt = (prev_payload.get("tables") or {}).get("review") if isinstance(prev_payload.get("tables"), dict) else None
             if isinstance(rt, dict):
-                events_truncated = bool(rt.get("truncated"))
+                events_truncated = bool(events_truncated or rt.get("truncated"))
         (delivery_table, non_delivery_table, review_table,
          snapshot_at, last_success_at) = _fallback_tables(old_row, review_done, review_table)
     return {
