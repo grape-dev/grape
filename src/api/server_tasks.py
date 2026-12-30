@@ -1097,6 +1097,7 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
         from src.domains.insight.observability import alerts as _obs_alerts
         from src.domains.insight.observability import slo as _obs_slo
         from src.domains.insight.observability import loops as _obs_loops
+        from src.domains.runtime.engine.task_lock import run_with_distributed_lock
 
         _obs_seeded = _obs_alerts.seed_rules()
         _obs_slo_seeded = _obs_slo.seed_defaults()
@@ -1109,17 +1110,21 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                 await asyncio.sleep(30)
                 _tick += 1
                 try:
-                    _r = await asyncio.to_thread(_obs_alerts.evaluate_rules)
-                    if _r.get("fired") or _r.get("resolved"):
-                        log.info(f"Observability alerts: "
-                                 f"{ {k: v for k, v in _r.items() if k != 'new_events'} }")
-                    _new = _r.get("new_events") or []
-                    if _new:
-                        _n = await _obs_alerts.notify_fired_events(_new)
-                        log.info(f"Observability alert notifications: {_n}")
-                    _a = await _obs_alerts.flush_aggregates()
-                    if _a.get("summaries"):
-                        log.info(f"Observability alert aggregates: {_a}")
+                    async with run_with_distributed_lock("obs_alert_eval", ttl=60) as acquired:
+                        if not acquired:
+                            continue
+                        _r = await asyncio.to_thread(_obs_alerts.evaluate_rules)
+                        if _r.get("fired") or _r.get("resolved"):
+                            log.info(f"Observability alerts: "
+                                     f"{ {k: v for k, v in _r.items() if k != 'new_events'} }")
+                        _new = _r.get("new_events") or []
+                        if _new:
+                            _n = await _obs_alerts.notify_fired_events(_new)
+                            log.info(f"Observability alert notifications: {_n}")
+                        _a = await _obs_alerts.flush_aggregates()
+                        if _a.get("summaries"):
+                            log.info(f"Observability alert aggregates: {_a}")
+                        _obs_loops.beat("obs_alert")
                     if _tick % 10 == 0:
                         try:
                             from src.domains.runtime import public as _rt_public
@@ -1146,7 +1151,6 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                             _obs_loops.beat("obs_slo")
                         except Exception as e:
                             log.warning(f"Observability SLO loop failed: {e}")
-                    _obs_loops.beat("obs_alert")
                 except Exception as e:
                     _obs_loops.fail("obs_alert", e)
                     log.warning(f"Observability alert evaluation failed: {e}")
@@ -1163,6 +1167,7 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
         from src.domains.runtime import llm_broker_revocations as _revocations
         from src.domains.insight.observability import llm_usage as _obs_llm_usage
         from src.domains.insight.observability import loops as _obs_loops
+        from src.domains.runtime.engine.task_lock import run_with_distributed_lock
 
         async def _obs_rollup_loop():
             _tick = 0
@@ -1170,9 +1175,13 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                 await asyncio.sleep(60)
                 _tick += 1
                 try:
-                    _s = await asyncio.to_thread(_obs_mrollup.catch_up)
-                    if _s.get("minute_done") or _s.get("hour_done"):
-                        log.info(f"Observability metric rollup: {_s}")
+                    async with run_with_distributed_lock("obs_rollup_catch_up", ttl=120) as acquired:
+                        if not acquired:
+                            continue
+                        _s = await asyncio.to_thread(_obs_mrollup.catch_up)
+                        if _s.get("minute_done") or _s.get("hour_done"):
+                            log.info(f"Observability metric rollup: {_s}")
+                        _obs_loops.beat("obs_rollup")
                     if _tick % 60 == 0:
                         await asyncio.to_thread(_obs_mrollup.cleanup)
                     if _tick % 1440 == 0:
@@ -1189,7 +1198,6 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                             await asyncio.to_thread(_revocations.purge_old_rows)
                         except Exception as _pe2:
                             log.warning(f"broker revocations purge failed: {_pe2}")
-                    _obs_loops.beat("obs_rollup")
                 except Exception as e:
                     _obs_loops.fail("obs_rollup", e)
                     log.warning(f"Observability metric rollup failed: {e}")
