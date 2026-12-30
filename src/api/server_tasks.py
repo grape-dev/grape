@@ -1317,22 +1317,59 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                 from src.kernel.lock import acquire_lock, release_lock, renew_lock
 
                 _held = False
+
+                async def _lease_heartbeat(lost, stop):
+                    interval = max(0.2, _rp_ttl / 3.0)
+                    while not stop.is_set():
+                        try:
+                            await asyncio.wait_for(stop.wait(), timeout=interval)
+                            break
+                        except asyncio.TimeoutError:
+                            pass
+                        if stop.is_set():
+                            break
+                        try:
+                            ok = await asyncio.to_thread(
+                                renew_lock, _rp_key, _rp_ttl, _rp_holder)
+                        except Exception as e:
+                            ok = False
+                            log.warning(f"Observability repo pipeline lease renew error: {e}")
+                        if not ok:
+                            lost.set()
+                            log.warning("Observability repo pipeline lease lost")
+                            break
+
                 try:
                     while True:
                         if not _held:
                             _held = await asyncio.to_thread(
                                 acquire_lock, _rp_key, _rp_ttl, _rp_holder)
                         if _held:
+                            _lost = asyncio.Event()
+                            _stop = asyncio.Event()
+                            _hb = asyncio.create_task(_lease_heartbeat(_lost, _stop))
                             try:
-                                n = await _obs_repo_pipeline.active_refresh_tick()
+                                n = await _obs_repo_pipeline.active_refresh_tick(
+                                    lock_lost=_lost.is_set)
                                 if n:
                                     log.info(f"Observability repo pipeline refreshed: {n} repo(s)")
+                                if _lost.is_set():
+                                    raise RuntimeError("repo pipeline loop lease lost during tick")
                                 _obs_loops_rp.beat("obs_repo_pipeline")
                                 _held = await asyncio.to_thread(
                                     renew_lock, _rp_key, _rp_ttl, _rp_holder)
                             except Exception as e:
                                 _obs_loops_rp.fail("obs_repo_pipeline", e)
                                 log.warning(f"Observability repo pipeline loop failed: {e}")
+                                if _lost.is_set():
+                                    _held = False
+                            finally:
+                                _stop.set()
+                                _hb.cancel()
+                                try:
+                                    await _hb
+                                except (asyncio.CancelledError, Exception):
+                                    pass
                         await asyncio.sleep(_rp_tick_sec)
                 finally:
                     if _held:

@@ -17,11 +17,15 @@ import re
 import secrets
 import socket
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.kernel.config import log
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
 from src.kernel.time_utils import normalize_event_time
 
 TABLE = "grape_t_obs_repo_pipeline_snapshot"
@@ -42,6 +46,70 @@ _LOOP_LEASE_KEY = "obs_repo_pipeline_loop_lease"
 _BRANCH_ISSUE_RE = re.compile(r"(?:issue|issues)[-_/ ]?(\d+)", re.IGNORECASE)
 _HASH_ISSUE_RE = re.compile(r"#(\d+)")
 _PR_NUM_KEYS = ("pr_number", "pr_num", "pull_request_number", "number")
+
+_METRICS: Optional[Dict[str, Any]] = None
+
+
+def _metrics() -> Dict[str, Any]:
+    global _METRICS
+    if _METRICS is None:
+        try:
+            from prometheus_client import Counter, Histogram
+            from src.domains.insight.observability import registry
+            _METRICS = {
+                "refresh_runs": Counter(
+                    "grape_obs_repo_pipeline_refresh_total",
+                    "Repo pipeline refresh stage outcomes",
+                    ["stage", "outcome"], registry=registry),
+                "refresh_duration": Histogram(
+                    "grape_obs_repo_pipeline_refresh_duration_seconds",
+                    "Repo pipeline refresh stage duration in seconds",
+                    ["stage"], registry=registry),
+                "vcs_pages": Counter(
+                    "grape_obs_repo_pipeline_vcs_pages_total",
+                    "Repo pipeline VCS pages fetched by kind",
+                    ["kind"], registry=registry),
+                "vcs_truncated": Counter(
+                    "grape_obs_repo_pipeline_vcs_truncated_total",
+                    "Repo pipeline VCS truncation detections by kind",
+                    ["kind"], registry=registry),
+            }
+        except Exception as e:
+            log.debug(f"repo_pipeline metrics wiring skipped: {e}")
+            _METRICS = {}
+    return _METRICS
+
+
+def _metric_inc(name: str, **labels: str) -> None:
+    p = _metrics()
+    if not p:
+        return
+    try:
+        p[name].labels(**labels).inc()
+    except Exception:
+        pass
+
+
+@contextmanager
+def _observed(operation: str):
+    started = time.monotonic()
+    p = _metrics()
+    outcome = "ok"
+    with feature_span(f"obs.repo_pipeline.{operation}", {"feature": "obs_repo_pipeline"}), \
+            feature_profile({"feature": "obs_repo_pipeline", "operation": operation}):
+        try:
+            yield
+        except Exception:
+            outcome = "error"
+            raise
+        finally:
+            if p:
+                try:
+                    p["refresh_runs"].labels(stage=operation, outcome=outcome).inc()
+                    p["refresh_duration"].labels(stage=operation).observe(
+                        time.monotonic() - started)
+                except Exception:
+                    pass
 
 
 class VcsFetchError(RuntimeError):
@@ -185,10 +253,10 @@ class _IssuePoolInputs:
     prs_by_issue: Dict[int, List[Dict[str, Any]]]
     batch_keys: Set[Any]
     window: _Window
-    open_age_ge2_days: Optional[int]
-    open_age_ge7_days: Optional[int]
-    monthly_window_days: Optional[int]
-    monthly_future_skew_days: Optional[int]
+    open_age_ge2_days: int
+    open_age_ge7_days: int
+    monthly_window_days: int
+    monthly_future_skew_days: int
 
 
 @dataclass
@@ -408,10 +476,12 @@ def _parse_vcs_prs(items: List[Any]) -> List[Dict[str, Any]]:
     return out
 
 
-def _paginate_vcs(fetch_page, per_page: int, max_pages: int) -> Tuple[List[Any], bool]:
+def _paginate_vcs(fetch_page, per_page: int, max_pages: int,
+                  kind: str = "vcs") -> Tuple[List[Any], bool]:
     items: List[Any] = []
     for page in range(1, max_pages + 1):
         part = fetch_page(page)
+        _metric_inc("vcs_pages", kind=kind)
         if isinstance(part, dict):
             raise VcsFetchError(f"vcs page {page} failed: {part.get('error') or part}")
         if not isinstance(part, list):
@@ -420,10 +490,15 @@ def _paginate_vcs(fetch_page, per_page: int, max_pages: int) -> Tuple[List[Any],
         if len(part) < per_page:
             return items, False
     probe = fetch_page(max_pages + 1)
+    _metric_inc("vcs_pages", kind=kind)
     if isinstance(probe, dict):
         log.warning(f"repo_pipeline vcs truncation probe failed: {probe.get('error') or probe}")
+        _metric_inc("vcs_truncated", kind=kind)
         return items, True
-    return items, bool(probe)
+    truncated = bool(probe)
+    if truncated:
+        _metric_inc("vcs_truncated", kind=kind)
+    return items, truncated
 
 
 def _fetch_vcs(repo_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
@@ -443,10 +518,10 @@ def _fetch_vcs(repo_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]
     max_pages = _vcs_max_pages()
     prs_raw, prs_truncated = _paginate_vcs(
         lambda p: client.list_prs(state="all", page=p, per_page=per_page, timeout=timeout),
-        per_page, max_pages)
+        per_page, max_pages, kind="prs")
     issues_raw, issues_truncated = _paginate_vcs(
         lambda p: client.list_issues(state="all", page=p, per_page=per_page, timeout=timeout),
-        per_page, max_pages)
+        per_page, max_pages, kind="issues")
     return (_parse_vcs_issues(issues_raw), _parse_vcs_prs(prs_raw),
             bool(prs_truncated or issues_truncated))
 
@@ -472,8 +547,7 @@ def _event_pr_number(row: Dict[str, Any]) -> str:
 def _loose_cutoff(start: datetime) -> str:
     days = _event_lookback_days()
     base = start.astimezone(timezone.utc)
-    if days is not None:
-        base = base - timedelta(days=days)
+    base = base - timedelta(days=days)
     return base.strftime("%Y-%m-%d")
 
 
@@ -615,8 +689,6 @@ def _handoff_map(repo_key: str, start: datetime, end: datetime) -> Tuple[Dict[st
 
 def _batch_pr_keys(prs: List[Dict[str, Any]]) -> Set[Any]:
     threshold = _batch_pr_threshold()
-    if threshold is None:
-        return set()
     buckets: Dict[Tuple[str, str], List[Any]] = {}
     for p in prs:
         if not p.get("closed_unmerged"):
@@ -660,9 +732,9 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
                 age = window.now - created.astimezone(timezone.utc)
                 ge2 = ctx.open_age_ge2_days
                 ge7 = ctx.open_age_ge7_days
-                if ge2 is not None and age >= timedelta(days=ge2):
+                if age >= timedelta(days=ge2):
                     flags.ge2.add(num)
-                if ge7 is not None and age >= timedelta(days=ge7):
+                if age >= timedelta(days=ge7):
                     flags.ge7.add(num)
         closed_at = vi.get("closed_at")
         if vi.get("state") == "closed" and _in_window(closed_at, window.start, window.end):
@@ -675,8 +747,7 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
             cdt = created.astimezone(timezone.utc)
             mdays = ctx.monthly_window_days
             skew = ctx.monthly_future_skew_days
-            if mdays is not None and skew is not None and (
-                    window.now - timedelta(days=mdays) <= cdt
+            if (window.now - timedelta(days=mdays) <= cdt
                     <= window.now + timedelta(days=skew)):
                 flags.cohort.add(num)
                 linked = ctx.prs_by_issue.get(num) or []
@@ -689,23 +760,21 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
                     flags.garbage.add(num)
 
 
-def _flags_to_metrics(flags: _IssueFlags, ge2_enabled: bool,
-                      ge7_enabled: bool, monthly_enabled: bool) -> Dict[str, Any]:
+def _flags_to_metrics(flags: _IssueFlags) -> Dict[str, Any]:
     denom = len(flags.cohort) - len(flags.garbage)
     return {
         "today_assigned": 0,
         "open_issues": len(flags.open),
-        "open_ge2d": len(flags.ge2) if ge2_enabled else None,
-        "open_ge7d": len(flags.ge7) if ge7_enabled else None,
+        "open_ge2d": len(flags.ge2),
+        "open_ge7d": len(flags.ge7),
         "in_flight_pr": len(flags.in_flight),
         "today_closed": len(flags.today_closed),
-        "monthly_total": len(flags.cohort) if monthly_enabled else None,
-        "monthly_closed": len(flags.monthly_closed) if monthly_enabled else None,
-        "monthly_garbage": len(flags.garbage) if monthly_enabled else None,
-        "close_rate": (len(flags.monthly_closed) / denom)
-        if monthly_enabled and denom > 0 else None,
+        "monthly_total": len(flags.cohort),
+        "monthly_closed": len(flags.monthly_closed),
+        "monthly_garbage": len(flags.garbage),
+        "close_rate": (len(flags.monthly_closed) / denom) if denom > 0 else None,
         "garbage_rate": (len(flags.garbage) / len(flags.cohort))
-        if monthly_enabled and flags.cohort else None,
+        if flags.cohort else None,
     }
 
 
@@ -722,7 +791,6 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
     ge7 = _open_age_ge7_days()
     mdays = _monthly_window_days()
     skew = _monthly_future_skew_days()
-    monthly_enabled = mdays is not None and skew is not None
     pool_inputs = _IssuePoolInputs(
         platform_map=inputs.platform_map,
         vcs_issue_map=vcs_issue_map,
@@ -761,7 +829,7 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
         total_flags.cohort |= flags.cohort
         total_flags.monthly_closed |= flags.monthly_closed
         total_flags.garbage |= flags.garbage
-        metrics = _flags_to_metrics(flags, ge2 is not None, ge7 is not None, monthly_enabled)
+        metrics = _flags_to_metrics(flags)
         metrics["today_assigned"] = len(today_assigned)
         row = {"scene_id": sid, "name": _scene_name(s), "pool_empty": len(pool_nums) == 0}
         row.update(metrics)
@@ -775,8 +843,7 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
     else:
         rows.sort(key=lambda r: (-r["today_assigned"], r["name"]))
         empty_rows.sort(key=lambda r: r["name"])
-    total_metrics = _flags_to_metrics(total_flags, ge2 is not None, ge7 is not None,
-                                     monthly_enabled)
+    total_metrics = _flags_to_metrics(total_flags)
     total_metrics["today_assigned"] = len(total_today_assigned)
     total = {"pool_empty": False}
     total.update(total_metrics)
@@ -858,53 +925,57 @@ def _thresholds() -> Dict[str, Any]:
 def _load_scenes(repo_key: str) -> Tuple[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]], Optional[_StageError]]:
     from src.domains.mgmt.public import get_scenes
 
-    try:
-        scenes = get_scenes(repo_key=repo_key) or []
-        return _classify_scenes(scenes), None
-    except Exception as e:
-        log.warning(f"repo_pipeline scenes failed repo={repo_key}: {e}")
-        return ([], [], []), _StageError("scenes", str(e) or "scenes failed")
+    with _observed("scenes"):
+        try:
+            scenes = get_scenes(repo_key=repo_key) or []
+            return _classify_scenes(scenes), None
+        except Exception as e:
+            log.warning(f"repo_pipeline scenes failed repo={repo_key}: {e}")
+            return ([], [], []), _StageError("scenes", str(e) or "scenes failed")
 
 
 def _load_review_table(repo_key: str, review_scenes: List[Dict[str, Any]],
                        window: _Window) -> Tuple[Dict[str, Any], Optional[_StageError]]:
-    try:
-        return _review_table(repo_key, review_scenes, window.start, window.end), None
-    except Exception as e:
-        log.warning(f"repo_pipeline review table failed repo={repo_key}: {e}")
-        return _unavailable_table(), _StageError("review", str(e) or "review table failed")
+    with _observed("review"):
+        try:
+            return _review_table(repo_key, review_scenes, window.start, window.end), None
+        except Exception as e:
+            log.warning(f"repo_pipeline review table failed repo={repo_key}: {e}")
+            return _unavailable_table(), _StageError("review", str(e) or "review table failed")
 
 
 def _load_vcs_tables(repo_key: str) -> Tuple[Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]], Optional[_StageError]]:
-    try:
-        return _fetch_vcs(repo_key), None
-    except Exception as e:
-        log.warning(f"repo_pipeline vcs fetch failed repo={repo_key}: {e}")
-        msg = str(e) or "vcs fetch failed"
-        msg = msg[:_vcs_error_max_len()]
-        return None, _StageError("vcs", msg)
+    with _observed("vcs"):
+        try:
+            return _fetch_vcs(repo_key), None
+        except Exception as e:
+            log.warning(f"repo_pipeline vcs fetch failed repo={repo_key}: {e}")
+            msg = str(e) or "vcs fetch failed"
+            msg = msg[:_vcs_error_max_len()]
+            return None, _StageError("vcs", msg)
 
 
 def _load_issue_tables(repo_key: str, delivery_scenes: List[Dict[str, Any]],
                        non_delivery_scenes: List[Dict[str, Any]],
                        vcs_pair: Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]],
                        window: _Window) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[_StageError], bool]:
-    try:
-        vcs_issues, vcs_prs, _ = vcs_pair or ([], [], False)
-        platform_map = _platform_issue_map(repo_key)
-        handoff_map, handoff_truncated = _handoff_map(repo_key, window.start, window.end)
-        inputs = _IssueTablesInputs(
-            platform_map=platform_map,
-            handoff_map=handoff_map,
-            vcs_issues=vcs_issues,
-            vcs_prs=vcs_prs,
-            window=window,
-        )
-        return (_issue_tables(delivery_scenes, "delivery", inputs),
-                _issue_tables(non_delivery_scenes, "non_delivery", inputs)), None, handoff_truncated
-    except Exception as e:
-        log.warning(f"repo_pipeline aggregate failed repo={repo_key}: {e}")
-        return None, _StageError("aggregate", str(e) or "aggregate failed"), False
+    with _observed("aggregate"):
+        try:
+            vcs_issues, vcs_prs, _ = vcs_pair or ([], [], False)
+            platform_map = _platform_issue_map(repo_key)
+            handoff_map, handoff_truncated = _handoff_map(repo_key, window.start, window.end)
+            inputs = _IssueTablesInputs(
+                platform_map=platform_map,
+                handoff_map=handoff_map,
+                vcs_issues=vcs_issues,
+                vcs_prs=vcs_prs,
+                window=window,
+            )
+            return (_issue_tables(delivery_scenes, "delivery", inputs),
+                    _issue_tables(non_delivery_scenes, "non_delivery", inputs)), None, handoff_truncated
+        except Exception as e:
+            log.warning(f"repo_pipeline aggregate failed repo={repo_key}: {e}")
+            return None, _StageError("aggregate", str(e) or "aggregate failed"), False
 
 
 def _collect_refresh_data(repo_key: str, window: _Window,
@@ -1006,13 +1077,14 @@ def _build_snapshot_row(repo_key: str, now: datetime,
 
 
 def refresh_repo(repo_key: str, lock_lost=None) -> Dict[str, Any]:
-    now = _now()
-    old_row = _get_row(repo_key)
-    row = _build_snapshot_row(repo_key, now, old_row)
-    if lock_lost is not None and lock_lost():
-        raise LockLostError(f"refresh lock lost repo={repo_key}")
-    _upsert_row(row)
-    return row.payload
+    with _observed("refresh"):
+        now = _now()
+        old_row = _get_row(repo_key)
+        row = _build_snapshot_row(repo_key, now, old_row)
+        if lock_lost is not None and lock_lost():
+            raise LockLostError(f"refresh lock lost repo={repo_key}")
+        _upsert_row(row)
+        return row.payload
 
 
 def _unavailable_table() -> Dict[str, Any]:
@@ -1244,20 +1316,21 @@ def _build_response(repo_key: str, row: Dict[str, Any], payload: Dict[str, Any],
 
 
 def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
-    now = _now()
-    now_iso = _iso(now)
-    row = _get_row(repo_key)
-    triggered = False
-    if not row:
-        triggered = trigger_refresh(repo_key)
-        return _empty_response(repo_key, triggered)
-    payload = _payload_from_row(row)
-    raw_tables = payload.get("tables")
-    tables: Dict[str, Any] = raw_tables if isinstance(raw_tables, dict) else {}
-    if force or _due_for_refresh(row, now):
-        triggered = trigger_refresh(repo_key)
-    _touch_access(repo_key, now_iso)
-    return _build_response(repo_key, row, payload, tables, triggered)
+    with _observed("response"):
+        now = _now()
+        now_iso = _iso(now)
+        row = _get_row(repo_key)
+        triggered = False
+        if not row:
+            triggered = trigger_refresh(repo_key)
+            return _empty_response(repo_key, triggered)
+        payload = _payload_from_row(row)
+        raw_tables = payload.get("tables")
+        tables: Dict[str, Any] = raw_tables if isinstance(raw_tables, dict) else {}
+        if force or _due_for_refresh(row, now):
+            triggered = trigger_refresh(repo_key)
+        _touch_access(repo_key, now_iso)
+        return _build_response(repo_key, row, payload, tables, triggered)
 
 
 def _active_rows(since_iso: str = "", before_iso: str = "") -> List[Dict[str, Any]]:
@@ -1282,11 +1355,11 @@ def _active_rows(since_iso: str = "", before_iso: str = "") -> List[Dict[str, An
             rows = c.fetchall() or []
         return [_row_dict(r) for r in rows]
     except Exception as e:
-        log.debug(f"repo_pipeline active rows failed: {e}")
-        return []
+        log.warning(f"repo_pipeline active rows failed: {e}")
+        raise
 
 
-async def active_refresh_tick() -> int:
+async def active_refresh_tick(lock_lost=None) -> int:
     win = active_window_sec()
     interval = active_refresh_sec()
     now = _now()
@@ -1294,6 +1367,8 @@ async def active_refresh_tick() -> int:
     since_iso = _iso(now - timedelta(seconds=win))
     before_iso = _iso(now - timedelta(seconds=interval))
     for row in _active_rows(since_iso, before_iso):
+        if lock_lost is not None and lock_lost():
+            raise LockLostError("repo pipeline loop lock lost")
         rk = row.get("repo_key") or ""
         if not rk:
             continue
