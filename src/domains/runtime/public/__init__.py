@@ -3552,6 +3552,13 @@ def list_autopilot_executions(task_id: int | None = None, status: str = "",
     if status:
         conds.append(_AUTOPILOT_EXEC_FILTERS["status"])
         args.append(status)
+    if task_ids is not None:
+        ids = sorted({int(x) for x in task_ids})
+        if ids:
+            conds.append("e.task_id IN (" + ",".join("?" * len(ids)) + ")")
+            args.extend(ids)
+        else:
+            conds.append("1=0")
     where = (" AND " + " AND ".join(conds)) if conds else ""
     with _any_cursor() as c:
         c.execute("SELECT * FROM autopilot_executions LIMIT 0")

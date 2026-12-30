@@ -45,15 +45,15 @@ def _cleanup():
 @pytest.fixture
 def api_client():
     _cleanup()
-    from src.api.deps import get_current_user
+    from src.api.deps import require_no_session_token
     from src.api.main import app
-    app.dependency_overrides[get_current_user] = lambda: {
+    app.dependency_overrides[require_no_session_token] = lambda: {
         "id": _UID, "username": "issue7395_user", "auth_type": "jwt"}
     try:
         with TestClient(app) as cli:
             yield cli
     finally:
-        app.dependency_overrides.pop(get_current_user, None)
+        app.dependency_overrides.pop(require_no_session_token, None)
         _cleanup()
 
 
@@ -134,26 +134,33 @@ def temp_db(tmp_path, monkeypatch):
     return conn
 
 
-def test_check_task_access_rejects_empty_repo_key(temp_db):
-    temp_db.execute("INSERT INTO autopilot_tasks (name, repo_key) VALUES ('i7395_legacy','')")
+def test_check_task_access_allows_creator_of_empty_repo_key(temp_db):
+    temp_db.execute(
+        "INSERT INTO autopilot_tasks (name, repo_key, created_by) VALUES ('i7395_legacy','',?)",
+        (_UID,))
     temp_db.commit()
-    user = {"id": _UID, "username": "issue7395_user"}
+    got = ap._check_task_access({"id": _UID, "username": "issue7395_user"}, 1)
+    assert got["repo_key"] == ""
+
+
+def test_check_task_access_hides_other_users_empty_repo_key(temp_db):
+    temp_db.execute(
+        "INSERT INTO autopilot_tasks (name, repo_key, created_by) VALUES ('i7395_legacy','',999)")
+    temp_db.commit()
     with pytest.raises(HTTPException) as ei:
-        ap._check_task_access(user, 1)
-    assert ei.value.status_code == 409
-    assert ei.value.detail["error_code"] == "TASK_REPO_KEY_MISSING"
+        ap._check_task_access({"id": _UID, "username": "issue7395_user"}, 1)
+    assert ei.value.status_code == 404
 
 
-def test_check_exec_access_rejects_empty_repo_key(temp_db, monkeypatch):
-    temp_db.execute("INSERT INTO autopilot_tasks (name, repo_key) VALUES ('i7395_legacy','')")
+def test_check_exec_access_allows_creator_of_empty_repo_key(temp_db, monkeypatch):
+    temp_db.execute(
+        "INSERT INTO autopilot_tasks (name, repo_key, created_by) VALUES ('i7395_legacy','',?)",
+        (_UID,))
     temp_db.commit()
     monkeypatch.setattr(ap._rt_ap, "read_one_any",
                         lambda *a, **k: (11, 1), raising=True)
-    user = {"id": _UID, "username": "issue7395_user"}
-    with pytest.raises(HTTPException) as ei:
-        ap._check_exec_access(user, 11)
-    assert ei.value.status_code == 409
-    assert ei.value.detail["error_code"] == "TASK_REPO_KEY_MISSING"
+    got = ap._check_exec_access({"id": _UID, "username": "issue7395_user"}, 11)
+    assert got == {"id": 11, "task_id": 1, "repo_key": ""}
 
 
 def test_check_exec_access_deleted_task_is_404(temp_db, monkeypatch):
