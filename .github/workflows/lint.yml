@@ -2271,6 +2271,15 @@ jobs:
         # if _persist_event_a2a_baseline_payload (or either call site) is dropped again.
         run: |
           python -m pytest -q tests/runtime/test_direct_executor_a2a_baseline_payload.py
+      - name: "Cloud sandbox resilience: egress retry, silent timeout, CloudWAF 418 (issue #8538)"
+        # Explicit per-file workflow: register modified timeout-budget regression too so CI
+        # does not silently skip the WAF cross-layer budget coverage this PR touches.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8538_cloud_sandbox_resilience.py \
+                            tests/runtime/test_issue_8538_silent_timeout.py \
+                            tests/runtime/test_issue_8538_llm_waf.py \
+                            tests/runtime/test_issue_5471_timeout_budget.py \
+                            tests/kernel/test_issue_6536_business_api_probe_metrics.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest

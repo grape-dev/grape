@@ -743,6 +743,30 @@ def record_task_failed(task_id: str, source: str, runtime_id: int, failure_reaso
     TASK_FAILED.labels(source=s, runtime_mode=m, failure_reason=failure_reason or "unknown").inc()
 
 
+TASK_FAILURE_LAYER_TOTAL = Counter(
+    "grape_agent_task_failure_layer_total",
+    "Failed agent tasks split by classified failure layer and anomaly flag.",
+    ["failure_layer", "anomaly"],
+    registry=registry,
+)
+
+TASK_FAILURE_ANOMALY_TOTAL = Counter(
+    "grape_agent_task_failure_anomaly_total",
+    "Failure anomalies for daily review (egress_blocked without detail, "
+    "unknown_termination misreport).",
+    ["kind"],
+    registry=registry,
+)
+
+
+def record_task_failure_layer(failure_layer: str = "other", anomaly: str = "none"):
+    _layer = (str(failure_layer or "").strip() or "other")[:60]
+    _anomaly = (str(anomaly or "").strip() or "none")[:60]
+    TASK_FAILURE_LAYER_TOTAL.labels(failure_layer=_layer, anomaly=_anomaly).inc()
+    if _anomaly != "none":
+        TASK_FAILURE_ANOMALY_TOTAL.labels(kind=_anomaly).inc()
+
+
 def record_task_queue_starved(pool_tag: str, repo_key: str) -> None:
     try:
         TASK_QUEUE_STARVED.labels(

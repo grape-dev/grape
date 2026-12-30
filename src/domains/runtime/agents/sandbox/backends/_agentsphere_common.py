@@ -552,6 +552,26 @@ def _normalize_template(item: Any, *, strict: bool = False) -> dict | None:
     }
 
 
+def coerce_bool(value: Any, *, field: str = "secure") -> bool:
+    """Normalize config-sourced booleans instead of relying on truthiness.
+
+    Plain ``bool("false")`` is ``True`` and would silently enable HTTPS against
+    the HTTP-only AgentSphere gateway. Accept only explicit boolean forms and
+    fail closed on anything else.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1"):
+            return True
+        if low in ("false", "0", ""):
+            return False
+    raise ValueError(f"字段 '{field}' 必须是布尔值")
+
+
 def warn_http_gateway_secure(config: dict | None) -> bool:
     """Warn when an HTTP gateway is paired with ``secure=true``.
 
@@ -560,7 +580,7 @@ def warn_http_gateway_secure(config: dict | None) -> bool:
     surface the mismatch instead of failing later at envd time.
     """
     cfg = config or {}
-    if bool(cfg.get("secure", False)) is False:
+    if coerce_bool(cfg.get("secure", False)) is False:
         return False
     urls: list[str] = [str(cfg.get("gateway_url") or "").strip()]
     for item in cfg.get("templates") or []:

@@ -36,6 +36,7 @@ from ._agentsphere_common import (
     _call_fn,
     _classify_error,
     _cmd_summary,
+    coerce_bool,
     _exit_exception_result,
     _extract_sandbox_id,
     _flatten_config,
@@ -1310,6 +1311,7 @@ class AgentSphereAdapter(E2BAdapterBase):
                 continue
             extra[key] = val
         extra.setdefault("secure", False)
+        extra["secure"] = coerce_bool(extra.get("secure"))
         # Same rule as validate_extra_config: the gateway is HTTP-only, so a
         # config file must not smuggle ``secure=true`` past the form check.
         if extra.get("secure") is True:
@@ -1350,6 +1352,11 @@ class AgentSphereAdapter(E2BAdapterBase):
             if key not in known:
                 log.warning(f"[agentsphere] unknown field '{key}' in db config, discarding")
                 continue
+            if key == "secure":
+                val = coerce_bool(val)
+                if val is True:
+                    raise ValueError(
+                        "AgentSphere Gateway-ENVD 仅支持 HTTP，'安全连接' 必须关闭（secure=false）")
             filtered_extra[key] = val
         cfg.update(filtered_extra)
         if "templates" in filtered_extra:

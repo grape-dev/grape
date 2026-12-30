@@ -15,6 +15,7 @@ from ._agentsphere_common import (
     _classify_error,
     _is_not_found,
     _normalize_templates,
+    coerce_bool,
     _obj_get,
     _require_config,
     _reraise_programming_error,
@@ -145,7 +146,7 @@ class AgentSphereClient:
         kwargs = dict(options)
         kwargs["template"] = tid
         kwargs["timeout"] = int(timeout) if timeout else int(self._config.get("timeout") or _DEFAULT_TIMEOUT)
-        kwargs["secure"] = bool(self._config.get("secure", False))
+        kwargs["secure"] = coerce_bool(self._config.get("secure", False))
         if envs:
             kwargs["envs"] = dict(envs)
         if metadata:

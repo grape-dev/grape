@@ -10364,6 +10364,23 @@ def friendly_failure_hint(task: dict | None) -> tuple[str, str]:
             return "登录/授权状态失效（%s）" % _msg, "请重新授权后重试"
     try:
         from src.domains.runtime.engine.model_failure import (
+            detect_cloudwaf_block)
+    except Exception as _wim:
+        log.warning(f"friendly_failure_hint: import model_failure failed: {_wim}")
+        detect_cloudwaf_block = None
+    if detect_cloudwaf_block is not None:
+        try:
+            _waf = detect_cloudwaf_block(_haystack)
+            if _waf.get("blocked") or "LLM_WAF_BLOCKED" in _haystack:
+                _eid = _waf.get("event_id") or ""
+                _msg = "LLM 代理被 WAF 拦截（CloudWAF 418）"
+                if _eid:
+                    _msg += f"，WAF 事件 ID {_eid}"
+                return _msg, "请稍后重试；若持续出现请联系管理员处理 WAF 策略"
+        except Exception as _waf_err:
+            log.warning(f"friendly_failure_hint: WAF 识别失败: {_waf_err}")
+    try:
+        from src.domains.runtime.engine.model_failure import (
             CATEGORY_NETWORK, CATEGORY_QUOTA, CATEGORY_TIMEOUT,
             classify_model_failure, format_user_message, log_failure)
         _mf = classify_model_failure(_haystack, _exit, has_output=bool(_result.strip()))
@@ -11497,8 +11514,41 @@ def _fail_task_skill_mismatch_converge(state):
         log.warning(f"fail_task: skill_mismatch converge failed task={state.task_id}: {_cmce}")
 
 
+def _classify_state_failure_layer(state, errors=None):
+    try:
+        from src.domains.runtime.engine.failure_layers import (
+            classify_task_failure_layer as _classify_failure_layer)
+        if errors is None:
+            errors = getattr(state, "task_errors", None) or []
+        return _classify_failure_layer(
+            str(getattr(state, "error_code", "") or ""),
+            str(getattr(state, "error", "") or ""),
+            errors)
+    except Exception as _fl_exc:
+        log.warning(f"fail_task: classify failure layer skipped: {_fl_exc}")
+        return ""
+
+
+def _dedupe_failure_entries(entries):
+    _out = []
+    _seen = set()
+    for _entry in entries:
+        if _entry in (None, "", []):
+            continue
+        try:
+            _key = json.dumps(_entry, sort_keys=True, ensure_ascii=False)
+        except Exception:
+            _key = repr(_entry)
+        if _key in _seen:
+            continue
+        _seen.add(_key)
+        _out.append(_entry)
+    return _out
+
+
 def _fail_task_errors_and_status_update(state):
     state.err_log, state.err_struct = _format_failure_error(state.error)
+    _failure_layer = _classify_state_failure_layer(state)
     _started_at = str((state.task or {}).get("started_at") or "").strip()
     _new_err = str(state.error) if state.error else ""
     if state.err_struct is not None:
@@ -11572,12 +11622,34 @@ def _fail_task_errors_and_status_update(state):
         log.warning(
             f"_fail_task_errors_and_status_update: engine anomaly entry unexpected "
             f"failure type={_eae.__class__.__name__}: {_eae}")
-    _fail_errors = json.dumps((_term_extra + ([_new_err] if _new_err else [])))
+    if isinstance(_new_err, dict) and _failure_layer:
+        _new_err.setdefault("failure_layer", _failure_layer)
+    _incoming = []
+    for _e in (getattr(state, "task_errors", None) or []):
+        if _e in (None, "", []):
+            continue
+        if isinstance(_e, dict):
+            _e = dict(_e)
+            if _failure_layer:
+                _e.setdefault("failure_layer", _failure_layer)
+        _incoming.append(_e)
+    _fail_errors = json.dumps(
+        _term_extra + ([_new_err] if _new_err else []) + _incoming)
     try:
         _prior = _task_errors_json(state.task_id)
         if _prior:
-            _merged = _term_extra + ([_new_err] if _new_err else []) + [
-                e for e in _prior if e != _new_err and e != str(state.error)][:4]
+            _prior_in = []
+            for _e in _prior:
+                if _e == _new_err or _e == str(state.error):
+                    continue
+                if isinstance(_e, dict):
+                    _e = dict(_e)
+                    if _failure_layer:
+                        _e.setdefault("failure_layer", _failure_layer)
+                _prior_in.append(_e)
+            _merged = (_term_extra + ([_new_err] if _new_err else [])
+                       + _incoming + _prior_in)
+            _merged = _dedupe_failure_entries(_merged)
             _fail_errors = json.dumps(_merged[:5])
     except Exception as _swallow_e:
         log.warning(f"_fail_task_errors_and_status_update: swallowed exception: {_swallow_e}")
@@ -11874,7 +11946,8 @@ def _fail_task_no_token_and_session_check(state):
 
 def _fail_task_terminal_log_and_baseline(state):
     state.ft = get_task(state.task_id) or {}
-    log.warning(f"Task failed: {state.task_id} agent={state.ft.get('agent_type', '')} repo={state.ft.get('repo_key', '')} issue={state.ft.get('issue_id', '') or '-'} skill={state.ft.get('skill', '')} exit={state.exit_code} outcome={state.terminal_status} err={state.err_log}")
+    _failure_layer = _classify_state_failure_layer(state)
+    log.warning(f"Task failed: {state.task_id} agent={state.ft.get('agent_type', '')} repo={state.ft.get('repo_key', '')} issue={state.ft.get('issue_id', '') or '-'} skill={state.ft.get('skill', '')} exit={state.exit_code} outcome={state.terminal_status} failure_layer={_failure_layer} err={state.err_log}")
     if state.err_struct:
         try:
             _repeat = _record_baseline_failure(
@@ -11914,6 +11987,37 @@ def _fail_task_terminal_log_and_baseline(state):
 
 
 def _fail_task_observability_and_notify(state):
+    _failure_layer = ""
+    _anomaly = "none"
+    _obs_errors = []
+    try:
+        from src.domains.runtime.engine.failure_layers import detect_failure_anomaly
+        _obs_errors = _dedupe_failure_entries(
+            list(getattr(state, "task_errors", None) or [])
+            + list(_task_errors_json(state.task_id) or []))
+        _failure_layer = _classify_state_failure_layer(state, _obs_errors)
+        _anomaly = detect_failure_anomaly(
+            _failure_layer, str(state.error_code or ""), str(state.error or ""),
+            _obs_errors)
+        from src.domains.insight.public import record_task_failure_layer
+        record_task_failure_layer(_failure_layer, _anomaly)
+    except Exception as _obs_exc:
+        log.warning(f"fail_task: failure layer metrics skipped: {_obs_exc}")
+    try:
+        if (_failure_layer == "model_waf"
+                or str(state.error_code or "").upper() == "LLM_WAF_BLOCKED"):
+            from src.kernel.waf_blocked_metrics import record_waf_blocked
+            from src.domains.runtime.engine.model_failure import detect_cloudwaf_block
+            for _cand in ([str(state.error or ""), str(state.error_code or "")]
+                          + [str((e or {}).get("message") if isinstance(e, dict) else e)
+                             for e in _obs_errors]):
+                _waf_hit = detect_cloudwaf_block(_cand[:2000])
+                if _waf_hit.get("blocked"):
+                    record_waf_blocked(418, "llm_proxy", task_id=state.task_id,
+                                       hint=_waf_hit.get("event_id") or "")
+                    break
+    except Exception as _waf_exc:
+        log.warning(f"fail_task: waf metric skipped: {_waf_exc}")
     try:
         from src.domains.insight.public import record_task_terminal, record_task_failed
         _run_s = -1
@@ -11939,7 +12043,10 @@ def _fail_task_observability_and_notify(state):
     try:
         from src.domains.insight import public as _obs_public
         _obs_public.emit_event(f"task:{state.terminal_status}", task_id=state.task_id,
-                               payload={"exit_code": state.exit_code, "error": str(state.error)[:200]})
+                               payload={"exit_code": state.exit_code,
+                                        "error": str(state.error)[:200],
+                                        "failure_layer": _failure_layer,
+                                        "failure_anomaly": _anomaly})
     except Exception:
         pass
     try:

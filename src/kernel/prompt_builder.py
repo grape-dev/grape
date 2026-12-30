@@ -2640,6 +2640,16 @@ def _business_probe_timeout() -> float:
     except (TypeError, ValueError):
         return _BUSINESS_PROBE_DEFAULT_TIMEOUT
 
+def _short_negative_ttl() -> float:
+    raw = (os.environ.get("GRAPE_BUSINESS_API_PROBE_SHORT_NEGATIVE_TTL") or "").strip()
+    if not raw:
+        return _BUSINESS_PROBE_SHORT_NEGATIVE_TTL
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return _BUSINESS_PROBE_SHORT_NEGATIVE_TTL
+
+
 def _business_probe_ttl() -> float:
     try:
         return max(0.0, float(os.environ.get("GRAPE_BUSINESS_API_PROBE_TTL")
@@ -2800,10 +2810,27 @@ def _cached_probe_result(base: str) -> tuple[bool, dict] | None:
         return bool(record[1]), detail
 
 def _probe_detail(base: str) -> dict:
+    now = time.monotonic()
     with _business_probe_lock:
+        best_ts = None
+        best_detail = None
         record = _business_probe_cache.get(base)
-    if record and len(record) >= 3 and isinstance(record[2], dict):
-        return record[2]
+        if record and len(record) >= 4 and isinstance(record[2], dict):
+            if now - float(record[0]) <= float(record[3]):
+                best_ts, best_detail = float(record[0]), record[2]
+            else:
+                _business_probe_cache.pop(base, None)
+        last = _business_probe_last_detail.get(base)
+        if isinstance(last, tuple) and len(last) == 2:
+            _ts, _detail = last
+            if (isinstance(_detail, dict)
+                    and now - float(_ts) <= _business_probe_ttl()):
+                if best_ts is None or float(_ts) >= best_ts:
+                    best_ts, best_detail = float(_ts), _detail
+            else:
+                _business_probe_last_detail.pop(base, None)
+        if best_detail is not None:
+            return best_detail
     return {}
 
 def _probe_fail_streak(base: str) -> int:
@@ -2826,6 +2853,14 @@ def _is_budget_exhausted_only(stages: list[dict]) -> bool:
     """
     return bool(stages) and all(
         (s.get("error_type") or "") == _ERROR_BUDGET_EXHAUSTED for s in stages)
+
+
+def _probe_timeout_only(detail: dict) -> bool:
+    _stages = [s for s in ((detail or {}).get("stages") or [])
+               if isinstance(s, dict) and not s.get("skipped") and not s.get("ok")]
+    if not _stages:
+        return False
+    return any(str(s.get("error_type") or "") == "timeout" for s in _stages)
 
 
 def _is_transient_probe_failure(detail: dict) -> bool:
@@ -2932,7 +2967,30 @@ def _probe_business_api(base_url: str) -> bool:
         ok, detail = _run_business_probe_attempt(base, remaining)
     detail["retries"] = retries
     detail["elapsed_ms"] = round((time.monotonic() - overall_start) * 1000, 1)
-    _remember_probe_result(base, ok, detail)
+    timeout_only = _probe_timeout_only(detail)
+    if ok:
+        _remember_probe_result(base, ok, detail)
+    elif not timeout_only:
+        _neg_ttl = _short_negative_ttl()
+        if _neg_ttl > 0:
+            _remember_probe_result(base, ok, detail, ttl=_neg_ttl)
+    if not ok:
+        _now_ts = time.monotonic()
+        with _business_probe_lock:
+            _business_probe_last_detail[base] = (_now_ts, detail)
+            _ttl_ld = _business_probe_ttl()
+            for _ld_k, _ld_v in list(_business_probe_last_detail.items()):
+                if (not (isinstance(_ld_v, tuple) and len(_ld_v) == 2)
+                        or _now_ts - float(_ld_v[0]) > _ttl_ld):
+                    _business_probe_last_detail.pop(_ld_k, None)
+            while len(_business_probe_last_detail) > _BUSINESS_PROBE_CACHE_MAX:
+                _business_probe_last_detail.pop(
+                    next(iter(_business_probe_last_detail)), None)
+    _log_safe(
+        "info",
+        f"business API probe base={_redact_url(base)} ok={ok} retries={retries} "
+        f"elapsed_ms={detail['elapsed_ms']} "
+        f"cached={'yes' if ok else 'no' if timeout_only else 'short'}")
     budget_exhausted_only = _is_budget_exhausted_only(detail.get("stages") or [])
     with _business_probe_lock:
         if ok:
@@ -3031,6 +3089,7 @@ def _clear_business_probe_cache() -> None:
     _guard_log_deduper.reset()
     with _business_probe_lock:
         _business_probe_cache.clear()
+        _business_probe_last_detail.clear()
         _business_probe_fail_streak.clear()
         _business_probe_error_announced.clear()
         _business_probe_last_attribution.clear()
@@ -3463,6 +3522,8 @@ _BUSINESS_PROBE_DEFAULT_TIMEOUT = 3.0
 
 _BUSINESS_PROBE_DEFAULT_TTL = 60.0
 
+_BUSINESS_PROBE_SHORT_NEGATIVE_TTL = 5.0
+
 _BUSINESS_PROBE_CACHE_MAX = 64
 
 _BUSINESS_PROBE_FAIL_THRESHOLD = 3
@@ -3474,6 +3535,8 @@ _BUSINESS_PROBE_RETRY_EXTRA_BUDGET = 1.0
 _BUSINESS_PROBE_DEFAULT_STARTUP_TTL = 0.0
 
 _business_probe_cache: dict = {}
+
+_business_probe_last_detail: dict = {}
 
 _business_probe_fail_streak: dict = {}
 

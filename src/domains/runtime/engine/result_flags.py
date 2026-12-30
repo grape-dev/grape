@@ -34,6 +34,10 @@ def _engine_frame_semantics():
         "killed": ("ProcessKilled", "terminated", TASK_FAILURE),
         "timeout": ("TimeoutError", "timeout", TASK_FAILURE),
         "crash": ("EngineCrash", "execution", TASK_FAILURE),
+        "llm_waf_blocked": ("LLM_WAF_BLOCKED", "execution", "llm_waf_blocked"),
+        "silent_timeout": ("SilentTimeout", "timeout", TASK_FAILURE),
+        "no_progress": ("NoProgressHang", "stalled", TASK_FAILURE),
+        "egress_blocked": ("EgressBlocked", "workspace", TASK_FAILURE),
     }
 
 

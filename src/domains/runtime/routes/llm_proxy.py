@@ -612,6 +612,17 @@ async def _stream_upstream(request: Request, domain: str, path: str,
         content = await upstream.aread()
         await upstream.aclose()
         await client.aclose()
+        if upstream.status_code == 418:
+            try:
+                from src.domains.runtime.engine.model_failure import detect_cloudwaf_block
+                from src.kernel.waf_blocked_metrics import record_waf_blocked
+                _waf = detect_cloudwaf_block(
+                    content.decode("utf-8", "replace")[:2000])
+                record_waf_blocked(
+                    418, "llm_proxy", task_id=task_id,
+                    hint=_waf.get("event_id") or "")
+            except Exception as _we:
+                log.debug(f"llm-proxy waf metric skipped: {_we}")
         log.warning(
             f"llm-proxy upstream error: task={task_id} cred={cred or 'unknown'} "
             f"model={model} domain={domain} upstream={upstream.status_code} "

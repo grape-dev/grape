@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import asyncio
+import random
 import json
 import os
 import sys
@@ -73,7 +74,8 @@ _WORKER_ERROR_FRAME_EMPTY_ANCHOR = "_grape_runtime_worker_error_frame_empty_tota
 _worker_error_frame_empty_total = None
 _ERROR_CODE_ALLOWLIST = frozenset({
     "empty_payload", "engine_error", "timeout", "killed", "oom", "crash", "other",
-    "credential_username_mismatch",
+    "credential_username_mismatch", "egress_blocked", "silent_timeout",
+    "no_progress", "llm_waf_blocked",
 })
 
 
@@ -217,6 +219,42 @@ def _build_error_frame_result(data) -> dict:
 def _result_is_error(result) -> bool:
     from src.domains.runtime.engine.result_flags import result_is_error
     return result_is_error(result)
+
+
+def _sandbox_status_error_summary(result) -> str:
+    """从任务结果提取脱敏后的错误摘要，供 sandbox last_error 落库。"""
+    if not isinstance(result, dict):
+        return ""
+    from src.domains.runtime.engine.payload_guard import redact as _redact
+    _code = str(result.get("_error_code") or result.get("error_code")
+                or "").strip().upper()
+    _msg = str(result.get("_error") or result.get("detail") or "").strip()
+    if not _msg:
+        _errs = result.get("errors") or result.get("error_frames") or []
+        if isinstance(_errs, (list, tuple)) and _errs:
+            _first = _errs[0]
+            if isinstance(_first, dict):
+                _msg = str(_first.get("message") or _first.get("error_code") or "")
+            else:
+                _msg = str(_first)
+    if not _code:
+        for _frame in (result.get("error_frames") or []):
+            if isinstance(_frame, dict) and _frame.get("error_code"):
+                _code = str(_frame.get("error_code")).upper()
+                break
+    _parts = []
+    if _code:
+        _parts.append(f"error_code={_code}")
+    if _msg:
+        _parts.append(_msg)
+    if not _parts:
+        return ""
+    _text = " ".join(_parts)
+    try:
+        _text = _probe_redact_text(_text)
+    except Exception:
+        _text = _redact(_text)
+    return _text[:300]
 
 
 _FORWARD_EVENT_TYPES = ("step_start", "tool_use", "tool_result", "tool_finish", "error")
@@ -584,55 +622,295 @@ def _normalize_service_base_env_to_winner(env: dict, winner: str) -> dict:
     return env
 
 
-# B2 numeric value-source ledger (issue-7391):
-# - CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS: 未配置/非法=1（单次探测，不重试）；来源=五源登记：<undecided: 缺沙箱到业务 API 瞬态 5xx/429 恢复时延分布测量>；待决策占位，非最终策略值；env 配置正整数时生效，登记见 docs/issue-7391/pending-values.md。
-# - CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS: 未配置/非法=0（不 sleep 退避）；来源=五源登记：<undecided: 缺沙箱到业务 API 瞬态失败恢复时延与重试收益测量>；待决策占位，非最终策略值；env 配置非负整数时生效，登记见 docs/issue-7391/pending-values.md。
+_PROBE_MAX_ATTEMPTS_CAP = 3
+_PROBE_BACKOFF_DEFAULT_MS = 500
+_EGRESS_PROBE_BUDGET_DEFAULT = 15.0
+
+
+class _EgressProbeResult(tuple):
+
+    def __new__(cls, ok, message, url, kind, meta=None):
+        obj = super().__new__(cls, (ok, message, url, kind))
+        obj.meta = dict(meta or {})
+        return obj
+
+
+def _probe_endpoint_display(url: str) -> str:
+    from urllib.parse import urlsplit as _us
+    from src.domains.runtime.engine.payload_guard import redact as _redact
+    try:
+        parts = _us(str(url or ""))
+        host = (parts.hostname or "").lower()
+        port = parts.port
+        path = parts.path or "/"
+    except Exception:
+        return "invalid-endpoint"
+    if not host:
+        return "invalid-endpoint"
+    internal = _sandbox_base_is_private(url) or _host_is_internal(host)
+    shown_host = "redacted-host" if internal else host
+    if port:
+        shown_host = f"{shown_host}:{port}"
+    return _redact(f"{shown_host}{path}")
+
+
+_INTERNAL_HOST_SUFFIXES = (
+    ".local", ".internal", ".svc", ".cluster.local", ".lan",
+    ".localdomain", ".home.arpa",
+)
+
+
+def _host_is_internal(host: str) -> bool:
+    import ipaddress as _ipa
+    h = str(host or "").strip().strip("[]").rstrip(".").lower()
+    if not h:
+        return False
+    if h == "localhost" or "." not in h:
+        return True
+    if h.endswith(_INTERNAL_HOST_SUFFIXES):
+        return True
+    try:
+        ip = _ipa.ip_address(h)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def _probe_redact_text(text: str, probe_url: str = "") -> str:
+    """探测错误文本脱敏：替换探针 URL、私网 IP、内部域名和裸主机名。"""
+    import ipaddress as _ipa
+    import re as _re_r
+    from urllib.parse import urlsplit as _us
+    from src.domains.runtime.engine.payload_guard import redact as _redact
+    s = str(text or "")
+    if not s:
+        return ""
+    _raw_url = str(probe_url or "")
+    if _raw_url:
+        s = s.replace(_raw_url, _probe_endpoint_display(_raw_url))
+        try:
+            _raw_host = (_us(_raw_url).hostname or "").strip().lower()
+        except Exception:
+            _raw_host = ""
+        if _raw_host and _host_is_internal(_raw_host):
+            s = _re_r.sub(
+                r"(?i)(?<![A-Za-z0-9.-])" + _re_r.escape(_raw_host)
+                + r"(?![A-Za-z0-9.-])", "redacted-host", s)
+
+    def _ip_repl(match):
+        token = match.group(0)
+        try:
+            ip = _ipa.ip_address(token)
+        except ValueError:
+            return token
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast):
+            return "redacted-host"
+        return token
+
+    s = _re_r.sub(
+        r"(?<![\d.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![\d.])", _ip_repl, s)
+    s = _re_r.sub(
+        r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+        r"(?:local|internal|svc|lan|localdomain|home\.arpa)\b",
+        "redacted-host", s)
+    s = _re_r.sub(
+        r"(?i)\b(?:[a-z0-9-]+\.){0,2}cluster\.local\b", "redacted-host", s)
+    s = _re_r.sub(r"(?i)\blocalhost\b", "redacted-host", s)
+
+    def _curl_host_repl(match):
+        token = match.group(2)
+        if _host_is_internal(token):
+            return match.group(0)[:match.start(2) - match.start(0)] + "redacted-host"
+        return match.group(0)
+
+    s = _re_r.sub(
+        r"(?i)\b(could not resolve host:|failed to connect to|"
+        r"connected to|resolving|host:)\s*([A-Za-z0-9_.-]+)",
+        _curl_host_repl, s)
+    return _redact(s)
+
+
+def _probe_error_type(http_code: str, curl_rc: str, text: str = "") -> str:
+    low = str(text or "").lower()
+    dns_cue = (
+        "could not resolve" in low
+        or "resolving timed out" in low
+        or "failed to resolve" in low
+        or "name resolution" in low
+        or "unable to resolve" in low
+        or "no such host" in low
+    )
+    if dns_cue:
+        if str(curl_rc) == "28" or "timed out" in low:
+            return "dns_timeout"
+        return "dns_resolve"
+    if str(curl_rc) == "6":
+        return "dns_resolve"
+    if str(curl_rc) == "28":
+        return "timeout"
+    if str(curl_rc) == "7":
+        return "connect_failed"
+    if http_code and str(http_code) != "000":
+        return f"http_{http_code}"
+    return "curl_error"
+
+
+class _EgressProbeBudget:
+
+    def __init__(self, total_seconds: float):
+        self._total = max(0.0, float(total_seconds))
+        self._used = 0.0
+
+    def remaining(self) -> float:
+        return max(0.0, self._total - self._used)
+
+    def deadline(self) -> float:
+        return time.monotonic() + self.remaining()
+
+    def account(self, started_at: float) -> None:
+        self._used += max(0.0, time.monotonic() - started_at)
+
+
+def _egress_probe_budget_seconds() -> float:
+    try:
+        value = float(os.environ.get(
+            "CLOUD_WORKER_SANDBOX_PROBE_BUDGET", str(_EGRESS_PROBE_BUDGET_DEFAULT))
+            or _EGRESS_PROBE_BUDGET_DEFAULT)
+    except (TypeError, ValueError):
+        value = _EGRESS_PROBE_BUDGET_DEFAULT
+    if value <= 0:
+        return _EGRESS_PROBE_BUDGET_DEFAULT
+    return min(_EGRESS_PROBE_BUDGET_DEFAULT, value)
+
+
 def _sandbox_probe_attempts() -> int:
     raw = (os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS") or "").strip()
     if not raw:
-        return 1
+        return _PROBE_MAX_ATTEMPTS_CAP
     try:
         value = int(raw)
     except ValueError:
         log.warning("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS=%r invalid; "
-                    "single attempt, retries disabled (pending measurement)", raw)
-        return 1
+                    "fallback to default attempts", raw)
+        return _PROBE_MAX_ATTEMPTS_CAP
     if value < 1:
         log.warning("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS=%s must be >= 1; "
-                    "single attempt, retries disabled (pending measurement)", value)
-        return 1
-    return value
+                    "fallback to default attempts", value)
+        return _PROBE_MAX_ATTEMPTS_CAP
+    return min(value, _PROBE_MAX_ATTEMPTS_CAP)
 
 
 def _sandbox_probe_backoff_ms() -> int:
     raw = (os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS") or "").strip()
     if not raw:
-        return 0
+        return _PROBE_BACKOFF_DEFAULT_MS
     try:
         value = int(raw)
     except ValueError:
         log.warning("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS=%r invalid; "
-                    "no backoff sleep (pending measurement)", raw)
-        return 0
+                    "fallback to default backoff", raw)
+        return _PROBE_BACKOFF_DEFAULT_MS
     if value < 0:
         log.warning("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS=%s must be >= 0; "
-                    "no backoff sleep (pending measurement)", value)
-        return 0
+                    "fallback to default backoff", value)
+        return _PROBE_BACKOFF_DEFAULT_MS
     return value
 
 
-async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str, str]":
+def _build_egress_failure_result(probe_msg: str, probe_url: str,
+                                 *, sandbox_id: str = "",
+                                 ctx: "dict | None" = None) -> dict:
+    import re as _re_eg
+    from src.domains.runtime.engine.payload_guard import redact as _redact
+    _ctx = ctx if isinstance(ctx, dict) else {}
+    candidate_index = _ctx.get("candidate_index", 0)
+    probe_meta = _ctx.get("probe_meta")
+    probe_kind = str(_ctx.get("probe_kind") or "")
+    _raw = str(probe_msg or "")
+    _meta = probe_meta if isinstance(probe_meta, dict) else {}
+    _endpoint = _probe_endpoint_display(probe_url) if probe_url else _probe_endpoint_display("")
+    _detail = _probe_redact_text(_raw, probe_url)[:800]
+    if _meta:
+        _attempts = (int(_meta.get("attempts"))
+                     if _meta.get("attempts") is not None else 1)
+        _curl_rc = _meta.get("curl_rc")
+        _http_status = _meta.get("http_status")
+        _error_type = str(_meta.get("error_type") or "")
+        _elapsed_ms = int(_meta.get("elapsed_ms") or 0)
+        _budget_ms = _meta.get("budget_ms")
+        _budget_exhausted = bool(_meta.get("budget_exhausted"))
+    else:
+        _rcm = _re_eg.search(r"\brc=(\d+)\b", _raw)
+        _hm = _re_eg.search(r"\bHTTP (\d{3})\b", _raw)
+        _atm = _re_eg.search(r"\battempts=(\d+)\b", _raw)
+        _ems = _re_eg.search(r"\belapsed_ms=(\d+)\b", _raw)
+        _etm = _re_eg.search(r"\berror_type=([A-Za-z0-9_]+)\b", _raw)
+        _attempts = int(_atm.group(1)) if _atm else 1
+        _code = _hm.group(1) if _hm else ""
+        _curl_rc = int(_rcm.group(1)) if _rcm else None
+        _http_status = int(_code) if _code and _code != "000" else None
+        _error_type = (_etm.group(1) if _etm else _probe_error_type(
+            _code, str(_curl_rc) if _curl_rc is not None else "", _raw))
+        _elapsed_ms = int(_ems.group(1)) if _ems else 0
+        _budget_ms = None
+        _budget_exhausted = False
+    _diag = {
+        "error_code": "EGRESS_BLOCKED",
+        "message": _detail,
+        "candidate_index": int(candidate_index or 0),
+        "candidate": _endpoint,
+        "endpoint": _endpoint,
+        "error_kind": str(probe_kind or ""),
+        "error_type": _error_type or "curl_error",
+        "curl_rc": int(_curl_rc) if _curl_rc is not None else None,
+        "http_status": int(_http_status) if _http_status is not None else None,
+        "attempts": _attempts,
+        "retries": max(0, _attempts - 1),
+        "elapsed_ms": _elapsed_ms,
+        "budget_ms": int(_budget_ms) if _budget_ms is not None else None,
+        "budget_exhausted": _budget_exhausted,
+        "synthetic": True,
+    }
+    _frame = {
+        "frame_type": "error",
+        "error_code": "EGRESS_BLOCKED",
+        "error_type": "EgressBlocked",
+        "phase": "workspace",
+        "message": f"egress_blocked: {_detail}",
+        "error_source": "worker_probe",
+        "error_kind": "egress_blocked",
+        "synthetic": False,
+    }
+    return {
+        "_error": "egress_blocked",
+        "detail": _detail,
+        "sandbox_id": str(sandbox_id or ""),
+        "_error_code": "EGRESS_BLOCKED",
+        "error_frames": [_frame],
+        "diagnostics": [_diag],
+    }
+
+
+async def _probe_sandbox_egress(sandbox, srv_env: dict,
+                                deadline: "float | None" = None
+                                ) -> "tuple[bool, str, str, str]":
     """建箱后出网探针，返回 (可达, 说明, URL, 分类)。
 
     单次 5xx/429/超时/连接重置是业务 API 抖动，重试退避即可恢复；代理 403/407 是
-    沙箱 egress 策略拒绝，重试无意义，直接判不可达。
+    沙箱 egress 策略拒绝，重试无意义，直接判不可达。重试共享一个总预算，
+    预算耗尽即停手并如实失败。
     """
     import re as _re_probe
+    from src.domains.runtime.engine.payload_guard import redact as _redact
     base = ((srv_env or {}).get("GRAPE_SERVER_URL") or "").rstrip("/")
     probe_url = base + "/api/health" if base else ""
     run_cmd = getattr(sandbox, "run_command", None)
     if not probe_url or not callable(run_cmd):
-        return False, "sandbox run_command unavailable", probe_url, "unavailable"
+        meta = {"error_type": "probe_exception", "attempts": 1,
+                "elapsed_ms": 0, "budget_exhausted": False}
+        return _EgressProbeResult(
+            False, "sandbox run_command unavailable", probe_url, "unavailable", meta)
     try:
         _pt = max(3, int(os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", "60") or 60))
     except Exception:
@@ -646,67 +924,123 @@ async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str
     except Exception:
         _ct = min(8, _pt)
     _probe_url_q = _shlex_probe.quote(probe_url)
-    _probe_cmd = (
-        f"curl -skS --connect-timeout {_ct} -m {_pt} -o /dev/null "
-        f"-w 'http_code=%{{http_code}}' {_probe_url_q} 2>&1; echo \" rc=$?\"")
+    _endpoint = _probe_endpoint_display(probe_url)
+    _started = time.monotonic()
+    _budget_end = (deadline if deadline is not None
+                   else _started + _egress_probe_budget_seconds())
+    _budget_total = max(0.0, _budget_end - _started)
 
-    def _attempt():
-        probe = run_cmd(_probe_cmd, timeout=_pt + 10)
-        out = ""
+    def _attempt(cmd, timeout):
+        probe = run_cmd(cmd, timeout=timeout)
         if hasattr(probe, "wait") and callable(getattr(probe, "wait")):
             _r = probe.wait()
-            out = getattr(_r, "stdout", "") or ""
-        elif isinstance(probe, tuple) and len(probe) >= 2:
-            out = str(probe[1] or "")
-        else:
-            out = str(probe)
-        return out
+            return getattr(_r, "stdout", "") or ""
+        if isinstance(probe, tuple) and len(probe) >= 2:
+            return str(probe[1] or "")
+        return str(probe)
 
     _backoff_total = 0
     _last_error = ""
     _status_text = "refused/timeout"
     _last_rc = "?"
+    _last_code = ""
+    _attempts_done = 0
+    _budget_exhausted = False
+    _last_out = ""
     for _i in range(1, _attempts + 1):
+        _remaining = _budget_end - time.monotonic()
+        if _remaining <= 0:
+            _budget_exhausted = True
+            break
+        _eff_pt = max(1, min(_pt, int(_remaining)))
+        _eff_ct = max(1, min(_ct, _eff_pt))
+        _probe_cmd = (
+            f"curl -skS --connect-timeout {_eff_ct} -m {_eff_pt} -o /dev/null "
+            f"-w 'http_code=%{{http_code}}' {_probe_url_q} 2>&1; echo \" rc=$?\"")
+        _attempts_done = _i
         _last_error = ""
+        _wait_timeout = _remaining
         try:
-            out = await asyncio.to_thread(_attempt)
+            out = await asyncio.to_thread(_attempt, _probe_cmd, _wait_timeout)
         except Exception as _pe:  # noqa: BLE001 - 探针自身失败也算不可达
             out = ""
-            _last_error = str(_pe)
+            _last_error = _probe_redact_text(str(_pe), probe_url)
         _text = (out or "").strip()
+        _last_out = _text
         m = _re_probe.search(r"http_code=(\d{3})", _text) or _re_probe.search(r"(\d{3})", _text)
         _rcm = (_re_probe.search(r"\brc=(\d+)\b", _text)
                 or _re_probe.search(r"curl_exit=(\d+)", _text))
         _code = m.group(1) if m else ""
         if _rcm:
             _last_rc = _rcm.group(1)
+        _last_code = _code
         _rc = int(_last_rc) if _last_rc.isdigit() else None
         _status_text = (f"HTTP {_code}" if _code
                         else (_last_error or "refused/timeout"))
+        _etype = _probe_error_type(_code, _last_rc, _text)
+        _elapsed_ms = int(max(0.0, (time.monotonic() - _started) * 1000))
+        _meta = {
+            "endpoint": _endpoint,
+            "candidate": _endpoint,
+            "error_type": ("ok" if _code.startswith(("2", "3")) else _etype),
+            "curl_rc": _rc,
+            "http_status": (int(_code) if _code and _code != "000" else None),
+            "attempts": _i,
+            "elapsed_ms": _elapsed_ms,
+            "budget_ms": int(_budget_total * 1000),
+            "budget_exhausted": False,
+        }
         if _code.startswith(("2", "3")):
-            return True, (f"HTTP {_code} (attempts={_i}, "
-                          f"backoff_total_ms={_backoff_total}, "
-                          f"probe_url={probe_url})"), probe_url, "ok"
+            return _EgressProbeResult(
+                True, (f"HTTP {_code} (attempts={_i}, "
+                       f"backoff_total_ms={_backoff_total}, "
+                       f"probe_url={_endpoint})"), probe_url, "ok", _meta)
         if _code in ("403", "407"):
-            return False, (f"egress 策略拒绝: HTTP {_code} (attempts={_i}, "
-                           f"probe_url={probe_url})"), probe_url, "policy_denied"
+            return _EgressProbeResult(
+                False, (f"egress 策略拒绝: HTTP {_code} (attempts={_i}, "
+                        f"probe_url={_endpoint})"), probe_url, "policy_denied", _meta)
         _retryable = (not _code or _code == "000" or _code.startswith("5")
                       or _code in ("408", "425", "429")
                       or _rc not in (0, None))
         if not _retryable:
-            return False, (f"grape API 不可达: {_status_text} (attempts={_i}, "
-                           f"curl rc={_last_rc}, probe_url={probe_url})"), probe_url, "http_error"
+            return _EgressProbeResult(
+                False, (f"grape API 不可达: {_status_text} (attempts={_i}, "
+                        f"curl rc={_last_rc}, probe_url={_endpoint})"),
+                probe_url, "http_error", _meta)
         if _i >= _attempts:
             break
-        _wait_ms = _backoff_ms * (2 ** (_i - 1))
+        _remaining_ms = int(max(0.0, (_budget_end - time.monotonic()) * 1000))
+        _wait_ms = min(_backoff_ms * (2 ** (_i - 1)), _remaining_ms)
+        if _budget_end - time.monotonic() - _wait_ms / 1000.0 <= 0:
+            _budget_exhausted = True
+            break
         _backoff_total += _wait_ms
         if _wait_ms:
-            await asyncio.sleep(_wait_ms / 1000.0)
-    _tail = _text[-160:] if _text else ""
-    return False, (f"grape API 不可达: {_status_text} (attempts={_attempts}, "
-                   f"backoff_total_ms={_backoff_total}, curl rc={_last_rc}) "
-                   f"{probe_url} {_tail}").strip(), probe_url, "transient"
-
+            _jittered_ms = random.uniform(0.0, _wait_ms)
+            await asyncio.sleep(_jittered_ms / 1000.0)
+    _tail = (_probe_redact_text(_last_out[-160:], probe_url)
+             if _last_out else "")
+    _elapsed_ms = int(max(0.0, (time.monotonic() - _started) * 1000))
+    _budget_suffix = (f" budget_ms={int(_budget_total * 1000)} budget_exhausted=true"
+                      if _budget_exhausted else "")
+    _msg = (f"grape API 不可达: {_status_text} "
+            f"(attempts={_attempts_done}, "
+            f"backoff_total_ms={_backoff_total}, curl rc={_last_rc}, "
+            f"endpoint={_endpoint} error_type={_probe_error_type(_last_code, _last_rc, _last_out)} "
+            f"elapsed_ms={_elapsed_ms}{_budget_suffix}) {_tail}").strip()
+    _meta = {
+        "endpoint": _endpoint,
+        "candidate": _endpoint,
+        "error_type": _probe_error_type(_last_code, _last_rc, _last_out),
+        "curl_rc": int(_last_rc) if _last_rc.isdigit() else None,
+        "http_status": (int(_last_code) if _last_code.isdigit() and _last_code != "000"
+                        else None),
+        "attempts": _attempts_done,
+        "elapsed_ms": _elapsed_ms,
+        "budget_ms": int(_budget_total * 1000),
+        "budget_exhausted": _budget_exhausted,
+    }
+    return _EgressProbeResult(False, _msg, probe_url, "transient", _meta)
 
 PROBE_CACHE_TTL_DEFAULT = 86400
 
@@ -1147,6 +1481,15 @@ def _resolve_max_exec_seconds(policy: dict | None, task_timeout: int) -> int:
     return max_exec
 
 
+def _cap_max_exec_by_remaining_budget(max_exec_seconds: int,
+                                      remaining_budget) -> int:
+    try:
+        remaining = int(float(remaining_budget))
+    except (TypeError, ValueError):
+        return int(max_exec_seconds)
+    return max(1, min(int(max_exec_seconds), remaining))
+
+
 def _task_cloud_platform(task):
     _platform = str((task or {}).get("sandbox_provider") or "").strip()
     if _platform:
@@ -1237,6 +1580,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     from src.domains.runtime.agents.executor import get_backend
 
     tid = task.get("id", "")
+    _task_started_mono = _time.monotonic()
     _engine_tag = f"|engine:{engine_name}" if engine_name else ""
 
     _task_gone = asyncio.Event()
@@ -1613,29 +1957,36 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             return _sb
         _srv_cands = _sandbox_server_candidates(_ctx.provider_id, task)
         _try_limit = max(1, min(len(_srv_cands) or 1,
-                                _env_int("CLOUD_WORKER_SANDBOX_SERVER_TRY", 2)))
+                                _env_int("CLOUD_WORKER_SANDBOX_SERVER_TRY",
+                                         len(_srv_cands) or 1)))
         _winner = ""
         _probe_msg = ""
         _probe_url = ""
+        _probe_budget = _EgressProbeBudget(_egress_probe_budget_seconds())
         for _ci, _cand in enumerate((_srv_cands or [""])[:_try_limit]):
             _env_try = {"GRAPE_SERVER_URL": _cand} if _cand else _server_env
             if _ci:
-                await _log("sandbox_retry", f"candidate={_ci}:{_cand or '(none)'}")
+                _cand_display = _probe_endpoint_display(_cand) if _cand else "(none)"
+                await _log("sandbox_retry", f"candidate={_ci}:{_cand_display}")
             _sandbox = await _aio.to_thread(_sync_prepare, _env_try)
             await _log("sandbox_created",
                        f"sandbox_id={getattr(_sandbox, 'sandbox_id', '') or ''} candidate={_ci}")
             if not _env_try:
                 break
-            _probe_ok, _probe_msg, _probe_url, _probe_kind = await _probe_sandbox_egress(
-                _sandbox, _env_try)
+            # 所有候选共享同一份探测总预算，只累计实际探测耗时，建箱准备耗时不计入。
+            _probe_started = time.monotonic()
+            _probe_res = await _probe_sandbox_egress(
+                _sandbox, _env_try, deadline=_probe_budget.deadline())
+            _probe_budget.account(_probe_started)
+            _probe_ok, _probe_msg, _probe_url, _probe_kind = _probe_res
+            _probe_meta = getattr(_probe_res, "meta", None) or {}
             if _probe_ok:
                 _winner = _cand
                 break
-            # 策略拒绝与重试耗尽的持续不可达都终止沙箱；kind 区分
-            # 「egress 策略问题」与「业务 API 抖动仍未恢复」。
+            _probe_url_display = _probe_endpoint_display(_probe_url)
             await _log("egress_blocked",
-                       f"candidate={_ci}:{_cand} probe={_probe_url} "
-                       f"kind={_probe_kind} detail={_probe_msg[:200]}")
+                       f"candidate={_ci}:{_probe_url_display} "
+                       f"kind={_probe_kind} detail={_probe_msg[:300]}")
             log.error(f"{_engine_tag}egress reachability check FAILED "
                       f"(candidate {_ci}, kind={_probe_kind}): {_probe_msg}")
             _egress_sid = getattr(_sandbox, '_sandbox_id', '') or ''
@@ -1644,6 +1995,12 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             except Exception as _ke:
                 log.warning(f"{_engine_tag}egress_blocked kill failed: {_ke}")
             if _egress_sid:
+                _egress_attempts = _probe_meta.get('attempts') or 1
+                _egress_report = (f"egress_blocked: error_type={_probe_meta.get('error_type') or 'curl_error'} "
+                                  f"candidate={_probe_url_display} "
+                                  f"attempts={_egress_attempts} "
+                                  f"retries={max(0, int(_egress_attempts) - 1)} "
+                                  f"elapsed_ms={_probe_meta.get('elapsed_ms') or 0}")[:300]
                 try:
                     await asyncio.shield(client.report_sandbox_status(
                         tid,
@@ -1653,14 +2010,20 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                         state="killed",
                         provider=_ctx.sandbox_provider or "",
                         provider_id=_ctx.provider_id or 0,
-                        error=f"egress_blocked[{_probe_kind}]: {_probe_msg}"[:200],
+                        error=_egress_report,
                     ))
                 except (Exception, asyncio.CancelledError) as _re:
                     log.warning(f"{_engine_tag}egress_blocked state report failed: {_re}")
             if _ci + 1 >= _try_limit:
-                return {"_error": "egress_blocked",
-                        "detail": f"{_probe_kind}: {_probe_msg}",
-                        "sandbox_id": _egress_sid}
+                _egress_res = _build_egress_failure_result(
+                    _probe_msg, _probe_url, sandbox_id=_egress_sid,
+                    ctx={"candidate_index": _ci, "probe_meta": _probe_meta,
+                         "probe_kind": _probe_kind})
+                return {"_error": "egress_blocked", "detail": _egress_res["detail"],
+                        "sandbox_id": _egress_sid,
+                        "_error_code": _egress_res["_error_code"],
+                        "error_frames": _egress_res["error_frames"],
+                        "diagnostics": _egress_res["diagnostics"]}
             _sandbox = None
         if _winner:
             _write_sandbox_server_cache(_ctx.provider_id, _winner)
@@ -1705,6 +2068,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         log.info(f"{METRIC_LOG_TAG} sandbox_setup_failed{{reason={_setup_reason},"
                  f"provider={_ctx.sandbox_provider or ''},attempt={_attempts_used + 1}}} task={tid}")
         _fail_sandbox_id = getattr(_sandbox, '_sandbox_id', '') or '' if _sandbox else ''
+        _setup_kill_error = _probe_redact_text(_err_text)[:300]
         if _fail_sandbox_id:
             try:
                 await asyncio.to_thread(_sandbox.kill)
@@ -1718,6 +2082,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                     sandbox_id=_fail_sandbox_id,
                     state="killed",
                     provider=_ctx.sandbox_provider or "",
+                    error=_setup_kill_error,
                 ))
             except (Exception, asyncio.CancelledError):
                 pass
@@ -1872,6 +2237,14 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         _task_timeout = int(round(_policy["task_timeout"])) if _policy else int(
             os.environ.get("RUNTIME_TASK_TIMEOUT", "3600"))
         _max_exec_seconds = _resolve_max_exec_seconds(_policy, _task_timeout)
+        if _policy and _policy.get("total_budget") is not None:
+            try:
+                _remaining_budget = (float(_policy["total_budget"])
+                                     - (_time.monotonic() - _task_started_mono))
+                _max_exec_seconds = _cap_max_exec_by_remaining_budget(
+                    _max_exec_seconds, _remaining_budget)
+            except (TypeError, ValueError):
+                pass
 
         _usage_reporter = _CloudUsageReporter(
             client, tid, backend_name, cwd=cwd, session_id=session_id,
@@ -2049,6 +2422,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                             sandbox_id=_sandbox_id_to_kill,
                             state="killed",
                             provider=_ctx.sandbox_provider or "",
+                            error=_sandbox_status_error_summary(_result),
                         ))
                     except (Exception, _aio.CancelledError):
                         pass

@@ -2248,6 +2248,58 @@ def test_parse_config_rejects_explicit_secure_true():
         })
 
 
+def test_secure_string_false_is_normalized_not_truthy():
+    from src.domains.runtime.agents.sandbox.backends import agentsphere as A
+    from src.domains.runtime.agents.sandbox.backends._agentsphere_common import (
+        warn_http_gateway_secure,
+    )
+
+    adapter = A.AgentSphereAdapter()
+    parsed = adapter.parse_config_file({
+        "api_url": "https://api.example.test", "api_key": "k",
+        "gateway_url": "http://gw.example.test:8080", "secure": "false",
+    })
+    assert parsed.extra_config["secure"] is False
+    with pytest.raises(ValueError, match="仅支持 HTTP"):
+        adapter.parse_config_file({
+            "api_url": "https://api.example.test", "api_key": "k",
+            "gateway_url": "https://gw.example.test", "secure": "true",
+        })
+    with pytest.raises(ValueError):
+        adapter.parse_config_file({
+            "api_url": "https://api.example.test", "api_key": "k",
+            "gateway_url": "https://gw.example.test", "secure": "not-a-bool",
+        })
+    db_cfg = adapter.normalize_db_config({
+        "platform": "agentsphere", "name": "p",
+        "endpoint": "https://api.example.test", "api_key": "k",
+        "extra_config": {"gateway_url": "https://gw.example.test", "secure": "false"},
+    })
+    assert db_cfg["secure"] is False
+    assert db_cfg["extra_config"]["secure"] is False
+    with pytest.raises(ValueError, match="仅支持 HTTP"):
+        adapter.normalize_db_config({
+            "platform": "agentsphere", "name": "p",
+            "endpoint": "https://api.example.test", "api_key": "k",
+            "extra_config": {"gateway_url": "https://gw.example.test", "secure": "true"},
+        })
+    assert warn_http_gateway_secure({
+        "gateway_url": "http://gw.example.test:8080", "secure": "false",
+    }) is False
+    assert warn_http_gateway_secure({
+        "gateway_url": "http://gw.example.test:8080", "secure": "true",
+    }) is True
+
+
+def test_client_secure_string_false_does_not_enable_https(monkeypatch):
+    fake = install_fake(monkeypatch, FakeE2B())
+    cfg = dict(CFG, gateway_url="http://gw.example.test:8080", secure="false")
+    provider = AgentSphereProvider(config=cfg)
+    sb = provider.create_sandbox(task_id="task-secure-str", template_id="tpl-a")
+    sb._do_create()
+    assert fake.created[0]["secure"] is False
+
+
 def test_engine_type_only_from_single_engine_or_metadata(monkeypatch):
     from src.domains.runtime.agents.sandbox.backends._agentsphere_client import (
         AgentSphereClient,
