@@ -640,9 +640,10 @@ _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
 from src.domains.mgmt.schema_ddl import _CONTEXT_DDL, _CONTEXT_INDEXES  # noqa: E402
 _CONTEXT_TABLE_NAMES = (
-    "t_context_scope", "t_context_version", "t_context_artifact", "t_context_content",
+    "t_context_scope", "t_context_version", "t_context_manifest_artifact", "t_context_content",
     "t_context_search_term", "t_context_search_doc",
-    "t_context_claim", "t_context_citation", "t_context_edge", "t_context_idem",
+    "t_context_manifest_claim", "t_context_manifest_citation", "t_context_manifest_edge",
+    "t_context_idem",
     "t_context_approval", "t_context_redaction", "t_context_audit", "t_context_access",
     "t_context_staged",
     "t_context_source_hash", "t_context_job", "t_context_delivery",
@@ -12920,6 +12921,18 @@ from src.domains.mgmt.migrations.context_scope_indexes import (
     MIGRATION as _M_CONTEXT_SCOPE_INDEXES,
 )
 register_migration(**_M_CONTEXT_SCOPE_INDEXES)
+from src.domains.mgmt.migrations.context_manifest_intervals import (
+    ensure_context_manifest_intervals as _fn_context_manifest_intervals,
+    verify_context_manifest_intervals as _post_context_manifest_intervals,
+)
+register_migration(
+    version="202612300003",
+    name="context-manifest-intervals",
+    kind="backfill",
+    domains=("mgmt",),
+    fn=_fn_context_manifest_intervals,
+    post_check=_post_context_manifest_intervals,
+)
 
 # ===== Issue #7793：关键字搜索 FTS/FULLTEXT 索引（202612230009）=====
 # issues_list / issues_mine 的 q 与 events_search* 的关键字过滤此前走 %kw% LIKE
