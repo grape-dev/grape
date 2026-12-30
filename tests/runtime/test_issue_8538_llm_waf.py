@@ -140,6 +140,39 @@ def test_wrapper_retry_timeout_bounded_and_session_replaced(monkeypatch):
     assert finished and finished[-1][0][1] == 0
 
 
+def test_wrapper_waf_retry_keeps_previous_session_when_blocked_round_has_no_session_id(monkeypatch):
+    mod = _load_wrapper_module("opencode_wrapper.py")
+    clock = {"now": 0.0}
+    calls = []
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(mod.time, "sleep",
+                        lambda s: clock.__setitem__("now", clock["now"] + s))
+
+    def fake_run_once(cmd, timeout, cwd, engine, stdin_text=None, waf_result=None):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            waf_result.update({"blocked": True, "event_id": WAF_EVENT_ID,
+                               "message": "blocked"})
+            return 1, "", ""
+        waf_result.update({"blocked": False})
+        return 0, "", "sid-new"
+
+    finished = []
+    monkeypatch.setattr(mod, "run_once", fake_run_once)
+    monkeypatch.setattr(mod, "emit_done",
+                        lambda *a, **k: finished.append((a, k)))
+    monkeypatch.setattr(mod, "emit_identity", lambda _n: None)
+    monkeypatch.setattr(mod, "emit", lambda _e: None)
+    monkeypatch.setenv("GRAPE_TASK_PROMPT", "hi")
+    monkeypatch.setenv("GRAPE_TASK_TIMEOUT", "600")
+    monkeypatch.setenv("GRAPE_TASK_SESSION", "sid-old")
+    mod.main()
+    assert len(calls) == 2
+    assert calls[0][-2:] == ["--session", "sid-old"]
+    assert calls[1][-2:] == ["--session", "sid-old"]
+    assert finished and finished[-1][0][1] == 0
+
+
 def test_wrapper_waf_retry_respects_task_timeout_deadline(monkeypatch):
     mod = _load_wrapper_module("opencode_wrapper.py")
     clock = {"now": 0.0}
