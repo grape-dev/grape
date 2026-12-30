@@ -202,7 +202,7 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { repoPipelineConfig } from '../lib/features'
 
-const G = window.G
+const G = globalThis
 const props = defineProps({ repo: { type: String, default: '' } })
 const RP_CFG = repoPipelineConfig()
 
