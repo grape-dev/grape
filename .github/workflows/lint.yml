@@ -303,6 +303,11 @@ jobs:
         # being misjudged as background execution.
         run: |
           python -m pytest -q tests/runtime/test_issue_7013_heredoc_background.py
+      - name: "Issue #8051 runtime register 403 classification and retry (pytest)"
+        # Guard: platform credential rejection uses structured error_code; gateway 403 backoff.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8051_worker_credential_403.py \
+            tests/runtime/test_issue_8051_credential_reject_state.py
       - name: "Kernel CLI paths regression (pytest)"
         # Guard: CLI path canonicalization single-source regression.
         run: |
@@ -1021,6 +1026,11 @@ jobs:
           (sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap) \
             || echo "bubblewrap unavailable; real isolated probe test will skip"
           python -m pytest -q tests/runtime/test_issue_7695_isolated_pidns.py
+      - name: "Install-worker bwrap tri-state probe regression (issue #7814)"
+        # Issue #7814：bwrap 探活三态（可用 / 未安装 / 宿主禁止非特权 userns）与
+        # 避免重复安装。lint.yml 逐文件白名单，无目录兜底，未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_install_worker_bwrap_tristate.py
       - name: "dash-leading prompt argv normalization (issue #7158)"
         # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
         # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退
@@ -1983,6 +1993,12 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_7146_session_tmpdir_space_preflight.py \
             tests/api/test_issue_7146_session_tmpdir_heartbeat_write.py
 
+      - name: "ACP session token preflight regression (issue #7772)"
+        # Issue #7772：coding 阶段令牌缺失/失效时在 ACP 启动预检快速失败并留下明确原因。
+        # lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7772_session_token_preflight.py
+
       - name: "Mode-agnostic auth-ready signal regression (issue #6562)"
         # Issue #6562：GRAPE_AUTH_READY 只在子进程真能拿到凭据后发布——文件通道后端
         # （dsh scrub token）的落盘失败不得报就绪。未登记则「假就绪」退化不会变红。
@@ -2056,6 +2072,18 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6187_probe_session_reuse.py \
                             tests/runtime/test_issue_700_healthy_oscillation.py
+      - name: "Probe and keyframe temp dir cleanup regression (issue #7988)"
+        # 本 workflow 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中。
+        # 该 step 守护：hwcloud 探活临时 cwd 在成功/超时/错误响应/异常路径均被清理、
+        # 抽帧自建 video_frames_* 目录在空帧/异常时被清理、understand_video 不再由
+        # frame_paths[0] 反推目录——任一条被改坏都应在 CI 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7988_tmp_dir_leak.py
+      - name: "Worker business API base degraded recovery and platform failure exclusion (issue #7717)"
+        # Issue #7717：degraded 任务在 worker 侧以 claim 实证地址恢复业务基址；
+        # 平台/环境失败不计入 worker 健康失败预算。lint.yml 逐文件白名单，未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7717_platform_base_recovery.py
       - name: "Hermes gateway disconnect attribution + redaction (issue #6741)"
         # 本 workflow 是逐文件清单式 pytest、无目录兜底，未登记即 CI 零命中。该 step 守护：
         # 断连由现场 error.data.details 载荷识别（不靠 gateway* 键名或文案）、断连只做一次
@@ -2243,3 +2271,23 @@ jobs:
         # 证据闸门任一回归都会静默。与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_6236_recoverable_stop.py
+      - name: "AtomCode empty completion retry and provider error evidence (issue #7621)"
+        # Issue #7621：无副作用空 completion 同会话重试一次、重试失败分类与副作用合并、
+        # 上游 ProviderError URL/状态码解析边界。lint.yml 逐文件白名单，未登记即 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7621_atomcode_empty_completion.py
+
+      - name: "Writable pnpm store injection/probe regression (issue #7600)"
+        # QA 复审 REQ-D15：本单新增套件此前只在本地跑过。本 workflow 逐文件列举 pytest
+        # step、无目录兜底，未登记即 CI 零命中——store/home 注入、显式覆盖、只读探活告警
+        # 任一回归都不会变红。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7600_pnpm_store.py
+
+      - name: "Slow front-end endpoint batching regression (issue #7862)"
+        # Issue #7862：agent-runtimes / engines meta / machine-health / refresh 的
+        # 批量取数与单飞探测收敛。本 workflow 逐文件列举、无目录兜底，未登记即 CI
+        # 零命中；健康分/标签退回逐引擎查询、详情重建设备视图、meta 缓存失效或刷新
+        # 并发重复探测时，此 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7862_slow_endpoint_batching.py

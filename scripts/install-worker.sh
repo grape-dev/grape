@@ -1883,37 +1883,79 @@ install_pkg() {
   pkg_install "$_ip_mgr" "$1"
 }
 
-# ===== 5.5 安装 bwrap（agent 文件系统隔离锁；root 自动装，普通用户提示）=====
-# bwrap 用于给 agent 子进程套文件系统隔离（阶段二）。已装且可用 → 跳过；
-# root 模式 → 自动装 + setuid；普通用户 → 提示（无锁运行，不影响 worker）。
-# AppArmor（Ubuntu 24.04）限制非特权 userns，用 setuid 位绕过（Debian 官方推荐）。
-_bwrap_ok() {
-  command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --proc /proc --dev /dev sh -c 'exit 0' 2>/dev/null
-}
-install_bwrap() {
-  if _bwrap_ok; then
-    log "bwrap already usable (agent filesystem isolation lock ready)"
+# ===== 5.5 安装 bwrap（agent 文件系统隔离锁；三态探测，仅缺失时安装）=====
+_BWRAP_STATE="missing"
+_bwrap_probe_diag=""
+_BWRAP_BIN=""
+_bwrap_detect() {
+  _BWRAP_STATE="missing"
+  _bwrap_probe_diag=""
+  _BWRAP_BIN=""
+  if ! _BWRAP_BIN="$(command -v bwrap 2>/dev/null)"; then
+    _BWRAP_BIN=""
     return 0
   fi
+  if _bwrap_probe_diag="$("$_BWRAP_BIN" --ro-bind / / --proc /proc --dev /dev sh -c 'exit 0' 2>&1)"; then
+    _BWRAP_STATE="usable"
+  else
+    _BWRAP_STATE="present-but-limited"
+  fi
+}
+_bwrap_install_package() {
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1 || true
+    apt-get install -y -qq bubblewrap >/dev/null 2>&1 || log "Warning: apt bwrap install failed"
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q bubblewrap >/dev/null 2>&1 || log "Warning: dnf bwrap install failed"
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q bubblewrap >/dev/null 2>&1 || log "Warning: yum bwrap install failed"
+  else
+    log "Warning: neither apt, dnf nor yum found, cannot auto-install bwrap"
+    return 0
+  fi
+  _bwrap_target="$(command -v bwrap 2>/dev/null || true)"
+  if [ -z "$_bwrap_target" ] && [ -e /usr/bin/bwrap ]; then
+    _bwrap_target="/usr/bin/bwrap"
+  fi
+  if [ -n "$_bwrap_target" ] && [ -e "$_bwrap_target" ]; then
+    chmod u+s "$_bwrap_target" || log "Warning: failed to set bwrap setuid bit on $_bwrap_target"
+    if command -v dpkg-statoverride >/dev/null 2>&1; then
+      dpkg-statoverride --add root root 4755 "$_bwrap_target" >/dev/null 2>&1 || true
+    fi
+  else
+    log "Warning: bwrap binary not found after package install; skipping setuid setup"
+  fi
+}
+install_bwrap() {
+  _bwrap_detect
+  case "$_BWRAP_STATE" in
+    usable)
+      log "bwrap already usable (agent filesystem isolation lock ready)"
+      return 0
+      ;;
+    present-but-limited)
+      log "Warning: bwrap is present but isolation probe failed (present-but-limited); keeping the existing bwrap unchanged"
+      log "Diagnostic: ${_bwrap_probe_diag:-probe exited non-zero with no output}"
+      log "Remediation: run 'bwrap --ro-bind / / --proc /proc --dev /dev sh -c exit 0' to reproduce, fix the reported restriction, or upgrade bwrap manually if the installed version lacks a required option"
+      return 0
+      ;;
+  esac
   if [ "$ROOT_MODE" = "1" ]; then
     log "Installing bwrap (bubblewrap) + relaxing AppArmor restriction (setuid)..."
-    install_pkg bubblewrap || log "Warning: bwrap install failed, filesystem lock may stay off"
-    _bwrap_path="$(command -v bwrap 2>/dev/null || true)"
-    if [ -n "$_bwrap_path" ]; then
-      chmod u+s "$_bwrap_path" || log "Warning: failed to set bwrap setuid bit"
-      dpkg-statoverride --add root root 4755 "$_bwrap_path" >/dev/null 2>&1 || true
-    fi
-    if _bwrap_ok; then
+    _bwrap_install_package
+    _bwrap_detect
+    if [ "$_BWRAP_STATE" = "usable" ]; then
       log "bwrap installed (agent filesystem isolation lock ready)"
     else
-      log "Warning: bwrap still unusable (AppArmor strict) -- filesystem lock downgraded OFF (worker runs normally)"
+      log "Warning: bwrap still unusable after install -- filesystem lock downgraded OFF (worker runs normally)"
     fi
   else
     log "Hint: no usable bwrap detected (needed by agent filesystem isolation). To enable, re-run this script as root (add --root), or manually run:"
-    log "  sudo apt-get install -y bubblewrap && sudo dpkg-statoverride --add root root 4755 /usr/bin/bwrap"
+    log "  sudo apt-get install -y bubblewrap && sudo dpkg-statoverride --add root root 4755 ${_BWRAP_BIN:-/usr/bin/bwrap}"
     log "  (without bwrap the worker still runs, only the filesystem isolation lock is off)"
   fi
 }
+
 if [ "$CRED_TYPE" = "sandbox" ]; then
   log "Sandbox worker mode: skipping bwrap (engines live in remote cloud sandboxes, no local isolation needed)"
 else

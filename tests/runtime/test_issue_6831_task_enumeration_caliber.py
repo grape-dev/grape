@@ -186,7 +186,7 @@ class TestMachineHealthCaliber:
         assert d["stats_window_days"] >= 1
         assert d["stats_window_start"]
         assert set(d["counted_statuses"]) == {"completed", "failed", "cancelled", "timeout_failed"}
-        assert d["excluded_failure_categories"] == ["sandbox_resource"]
+        assert set(d["excluded_failure_categories"]) == {"sandbox_resource", "platform_environment"}
         assert d["last_failure_task_id"] == "i6831-health-fail"
         assert d["last_failure_at"]
 

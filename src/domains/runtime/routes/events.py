@@ -970,7 +970,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             result["queue_timeline"] = build_timeline(
                 created_at=_task_row[2], serial_wait_since=_task_row[3],
                 task_started_at=_task_row[4], completed_at=_task_row[5],
-                first_message_at=_first_msg,
+                first_message_at=_first_msg, status=_task_row[1] or "",
                 event_started_at=row[17] or "", event_completed_at=row[18] or "",
                 duration=row[15])
             result["queue_timeline"]["task_id"] = _task_row[0]
@@ -978,7 +978,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         else:
             result["queue_timeline"] = build_timeline(
                 event_started_at=row[17] or "", event_completed_at=row[18] or "",
-                duration=row[15])
+                duration=row[15], status=row[10] or "")
         _qt = result["queue_timeline"] or {}
         result["enqueued_at"] = _qt.get("enqueued_at", "")
         result["task_started_at"] = _qt.get("task_started_at", "")

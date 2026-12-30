@@ -296,91 +296,81 @@ def _patch_inspect(monkeypatch, expected_task):
     ("gitcode:o/other", "coding"),
     ("gitcode:o/r", "reviewer"),
 ])
-def test_worker_refreshes_when_token_identity_mismatches_task(
+def test_worker_keeps_valid_format_token_without_inspect(
         monkeypatch, repo_key, agent_type):
+    """#7772：worker 预检只判格式与存在性，失效由服务端 /env 同步负责，不做本地查表。"""
+    from src.kernel.auth_sdk import auth_token
+    monkeypatch.setattr(
+        auth_token, "inspect_session_token",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("worker must not inspect")))
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
     client = _FakeClient("tk_valid_new")
-    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "env_extra": {}}
+    task = {"repo_key": repo_key, "agent_type": agent_type, "event_seq": 8048,
+            "env_extra": {}}
     env = {"GRAPE_SESSION_TOKEN": "tk_valid_current"}
-
-    def _inspect(token):
-        if token == "tk_valid_current":
-            return {"status": "valid", "info": {
-                "session_key": "t_new",
-                "repo_key": repo_key,
-                "agent_type": agent_type,
-            }}
-        return {"status": "valid", "info": {
-            "session_key": "t_new",
-            "repo_key": "gitcode:o/r",
-            "agent_type": "coding",
-        }}
-
-    from src.kernel.auth_sdk import auth_token
-    monkeypatch.setattr(auth_token, "inspect_session_token", _inspect)
-    assert asyncio.run(ag._refresh_session_token_before_execution(
-        client, "t_new", task, env)) is True
-    assert client.calls >= 1
-    assert env["GRAPE_SESSION_TOKEN"] == "tk_valid_new"
+    result = asyncio.run(ag._refresh_session_token_before_execution(
+        client, "t_new", task, env))
+    assert result["ok"] is True
+    assert client.calls == 0
+    assert env["GRAPE_SESSION_TOKEN"] == "tk_valid_current"
 
 
 def test_worker_refreshes_invalid_task_token(monkeypatch):
-    _patch_inspect(monkeypatch, "t_new")
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(ag, "SESSION_TOKEN_PREFLIGHT_RETRIES", 1)
     client = _FakeClient("tk_valid_new")
-    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "env_extra": {}}
-    env = {"GRAPE_SESSION_TOKEN": "tk_valid_other"}
-    ok = asyncio.run(ag._refresh_session_token_before_execution(client, "t_new", task, env))
-    assert ok is True
+    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "event_seq": 8048,
+            "env_extra": {}}
+    env = {"GRAPE_SESSION_TOKEN": "not-a-session-token"}
+    result = asyncio.run(ag._refresh_session_token_before_execution(
+        client, "t_new", task, env))
+    assert result["ok"] is True
     assert client.calls >= 1
     assert env["GRAPE_SESSION_TOKEN"] == "tk_valid_new"
     assert task["env_extra"]["GRAPE_SESSION_TOKEN"] == "tk_valid_new"
 
 
 def test_worker_skip_refresh_when_token_valid_for_task(monkeypatch):
-    _patch_inspect(monkeypatch, "t_new")
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
     client = _FakeClient("tk_valid_new")
-    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "env_extra": {}}
+    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "event_seq": 8048,
+            "env_extra": {}}
     env = {"GRAPE_SESSION_TOKEN": "tk_valid_current"}
-    assert asyncio.run(ag._refresh_session_token_before_execution(client, "t_new", task, env)) is True
+    result = asyncio.run(ag._refresh_session_token_before_execution(
+        client, "t_new", task, env))
+    assert result["ok"] is True
     assert client.calls == 0
 
 
-def test_worker_keeps_token_when_inspect_status_unknown(monkeypatch):
-    from src.kernel.auth_sdk import auth_token
-    monkeypatch.setattr(auth_token, "inspect_session_token", lambda token: {"status": "unknown"})
+def test_worker_keeps_token_when_preflight_not_required(monkeypatch):
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
     client = _FakeClient("tk_valid_new")
     task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "env_extra": {}}
     env = {"GRAPE_SESSION_TOKEN": "tk_valid_current"}
-    assert asyncio.run(ag._refresh_session_token_before_execution(client, "t_new", task, env)) is True
-    assert client.calls == 0
-    assert env["GRAPE_SESSION_TOKEN"] == "tk_valid_current"
-
-
-def test_worker_keeps_token_when_tokens_port_unbound(monkeypatch):
-    from src.kernel.auth_sdk import auth_token
-    from src.kernel.ports._base import PortNotBound
-
-    def _unbound(_sha):
-        raise PortNotBound("tokens")
-
-    monkeypatch.setattr(auth_token._tokens, "session_token_by_sha", _unbound, raising=False)
-    monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
-    client = _FakeClient("tk_valid_new")
-    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "env_extra": {}}
-    env = {"GRAPE_SESSION_TOKEN": "tk_valid_current"}
-    assert asyncio.run(ag._refresh_session_token_before_execution(client, "t_new", task, env)) is True
+    result = asyncio.run(ag._refresh_session_token_before_execution(
+        client, "t_new", task, env))
+    assert result["ok"] is True
     assert client.calls == 0
     assert env["GRAPE_SESSION_TOKEN"] == "tk_valid_current"
+
+
+def test_worker_returns_preflight_rejected_when_not_required(monkeypatch):
+    """无任务上下文时直接返回预检结果：缺失/无效格式仍为 ok=False。"""
+    monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
+    client = _FakeClient("tk_valid_new")
+    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "env_extra": {}}
+    env = {}
+    result = asyncio.run(ag._refresh_session_token_before_execution(
+        client, "t_new", task, env))
+    assert result["ok"] is False
+    assert result["status"] == "missing"
+    assert client.calls == 0
 
 
 def test_worker_retries_refresh_when_configured(monkeypatch):
-    _patch_inspect(monkeypatch, "t_new")
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
-    monkeypatch.setenv("GRAPE_SESSION_TOKEN_REFRESH_ATTEMPTS", "2")
-    monkeypatch.setenv("GRAPE_SESSION_TOKEN_REFRESH_DELAY_SECONDS", "0.01")
+    monkeypatch.setattr(ag, "SESSION_TOKEN_PREFLIGHT_RETRIES", 2)
+    monkeypatch.setattr(ag, "SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS", 0)
 
     class _RetryClient:
         def __init__(self):
@@ -389,25 +379,32 @@ def test_worker_retries_refresh_when_configured(monkeypatch):
         async def get_task_env_with_extra(self, tid):
             self.calls += 1
             if self.calls == 1:
-                return {"GRAPE_SESSION_TOKEN": "tk_still_bad"}, True, {}
+                return {"GRAPE_SESSION_TOKEN": "still_bad"}, True, {}
             return {"GRAPE_SESSION_TOKEN": "tk_valid_new"}, True, {}
 
     client = _RetryClient()
-    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "env_extra": {}}
-    env = {"GRAPE_SESSION_TOKEN": "tk_valid_other"}
-    assert asyncio.run(ag._refresh_session_token_before_execution(client, "t_new", task, env)) is True
+    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "event_seq": 8048,
+            "env_extra": {}}
+    env = {"GRAPE_SESSION_TOKEN": "not-a-session-token"}
+    result = asyncio.run(ag._refresh_session_token_before_execution(
+        client, "t_new", task, env))
+    assert result["ok"] is True
     assert client.calls == 2
     assert env["GRAPE_SESSION_TOKEN"] == "tk_valid_new"
 
 
 def test_worker_clears_token_when_refresh_still_invalid(monkeypatch):
-    _patch_inspect(monkeypatch, "t_new")
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
-    client = _FakeClient("tk_still_bad")
-    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "env_extra": {}}
-    env = {"GRAPE_SESSION_TOKEN": "tk_old"}
-    assert asyncio.run(ag._refresh_session_token_before_execution(client, "t_new", task, env)) is False
+    client = _FakeClient("still_bad")
+    task = {"repo_key": "gitcode:o/r", "agent_type": "coding", "event_seq": 8048,
+            "env_extra": {}}
+    env = {"GRAPE_SESSION_TOKEN": "tk_old", "GRAPE_AUTH_FILE": "/tmp/old.tok"}
+    env["GRAPE_SESSION_TOKEN"] = "not-a-session-token"
+    result = asyncio.run(ag._refresh_session_token_before_execution(
+        client, "t_new", task, env))
+    assert result["ok"] is False
     assert "GRAPE_SESSION_TOKEN" not in env
+    assert "GRAPE_AUTH_FILE" not in env
 
 
 class _SeqEnvClient:
@@ -422,8 +419,9 @@ class _SeqEnvClient:
 
 
 def test_worker_execute_path_refreshes_token_before_execution(monkeypatch, tmp_path):
-    _patch_inspect(monkeypatch, "t_new")
     monkeypatch.setattr(ag.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(ag, "SESSION_TOKEN_PREFLIGHT_RETRIES", 2)
+    monkeypatch.setattr(ag, "SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS", 0)
     import src.domains.runtime.engine.dependency_check as dependency_check
     import src.domains.runtime.engine.usage_collect as usage_collect
     import src.domains.runtime.engine.repogit as repogit
@@ -446,7 +444,7 @@ def test_worker_execute_path_refreshes_token_before_execution(monkeypatch, tmp_p
         "repo_key": "gitcode:o/r", "issue_id": "#8048", "skill": "coding",
         "prompt": "p", "server_url": "http://127.0.0.1:3000",
     }
-    client = _SeqEnvClient(["tk_valid_other", "tk_valid_new"])
+    client = _SeqEnvClient(["not-a-session-token", "tk_valid_new"])
     result = asyncio.run(ag._execute_task_impl(client, task, "hermes"))
     assert result.get("_started") is False
     assert captured.get("GRAPE_SESSION_TOKEN") == "tk_valid_new"

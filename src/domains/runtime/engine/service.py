@@ -193,7 +193,11 @@ _R16_ERROR_MESSAGES = {
 SESSION_TOKEN_ISSUE_FAILED = "SESSION_TOKEN_ISSUE_FAILED"
 SESSION_TOKEN_CONTEXT_MISSING = "SESSION_TOKEN_CONTEXT_MISSING"
 SESSION_TOKEN_REISSUE_FAILED = "SESSION_TOKEN_REISSUE_FAILED"
+SESSION_TOKEN_PREFLIGHT_FAILED = "SESSION_TOKEN_PREFLIGHT_FAILED"
 _TOKEN_DIAG_MESSAGES = {
+    SESSION_TOKEN_PREFLIGHT_FAILED: (
+        "session token preflight failed before task env dispatch; empty token is not "
+        "injected and session start is blocked"),
     SESSION_TOKEN_REISSUE_FAILED: (
         "session token reissue failed after requeue; a revoked snapshot token is "
         "removed when possible and the next execution reissues one via sync or runs "
@@ -11565,6 +11569,18 @@ def _fail_task_errors_and_status_update(state):
         _record_swallowed("service._fail_task_errors_and_status_update")
     _result_text_write = (state.result_show if state.result_show is not None else "") \
         or state.err_log
+    _category_kw = {}
+    try:
+        from src.domains.runtime.engine.failure_accounting import (
+            PLATFORM_ENVIRONMENT_FAILURE_CATEGORY as _plat_env_cat,
+            is_platform_environment_failure as _is_plat_env_failure,
+        )
+        if _is_plat_env_failure(error_code=str(state.error_code or ""),
+                                errors=_fail_errors):
+            _category_kw["failure_category"] = _plat_env_cat
+    except Exception as _cate:  # noqa: BLE001 - 归因失败不阻断失败落库
+        log.warning(f"_fail_task_errors_and_status_update: failure category skipped: {_cate}")
+        _category_kw = {}
     try:
         _cap_parts = [str(state.error or ""), str(state.error_code or "")]
         if isinstance(_new_err, dict):
@@ -11584,7 +11600,7 @@ def _fail_task_errors_and_status_update(state):
         log.warning(f"fail_task: capacity probe failed {state.task_id}: {_cpe}")
     update_task_status(state.task_id, state.terminal_status, exit_code=state.exit_code,
                        result_text=_result_text_write,
-                       errors=_fail_errors)
+                       errors=_fail_errors, **_category_kw)
 
 
 def _fail_task_token_expiry_prepare(state):
@@ -13961,6 +13977,21 @@ def sync_task_session_token(task_id: str, force: bool = False,
     finally:
         if lock_conn is not None:
             _release_task_token_lock(lock_conn, lock_name)
+
+
+def prepare_task_session_token_for_env(task_id: str, env: dict) -> str:
+    token = sync_task_session_token(task_id, renew_window=_SESSION_TOKEN_RENEW_WINDOW)
+    if token:
+        env["GRAPE_SESSION_TOKEN"] = token
+        return token
+    env.pop("GRAPE_SESSION_TOKEN", None)
+    if task_id:
+        _persist_task_diagnostic(task_id, _token_diag_entry(
+            SESSION_TOKEN_PREFLIGHT_FAILED,
+            f"session token sync returned empty for task env dispatch task={task_id}"))
+    log.error(f"task env session token preflight failed task={task_id}: "
+              "GRAPE_SESSION_TOKEN cleared and session start will be blocked")
+    return ""
 
 
 def renew_task_session_token(task_id: str, *, force: bool = True,
