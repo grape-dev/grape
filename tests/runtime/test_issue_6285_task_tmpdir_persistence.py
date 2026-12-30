@@ -33,7 +33,7 @@ def _read_anchor(path):
 
 
 def test_first_prepare_marks_probe_and_keeps_declared(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6285_mark", root=str(root))
 
@@ -48,7 +48,7 @@ def test_first_prepare_marks_probe_and_keeps_declared(tmp_path, monkeypatch):
 
 
 def test_probe_intact_second_prepare_keeps_declared(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env1 = st.inject_session_tmpdir_env({}, "t_6285_intact", root=str(root))
     out1 = st.ensure_session_tmpdir(env1, "t_6285_intact", workspace=str(workspace))
@@ -64,7 +64,7 @@ def test_probe_intact_second_prepare_keeps_declared(tmp_path, monkeypatch):
 
 
 def test_cleared_between_processes_single_prepare_falls_back(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6285_xproc", root=str(root))
     declared = env[st.ENV_TASK_TMPDIR]
@@ -91,7 +91,7 @@ def test_cleared_between_processes_single_prepare_falls_back(tmp_path, monkeypat
 
 
 def test_cleanup_removes_workspace_expect_dir(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6285_cleanup", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6285_cleanup", workspace=str(workspace))
@@ -106,7 +106,7 @@ def test_cleanup_removes_workspace_expect_dir(tmp_path, monkeypatch):
 
 
 def test_verify_session_tmpdir_switches_after_midtask_clear(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6285_verify", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6285_verify", workspace=str(workspace))
@@ -123,7 +123,7 @@ def test_verify_session_tmpdir_switches_after_midtask_clear(tmp_path, monkeypatc
 
 
 def test_probe_intact_across_process_restart_keeps_declared(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env1 = st.inject_session_tmpdir_env({}, "t_6285_xproc_keep", root=str(root))
     out1 = st.ensure_session_tmpdir(env1, "t_6285_xproc_keep", workspace=str(workspace))
@@ -140,7 +140,7 @@ def test_probe_intact_across_process_restart_keeps_declared(tmp_path, monkeypatc
 
 
 def test_cleared_between_prepares_falls_back_to_workspace(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env1 = st.inject_session_tmpdir_env({}, "t_6285_clear", root=str(root))
     declared = env1[st.ENV_TASK_TMPDIR]
@@ -163,7 +163,7 @@ def test_cleared_between_prepares_falls_back_to_workspace(tmp_path, monkeypatch)
 
 
 def test_workspace_fallback_anchor_survives_repeated_clearing(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env1 = st.inject_session_tmpdir_env({}, "t_6285_anchor", root=str(root))
     out1 = st.ensure_session_tmpdir(env1, "t_6285_anchor", workspace=str(workspace))
@@ -184,7 +184,7 @@ def test_workspace_fallback_anchor_survives_repeated_clearing(tmp_path, monkeypa
 
 
 def test_nonpersist_mark_survives_process_restart(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env1 = st.inject_session_tmpdir_env({}, "t_6285_restart", root=str(root))
     out1 = st.ensure_session_tmpdir(env1, "t_6285_restart", workspace=str(workspace))
@@ -203,7 +203,7 @@ def test_nonpersist_mark_survives_process_restart(tmp_path, monkeypatch):
 
 
 def test_probe_write_failure_fails_open(tmp_path, monkeypatch, caplog):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     monkeypatch.setattr(st, "_try_write_persist_probe", lambda path, token: False)
     caplog.set_level(logging.WARNING)
@@ -232,7 +232,7 @@ def test_sandbox_tmpfs_treated_nonpersistent(tmp_path, monkeypatch):
 
 def test_sandbox_off_tmp_behavior_unchanged(tmp_path, monkeypatch, caplog):
     root, workspace = _dirs(tmp_path)
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     caplog.set_level(logging.WARNING)
     env = st.inject_session_tmpdir_env({}, "t_6285_off", root=str(root))
 

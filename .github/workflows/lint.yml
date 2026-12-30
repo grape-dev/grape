@@ -106,6 +106,9 @@ jobs:
             tests/runtime/test_issue_8229_runtime_security_fuse.py \
             tests/runtime/test_command_audit.py \
             tests/arch/test_a13_observability_contract.py
+      - name: "Session tmpdir sandbox workspace fallback (issue #8247)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8247_session_tmpdir_sandbox_workspace.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -2029,6 +2032,16 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_7146_session_tmpdir_space_preflight.py \
             tests/api/test_issue_7146_session_tmpdir_heartbeat_write.py
 
+      - name: "Task tmpdir, task log dir and coding PR worktree regressions (issues #6017 #6285 #7580 #6038)"
+        # F2 registration: the task tmpdir fallback/persistence, task log dir and
+        # coding PR head worktree suites were not wired into lint.yml (per-file
+        # allowlist, no directory fallback), so regressions would be invisible in CI.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6017_task_tmpdir_fallback.py \
+            tests/runtime/test_issue_6285_task_tmpdir_persistence.py \
+            tests/runtime/test_issue_7580_task_log_dir.py \
+            tests/runtime/test_issue_6038_coding_pr_head_worktree.py
+
       - name: "ACP session token preflight regression (issue #7772)"
         # Issue #7772：coding 阶段令牌缺失/失效时在 ACP 启动预检快速失败并留下明确原因。
         # lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中。
@@ -2252,6 +2265,10 @@ jobs:
                             tests/runtime/test_issue_8036_outbound_guard.py \
                             tests/runtime/test_issue_8036_deploy_evidence_guard.py \
                             tests/mgmt/test_issue_8036_plugin_runner_guard.py
+      - name: "Command guard executable-scope regression (issue #8241)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8241_command_guard_payloads.py
+
       - name: "Agent context engine behaviours (pytest)"
         # Context engine publish / idempotency / approval-redaction / materialize / search
         # path has no tests/domains fallback in this workflow; register explicitly.
@@ -2287,6 +2304,19 @@ jobs:
                             tests/runtime/test_issue_8538_llm_waf.py \
                             tests/runtime/test_issue_5471_timeout_budget.py \
                             tests/kernel/test_issue_6536_business_api_probe_metrics.py
+      - name: "Issue #8165 agent runtimes range and scope filter semantics (pytest)"
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8165_runtime_filter_semantics.py \
+                            tests/runtime/test_issue_473_range_filter.py
+      - name: "Issue #8296 stale PR anchor unbind and fallback rebind (pytest)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8296_anchor_rebind.py
+      - name: "Issue #8159 worktree archive active task statuses (pytest)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8159_archive_active_statuses.py
+      - name: "Issue #8160 settings write failure contract (pytest)"
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8160_settings_write_failure_contract.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest

@@ -129,6 +129,8 @@ def _wire_hook(monkeypatch, db_obj=None):
     monkeypatch.setattr(sm, "db", db_obj, raising=False)
     monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
     monkeypatch.setattr(bg, "_fetch_pr_state_via_grape", lambda *a, **k: {"state": ""})
+    monkeypatch.setattr(bg, "check_pushed_head_ref", lambda *a, **k: {
+        "checked": False, "ok": True, "reason": "no_marker", "head_ref": ""})
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
 
@@ -395,7 +397,7 @@ def test_degraded_store_block_releases_acquired_lease(monkeypatch):
     assert released, "阻断出口未释放租约 → 锁滞留至 TTL"
 
 
-def test_degraded_store_contention_reports_lock_store_readonly(monkeypatch):
+def test_degraded_store_contention_reports_lease_conflict(monkeypatch):
     class _DegradedBusyLock:
         _holder = "degraded-busy"
 
@@ -417,12 +419,14 @@ def test_degraded_store_contention_reports_lock_store_readonly(monkeypatch):
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t1")
 
     assert lease["ok"] is False
-    assert lease["reason_code"] == "lock_store_readonly"
-    assert lease["reason"] != "branch_locked"
-    assert "降级库中该分支租约仍被占用" in lease["message"]
+    assert lease["reason_code"] == bg.REASON_CODE_LEASE_REJECTED
+    assert lease["reason"] == "branch_locked"
+    assert "降级锁库中该分支租约仍被占用" in lease["message"]
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
-    assert detail["reason_code"] == "lock_store_readonly"
+    assert detail["reason_code"] == bg.REASON_CODE_LEASE_REJECTED
+    assert detail["fail_open"] is False
+    assert detail["allow_result"] == "blocked"
     assert detail["stage"] == "acquire"
 
 

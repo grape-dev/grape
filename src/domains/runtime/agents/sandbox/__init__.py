@@ -30,9 +30,9 @@ __all__ = [
 ]
 
 
-def sandbox_enabled() -> bool:
+def sandbox_enabled(engine_type: str = "") -> bool:
     from src.domains.runtime.agents.sandbox._compat_module import sandbox_enabled as _f
-    return _f()
+    return _f(engine_type)
 
 
 def build_bwrap_cmd(cwd: str, backend_name: str = ""):

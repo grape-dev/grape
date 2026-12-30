@@ -94,6 +94,11 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_lf_script_and_runs_bash" "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_crlf_bytes" "tests/mgmt/test_skill_materialize.py::test_pack_skill_dir_preserves_line_endings" -v
 
+      - name: "Session tmpdir sandbox workspace fallback (issue #8247)"
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_8247_session_tmpdir_sandbox_workspace.py -v
+
 
   linux-backend:
     runs-on: ubuntu-latest
@@ -649,8 +654,12 @@ jobs:
             tests/runtime/test_issue_2514_workspace_binding.py \
             tests/runtime/test_issue_2706_branch_guard_lease_fallback.py \
             tests/runtime/test_issue_2933_readonly_log_failopen.py \
+            tests/runtime/test_issue_7422_branch_guard_lock_readonly.py \
+            tests/runtime/test_issue_7595_branch_guard_fail_closed.py \
             tests/runtime/test_issue_7740_prepush_tmpdir.py \
+            tests/runtime/test_issue_8129_lock_store_diagnostics.py \
             tests/runtime/test_issue_8232_head_ref_terminal_marker.py \
+            tests/runtime/test_issue_8240_branch_guard_readonly_switch.py \
             tests/runtime/test_issue_7475_head_ref_alignment.py \
             tests/runtime/test_issue_993_branch_guard.py -v \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_agent_linked_push_path_uses_guard \

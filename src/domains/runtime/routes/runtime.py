@@ -6902,7 +6902,11 @@ def get_engine_sandbox_config(user: dict = Depends(require_no_session_token_or_a
             else:
                 _engines.append({"engine_type": _et, "sandbox_on": bool(_on)})
     except Exception:
-        _global_on = os.environ.get("GRAPE_AGENT_SANDBOX", "on").lower() in ("1", "true", "on", "yes")
+        try:
+            from src.domains.runtime.agents.sandbox.config_sync import sandbox_enabled_for
+            _global_on = bool(sandbox_enabled_for(""))
+        except Exception:
+            _global_on = True
     return {"global_sandbox_on": _global_on, "engines": _engines}
 
 

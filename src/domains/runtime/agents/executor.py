@@ -4571,9 +4571,12 @@ def _run_once_start(ctx):
     ctx._cmd = [ctx.agent_cmd] + ctx.args
     _release_sbx_guard(ctx)
     try:
-        from src.kernel.config import GRAPE_AGENT_SANDBOX as _sbx_on
-    except Exception:
-        _sbx_on = False
+        from src.domains.runtime.agents.sandbox import sandbox_enabled
+        _sbx_on = sandbox_enabled(ctx.backend.name)
+    except Exception as _sbx_e:
+        log.warning(f"{ctx.label}{ctx.backend.name} sandbox criterion import "
+                    f"failed, fail-closed to sandbox-on: {_sbx_e}")
+        _sbx_on = True
     if _sbx_on:
         try:
             from src.domains.runtime.agents.sandbox import build_bwrap_cmd

@@ -159,8 +159,7 @@ if mode != 'truncated':
     monkeypatch.setitem(executor._BACKENDS, "atomcode", runtime)
     monkeypatch.setattr(os_adapter, "find_cli", lambda name: sys.executable)
     monkeypatch.setattr(executor, "_assemble_env", lambda *a, **k: None)
-    import src.kernel.config
-    monkeypatch.setattr(src.kernel.config, "GRAPE_AGENT_SANDBOX", False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     return executor
 
 
@@ -309,9 +308,8 @@ def test_timeout_cleans_prompt(fake_cli, tmp_path, monkeypatch):
 
 
 def test_sandbox_mounts_only_prompt_readonly(fake_cli, tmp_path, monkeypatch):
-    import src.kernel.config
     from src.domains.runtime.agents import sandbox
-    monkeypatch.setattr(src.kernel.config, "GRAPE_AGENT_SANDBOX", True)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "on")
     monkeypatch.setattr(sandbox, "build_bwrap_cmd", lambda *a, **k: ["fake-bwrap", "--"])
     popen = fake_cli.subprocess.Popen
     seen = []

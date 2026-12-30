@@ -348,9 +348,12 @@ class HwcloudACPBackend:
 
         _acp_cmd = [agent_cmd, "serve", "--acp"]
         try:
-            from src.kernel.config import GRAPE_AGENT_SANDBOX as _sbx_on
-        except Exception:
-            _sbx_on = False
+            from src.domains.runtime.agents.sandbox import sandbox_enabled
+            _sbx_on = sandbox_enabled("hwcloud")
+        except Exception as _sbx_e:
+            log.warning(f"{label}hwcloud ACP sandbox criterion import failed, "
+                        f"fail-closed to sandbox-on: {_sbx_e}")
+            _sbx_on = True
         if _sbx_on:
             try:
                 from src.domains.runtime.agents.sandbox import build_bwrap_cmd

@@ -39,7 +39,6 @@ class TestHermesHomeDefault:
     def test_overlay_src_home_uses_helper(self, tmp_path, monkeypatch):
         from src.domains.runtime.agents import hermes_acp as ha
         from src.kernel import hermes_home as hh
-        import src.kernel.config as config
 
         home = tmp_path / "custom-hermes-home"
         home.mkdir()
@@ -47,7 +46,7 @@ class TestHermesHomeDefault:
         monkeypatch.setattr(hh, "hermes_home", lambda *a, **k: str(home))
         monkeypatch.setattr(ha.shutil, "which", lambda binary: "/bin/true")
         monkeypatch.setattr(ha, "_overlay_supported", lambda: False)
-        monkeypatch.setattr(config, "GRAPE_AGENT_SANDBOX", False)
+        monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
         for key in ("RUNTIME_TASK_TIMEOUT", "HERMES_INIT_TIMEOUT",
                     "HERMES_INIT_RETRIES", "HERMES_SILENT_TIMEOUT"):
             monkeypatch.delenv(key, raising=False)

@@ -138,7 +138,8 @@ class PolicyManager:
                                       guard_error=f"guard error: {type(e).__name__}")
             return result
         if result.decision is Decision.DENY:
-            self._record_command_deny(task_id, result.reason, " ".join(cmd))
+            command_text = " ".join(str(item) for item in cmd if item is not None)
+            self._record_command_deny(task_id, result.reason, command_text)
         return result
 
     @property

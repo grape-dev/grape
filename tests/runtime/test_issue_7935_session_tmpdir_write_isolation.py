@@ -29,6 +29,7 @@ def _prepare(tmp_path, task_id):
     env = st.inject_session_tmpdir_env(
         {"PATH": os.environ.get("PATH", "")}, task_id, root=str(root))
     env[st.ENV_ENGINE] = "opencode"
+    env["GRAPE_AGENT_SANDBOX"] = "off"
     st.ensure_session_tmpdir(env, task_id, workspace=str(workspace))
     guard = tef.apply_task_env_channel(env, str(workspace), {})
     assert guard and os.path.isfile(guard)
@@ -43,7 +44,8 @@ def _read_events(env):
         return [json.loads(line) for line in fh if line.strip()]
 
 
-def test_edit_under_tmpdir_switch_never_prefixes_file_with_event(tmp_path):
+def test_edit_under_tmpdir_switch_never_prefixes_file_with_event(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     env, workspace, _guard = _prepare(tmp_path, "t_7935_edit")
     declared = env[st.ENV_TASK_TMPDIR]
     target = workspace / "start_gate.py"
@@ -67,7 +69,8 @@ def test_edit_under_tmpdir_switch_never_prefixes_file_with_event(tmp_path):
     assert events[0]["task_id"] == "t_7935_edit"
 
 
-def test_repeated_shell_calls_emit_single_switch_event(tmp_path):
+def test_repeated_shell_calls_emit_single_switch_event(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     env, _workspace, _guard = _prepare(tmp_path, "t_7935_dedupe")
     shutil.rmtree(env[st.ENV_TASK_TMPDIR])
 

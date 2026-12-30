@@ -73,8 +73,7 @@ def stub_engine(tmp_path, monkeypatch):
     monkeypatch.setitem(executor._BACKENDS, "atomcode", runtime)
     monkeypatch.setattr(os_adapter, "find_cli", lambda name: sys.executable)
     monkeypatch.setattr(executor, "_assemble_env", lambda *a, **k: None)
-    import src.kernel.config
-    monkeypatch.setattr(src.kernel.config, "GRAPE_AGENT_SANDBOX", False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     yield executor, tmp_path
     executor.reset_runtime_health_state()
 

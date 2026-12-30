@@ -13,7 +13,10 @@ def test_inject_env_only_declares_path(tmp_path):
     assert not os.path.exists(env[st.ENV_TASK_TMPDIR])
 
 
-def test_ensure_creates_writable_session_dir(tmp_path):
+def test_ensure_creates_writable_session_dir(tmp_path, monkeypatch):
+    # tmp_path 位于 TMPDIR 下，沙箱默认 on 时会被判为 tmpfs 非持久；
+    # 本用例守护 ensure 创建可写目录，显式关闭沙箱保持原意图。
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     env = st.inject_session_tmpdir_env({}, "t_writable", root=str(tmp_path))
     out = st.ensure_session_tmpdir(env, "t_writable", root=str(tmp_path))
     path = out[st.ENV_TASK_TMPDIR]

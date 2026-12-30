@@ -302,6 +302,7 @@ EVENT_TYPES = frozenset({
     "devbox_reissue_rate_limited",
     "chat_task_cancelled",
     "branch_guard_fail_open",
+    "branch_guard_anchor_change",
     "runtime_credential_renamed",
     "devbox_credential_reissue_failed",
     "repos_host_takeover",
