@@ -17,8 +17,13 @@ STATUS_APPROVED = "approved"
 STATUS_DENIED = "denied"
 STATUS_EXPIRED = "expired"
 
+# rationale: Issue #6633 requirement 3 — 未批准或超时保持 closed；30 分钟覆盖人工处理窗口，
+# 超时审批单置 expired 需重新发起，避免长期悬空审批被事后利用。
 TTL_SECONDS = 30 * 60
+# rationale: Issue #6633 requirement 3 — 限频（如 1 次/分钟）防重试风暴；固定值避免部署漂移。
 RATE_LIMIT_SECONDS = 60
+# rationale: Issue #6633 requirement 5 — 同一 Issue 短窗口内 reopen 超阈值拒绝并告警；
+# 10 分钟窗口最多 3 次：保留人工误关修正余量，第 4 次即判定关-开循环并 429 告警。
 WINDOW_SECONDS = 10 * 60
 WINDOW_LIMIT = 3
 

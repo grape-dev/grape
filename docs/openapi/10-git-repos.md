@@ -50,6 +50,11 @@ agent 会话 token 的写权限按**动作**登记（`src/api/auth_caps.py::SCOP
 reopen 审批拒绝/限频另给 `reopen_rate_limited` / `reopen_threshold_exceeded`（429）与
 `reopen_approve_forbidden`（403），批准/代执行结果写 `issue_reopen_approval` 审计。
 
+reopen 审批的固定参数（`src/domains/mgmt/approvals/__init__.py`，均为固定阈值，不提供配置项）：
+- 审批单 TTL 30 分钟：Issue #6633 验收 3「未批准或超时保持 closed」；超时转 `expired`，需重新发起，避免悬空审批被事后利用。
+- 发起限频 60 秒/次：Issue #6633 验收 3「如 1 次/分钟」防重试风暴。
+- 防循环窗口 10 分钟、最多 3 次已批准 reopen：Issue #6633 验收 5「短窗口内 reopen 超阈值拒绝并告警」的落地阈值；第 4 次返回 429 `reopen_threshold_exceeded` 并告警。
+
 ---
 
 ## Git 传输层：clone / push 代码（不是 REST 接口）
