@@ -5,6 +5,7 @@ import re
 import asyncio
 import logging
 import tempfile
+from urllib.parse import urlsplit
 
 from src.domains.runtime.engine.skill_materialize import (
     FALLBACK_FILENAME,
@@ -53,8 +54,45 @@ class MaterializeStage:
     KNOWLEDGE_FAIL = "knowledge_fail"
 
 
+SKILL_MATERIALIZE_FAILED = "SKILL_MATERIALIZE_FAILED"
+_OBS_UPLOAD_RETRIES_DEFAULT = 2
+_OBS_UPLOAD_RETRIES_MAX = 4
+_OBS_URL_CANDIDATES_MAX = 3
+_OBS_RETRY_BASE_S_DEFAULT = 0.2
+_OBS_RETRY_MAX_S_DEFAULT = 2.0
+
+
 class SkillMaterializeError(Exception):
-    pass
+
+    def __init__(self, message: str = "", error_code: str = SKILL_MATERIALIZE_FAILED):
+        super().__init__(message)
+        self.error_code = error_code or SKILL_MATERIALIZE_FAILED
+
+
+def _obs_url_display(url: str) -> str:
+    raw = str(url or "").strip()
+    try:
+        parsed = urlsplit(raw)
+        host = parsed.hostname or ""
+        if host:
+            port = f":{parsed.port}" if parsed.port else ""
+            scheme = f"{parsed.scheme}://" if parsed.scheme else ""
+            return f"{scheme}{host}{port}{parsed.path or ''}"
+    except Exception:
+        pass
+    return "<url>"
+
+
+def _sanitize_obs_error(text, url: str = "") -> str:
+    from src.domains.runtime.engine.payload_guard import redact
+    from src.domains.runtime.storage import sanitize_error_text
+
+    raw = str(text or "")
+    if url:
+        raw = raw.replace(str(url), _obs_url_display(url))
+    raw = re.sub(r"(?i)(https?://[^\s?#]+)\?[^\s]*", r"\1", raw)
+    raw = redact(raw)
+    return sanitize_error_text(raw, limit=200)
 
 
 class SkillMaterializer:
@@ -71,6 +109,82 @@ class SkillMaterializer:
         self._task_owner = ""
         self._prompt_skill_name = ""
         self._active_subdirs: dict = {}
+
+    def _config_value(self, name: str, default: str = "") -> str:
+        raw = self._env.get(name)
+        if raw is None or str(raw).strip() == "":
+            raw = os.environ.get(name, "")
+        value = str(raw).strip() if raw is not None else ""
+        return value or default
+
+    def _config_int(self, name: str, default: int, low: int, high: int) -> int:
+        raw = self._config_value(name)
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, value))
+
+    def _config_float(self, name: str, default: float) -> float:
+        raw = self._config_value(name)
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return default
+        return value if value > 0 else default
+
+    def _obs_url_candidates(self, primary: str) -> list:
+        candidates = []
+        seen = set()
+
+        def _add(value):
+            item = str(value or "").strip()
+            if item and item not in seen and len(candidates) < _OBS_URL_CANDIDATES_MAX:
+                seen.add(item)
+                candidates.append(item)
+
+        _add(primary)
+        raw = self._config_value("SKILL_OBS_URL_CANDIDATES")
+        for item in re.split(r"[,;\n\r]+", raw):
+            _add(item)
+        return candidates
+
+    def _obs_upload_retries(self) -> int:
+        return self._config_int(
+            "SKILL_OBS_UPLOAD_RETRIES", _OBS_UPLOAD_RETRIES_DEFAULT,
+            0, _OBS_UPLOAD_RETRIES_MAX)
+
+    def _obs_retry_delay(self, attempt: int) -> float:
+        base = self._config_float(
+            "SKILL_OBS_UPLOAD_RETRY_BASE_S", _OBS_RETRY_BASE_S_DEFAULT)
+        cap = self._config_float(
+            "SKILL_OBS_UPLOAD_RETRY_MAX_S", _OBS_RETRY_MAX_S_DEFAULT)
+        return min(base * (2 ** max(0, attempt - 1)), cap)
+
+    async def _upload_skill_obs(self, primary: str) -> str:
+        candidates = self._obs_url_candidates(primary)
+        retries = self._obs_upload_retries()
+        failures = []
+        for index, url in enumerate(candidates):
+            for attempt in range(retries + 1):
+                try:
+                    await asyncio.to_thread(self._sink.upload_skill, url)
+                    return url
+                except Exception as e:
+                    detail = _sanitize_obs_error(str(e), url)
+                    failures.append(
+                        f"candidate={index + 1} url={_obs_url_display(url)} err={detail}")
+                    log.warning(
+                        f"{self._log_tag}skill OBS upload attempt failed: "
+                        f"candidate={index + 1} attempt={attempt + 1} "
+                        f"url={_obs_url_display(url)} err={detail}")
+                    if attempt < retries:
+                        await asyncio.sleep(self._obs_retry_delay(attempt + 1))
+        raise RuntimeError("; ".join(failures))
 
     async def _progress(self, stage: str, detail: str = "") -> None:
         if not self._progress_cb:
@@ -162,9 +276,10 @@ class SkillMaterializer:
         _empty_names: set = set()
         _degrade_reason = ""
 
+        _obs_error = ""
         if _skill_obs_url:
             try:
-                await asyncio.to_thread(self._sink.upload_skill, _skill_obs_url)
+                _uploaded_url = await self._upload_skill_obs(_skill_obs_url)
                 for _ename in self._skill_names(task, _skills, _ref_keys):
                     try:
                         await asyncio.to_thread(self._settle_uploaded_subdir, _ename)
@@ -181,12 +296,16 @@ class SkillMaterializer:
                     await self._progress(MaterializeStage.SKILL_MATERIALIZE_FAIL,
                                          _degrade_reason)
                 else:
-                    log.info(f"{self._log_tag}skill uploaded: url={_skill_obs_url[:60]}")
-                    await self._progress(MaterializeStage.SKILL_UPLOADED, f"url={_skill_obs_url[:60]}")
+                    _shown = _obs_url_display(_uploaded_url)[:60]
+                    log.info(f"{self._log_tag}skill uploaded: url={_shown}")
+                    await self._progress(MaterializeStage.SKILL_UPLOADED, f"url={_shown}")
                     _materialized = True
             except Exception as e:
-                log.warning(f"{self._log_tag}skill OBS upload failed, fallback to skill_files: {e}")
-                await self._progress(MaterializeStage.SKILL_UPLOAD_FAIL, f"err={e}")
+                _obs_error = _sanitize_obs_error(str(e), _skill_obs_url)
+                log.warning(f"{self._log_tag}skill OBS upload failed, "
+                            f"fallback to skill_files: {_obs_error}")
+                await self._progress(MaterializeStage.SKILL_UPLOAD_FAIL,
+                                     f"err={_obs_error}")
 
         _written: dict = {}
         _missing_refs: dict = {}
@@ -255,11 +374,15 @@ class SkillMaterializer:
                 if _recovered:
                     return self._replace_skill_dir(prompt)
             if _skill_obs_url and not _empty_names:
-                await self._progress(MaterializeStage.SKILL_FAIL, "OBS + skill_files both failed")
-                raise SkillMaterializeError(
-                    f"skill materialize failed: OBS upload failed + "
-                    f"{_degrade_reason or 'no inline skill_files'}"
-                )
+                await self._progress(MaterializeStage.SKILL_FAIL,
+                                     "OBS + skill_files both failed")
+                _obs_reason = (f"OBS upload failed: {_obs_error}"
+                               if _obs_error else "OBS upload failed")
+                _extra = _degrade_reason or ("no inline skill_files" if not _skills else "")
+                _reason = f"skill materialize failed: {_obs_reason}"
+                if _extra:
+                    _reason += f" + {_extra}"
+                raise SkillMaterializeError(_reason)
             _degrade_names = list(dict.fromkeys([*_skills, *sorted(_empty_names)]))
             return await self._degrade(task, prompt, _degrade_reason, _degrade_names,
                                        _written, _missing_refs,
