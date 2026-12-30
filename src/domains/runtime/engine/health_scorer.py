@@ -383,12 +383,8 @@ def _task_row_from_mapping(data: dict) -> _TaskStatsRow:
 
 
 def _snapshot_index_hint() -> str:
-    try:
-        from src.kernel.session_manager import _is_mysql_backend
-        if _is_mysql_backend():
-            return " FORCE INDEX (idx_tasks_status_completed_id)"
-    except Exception:
-        return ""
+    """不再强制索引：idx_tasks_status_completed_id 不含 runtime_id，
+    单引擎查询会全扫该 status 区间；交由优化器选 idx_agent_tasks_runtime_status。"""
     return ""
 
 
@@ -448,8 +444,9 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     逐行判断占用进程级 `_lock()`。MySQL 下快照读整体不持进程锁。
     异常时返回空快照。
 
-    Issue #6818：终态行按单 status 走既有 idx_tasks_status_completed_id
-    (status, completed_at, id) 键集分页（completed_at 非空键集 + 空值按 id 键集），
+    Issue #6818：终态行按单 status 键集分页（completed_at 非空键集 + 空值按 id 键集），
+    查询走 (runtime_id, status) 前缀索引 idx_agent_tasks_runtime_status（不再强制
+    idx_tasks_status_completed_id：该索引不含 runtime_id，单引擎查询会全扫该 status 区段）；
     每页独立进出快照锁（SQLite 单连接串行段按页截断），不引入新索引；聚合口径不变，
     `_aggregate_task_rows` 逐行判断不动。
     """
