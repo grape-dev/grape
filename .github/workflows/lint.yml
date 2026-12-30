@@ -41,6 +41,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
+          # QA dual-track r3 CS8-02: zstandard>=0.22 lives in the worker extra, which
+          # is not part of the all extra; tests/runtime/test_issue_7820_dsh_receipt_model.py
+          # imports zstandard directly and is registered in this job, so install it
+          # explicitly instead of letting the suite skip deterministically.
+          pip install "zstandard>=0.22"
       - name: make lint (import / F821 / duplicate-defs / F811 / async-blocking)
         run: make lint
       - name: Issue #5993 C-tier machine gates regression (pytest)
@@ -180,6 +185,8 @@ jobs:
           node tests/js/test_runtimes_row_click_detail.js
           # Runtimes device card: effective/status-derived ✓ and collapsed offline engines.
           node tests/js/test_runtimes_device_effective_liveness.js
+          # Issue #7941: Engines / Workers tab state stays in sync with URL and history.
+          node tests/js/test_issue_7941_runtimes_url_tab.js
           # Sandbox template probe/effective status labels must stay localized (zh/en).
           node tests/js/test_sandbox_status_i18n.js
           # Issue #8021: Loop skill picker scope filter, bounded preview cache, stale-response guard & 503 fallback.
@@ -564,6 +571,16 @@ jobs:
         # 本 job 逐文件列举、无目录级兜底，未登记即 CI 零命中。
         run: |
           python -m pytest -q tests/mgmt/test_issue6776_skill_overview_regeneration.py
+      - name: "Same-name cross-scope skill materialization regression (issue #6837)"
+        # QA 复审 REQ-D15（F2）：同名跨档物化套件与改写的 #1635 漂移套件此前只在本地跑过。
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中——档位定名、
+        # 跨档 scope_mismatch、prompt 路径指向绑定档目录、requeue 就绪按档判定、
+        # CLI 卡不误判 external 这几条不变量被改回（读侧漏传 scope/owner）都不会变红。
+        # 命令与 PR 描述「测试」段同一，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue6837_skill_scope_materialize.py \
+                            tests/runtime/test_issue1635_skill_baseline_drift.py \
+                            tests/mgmt/test_issue6837_skill_name_collisions.py
       - name: OpenAPI contract copy integrity regression
         # 库内契约副本（/static/openapi.json 下载源）此前只比路径集合，一次误提交的
         # 重生成副本「409 个 path 不变、schema 从 207 掉到 46、116 处 $ref 悬空」照样全绿。
@@ -2168,6 +2185,7 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_1255_engine_model.py
           python -m pytest -q tests/runtime/test_usage_dispatch.py
           python -m pytest -q tests/runtime/test_usage_collect_acp_feed.py
+          python -m pytest -q tests/runtime/test_issue_7820_dsh_receipt_model.py
           python -m pytest -q tests/runtime/test_probe_dispatch.py
       - name: "Silent timeout recovery / sandbox orphan sweep (issue #4809, PR #2446)"
         # PR #2446：#4809 终态回执核验 + 双向对账 sweeper 套件此前只在本地跑，

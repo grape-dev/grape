@@ -454,7 +454,17 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
             _skill_root = resolve_skill_dir(_skill_root, repo_dir=cwd, log_tag="policy")
         except Exception as _ge:  # noqa: BLE001 - 裁决失败降级回原目录并留痕
             log.warning(f"load_skill_egress: skill dir guard degraded: {_ge}")
-        _candidate = os.path.join(_skill_root, skill_name, "SKILL.md")
+        # 物化目录按档位定名（<scope>__<owner_slug>__<name>）：按技能名拼路径在同名跨档
+        # 并存时必然落空，档位由 skill_id 解析后与其余读侧同源（Issue #6837）。
+        _scope, _owner = "", ""
+        from src.domains.runtime.engine.skill_materialize import (
+            resolve_materialized_dir, resolve_skill_tier)
+        if skill_id:
+            _tier = resolve_skill_tier(skill_id)
+            _scope, _owner = _tier["scope"], _tier["owner_id"]
+        _candidate = os.path.join(
+            resolve_materialized_dir(_skill_root, skill_name, _scope, _owner),
+            "SKILL.md")
         if os.path.isfile(_candidate):
             skill_md_path = _candidate
 

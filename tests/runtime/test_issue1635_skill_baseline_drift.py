@@ -106,8 +106,9 @@ def test_user_drift_warns_not_blocks(tmp_path, baseline):
         skills_root, "issue-cli", pkg,
         baseline_dir=baseline, scope="user", meta=meta)
     assert ok is True, reason
+    _user_dir = sm.resolve_materialized_dir(skills_root, "issue-cli", "user")
     assert os.path.isfile(os.path.join(
-        skills_root, "issue-cli", "references", "cross-scene-handoff.md"))
+        _user_dir, "references", "cross-scene-handoff.md"))
     assert meta["drift"]["extra"] == ["references/cross-scene-handoff.md"]
 
     buf = io.BytesIO()
@@ -221,7 +222,7 @@ def test_official_fallback_source_uses_official_scope(tmp_path, monkeypatch):
                         lambda name: os.path.join(official, "SKILL.md"))
     res = sm.materialize_skill_with_fallback(
         str(tmp_path / ".skills"), "issue-cli",
-        lambda: ("none", "zip unavailable"), scope="user", skill_id=999)
+        lambda: ("none", "zip unavailable"), scope="official", skill_id=999)
     assert res["status"] == "fallback"
     assert res["source"]["scope"] == "official"
     assert res["source"]["skill_id"] == 0

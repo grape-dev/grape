@@ -68,7 +68,9 @@ def test_gate_repulls_bound_skill_from_registry(tmp_path):
     err, client, res = _run_gate(task, skill_dir)
     assert err is None
     assert res.disposed is False
-    assert os.path.isfile(os.path.join(skill_dir, "registry-only-skill", "SKILL.md"))
+    assert os.path.isfile(os.path.join(
+        sm.resolve_materialized_dir(skill_dir, "registry-only-skill", "repo"),
+        "SKILL.md"))
 
 
 def test_repull_failure_is_retryable_dispatch_error(tmp_path):

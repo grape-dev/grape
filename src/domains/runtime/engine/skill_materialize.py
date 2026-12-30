@@ -1,6 +1,8 @@
 
 import os
 
+import hashlib
+
 import logging
 
 import math
@@ -151,11 +153,192 @@ def strip_bom_skill_dir_text(skill_dir: str) -> int:
 
 
 def split_obs_reference(files) -> tuple[dict, str]:
+    """把一个技能的 files 拆成 ``(可落盘内容, OBS 对象键)``。
+
+    两种载荷形态共存：全量内容 ``{rel: content}``、引用标记
+    ``{"__obs_key__": key}``。混合载荷按内容落盘并同时返回对象键，调用方可优先
+    用键取原始 zip（含二进制）。非法/空载荷返回 ``({}, "")``。
+    """
     if not isinstance(files, dict):
         return {}, ""
     key = str(files.get(OBS_REF_KEY) or "").strip()
     content = {rel: body for rel, body in files.items() if rel != OBS_REF_KEY}
     return content, key
+
+# 档位名（与 skill 表 scope 取值一致：运行时域唯一来源）。
+SCOPE_OFFICIAL = "official"
+SCOPE_REPO = "repo"
+SCOPE_USER = "user"
+_SCOPED_DIR_SCOPES = frozenset((SCOPE_OFFICIAL, SCOPE_REPO, SCOPE_USER))
+
+
+def official_fallback_allowed(scope: str) -> bool:
+    """同名/异名官方包回退是否适用于绑定档位。
+
+    仅绑定档为 official 或无档位旧载荷允许回退官方包；user/repo 档主来源失败必须走
+    degraded + FALLBACK.md，不得用同名官方内容顶替执行（Issue #6837）。
+    """
+    _scope = (scope or "").strip()
+    return not _scope or _scope == SCOPE_OFFICIAL
+
+# 档位目录分段符；owner 片段禁用全部出现字符，反解才能按固定索引切分。
+_DIR_SEP = "__"
+
+# owner_id → 目录友好片段：仅保留 [A-Za-z0-9.-]（`_` 亦替换，片段内不得出现分段符）。
+_OWNER_SLUG_ILLEGAL = re.compile(r"[^A-Za-z0-9.-]")
+
+# owner 片段可读部分长度上限；尾部固定附 owner 的 sha1 前 8 位，使「不同 owner 归一
+# 到同一可见串」仍落不同目录（片段必须单射，否则同名跨档仍互相覆盖）。
+_OWNER_SLUG_MAX = 48
+_OWNER_HASH_LEN = 8
+# owner 为空的档位占位（可按 scope + name 反查）。
+_OWNER_SLUG_EMPTY = "default"
+
+
+def _materialized_owner_slug(scope: str, owner_id: str) -> str:
+    """把 owner_id 压成可作目录名的片段（单射）。
+
+    official 档无 owner 语义，固定 `official`；user/repo 档 owner 为空时用 `default`
+    占位。可见串把非法字符替换为 '-'，因此可能把两个不同 owner 归一到同一串；
+    尾部附 owner 哈希，使 `org/foo-bar` 与 `org-foo/bar` 仍落不同目录。
+    """
+    if (scope or "").strip() == SCOPE_OFFICIAL:
+        return SCOPE_OFFICIAL
+    owner = str(owner_id or "").strip()
+    if not owner:
+        return _OWNER_SLUG_EMPTY
+    slug = _OWNER_SLUG_ILLEGAL.sub("-", owner)[:_OWNER_SLUG_MAX]
+    digest = hashlib.sha1(owner.encode("utf-8")).hexdigest()[:_OWNER_HASH_LEN]
+    return f"{slug}-{digest}"
+
+
+def materialized_dir_name(scope: str, owner_id: str, skill_name: str) -> str:
+    """同名跨档技能互不覆盖的确定性目录名：`<scope>__<owner_slug>__<name>`。
+
+    scope 为空时返回原技能名（未知档位的旧调用/存量目录按名兼容，行为不变）。
+    """
+    name = str(skill_name or "").strip()
+    scope = (scope or "").strip()
+    if not name:
+        return ""
+    if not scope:
+        return name
+    return f"{scope}{_DIR_SEP}{_materialized_owner_slug(scope, owner_id)}{_DIR_SEP}{name}"
+
+
+def parse_materialized_dir_name(entry: str) -> tuple:
+    """反解目录名 → `(scope, owner_slug, skill_name)`；非档位目录返回 `("", "", entry)`。"""
+    entry = str(entry or "")
+    if not entry or entry.startswith(TMP_PREFIX):
+        return "", "", entry
+    parts = entry.split(_DIR_SEP, 2)
+    if len(parts) == 3 and parts[0] in _SCOPED_DIR_SCOPES:
+        return parts[0], parts[1], parts[2]
+    return "", "", entry
+
+
+def _find_scoped_dir(skills_root: str, skill_name: str, scope: str = "",
+                     owner_id: str = "") -> str:
+    """在 skills_root 下按档位键反查实际目录；唯一命中才返回（避免歧义误取）。"""
+    name = str(skill_name or "").strip()
+    if not name or not os.path.isdir(skills_root):
+        return ""
+    scope = (scope or "").strip()
+    want_owner = _materialized_owner_slug(scope, owner_id) if owner_id else ""
+    matches = []
+    try:
+        entries = sorted(os.listdir(skills_root))
+    except OSError:
+        return ""
+    for entry in entries:
+        e_scope, e_owner, e_name = parse_materialized_dir_name(entry)
+        if not e_scope or e_name != name:
+            continue
+        if scope and e_scope != scope:
+            continue
+        if want_owner and e_owner != want_owner:
+            continue
+        matches.append(os.path.join(skills_root, entry))
+    return matches[0] if len(matches) == 1 else ""
+
+
+def resolve_materialized_dir(skills_root: str, skill_name: str, scope: str = "",
+                             owner_id: str = "", for_write: bool = False) -> str:
+    """物化目录解析单点（安装与读取共用）。
+
+    - scope 为空：旧调用/存量目录按技能名兼容；旧目录不存在时反查唯一档位目录。
+    - scope 非空：默认解析到档位目录；档位目录缺失且旧 `<name>` 目录存在时回退旧目录
+      （升级期兼容读，不清空、不打断运行中任务）。
+    - for_write=True：直接返回档位目录（安装落点），不做旧目录回退，避免新档位写进
+      旧同名目录再次互相覆盖。
+    """
+    name = str(skill_name or "").strip()
+    if not name:
+        return skills_root
+    legacy = os.path.join(skills_root, name)
+    scope = (scope or "").strip()
+    if not scope:
+        if os.path.isdir(legacy):
+            return legacy
+        return _find_scoped_dir(skills_root, name) or legacy
+    target = os.path.join(
+        skills_root, materialized_dir_name(scope, owner_id, name))
+    if for_write or os.path.isdir(target):
+        return target
+    if not owner_id:
+        found = _find_scoped_dir(skills_root, name, scope)
+        if found:
+            return found
+    if os.path.isdir(legacy):
+        return legacy
+    return target
+
+
+def resolve_skill_tier(skill_id) -> dict:
+    """`skill_id` → 技能档位 `{scope, owner_id, skill_path}`（读/写侧唯一解析）。
+
+    同名跨档目录并存时按名反查必然歧义，档位只能由技能行解析（Issue #6837）。
+    worker 无库时解析失败返回空档，调用方按「无档位/按名兼容」既有口径降级。
+    """
+    tier = {"scope": "", "owner_id": "", "skill_path": ""}
+    try:
+        sid = int(skill_id or 0)
+    except (TypeError, ValueError):
+        sid = 0
+    if not sid:
+        return tier
+    try:
+        from src.domains.mgmt.public import get_skill_by_id
+        row = get_skill_by_id(sid) or {}
+    except Exception as e:  # noqa: BLE001 - 无库/异常一律降级为无档位
+        _log.warning(f"[skill] tier resolve failed (skill_id={sid}): {e}")
+        return tier
+    tier["scope"] = str(row.get("scope") or "")
+    tier["owner_id"] = str(row.get("owner_id") or "")
+    tier["skill_path"] = str(row.get("skill_path") or "")
+    return tier
+
+
+# prompt 的 layout 行是相对技能目录的（不含 skills 根），绝对路径替换命中不了；
+# 落盘目录按档位定名后必须按落盘名重写（Issue #6837）。英文（prompt_builder）与
+# 中文（autopilot 模板）两形态同处重写，worker 链与 direct 链共用。
+_SKILL_LAYOUT_EN_TMPL = r"(layout: )%s(/SKILL\.md \(main\) plus )%s(/references/)"
+_SKILL_LAYOUT_ZH_TMPL = r"(布局为 )%s(/SKILL\.md（主文件）与 )%s(/references/)"
+
+
+def rewrite_prompt_skill_layout(prompt: str, skill_name: str,
+                                materialized_name: str) -> str:
+    """把 prompt 的技能 layout 行改写到实际落盘目录名；同名原样返回。"""
+    name = str(skill_name or "").strip()
+    actual = str(materialized_name or "").strip()
+    if not prompt or not name or not actual or actual == name:
+        return prompt
+    out = prompt
+    for tmpl in (_SKILL_LAYOUT_EN_TMPL, _SKILL_LAYOUT_ZH_TMPL):
+        out = re.sub(tmpl % (re.escape(name), re.escape(name)),
+                     lambda m: (f"{m.group(1)}{actual}{m.group(2)}"
+                                f"{actual}{m.group(3)}"), out)
+    return out
 
 def _extract_cross_skill_prefix(ref: str, skill_name: str) -> str:
     head = ref.split("references/", 1)[0]
@@ -381,7 +564,8 @@ def record_skill_materialize_failure(meta, skill_name: str,
 
 def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dict,
                                    baseline_dir=None, scope: str = "",
-                                   meta: dict | None = None, skill_id: int = 0) -> tuple:
+                                   meta: dict | None = None, skill_id: int = 0,
+                                   owner_id: str = "") -> tuple:
     if not skill_name:
         return False, "empty skill_name"
     files = split_obs_reference(files)[0] if isinstance(files, dict) else files
@@ -418,10 +602,11 @@ def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dic
                 skill_name, missing, "skill_files incomplete",
                 skill_id=skill_id, version=_version))
         _ok_drift, _drift_reason = _apply_baseline_check(
-            tmp_dir, skill_name, baseline_dir, scope, meta)
+            tmp_dir, skill_name, baseline_dir, scope, meta, owner_id=owner_id)
         if not _ok_drift:
             return _fail(_drift_reason)
-        dst = os.path.join(skills_root, skill_name)
+        dst = resolve_materialized_dir(
+            skills_root, skill_name, scope, owner_id, for_write=True)
         _atomic_install(tmp_dir, dst)
         return True, ""
     except Exception as e:
@@ -429,7 +614,8 @@ def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dic
 
 def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
                                  baseline_dir=None, scope: str = "",
-                                 meta: dict | None = None, skill_id: int = 0) -> tuple:
+                                 meta: dict | None = None, skill_id: int = 0,
+                                 owner_id: str = "") -> tuple:
     if not zip_bytes:
         return False, [], "empty zip bytes"
     os.makedirs(skills_root, exist_ok=True)
@@ -473,13 +659,15 @@ def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
                 continue
             _skill_meta = {}
             _ok_drift, _drift_reason = _apply_baseline_check(
-                src, d, baseline_dir, scope, _skill_meta)
+                src, d, baseline_dir, scope, _skill_meta, owner_id=owner_id)
             if not _ok_drift:
                 reasons.append(f"{d}: {_drift_reason}")
                 continue
             if isinstance(meta, dict):
                 meta.setdefault("skills", {})[d] = _skill_meta
-            _atomic_install(src, os.path.join(skills_root, d))
+            _atomic_install(
+                src, resolve_materialized_dir(skills_root, d, scope, owner_id,
+                                              for_write=True))
             installed.append(d)
         _rmtree_safe(tmp_root)
         if not installed:
@@ -493,7 +681,8 @@ def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
 
 def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str,
                                  baseline_dir=None, scope: str = "",
-                                 meta: dict | None = None, skill_id: int = 0) -> tuple:
+                                 meta: dict | None = None, skill_id: int = 0,
+                                 owner_id: str = "") -> tuple:
     if not skill_name or not os.path.isdir(src_dir):
         return False, f"local skill dir invalid: {src_dir}"
     os.makedirs(skills_root, exist_ok=True)
@@ -523,10 +712,11 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
                 skill_name, missing, "local skill incomplete",
                 skill_id=skill_id, version=_ver))
         _ok_drift, _drift_reason = _apply_baseline_check(
-            tmp_dir, skill_name, baseline_dir, scope, meta)
+            tmp_dir, skill_name, baseline_dir, scope, meta, owner_id=owner_id)
         if not _ok_drift:
             return _fail(_drift_reason)
-        _atomic_install(tmp_dir, os.path.join(skills_root, skill_name))
+        _atomic_install(tmp_dir, resolve_materialized_dir(
+            skills_root, skill_name, scope, owner_id, for_write=True))
         return True, ""
     except Exception as e:
         return _fail(f"local skill materialize failed: {e}")
@@ -657,13 +847,16 @@ def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "
 
 
 def write_skill_fallback(skills_root: str, skill_name: str,
-                         reason: str = "", stage: str = "", *,
-                         skill_id: int = 0, version: str = "", missing=None) -> bool:
+                         reason: str = "", stage: str = "",
+                         scope: str = "", owner_id: str = "",
+                         *, skill_id: int = 0, version: str = "",
+                         missing=None) -> bool:
     if not skill_name:
         return False
-    dst = os.path.join(skills_root, skill_name)
+    dst = resolve_materialized_dir(skills_root, skill_name, scope, owner_id,
+                                   for_write=True)
     try:
-        if skill_entry_readable(skills_root, skill_name):
+        if skill_md_readable(os.path.join(dst, SKILL_MD_FILENAME)):
             return False
         os.makedirs(dst, exist_ok=True)
         content = skill_fallback_notice_text(
@@ -750,6 +943,7 @@ def apply_repull_verdict(sv: dict, repull: dict | None) -> dict:
 
 
 def _repull_fetch_and_install(skills_root: str, name: str, *, scope: str,
+                              owner_id: str = "",
                               fetch_zip=None, source_dir: str = "",
                               meta: dict | None = None) -> tuple:
     _meta = meta if isinstance(meta, dict) else {}
@@ -766,7 +960,7 @@ def _repull_fetch_and_install(skills_root: str, name: str, *, scope: str,
         if raw:
             source = "obs_zip"
             _ok, installed, reason = materialize_skill_zip_atomic(
-                skills_root, raw, scope=scope, meta=_meta)
+                skills_root, raw, scope=scope, meta=_meta, owner_id=owner_id)
             if not _ok:
                 detail = f"zip materialize failed: {reason}"
             elif name not in installed:
@@ -781,21 +975,26 @@ def _repull_fetch_and_install(skills_root: str, name: str, *, scope: str,
                   "the next dispatch re-issues it")
     if not ok and source_dir:
         ok2, reason2 = materialize_skill_dir_atomic(
-            skills_root, name, source_dir, scope=scope, meta=_meta)
+            skills_root, name, source_dir, scope=scope, meta=_meta,
+            owner_id=owner_id)
         source = source or "registry_dir"
         if ok2:
             ok = True
             detail = ""
         elif not detail:
             detail = f"registry dir materialize failed: {reason2}"
-    if ok and not skill_entry_readable(skills_root, name):
-        ok = False
-        detail = f"bound skill '{name}' SKILL.md still empty or unreadable after re-pull"
+    if ok:
+        _installed = resolve_materialized_dir(skills_root, name, scope, owner_id,
+                                              for_write=True)
+        if not skill_md_readable(os.path.join(_installed, SKILL_MD_FILENAME)):
+            ok = False
+            detail = f"bound skill '{name}' SKILL.md still empty or unreadable after re-pull"
     return ok, (detail or "")[:300], source
 
 
 def repull_registered_skill(skills_root: str, skill_name: str, *,
-                            skill_id=0, scope: str = "", fetch_zip=None,
+                            skill_id=0, scope: str = "", owner_id: str = "",
+                            fetch_zip=None,
                             source_dir: str = "", meta: dict | None = None,
                             stage: str = "") -> dict:
     name = (skill_name or "").strip()
@@ -824,9 +1023,9 @@ def repull_registered_skill(skills_root: str, skill_name: str, *,
         return out
     try:
         ok, detail, source = _repull_fetch_and_install(
-            skills_root, name, scope=out["scope"], fetch_zip=fetch_zip,
-            source_dir=source_dir, meta=meta)
-    except Exception as e:
+            skills_root, name, scope=out["scope"], owner_id=owner_id,
+            fetch_zip=fetch_zip, source_dir=source_dir, meta=meta)
+    except Exception as e:  # noqa: BLE001 - 重拉是自愈通道，不得逃逸成未捕获异常
         ok, detail, source = False, f"re-pull raised: {e}"[:300], ""
     out["status"] = "ok" if ok else "failed"
     out["detail"] = detail
@@ -855,11 +1054,19 @@ def is_soul_only_task(skill_name: str, env: dict | None = None,
         return True
     return bool(str((evt or {}).get("_soul") or "").strip())
 
-def skill_pack_has_cli_reference(skill_dir: str, skill_name: str) -> tuple:
+def skill_pack_has_cli_reference(skill_dir: str, skill_name: str, scope: str = "",
+                                 owner_id: str = "") -> tuple:
+    """技能包是否自带 CLI 指导文件；返回 ``(has, detail)``。
+
+    检查 ``<skill_dir>/<档位目录>/references/`` 下 ``CLI_REFERENCE_SHIPPED_FILES``
+    任一存在即视为自带。目录缺失/读取异常按无自带处理（fail-open 发卡），detail
+    记录判定依据供调用方留痕。
+    """
     name = str(skill_name or "").strip()
     if not name:
         return False, "no skill name"
-    refs = os.path.join(str(skill_dir or ""), name, "references")
+    pack_dir = resolve_materialized_dir(str(skill_dir or ""), name, scope, owner_id)
+    refs = os.path.join(pack_dir, "references")
     if not os.path.isdir(refs):
         return False, f"references directory missing: {refs}"
     try:
@@ -872,7 +1079,8 @@ def skill_pack_has_cli_reference(skill_dir: str, skill_name: str) -> tuple:
     return False, f"skill pack references lacks {', '.join(CLI_REFERENCE_SHIPPED_FILES)}"
 
 def needs_cli_card(skill_name: str, skill_dir: str, agent_type: str = "",
-                   env: dict | None = None, evt: dict | None = None) -> dict:
+                    env: dict | None = None, evt: dict | None = None,
+                    scope: str = "", owner_id: str = "") -> dict:
     result = {"needs": False, "branch": "", "detail": ""}
     if is_soul_only_task(skill_name, env=env, evt=evt):
         result.update(needs=True, branch="soul_only",
@@ -882,7 +1090,8 @@ def needs_cli_card(skill_name: str, skill_dir: str, agent_type: str = "",
     if not name:
         result["detail"] = "no skill bound"
         return result
-    has_reference, detail = skill_pack_has_cli_reference(skill_dir, name)
+    has_reference, detail = skill_pack_has_cli_reference(
+        skill_dir, name, scope, owner_id)
     result["detail"] = detail
     if not has_reference:
         result.update(needs=True, branch="external_skill")
@@ -951,9 +1160,20 @@ def cli_reference_pointer_line(path: str) -> str:
 
 
 def emit_cli_card_pointer(prompt: str, skills_root: str, agent_type: str,
-                          skill_name: str = "") -> str:
+                           skill_name: str = "", scope: str = "",
+                           owner_id: str = "") -> str:
+    """Issue #6722（扩展 #6523）：物化职责命令卡并追加唯一指针（四调用点共用单一出口，CS1-14）。
+
+    - skill_name 为空（soul-only，#6523 口径）→ 无条件发卡；
+    - skill_name 非空 → needs_cli_card 判定；入参必须是**实际落盘的有效技能名**
+      （#617 异名回退场景由调用方传 _final_skill / _mat["skill_name"]，CS5-16——
+      按请求名探测会把官方回退误判为「未自带」而多发卡），且需带该技能所属档位
+      （scope/owner_id），否则同名跨档目录并存时按名解析歧义会被判成未自带；
+    - 卡缺失/降级 → cli_reference_card_missing 留痕，prompt 原样返回。
+    """
     if skill_name:
-        _need = needs_cli_card(skill_name, skills_root, agent_type)
+        _need = needs_cli_card(skill_name, skills_root, agent_type,
+                               scope=scope, owner_id=owner_id)
         if not _need.get("needs"):
             return prompt
     _card = materialize_cli_reference_card(skills_root, agent_type)
@@ -968,7 +1188,8 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
                                      agent_type: str = "",
                                      agent_type_fallback=None,
                                      scope: str = "", skill_type: str = "",
-                                     skill_id: int = 0, baseline_dir=None) -> dict:
+                                     skill_id: int = 0, baseline_dir=None,
+                                     owner_id: str = "") -> dict:
     result: dict = {"status": "degraded", "detail": "", "skill_dir": ""}
     try:
         kind, payload = primary() if callable(primary) else ("none", "no primary source")
@@ -985,15 +1206,23 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
             skill_id = int(skill_id() or 0)
         except Exception:
             skill_id = 0
+    if callable(owner_id):
+        try:
+            owner_id = owner_id() or ""
+        except Exception:
+            owner_id = ""
 
     _baseline = baseline_dir if baseline_dir is not None else ("" if scope else None)
+    # 官方回退目录：主渠道声明了档位才落 official 档目录；旧调用（scope 为空）保持按名
+    # 落盘，避免破坏无档位语义的存量调用。
+    _official_dir_scope = SCOPE_OFFICIAL if scope else ""
     _meta: dict = {}
 
     ok, reason = False, ""
     if kind == "zip":
         _zip_ok, _skills, reason = materialize_skill_zip_atomic(
             skills_root, payload or b"", baseline_dir=_baseline, scope=scope, meta=_meta,
-            skill_id=skill_id)
+            skill_id=skill_id, owner_id=owner_id)
         ok = _zip_ok
         if ok and skill_name and skill_name not in (_skills or []):
             ok = False
@@ -1007,71 +1236,91 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     elif kind == "files":
         ok, reason = materialize_skill_files_atomic(
             skills_root, skill_name, payload or {},
-            baseline_dir=_baseline, scope=scope, meta=_meta, skill_id=skill_id)
+            baseline_dir=_baseline, scope=scope, meta=_meta,
+            skill_id=skill_id, owner_id=owner_id)
     elif kind == "dir":
         ok, reason = materialize_skill_dir_atomic(
             skills_root, skill_name, payload, baseline_dir=_baseline, scope=scope,
-            meta=_meta, skill_id=skill_id)
+            meta=_meta, skill_id=skill_id, owner_id=owner_id)
 
     if ok:
         result["status"] = "ok"
-        result["skill_dir"] = os.path.join(skills_root, skill_name) if skill_name else skills_root
+        result["skill_dir"] = resolve_materialized_dir(
+            skills_root, skill_name, scope, owner_id)
         return _finalize_skill_result(
             result, skills_root, skill_name, skill_id, scope, skill_type,
-            _baseline, _meta, kind)
+            _baseline, _meta, kind, owner_id=owner_id)
 
+    # 主渠道失败/缺失 → 回退官方技能包（resolve_official_skill_path → 本地目录 copytree）。
+    # 仅绑定档为 official 或无档位旧载荷允许；user/repo 档主来源失败走 degraded +
+    # FALLBACK.md，不得用同名官方内容顶替执行（Issue #6837）。
     _fb_reason = reason if kind != "none" else (payload or "skill source unavailable")
-    try:
-        from src.kernel.config import resolve_official_skill_path
-        _official = resolve_official_skill_path(skill_name or "")
-    except Exception as e:
-        _official = ""
-        _log.warning(f"skill fallback resolve failed for {skill_name}: {e}")
-    if _official and os.path.isfile(_official):
-        _fb_official_name = skill_name or os.path.basename(os.path.dirname(_official))
-        ok2, reason2 = materialize_skill_dir_atomic(
-            skills_root, _fb_official_name, os.path.dirname(_official),
-            meta=_meta)
-        if ok2:
-            result["status"] = "fallback"
-            result["detail"] = f"primary skill source failed ({_fb_reason}); " \
-                               f"materialized official skill package instead"
-            result["skill_dir"] = os.path.join(skills_root, _fb_official_name)
-            result["skill_name"] = _fb_official_name
-            result.update(build_skill_drift_and_source(
-                skills_root, _fb_official_name, 0, "official", skill_type,
-                _baseline if _baseline is not None else ""))
-            return result
-        _fb_reason = f"{_fb_reason}; official fallback failed ({reason2})"
+    _allow_official_fb = official_fallback_allowed(scope)
+    if not _allow_official_fb:
+        _fb_reason = (f"{_fb_reason}; official fallback skipped for bound scope "
+                      f"'{scope}' (Issue #6837)")
     else:
-        _fb_reason = f"{_fb_reason}; official skill package not found"
-
-    if agent_type and callable(agent_type_fallback):
-        _fb_skill = {}
         try:
-            _fb_skill = agent_type_fallback(agent_type) or {}
+            from src.kernel.config import resolve_official_skill_path
+            _official = resolve_official_skill_path(skill_name or "")
         except Exception as e:
-            _log.warning(f"agent_type fallback resolve failed for {agent_type}: {e}")
-        _fb_name = str(_fb_skill.get("skill_name") or "")
-        _fb_dir = str(_fb_skill.get("skill_dir") or "")
-        _fb_id = int(_fb_skill.get("skill_id") or 0)
-        if _fb_name and _fb_dir and os.path.isfile(os.path.join(_fb_dir, "SKILL.md")):
-            ok3, reason3 = materialize_skill_dir_atomic(
-                skills_root, _fb_name, _fb_dir, meta=_meta, skill_id=_fb_id)
-            if ok3:
+            _official = ""
+            _log.warning(f"skill fallback resolve failed for {skill_name}: {e}")
+        if _official and os.path.isfile(_official):
+            _fb_official_name = skill_name or os.path.basename(os.path.dirname(_official))
+            ok2, reason2 = materialize_skill_dir_atomic(
+                skills_root, _fb_official_name, os.path.dirname(_official),
+                scope=_official_dir_scope, meta=_meta, skill_id=skill_id)
+            if ok2:
                 result["status"] = "fallback"
-                result["skill_dir"] = os.path.join(skills_root, _fb_name)
-                result["skill_id"] = _fb_id
-                result["skill_name"] = _fb_name
-                result["detail"] = (
-                    f"skill '{skill_name}' not found ({_fb_reason}); materialized official "
-                    f"checker '{_fb_name}' for agent_type '{agent_type}' instead "
-                    f"(fetch via `grape skills detail --skill_id {_fb_id}`)")
+                result["detail"] = f"primary skill source failed ({_fb_reason}); " \
+                                   f"materialized official skill package instead"
+                result["skill_dir"] = resolve_materialized_dir(
+                    skills_root, _fb_official_name, _official_dir_scope)
+                # Issue #3914 D：回退结果带替身技能名（declared_fallback 判定的单点来源，
+                # 调用点无需用 basename(skill_dir) 反推）
+                result["skill_name"] = _fb_official_name
+                # 官方回退内容与来源口径一致：scope=official，skill_id 未知记 0（不使用主
+                # 渠道 skill_id，避免「主来源 id + 官方 digest」溯源错配，review）。
                 result.update(build_skill_drift_and_source(
-                    skills_root, _fb_name, _fb_id, "official", skill_type,
+                    skills_root, _fb_official_name, 0, SCOPE_OFFICIAL, skill_type,
                     _baseline if _baseline is not None else ""))
                 return result
-            _fb_reason = f"{_fb_reason}; agent_type checker fallback failed ({reason3})"
+            _fb_reason = f"{_fb_reason}; official fallback failed ({reason2})"
+        else:
+            _fb_reason = f"{_fb_reason}; official skill package not found"
+
+        # Issue #617：按名未命中 → 按 agent_type 回退官方检查器（resolver 由服务端注入）
+        if agent_type and callable(agent_type_fallback):
+            _fb_skill = {}
+            try:
+                _fb_skill = agent_type_fallback(agent_type) or {}
+            except Exception as e:
+                _log.warning(f"agent_type fallback resolve failed for {agent_type}: {e}")
+            _fb_name = str(_fb_skill.get("skill_name") or "")
+            _fb_dir = str(_fb_skill.get("skill_dir") or "")
+            _fb_id = int(_fb_skill.get("skill_id") or 0)
+            if _fb_name and _fb_dir and os.path.isfile(os.path.join(_fb_dir, "SKILL.md")):
+                ok3, reason3 = materialize_skill_dir_atomic(
+                    skills_root, _fb_name, _fb_dir, scope=_official_dir_scope,
+                    meta=_meta, skill_id=_fb_id)
+                if ok3:
+                    result["status"] = "fallback"
+                    result["skill_dir"] = resolve_materialized_dir(
+                        skills_root, _fb_name, _official_dir_scope)
+                    result["skill_id"] = _fb_id
+                    # Issue #3914 D：同上，替身技能名随结果返回（门禁按它判 declared_fallback）
+                    result["skill_name"] = _fb_name
+                    result["detail"] = (
+                        f"skill '{skill_name}' not found ({_fb_reason}); materialized official "
+                        f"checker '{_fb_name}' for agent_type '{agent_type}' instead "
+                        f"(fetch via `grape skills detail --skill_id {_fb_id}`)")
+                    # review：agent_type 回退同样构造 source/drift（官方检查器 scope=official）
+                    result.update(build_skill_drift_and_source(
+                        skills_root, _fb_name, _fb_id, SCOPE_OFFICIAL, skill_type,
+                        _baseline if _baseline is not None else ""))
+                    return result
+                _fb_reason = f"{_fb_reason}; agent_type checker fallback failed ({reason3})"
 
     result["status"] = "degraded"
     result["detail"] = _fb_reason
@@ -1087,16 +1336,25 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     result["drift"] = compute_skill_drift("", "")
     return result
 
-def _scan_materialized_skills(skill_dir: str) -> list:
-    skills = []
+def _scan_materialized_entries(skill_dir: str) -> list:
+    """扫描物化目录，返回 `(scope, owner_slug, skill_name)` 列表（跳过临时目录）。"""
+    entries = []
     try:
         for entry in sorted(os.listdir(skill_dir)):
             if entry.startswith(TMP_PREFIX):
                 continue
-            if skill_entry_readable(skill_dir, entry):
-                skills.append(entry)
+            if skill_md_readable(os.path.join(skill_dir, entry, "SKILL.md")):
+                entries.append(parse_materialized_dir_name(entry))
     except Exception:
         pass
+    return entries
+
+def _scan_materialized_skills(skill_dir: str) -> list:
+    """扫描物化目录，返回技能名列表（档位目录反解回技能名，去重保序）。"""
+    skills = []
+    for _scope, _owner, name in _scan_materialized_entries(skill_dir):
+        if name and name not in skills:
+            skills.append(name)
     return skills
 
 SKILL_CONSISTENCY_KEY = "_skill_consistency"
@@ -1138,9 +1396,20 @@ def _skills_dir_signature(skill_dir: str) -> str:
         return ""
 
 def _wait_for_bound_skill(skill_dir: str, bound: str,
-                          budget: float | None = None) -> dict:
+                           budget: float | None = None,
+                           bound_dir: str = "") -> dict:
+    """有界等待 ``<skill_dir>/<bound>/SKILL.md`` 出现。
+
+    budget 为 None 时取 ``GRAPE_SKILL_VERIFY_WAIT_SEC``（默认 3s）；每轮按
+    ``GRAPE_SKILL_VERIFY_BACKOFF_SEC`` 起始间隔倍增重探（上限 0.5s），不越过 deadline。
+    返回 found/attempts（重探次数，正常路径不等待即 0）/waited_sec/progressed。
+
+    等待是阻塞自旋，只在「绑定未落盘」这条异常路径上发生，耗时以 budget 为上界：调用方
+    可能是 worker 的事件循环，正常路径（绑定已落盘）一次都不进入这里。
+    """
     _budget = verify_wait_budget() if budget is None else max(0.0, float(budget))
-    out = {"found": skill_entry_readable(skill_dir, bound),
+    _target = bound_dir or os.path.join(skill_dir, bound)
+    out = {"found": skill_md_readable(os.path.join(_target, "SKILL.md")),
            "attempts": 0, "waited_sec": 0.0, "progressed": False}
     if out["found"] or _budget <= 0:
         return out
@@ -1156,7 +1425,7 @@ def _wait_for_bound_skill(skill_dir: str, bound: str,
             break
         time.sleep(min(_interval, _remaining))
         out["attempts"] += 1
-        if skill_entry_readable(skill_dir, bound):
+        if skill_md_readable(os.path.join(_target, "SKILL.md")):
             out["found"] = True
             break
         _sig_now = _skills_dir_signature(skill_dir)
@@ -1169,9 +1438,17 @@ def _wait_for_bound_skill(skill_dir: str, bound: str,
 
 def _with_skill_diagnostics(sv: dict, skill_dir: str, bound: str,
                             progressed: bool = False,
-                            elsewhere: bool = False) -> dict:
+                            elsewhere: bool = False,
+                            expected_dir: str = "") -> dict:
+    """补拒跑现场事实：期望目录绝对路径 / 实际目录内容 / 判定时刻 / 失败类别。
+
+    类别只陈述可观测的时序事实，不推断原因：等待期间目录指纹有推进 → ``materializing``
+    （物化在跑但未落完）；目录已持有其它技能而全程无变化 → ``materialized_elsewhere``
+    （绑定技能的落点在别处）；都没有 → ``not_materialized``（始终没有落盘动作）。
+    """
     from datetime import datetime, timezone
-    sv["expected_dir"] = os.path.abspath(os.path.join(skill_dir, bound))
+    sv["expected_dir"] = os.path.abspath(
+        expected_dir or os.path.join(skill_dir, bound))
     sv["contents"] = _scan_materialized_skills(skill_dir)
     sv["checked_at"] = datetime.now(timezone.utc).isoformat()
     if progressed:
@@ -1208,7 +1485,9 @@ def skill_mismatch_error(sv: dict) -> str:
 def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                              skill_fallback: dict | None = None,
                                              extra_scan_dirs: list | None = None,
-                                             skill_origin: str = "") -> dict:
+                                             skill_origin: str = "",
+                                             scope: str = "",
+                                             owner_id: str = "") -> dict:
     bound = (skill_name or "").strip()
     _origin = (skill_origin or "").strip()
     if _origin not in ("context_named", "explicit"):
@@ -1220,26 +1499,52 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
         result.update({"actual": "", "source": "unbound",
                        "reason": "no bound skill; engine local cache may apply as fallback"})
         return result
+    scope = (scope or "").strip()
+    owner_id = str(owner_id or "").strip()
     from src.domains.runtime.engine.health import check_skill_consistency
-    if skill_entry_readable(skill_dir, bound):
+    # 按档位解析绑定目录：同名不同档不再互相判「已物化」（Issue #6837）。
+    _bound_dir = resolve_materialized_dir(skill_dir, bound, scope, owner_id)
+    _bound_md = os.path.join(_bound_dir, SKILL_MD_FILENAME)
+    if skill_md_readable(_bound_md):
         result["reason"] = "bound skill materialized"
         return result
     _fb_name = str(((skill_fallback or {}).get("skill_name")) or "").strip()
-    if _fb_name and skill_entry_readable(skill_dir, _fb_name):
-        _chk = check_skill_consistency(bound, _fb_name, declared=True)
-        result.update({"actual": _fb_name, "source": "declared_fallback",
-                       "ok": _chk["ok"], "reason": _chk["detail"]})
-        return result
-    _bound_md = os.path.join(skill_dir, bound, SKILL_MD_FILENAME)
+    # 官方回退放行只适用于绑定档为 official 或无档位旧载荷；user/repo 档即使载荷
+    # 声明了回退名也不得按官方包放行（Issue #6837）。
+    if _fb_name and official_fallback_allowed(scope):
+        _fb_dir = resolve_materialized_dir(skill_dir, _fb_name, SCOPE_OFFICIAL)
+        if not skill_md_readable(os.path.join(_fb_dir, SKILL_MD_FILENAME)):
+            _fb_dir = resolve_materialized_dir(skill_dir, _fb_name, scope, owner_id)
+        if skill_md_readable(os.path.join(_fb_dir, SKILL_MD_FILENAME)):
+            _chk = check_skill_consistency(bound, _fb_name, declared=True)
+            result.update({"actual": _fb_name, "source": "declared_fallback",
+                           "ok": _chk["ok"], "reason": _chk["detail"]})
+            return result
+    # 同名不同档：绑定档位未物化，但目录内存在同名其它档 → 不得当作已物化（跨档校验）。
+    if scope or owner_id:
+        for e_scope, e_owner, e_name in _scan_materialized_entries(skill_dir):
+            if e_name != bound:
+                continue
+            if e_scope == scope and (not owner_id or e_owner == _materialized_owner_slug(scope, owner_id)):
+                continue
+            result.update({
+                "ok": False, "actual": bound, "source": "scope_mismatch",
+                "reason": (f"bound skill '{bound}' (scope={scope or '-'}, "
+                           f"owner={owner_id or '-'}) not materialized; only a same-name "
+                           f"skill under a different tier key is present "
+                           f"(scope={e_scope or 'legacy'}, owner={e_owner or '-'}); "
+                           f"refusing to treat it as materialized (Issue #6837)")})
+            return result
     if os.path.isfile(_bound_md) and not skill_md_readable(_bound_md):
         result.update({
             "ok": False, "source": "empty_entry",
             "reason": (f"bound skill '{bound}' {SKILL_MD_FILENAME} is empty or "
                        f"unreadable; re-materialize before execution (Issue #7874)")})
-        return _with_skill_diagnostics(result, skill_dir, bound)
-    # 绑定未落盘且无明示回退时，先在预算内等它落盘（物化在跑、判定先到）。
+        return _with_skill_diagnostics(result, skill_dir, bound,
+                                       expected_dir=_bound_dir)
+    # Issue #6862：绑定未落盘且无明示回退时，先在预算内等它落盘（物化在跑、判定先到）。
     # 明示回退已成立的分支不等——那场景绑定技能本就不该出现，等待只会白拖。
-    _wait = _wait_for_bound_skill(skill_dir, bound)
+    _wait = _wait_for_bound_skill(skill_dir, bound, bound_dir=_bound_dir)
     result["retries"] = _wait["attempts"]
     result["waited_sec"] = _wait["waited_sec"]
     if _wait["found"]:
@@ -1260,8 +1565,9 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   f"(Issue #887)"),
                        "local_cache": _others})
         return _with_skill_diagnostics(result, skill_dir, bound,
-                                       progressed=_wait["progressed"])
-    if os.path.isfile(os.path.join(skill_dir, bound, FALLBACK_FILENAME)):
+                                       progressed=_wait["progressed"],
+                                       expected_dir=_bound_dir)
+    if os.path.isfile(os.path.join(_bound_dir, FALLBACK_FILENAME)):
         result.update({"source": "degraded_recovery",
                        "reason": ("bound skill not materialized; FALLBACK.md instructs "
                                   "authoritative fetch via `grape skills detail` + "
@@ -1284,22 +1590,25 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   f"to prevent silent wrong-skill run (Issue #887)"),
                        "local_cache": _extra_others[:10]})
         return _with_skill_diagnostics(result, skill_dir, bound,
-                                       progressed=_wait["progressed"], elsewhere=True)
+                                       progressed=_wait["progressed"], elsewhere=True,
+                                       expected_dir=_bound_dir)
     result.update({"source": "missing",
                    "reason": "bound skill not materialized and no local cache content; "
                              "prompt instructs authoritative fetch"})
     return _with_skill_diagnostics(result, skill_dir, bound,
-                                   progressed=_wait["progressed"])
+                                   progressed=_wait["progressed"],
+                                   expected_dir=_bound_dir)
 
 def verify_skill_execution_consistency(skill_name: str, skill_dir: str,
                                        skill_fallback: dict | None = None,
                                        extra_scan_dirs: list | None = None,
-                                       skill_origin: str = "") -> dict:
+                                       skill_origin: str = "",
+                                       scope: str = "",
+                                       owner_id: str = "") -> dict:
     return _verify_skill_execution_consistency_core(
         skill_name, skill_dir, skill_fallback=skill_fallback,
-        extra_scan_dirs=extra_scan_dirs, skill_origin=skill_origin)
-
-import hashlib
+        extra_scan_dirs=extra_scan_dirs, skill_origin=skill_origin,
+        scope=scope, owner_id=owner_id)
 
 def _normalize_rel_path(rel) -> str:
     original = str(rel)
@@ -1358,6 +1667,10 @@ def _semver_tuple(version: str) -> tuple:
     return tuple(int(x) for x in m.groups())
 
 def resolve_baseline_dir(skill_name: str) -> str:
+    """解析技能比对基线目录（官方包）。
+
+    基线只按技能名对应官方包，与物化档位无关：同名各档都与同一份官方内容比对漂移。
+    """
     try:
         from src.kernel.config import resolve_official_skill_path
         p = resolve_official_skill_path(skill_name or "")
@@ -1401,7 +1714,7 @@ def compute_skill_drift(skill_dir: str, baseline_dir: str) -> dict:
                         "kind": kind}}
 
 def drift_blocks(drift: dict, scope: str) -> bool:
-    if (scope or "") != "official" or not isinstance(drift, dict):
+    if (scope or "") != SCOPE_OFFICIAL or not isinstance(drift, dict):
         return False
     if not drift.get("baseline_available"):
         return False
@@ -1426,8 +1739,15 @@ def build_skill_source(skill_dir: str, skill_name: str, skill_id: int = 0,
 
 def build_skill_drift_and_source(skill_dir: str, skill_name: str, skill_id: int = 0,
                                  scope: str = "", skill_type: str = "",
-                                 baseline_dir: str = "") -> dict:
-    d = os.path.join(skill_dir, skill_name) if skill_name else skill_dir
+                                 baseline_dir: str = "", owner_id: str = "") -> dict:
+    d = skill_dir
+    if skill_name:
+        d = resolve_materialized_dir(skill_dir, skill_name, scope, owner_id)
+        # 来源/漂移是「对已落盘内容取指纹」，档位目录缺失时容忍按名反查（与门禁的
+        # 严格按档判定不同：这里不判是否物化，只算内容摘要）。
+        if not os.path.isdir(d):
+            d = (_find_scoped_dir(skill_dir, skill_name)
+                 or os.path.join(skill_dir, skill_name))
     base = baseline_dir if baseline_dir else resolve_baseline_dir(skill_name)
     return {
         "drift": compute_skill_drift(d, base),
@@ -1435,7 +1755,7 @@ def build_skill_drift_and_source(skill_dir: str, skill_name: str, skill_id: int 
     }
 
 def _apply_baseline_check(skill_dir: str, skill_name: str, baseline_dir, scope: str,
-                          meta: dict | None) -> tuple:
+                          meta: dict | None, owner_id: str = "") -> tuple:
     if baseline_dir is None and not scope:
         return True, ""
     base = baseline_dir if baseline_dir else resolve_baseline_dir(skill_name)
@@ -1444,7 +1764,7 @@ def _apply_baseline_check(skill_dir: str, skill_name: str, baseline_dir, scope: 
         meta.setdefault("drift", drift)
     if drift_blocks(drift, scope):
         return False, f"baseline drift blocked (scope={scope}): {drift_summary(drift)}"
-    if scope in ("user", "repo") and drift.get("baseline_available"):
+    if scope in (SCOPE_USER, SCOPE_REPO) and drift.get("baseline_available"):
         kind = (drift.get("version") or {}).get("kind") or ""
         if drift.get("extra") or drift.get("missing") or kind == "content_mismatch":
             _log.warning(f"[skill] baseline drift (non-blocking, scope={scope}) "
@@ -1460,8 +1780,10 @@ def _meta_drift(meta, skill_name: str, kind: str):
 
 def _finalize_skill_result(result: dict, skills_root: str, skill_name: str,
                            skill_id: int, scope: str, skill_type: str,
-                           baseline_dir, meta, kind: str) -> dict:
-    _skill_path = os.path.join(skills_root, skill_name) if skill_name else skills_root
+                           baseline_dir, meta, kind: str,
+                           owner_id: str = "") -> dict:
+    _skill_path = (resolve_materialized_dir(skills_root, skill_name, scope, owner_id)
+                   if skill_name else skills_root)
     _enabled = baseline_dir is not None
     _drift = _meta_drift(meta, skill_name, kind) if _enabled else None
     if _drift is not None:
@@ -1469,7 +1791,8 @@ def _finalize_skill_result(result: dict, skills_root: str, skill_name: str,
         result["source"] = build_skill_source(_skill_path, "", skill_id, scope, skill_type)
     elif _enabled:
         result.update(build_skill_drift_and_source(
-            skills_root, skill_name, skill_id, scope, skill_type, baseline_dir))
+            skills_root, skill_name, skill_id, scope, skill_type, baseline_dir,
+            owner_id=owner_id))
     else:
         result["source"] = build_skill_source(_skill_path, "", skill_id, scope, skill_type)
         result["drift"] = None

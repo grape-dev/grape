@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '587',
+        'all-views.css': '589',
         'api.js': '47',
         'app.css': '33',
         'app.js': '413',
@@ -170,7 +170,9 @@ def test_register_and_forgot_agree():
 # 2026-12-30（同步 gitcode/dev 并集）：dev 侧 view 样式改动与 PR 侧 AGSearchSelect/ChatView/RuntimesView 样式并集，再抬一档 584→585，重算指纹。
 # 2026-12-30（QA 复审整改 F3/F5/F7/F8）：AutopilotView/ChatView/RuntimesView 改动，源指纹变化，抬一档 585→586，重算指纹。
 # 2026-12-30（同步 dev 2823f352cd 并集）：dev 侧 view 样式改动与 PR 侧 ProviderDynamicFields/SandboxView 等样式并集，586→587，重算指纹。
-ALL_VIEWS = ('587', 'dc132a9c2b06fda2')
+# 2026-12-31（issue #7941 并集到 dev）：RuntimesView 增加 runtime-tab-url 导入与 tab URL 同步，源指纹变化，587→588，重算指纹。
+# 2026-12-31（QA r1 CS8-03 整改）：RuntimesView 改用 runtime-tab-url 的纯函数行为接缝，源指纹变化，588→589，重算指纹。
+ALL_VIEWS = ('589', 'dbfc64f6320ff24f')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
