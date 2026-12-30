@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import bisect
 import json
 import logging
 import math
@@ -431,15 +432,18 @@ class DbContextStore:
     def published_scopes(
         self, candidates: list[str], *, after: str = "", limit: int = 50,
     ) -> tuple[list[tuple[str, str, Optional[int]]], bool]:
-        wanted = sorted({str(s) for s in candidates if s})
-        if not wanted or limit <= 0:
+        if not candidates or limit <= 0:
             return [], False
-        found: dict[str, tuple[str, str, Optional[int]]] = {}
+        wanted = sorted({str(s) for s in candidates if s})
+        start = bisect.bisect_right(wanted, str(after or ""))
+        if start >= len(wanted):
+            return [], False
+        bound = int(limit)
+        fetch_limit = bound + 1
+        rows: list[tuple[str, str, Optional[int]]] = []
         c = self._cursor()
         try:
-            for i in range(0, len(wanted), self.sql_chunk_size):
-                if len(found) > limit:
-                    break
+            for i in range(start, len(wanted), self.sql_chunk_size):
                 chunk = wanted[i:i + self.sql_chunk_size]
                 marks = ",".join("?" for _ in chunk)
                 c.execute(
@@ -449,17 +453,19 @@ class DbContextStore:
                 )
                 for row in c.fetchall() or []:
                     scope = str(row[0])
-                    if scope <= after or scope in found:
-                        continue
-                    found[scope] = (
+                    rows.append((
                         scope,
                         str(row[1] or ""),
                         int(row[2]) if row[2] is not None else None,
-                    )
+                    ))
+                rows.sort(key=lambda row: row[0])
+                if len(rows) > fetch_limit:
+                    del rows[fetch_limit:]
+                if len(rows) >= fetch_limit:
+                    break
         finally:
             c.close()
-        ordered = sorted(found.values(), key=lambda row: row[0])
-        return ordered[:limit], len(ordered) > limit
+        return rows[:bound], len(rows) > bound
 
     def artifacts_for_units(
         self, scope: str, version: int, unit_keys: list[str]

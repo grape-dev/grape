@@ -227,6 +227,62 @@ def _webhook() -> tuple[int, dict]:
         return exc.code, json.loads(exc.read() or b"{}")
 
 
+def _webhook_close(delivery_id: str) -> tuple[int, dict]:
+    body = {
+        "id": delivery_id,
+        "object_kind": "issue",
+        "object_attributes": {
+            "iid": 88, "number": 88, "action": "close",
+            "title": "退款重试改用指数退避", "description": "需要指数退避",
+        },
+        "repository": {"full_name": "acme/demo"},
+        "project": {"path_with_namespace": "acme/demo"},
+    }
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{EVENT_PORT}/webhook/gitcode",
+        data=json.dumps(body).encode(), method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-GitCode-Token": "wh-secret-1",
+            "X-GitCode-Event": "Issue Hook",
+            "X-GitCode-Delivery": delivery_id,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
+def _webhook_note(delivery_id: str) -> tuple[int, dict]:
+    body = {
+        "id": delivery_id,
+        "object_kind": "note",
+        "object_attributes": {
+            "noteable_type": "Issue", "noteable_iid": 88,
+            "note": "关闭后补充说明",
+        },
+        "repository": {"full_name": "acme/demo"},
+        "project": {"path_with_namespace": "acme/demo"},
+    }
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{EVENT_PORT}/webhook/gitcode",
+        data=json.dumps(body).encode(), method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-GitCode-Token": "wh-secret-1",
+            "X-Gitcode-Event": "Note Hook",
+            "X-GitCode-Delivery": delivery_id,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
 def _wait_version(version: int) -> dict:
     deadline = time.time() + 120
     while time.time() < deadline:
@@ -238,16 +294,36 @@ def _wait_version(version: int) -> dict:
     raise AssertionError(f"context version {version} was not published")
 
 
+def _wait_knowledge() -> tuple[int, dict]:
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        status, state = _call("POST", "/api/context/resolve", body={"scope": SCOPE, "clearance": "team"})
+        current = state.get("current_version") if isinstance(state, dict) else None
+        if status == 200 and current is not None:
+            k_status, k_read = _call(
+                "GET",
+                f"/api/context/read?scope={SCOPE}&unit_key=knowledge:issue:88"
+                f"&view=summary&version={current}&clearance=team",
+            )
+            if k_status == 200 and k_read.get("content"):
+                return current, k_read
+        time.sleep(1)
+    raise AssertionError("knowledge unit was not published")
+
+
 def _wait_api(timeout: float = 120.0) -> None:
     deadline = time.time() + timeout
+    last_error: Exception | None = None
     while time.time() < deadline:
         try:
             status, _body = _call("GET", "/api/context/capabilities")
             if status == 200:
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            last_error = exc
         time.sleep(1)
+    if last_error is not None:
+        raise AssertionError(f"context API did not become ready: {last_error}") from last_error
     raise AssertionError("context API did not become ready")
 
 
@@ -340,6 +416,42 @@ def _run_checks() -> dict:
     )
     _assert(status == 200 and issue_claim.get("outcome") == "ok", "issue claim contradiction failed")
     version = issue_claim["version"]
+
+    status, close_event = _webhook_close("delivery-ctx-close-1")
+    _assert(status == 200, f"issue close webhook failed: {close_event}")
+    knowledge_version, _knowledge_read = _wait_knowledge()
+    version = knowledge_version
+    status, note_event = _webhook_note("delivery-ctx-note-1")
+    _assert(status == 200, f"issue note webhook failed: {note_event}")
+    time.sleep(2)
+    status, state_after_note = _call(
+        "POST", "/api/context/resolve", body={"scope": SCOPE, "clearance": "team"})
+    _assert(status == 200 and state_after_note.get("current_version") == version,
+            "note webhook triggered knowledge extraction")
+    status, knowledge_evidence = _call(
+        "GET",
+        f"/api/context/read?scope={SCOPE}&unit_key=knowledge:issue:88"
+        f"&view=evidence&version={version}&clearance=team",
+    )
+    _knowledge_doc = json.loads(knowledge_evidence.get("content", "{}"))
+    _assert(status == 200
+            and any(c.get("id") == "claim:knowledge:issue:88:1"
+                    and c.get("statement") == "退款重试改用指数退避并记录重试次数"
+                    for c in (_knowledge_doc.get("knowledge") or [])),
+            "knowledge evidence artifact failed")
+    status, knowledge_cited = _call(
+        "GET",
+        f"/api/context/cite?scope={SCOPE}&unit_key=knowledge:issue:88"
+        f"&view=summary&version={version}&clearance=team",
+    )
+    _assert(status == 200 and knowledge_cited.get("items"), "knowledge cite failed")
+    status, knowledge_overview = _call(
+        "GET",
+        f"/api/context/read?scope={SCOPE}&unit_key=knowledge:issue:88"
+        f"&view=overview&version={version}&clearance=team",
+    )
+    _assert(status == 200 and knowledge_overview.get("content"),
+            "knowledge overview failed")
 
     status, upload = _call(
         "POST", "/api/context/upload",
