@@ -53,7 +53,7 @@
         :clear-provider-filters="clearProviderFilters"
         :filtered-providers="filteredProviders"         :gw-table-helpers="gwTableHelpers"         :load-error="loadError"
         :loading="loading"         :on-provider-row-menu="onProviderRowMenu"         :open-create-provider="openCreateProvider"
-        :open-provider-detail="openProviderDetail"         :paged-providers="pagedProviders"         :provider-filters="providerFilters"
+        :open-provider-detail="openProviderDetail"         :paged-providers="pagedProviders"         :platforms="platforms"         :provider-filters="providerFilters"
         :provider-page="providerPage"         :provider-pages="providerPages"         :provider-querying="providerQuerying"
         :retry-list="retryList"         :select-provider="selectProvider"         :selected="selected"
         v-model:search-input="searchInput"         v-model:provider-platform-filter="providerPlatformFilter"         v-model:provider-status-filter="providerStatusFilter"
@@ -62,7 +62,7 @@
         v-else-if="pview === 'create' || pview === 'edit'"
         :busy="busy"         :can-create-provider="canCreateProvider"         :create-provider="createProvider"
         :edit-form="editForm"         :go-provider-list="goProviderList"         :infer-cube-proxy="inferCubeProxy"
-        :on-platform-change="onPlatformChange"         :pform="pform"         :pview="pview"
+        :on-platform-change="onPlatformChange"         :pform="pform"         :platforms="platforms"         :pview="pview"
         :save-provider-edit="saveProviderEdit"         :show-api-key="showApiKey"         :toggle-api-key="toggleApiKey"
       />
       <ProviderDetail
@@ -133,14 +133,14 @@
         :clear-worker-filters="clearWorkerFilters"         :filtered-workers="filteredWorkers"         :gw-worker-table-helpers="gwWorkerTableHelpers"
         :load-error="loadError"         :loading="loading"         :on-worker-row-menu="onWorkerRowMenu"
         :open-create-worker="openCreateWorker"         :open-edit-worker="openEditWorker"         :paged-workers="pagedWorkers"
-        :retry-list="retryList"         :worker-filters="workerFilters"         :worker-page="workerPage"
+        :retry-list="retryList"         :platforms="platforms"         :worker-filters="workerFilters"         :worker-page="workerPage"
         :worker-pages="workerPages"         :worker-querying="workerQuerying"         v-model:worker-platform="workerPlatform"
         v-model:worker-status-filter="workerStatusFilter"         v-model:worker-search="workerSearch"
       />
       <WorkerForm
         v-else-if="wview === 'create' || wview === 'edit'"
         :attach-worker="attachWorker"         :busy="busy"         :create-provider-options="createProviderOptions"
-        :go-worker-list="goWorkerList"         :on-worker-platform-change="onWorkerPlatformChange"         :provider-label="providerLabel"
+        :go-worker-list="goWorkerList"         :on-worker-platform-change="onWorkerPlatformChange"         :platforms="platforms"         :provider-label="providerLabel"
         :save-worker-edit="saveWorkerEdit"         :w-edit="wEdit"         :wform="wform"
         :worker-edit-target="workerEditTarget"         :worker-status-tip="workerStatusTip"         :worker-status-view="workerStatusView"
         :worker-version-label="workerVersionLabel"         :worker-version-title="workerVersionTitle"         :wview="wview"
@@ -304,7 +304,7 @@ data.setProbePollingEnsurer(actions.ensureProbePolling)
 // 登录失效后收掉 15s 执行器刷新定时器，避免空转（refresh 里虽会提前 return，但没必要继续定时）。
 watch(authError, (v) => { if (v) clearExecutorRefresh() })
 const {
-  busy, copied, copiedField, editForm, pform, showApiKey, canCreateProvider,
+  busy, copied, copiedField, editForm, pform, platforms, loadPlatforms, showApiKey, canCreateProvider,
   wform, createProviderOptions, wEdit, workerEditTarget,
   rowMenu, rowMenuEl, riskPop, confirmDlg, jobId, job,
   scanActive, scanPartial, notice, installResult,
@@ -619,6 +619,7 @@ onMounted(() => {
   globalThis.addEventListener('scroll', closeRiskPop, true)
   globalThis.addEventListener('resize', onViewportResize)
   load().then(applyRoute)
+  loadPlatforms()
 })
 onUnmounted(() => {
   globalThis.removeEventListener('popstate', applyRoute)

@@ -21,6 +21,7 @@ ALLOWED_CAPABILITIES = frozenset({
 _FROZEN_PRIORITY: dict[str, int] = {
     "cubesandbox": 50,
     "devbox": 100,
+    "agentsphere": 150,
 }
 
 _SCATTER_WHITELIST: dict[str, dict[str, int]] = {

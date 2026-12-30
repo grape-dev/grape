@@ -8,8 +8,7 @@
                    @keyup.enter="applySearch" />
             <select v-model="providerPlatformFilter" class="ipt gw-platform-filter">
               <option value="">{{ tr('all_platforms') }}</option>
-              <option value="cubesandbox">CubeSandbox</option>
-              <option value="devbox">DevBox</option>
+              <option v-for="p in platforms" :key="p.platform" :value="p.platform">{{ p.display_name || p.platform }}</option>
             </select>
             <select v-model="providerStatusFilter" class="ipt gw-status-filter">
               <option value="">{{ tr('all_status') }}</option>
@@ -74,6 +73,7 @@ defineProps([
   'openCreateProvider',
   'openProviderDetail',
   'pagedProviders',
+  'platforms',
   'providerFilters',
   'providerPage',
   'providerPages',

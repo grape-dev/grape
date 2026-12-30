@@ -16,8 +16,7 @@
                 <span>{{ tr('platform_filter') }}</span>
                 <select v-model="wform.platform" class="ipt" @change="onWorkerPlatformChange">
                   <option value="">{{ tr('all_platforms') }}</option>
-                  <option value="cubesandbox">CubeSandbox</option>
-                  <option value="devbox">DevBox</option>
+                  <option v-for="p in platforms" :key="p.platform" :value="p.platform">{{ p.display_name || p.platform }}</option>
                 </select>
               </label>
             </div>
@@ -91,6 +90,7 @@ defineProps([
   'createProviderOptions',
   'goWorkerList',
   'onWorkerPlatformChange',
+  'platforms',
   'providerLabel',
   'saveWorkerEdit',
   'wEdit',

@@ -5454,7 +5454,8 @@ def _drop_long_lived_vcs_tokens(env: dict) -> None:
         env.pop(_k, None)
 
 
-def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict:
+def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "",
+                    credential: str = "") -> dict:
     from src.domains.runtime.vcs.clone_endpoint import is_vcs_token_env
     from src.kernel.vcs_token_mode import MODE_SHORT, resolve_vcs_token_mode
 
@@ -5488,7 +5489,11 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     for _k in _ACP_CONTEXT_ENV_KEYS:
         if _k in proc_env:
             env[_k] = proc_env[_k]
-    if resolve_vcs_token_mode(proc_env) != MODE_SHORT:
+    _cred = str(credential or "").strip()
+    if _cred.startswith("gcred_"):
+        _drop_long_lived_vcs_tokens(env)
+        env["GIT_BOT_TOKEN"] = _cred
+    elif resolve_vcs_token_mode(proc_env) != MODE_SHORT:
         for _k, _v in (proc_env or {}).items():
             if is_vcs_token_env(_k):
                 env[_k] = _v
@@ -5505,6 +5510,85 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     return env
 
 
+def _issue_sandbox_git_proxy(repo_full_name: str, session_key: str,
+                             label: str = "", proxy_base: str = "") -> tuple[str, str]:
+    proxy_base = (str(proxy_base or "").strip()
+                  or str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip())
+    if not proxy_base or not repo_full_name:
+        return "", ""
+    try:
+        from src.domains.mgmt.public import issue_git_credential
+        from src.kernel.repo_key import to_repo_key
+
+        repo_key = to_repo_key(str(repo_full_name))
+    except ValueError as exc:
+        log.warning(f"{label}one-shot git credential repo key invalid: {exc}")
+        return proxy_base, ""
+    try:
+        grant = issue_git_credential(
+            session_key=str(session_key or repo_full_name),
+            repo_key=repo_key,
+            agent_type="worker",
+        )
+        return proxy_base, grant
+    except (RuntimeError, OSError, TimeoutError) as exc:
+        log.warning(f"{label}one-shot git credential issue failed: {exc}")
+        return proxy_base, ""
+
+
+def _configure_cloud_repo(sandbox, *, repo_full_name: str, bot_token: str,
+                          work_branch: str, session_key: str,
+                          label: str = "") -> str:
+    from src.domains.runtime.vcs.clone_endpoint import (
+        CloneEndpointError,
+        clone_params,
+    )
+
+    repo_url = ""
+    clone_username = ""
+    try:
+        _cp = clone_params(repo_full_name, bot_token)
+        repo_url = _cp["clone_url"]
+        clone_username = _cp["username"]
+        log.info(f"{label}clone username source={_cp.get('username_source') or '-'}")
+    except CloneEndpointError as e:
+        log.error(f"{label}clone username/endpoint unresolved for {repo_full_name}: "
+                  f"code={getattr(e, 'code', '') or '-'} err={e}")
+    except Exception as e:
+        log.warning(f"{label}clone endpoint resolve failed for {repo_full_name}: {e}")
+    proxy_base = ""
+    credential = ""
+    from src.domains.runtime.agents.sandbox.backends.git_proxy import (
+        GitProxyRepoConfigurer,
+    )
+    _proxy_capable = isinstance(sandbox, GitProxyRepoConfigurer)
+    if _proxy_capable:
+        _resolver = getattr(sandbox, "_git_proxy_base", None)
+        if callable(_resolver):
+            try:
+                proxy_base = str(_resolver() or "").strip()
+            except (RuntimeError, OSError, TimeoutError) as e:
+                # Only transient resolver failures fall back to env/direct;
+                # programming errors propagate to the caller.
+                log.warning(f"{label}provider git proxy base resolve failed: {e}")
+        if not proxy_base:
+            proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
+        proxy_base, credential = _issue_sandbox_git_proxy(
+            repo_full_name, session_key, label=label, proxy_base=proxy_base)
+    _repo_kwargs = dict(
+        repo_url=repo_url,
+        bot_token=bot_token,
+        work_branch=work_branch,
+        username=clone_username,
+    )
+    # The proxy credential must be in place before the backend materializes
+    # the checkout, so the capability hook runs before configure_repo().
+    if _proxy_capable:
+        sandbox.configure_git_proxy(proxy_base, credential)
+    sandbox.configure_repo(**_repo_kwargs)
+    return credential
+
+
 def _build_cloud_sandbox_env(proc_env: dict, bot_token: str, *,
                              sandbox_creds: dict | None = None,
                              sandbox_envs: dict | None = None) -> dict:
@@ -5517,6 +5601,9 @@ def _build_cloud_sandbox_env(proc_env: dict, bot_token: str, *,
     env.update(sandbox_envs or {})
     if resolve_vcs_token_mode(proc_env) == MODE_SHORT:
         _drop_long_lived_vcs_tokens(env)
+    elif str(bot_token or "").startswith("gcred_"):
+        _drop_long_lived_vcs_tokens(env)
+        env["GIT_BOT_TOKEN"] = bot_token
     return env
 
 
@@ -5679,30 +5766,17 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
         bot_token = _fallback_bot(proc_env, repo_full_name)
     work_branch = proc_env.get("GRAPE_WORK_BRANCH", "")
 
+    _proxy_credential = ""
     if repo_full_name and bot_token:
         try:
-            from src.domains.runtime.vcs.clone_endpoint import (
-                CloneEndpointError,
-                clone_params,
-            )
-
-            _cp = clone_params(repo_full_name, bot_token)
-            repo_url = _cp["clone_url"]
-            _clone_username = _cp["username"]
-            log.info(f"{label}clone username source={_cp.get('username_source') or '-'}")
-        except CloneEndpointError as e:
-            log.error(f"{label}clone username/endpoint unresolved for {repo_full_name}: "
-                      f"code={getattr(e, 'code', '') or '-'} err={e}")
-            repo_url, _clone_username = "", ""
-        except Exception as e:
-            log.warning(f"{label}clone endpoint resolve failed for {repo_full_name}: {e}")
-            repo_url, _clone_username = "", ""
-        try:
-            sandbox.configure_repo(
-                repo_url=repo_url,
+            _proxy_credential = _configure_cloud_repo(
+                sandbox,
+                repo_full_name=repo_full_name,
                 bot_token=bot_token,
                 work_branch=work_branch,
-                username=_clone_username,
+                session_key=str(
+                    proc_env.get("GRAPE_TASK_ID") or session_id or repo_full_name),
+                label=label,
             )
         except Exception as e:
             log.error(f"{label}cloud sandbox repo ensure failed: {e}")
@@ -5769,7 +5843,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 return text
             return _redact_engine.redact(str(text)).text
 
-        _acp_envs = _build_acp_envs(_sandbox_envs, proc_env, label)
+        _acp_envs = _build_acp_envs(_sandbox_envs, proc_env, label, credential=_proxy_credential)
         _publish_cloud_auth_ready(_acp_envs, backend=backend, cwd=cwd, label=label)
 
         from src.domains.runtime.agents.sandbox.backends import get_adapter as _get_adapter
@@ -5857,7 +5931,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
 
 
     _safe_env = _build_cloud_sandbox_env(
-        proc_env, bot_token,
+        proc_env, _proxy_credential or bot_token,
         sandbox_creds=getattr(sandbox, '_credentials', None) or {},
         sandbox_envs=getattr(sandbox, '_init_envs', None) or {},
     )

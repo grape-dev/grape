@@ -286,6 +286,12 @@ from src.domains.insight.observability.worker_jobs import (
 
 _install_worker_jobs(registry)
 
+from src.domains.insight.observability.agentsphere import (
+    install as _install_agentsphere_metrics,
+)
+
+_install_agentsphere_metrics(registry)
+
 from src.kernel.claim_disk_metrics import install as _install_claim_disk_metrics
 
 _install_claim_disk_metrics(registry)

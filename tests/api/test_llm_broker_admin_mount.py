@@ -76,29 +76,48 @@ def test_probe_result_cleared_on_mode_switch_and_reload():
     assert "brokerProbe.value = null" in vue, "loadBroker 未清探测结果"
 
 
+def _lazy_paths(app):
+    out = []
+    for r in app.routes:
+        ec = getattr(r, "effective_candidates", None)
+        if ec is None:
+            p = getattr(r, "path", "")
+            if p:
+                out.append(p)
+            continue
+        if callable(ec):
+            ec = ec()
+        out.extend(getattr(e, "path", "") for e in (ec or []))
+    return out
+
+
 def test_legacy_single_process_mounts_dataplane_routes():
     from src.api.main import app
 
-    def _lazy_paths():
-        out = []
-        for r in app.routes:
-            ec = getattr(r, "effective_candidates", None)
-            if ec is None:
-                p = getattr(r, "path", "")
-                if p:
-                    out.append(p)
-                continue
-            if callable(ec):
-                ec = ec()
-            out.extend(getattr(e, "path", "") for e in (ec or []))
-        return out
-
-    paths = _lazy_paths()
+    paths = _lazy_paths(app)
     assert "/api/llm-proxy/t1/{task_id}/{path:path}" in paths, \
         "main.app 缺 llm_proxy 数据面路由——单进程 embedded 形态会 404"
     assert "/api/runtime/llm-broker/resolve-token" in paths and \
         "/api/runtime/llm-broker/usage" in paths, \
         "main.app 缺 broker 控制面路由（external 数据面 /resolve-token 换票面）"
+
+
+def test_mgmt_entry_does_not_mount_runtime_llm_proxy_dataplane():
+    from src.api.grape_server import app
+
+    paths = _lazy_paths(app)
+    assert "/api/llm-proxy/t1/{task_id}/{path:path}" not in paths, \
+        "mgmt 入口不得挂载 runtime 数据面路由（跨域直读 runtime 表，A11）"
+
+
+def test_mgmt_entry_llm_proxy_rejects_missing_ticket():
+    from fastapi.testclient import TestClient
+
+    from src.api.grape_server import app
+
+    client = TestClient(app)
+    resp = client.post("/api/llm-proxy/t1/task-1/v1/chat/completions", json={})
+    assert resp.status_code in (404, 405), resp.text
 
 def test_broker_gate_reads_node_readiness_ready():
     root = Path(__file__).resolve().parents[2]

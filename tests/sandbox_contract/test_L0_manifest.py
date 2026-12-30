@@ -84,6 +84,13 @@ def validate_manifest(manifest, adapter) -> list[str]:
             errors.append("sdk.package 必须是非空字符串")
         if not isinstance(sdk.get("lazy"), bool):
             errors.append("sdk.lazy 必须是 bool")
+        packages = sdk.get("packages")
+        if packages is not None:
+            if (not isinstance(packages, list) or not packages
+                    or any(not isinstance(p, str) or not p for p in packages)):
+                errors.append("sdk.packages 必须是非空字符串列表")
+            elif sdk.get("package") not in packages:
+                errors.append("sdk.packages 必须包含 sdk.package")
 
     priority = manifest.get("priority")
     if not isinstance(priority, int) or isinstance(priority, bool):

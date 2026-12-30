@@ -2,6 +2,7 @@
 // 状态在 composable 内声明一次；子组件只通过 props 回调触发，页面不复制状态。
 import { computed, nextTick, reactive, ref } from 'vue'
 import { isAdminForbiddenError, noteAdminAuthError } from './useAdminApi.js'
+import { filterProviderFields, providerGroupsFor } from './adminPlatformFields.js'
 
 export function useGlobalWorkersActions({
   api,
@@ -50,9 +51,77 @@ export function useGlobalWorkersActions({
 
   const editForm = reactive({ provider_id: '', name: '', platform: '', endpoint: '', api_key: '', max_sandboxes: 10, proxy_node_ip: '', proxy_port: 80, sandbox_domain: 'cube.app', extra_config: {} })
   const pform = reactive({ name: '', platform: 'cubesandbox', endpoint: '', api_key: '', max_sandboxes: 10, proxy_node_ip: '', proxy_port: 80, sandbox_domain: 'cube.app' })
+  const platforms = ref([])
   const showApiKey = ref(false)
   const PLATFORM_ENDPOINTS = { devbox: 'https://devbox.developer.myhuaweicloud.com', cubesandbox: '' }
-  const canCreateProvider = computed(() => !!(pform.name && pform.endpoint && pform.api_key))
+
+  function platformGroups(platform) {
+    return providerGroupsFor(platforms.value, platform)
+  }
+
+  function platformFields(platform) {
+    return filterProviderFields(platformGroups(platform).flatMap(g => g.fields || []))
+  }
+
+  // Legacy provider fields are edited by dedicated inputs; never delete them while
+  // resetting schema fields.
+  const PROVIDER_BASE_KEYS = new Set([
+    'provider_id', 'name', 'platform', 'endpoint', 'api_key', 'max_sandboxes',
+    'proxy_node_ip', 'proxy_port', 'sandbox_domain', 'extra_config',
+  ])
+
+  function clearPlatformFields(form) {
+    const names = new Set()
+    for (const platform of platforms.value) {
+      for (const field of platformFields(platform.platform || '')) {
+        if (!PROVIDER_BASE_KEYS.has(field.name)) names.add(field.name)
+      }
+    }
+    if (form && form.platform) {
+      for (const field of platformFields(form.platform)) {
+        if (!PROVIDER_BASE_KEYS.has(field.name)) names.add(field.name)
+      }
+    }
+    for (const name of names) delete form[name]
+  }
+
+  function fillPlatformFields(form, platform, values = {}) {
+    for (const field of platformFields(platform)) {
+      const hasValue = Object.prototype.hasOwnProperty.call(values, field.name)
+        && values[field.name] !== undefined
+      if (hasValue) {
+        form[field.name] = values[field.name]
+      } else {
+        form[field.name] = field.default !== undefined ? field.default : (field.type === 'bool' ? false : '')
+      }
+    }
+  }
+
+  function platformExtra(form, platform) {
+    const extra = { ...(form.extra_config || {}) }
+    for (const field of platformFields(platform)) {
+      if (Object.prototype.hasOwnProperty.call(form, field.name)) extra[field.name] = form[field.name]
+    }
+    return extra
+  }
+
+  async function loadPlatforms() {
+    try {
+      const data = await api('/api/settings/sandbox-platforms')
+      platforms.value = Array.isArray(data && data.platforms) ? data.platforms : []
+    } catch (e) {
+      platforms.value = []
+      error.value = e.message
+      setNotice('error', e.message)
+    }
+  }
+
+  const canCreateProvider = computed(() => {
+    if (!(pform.name && pform.endpoint && pform.api_key)) return false
+    return platformFields(pform.platform)
+      .filter(field => field.required)
+      .every(field => pform[field.name] !== undefined && pform[field.name] !== '')
+  })
   const wform = reactive({ name: '', provider_id: '', platform: '' })
   const createProviderOptions = computed(() =>
     providers.value.filter((p) => !wform.platform || String(p.platform || '') === wform.platform))
@@ -217,6 +286,8 @@ function setNotice(type, text) {
 function onPlatformChange() {
   const defaults = Object.values(PLATFORM_ENDPOINTS).filter(Boolean)
   if (!pform.endpoint || defaults.includes(pform.endpoint)) pform.endpoint = PLATFORM_ENDPOINTS[pform.platform] || ''
+  clearPlatformFields(pform)
+  fillPlatformFields(pform, pform.platform)
 }
 
 async function copy(text, field = '') {
@@ -295,7 +366,11 @@ function onWorkerPlatformChange() {
 }
 
 function resetProviderForm() {
-  Object.assign(pform, { name: '', platform: 'cubesandbox', endpoint: '', api_key: '', max_sandboxes: 10, proxy_node_ip: '', proxy_port: 80, sandbox_domain: 'cube.app' })
+  const first = platforms.value[0]
+  const platform = first ? first.platform : 'cubesandbox'
+  clearPlatformFields(pform)
+  Object.assign(pform, { name: '', platform, endpoint: '', api_key: '', max_sandboxes: 10, proxy_node_ip: '', proxy_port: 80, sandbox_domain: 'cube.app' })
+  fillPlatformFields(pform, platform)
   showApiKey.value = false
 }
 
@@ -308,13 +383,16 @@ function inferCubeProxy(mode) {
   } catch (_) {}
 }
 
-function openCreateProvider() {
+async function openCreateProvider() {
+  await loadPlatforms()
   resetProviderForm()
   error.value = ''
   pview.value = 'create'
 }
 
-function openEditProvider(p) {
+async function openEditProvider(p) {
+  await loadPlatforms()
+  clearPlatformFields(editForm)
   Object.assign(editForm, {
     provider_id: p.provider_id,
     name: p.name || p.platform,
@@ -327,13 +405,14 @@ function openEditProvider(p) {
     sandbox_domain: (p.extra_config && p.extra_config.sandbox_domain) || 'cube.app',
     extra_config: { ...(p.extra_config || {}) },
   })
+  fillPlatformFields(editForm, p.platform, p.extra_config || {})
   pview.value = 'edit'
 }
 
 async function saveProviderEdit() {
   busy.value = true; error.value = ''
   try {
-    const extra = { ...(editForm.extra_config || {}) }
+    const extra = platformExtra(editForm, editForm.platform)
     if (editForm.platform === 'cubesandbox') {
       if (editForm.proxy_node_ip) extra.proxy_node_ip = editForm.proxy_node_ip
       else delete extra.proxy_node_ip
@@ -385,7 +464,7 @@ async function createProvider() {
   if (!canCreateProvider.value) { setNotice('error', tr('need_fields')); return }
   busy.value = true; error.value = ''
   try {
-    const extra = {}
+    const extra = platformExtra(pform, pform.platform)
     if (pform.platform === 'cubesandbox') {
       if (pform.proxy_node_ip) extra.proxy_node_ip = pform.proxy_node_ip
       extra.proxy_port = Number(pform.proxy_port || 80)
@@ -903,7 +982,7 @@ async function cleanupMissing() {
 
   return {
     busy, rowAction, workerAction, copied, copiedField, createdWorker, installResult,
-    notice, editForm, pform, showApiKey, canCreateProvider, PLATFORM_ENDPOINTS,
+    notice, editForm, pform, platforms, loadPlatforms, showApiKey, canCreateProvider, PLATFORM_ENDPOINTS,
     wform, createProviderOptions, wEdit, workerEditTarget,
     rowMenu, rowMenuEl, riskPop, confirmDlg, jobId, job, probeJobs,
     scanActive, scanPartial, EXECUTOR_REFRESH_MS, UNCLAIMED_HINT_MS,

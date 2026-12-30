@@ -537,12 +537,21 @@ class CloudProviderBase:
                           f"without exception detail")
             self._health_cache = HealthStatus(healthy=healthy, last_check=now, reason=reason)
         except Exception as e:
+            if self._should_reraise(e):
+                raise
             reason = health_failure_reason(e, target_url=self._health_target())
             log.warning(f"[{self.provider_name}] health check failed: {reason}")
             self._health_cache = HealthStatus(healthy=False, last_check=now, reason=reason)
 
         self._health_cache_time = now
         return self._health_cache
+
+    def _should_reraise(self, exc: BaseException) -> bool:
+        """Hook: subclasses may surface contract/programming errors.
+
+        Default keeps the historical behavior (mask into unhealthy / False).
+        """
+        return False
 
     def _health_target(self) -> str:
         return ""
@@ -571,6 +580,8 @@ class CloudProviderBase:
             log.info(f"[{self.provider_name}] kill_sandbox: {sandbox_id} result={result}")
             return result
         except Exception as e:
+            if self._should_reraise(e):
+                raise
             err_str = str(e).lower()
             if "not found" in err_str or "404" in err_str or "does not exist" in err_str:
                 log.info(f"[{self.provider_name}] kill_sandbox: {sandbox_id} already gone (not found), marking as killed")
