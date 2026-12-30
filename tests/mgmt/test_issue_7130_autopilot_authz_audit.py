@@ -1,5 +1,8 @@
 """Issue #7130：autopilot 用户配置面双通道鉴权 + IDOR 归属校验 + 写面审计。
 
+主测模块为 src/domains/mgmt/routes/autopilot.py，按 tests/README.md 放在 tests/mgmt/；
+契约来源：tests/api/test_openapi.py（token_scope）、src/api/deps.py（require_no_session_token）。
+
 契约（Spec v1）：
 1. 12 个用户配置端点换成 `require_no_session_token`：tk_/tko_ → 403
    `CAPABILITY_REQUIRED`，grape_ API Key 与 Web JWT 放行；
