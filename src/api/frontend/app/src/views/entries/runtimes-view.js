@@ -3,7 +3,7 @@
   ;['bridge.css', 'ag-ui.css', 'viewcss/runtimes-view.css'].forEach(function (f) {
     var link = document.createElement('link')
     link.rel = 'stylesheet'
-    link.href = '/static-vue/assets/' + f + '?v=8616df1d'
+    link.href = '/static-vue/assets/' + f + '?v=4c602830'
     document.head.appendChild(link)
   })
 })()
