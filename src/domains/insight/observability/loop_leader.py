@@ -47,13 +47,11 @@ class LeaderLease:
     async def acquire_or_renew(self) -> bool:
         from src.kernel.lock import acquire_lock, renew_lock
         if self._leader:
-            ok = await asyncio.to_thread(renew_lock, self.lock_key, self.ttl)
-            if not ok:
-                self._leader = False
-                log.warning(f"obs leader lease lost: key={self.lock_key}")
-            return self._leader
-        acquired = await asyncio.to_thread(acquire_lock, self.lock_key, self.ttl)
-        if acquired:
+            return True
+        ok = await asyncio.to_thread(renew_lock, self.lock_key, self.ttl)
+        if not ok:
+            ok = await asyncio.to_thread(acquire_lock, self.lock_key, self.ttl)
+        if ok:
             self._leader = True
             log.info(f"obs leader acquired: key={self.lock_key} ttl={self.ttl}")
         return self._leader
@@ -86,8 +84,8 @@ class LeaderLease:
                 await self._renew_task
             except asyncio.CancelledError:
                 pass
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning(f"obs leader renew task failed: key={self.lock_key} {e}")
             self._renew_task = None
         if self._leader:
             self._leader = False

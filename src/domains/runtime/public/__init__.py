@@ -8511,6 +8511,7 @@ SANDBOX_SETUP_STATS_CODE = "SANDBOX_SETUP_STATS"
 
 def _sandbox_alert_error_rows(signature: str, cutoff: str) -> list[tuple]:
     needle = str(signature or "").lower()
+    like = f"%{needle}%"
     seen: set = set()
     out: list[tuple] = []
     with _any_cursor() as c:
@@ -8519,8 +8520,9 @@ def _sandbox_alert_error_rows(signature: str, cutoff: str) -> list[tuple]:
                 f"SELECT id, repo_key, errors FROM agent_tasks"
                 f" WHERE repo_key IS NOT NULL AND repo_key != ''"
                 f"   AND errors IS NOT NULL AND errors != ''"
-                f"   AND {column} IS NOT NULL AND {column} != '' AND {column} >= ?",
-                (cutoff,))
+                f"   AND {column} IS NOT NULL AND {column} != '' AND {column} >= ?"
+                f"   AND LOWER(errors) LIKE ?",
+                (cutoff, like))
             for task_id, repo_key, errors in (c.fetchall() or []):
                 if task_id in seen:
                     continue
