@@ -6109,15 +6109,21 @@ function submitBetaApply() {
       _showWhitelistGuidance(parts[1] || 'gitcode', parts[2] || '');
       return;
     }
-    // #4468：修复后 signup_closed 只可能在「平台未开放自助注册」时出现（未审批用户走
-    // 上面的 WHITELIST 分支带申请入口），单独给一个说明弹窗而不是一闪而过的 toast。
     if (decoded === 'signup_closed') {
-      _showSignupClosedGuidance();
+      showToast(_lt('app.login.oauth_error_signup_closed', null,
+        _langSafe() === 'en'
+          ? 'Account not activated yet; contact the administrator or apply for beta access.'
+          : '该账号尚未开通，请联系管理员或提交内测申请'), 6000);
       return;
     }
     var errorKey = 'app.login.oauth_error_' + decoded;
+    var errorFallback = decoded === 'email_not_allowed'
+      ? 'Current mailbox is not allowed for registration; an account cannot be created automatically'
+      : decoded === 'policy_unavailable'
+        ? 'Registration policy is temporarily unavailable; retry later or contact the administrator'
+        : '';
     var translated = _lt(errorKey);
-    showToast(translated && translated !== errorKey ? translated : decoded, 6000);
+    showToast(translated && translated !== errorKey ? translated : (errorFallback || decoded), 6000);
   }
 
   function _showWhitelistGuidance(platform, prefillTicket) {
@@ -6158,45 +6164,6 @@ function submitBetaApply() {
         + '<div style="display:flex;gap:8px;justify-content:center">'
           + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _lt('app.login.whitelist_apply_btn', null, _fb('申请内测', 'Apply for Beta')) + '</button>'
           + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, _fb('关闭', 'Close')) + '</button>'
-        + '</div>'
-      + '</div>';
-    document.body.appendChild(overlay);
-    overlay.addEventListener('click', function(e) { if (e.target === overlay) overlay.remove(); });
-  }
-
-  // #4468：自助注册未开放时的说明弹窗。修复后这条码只在「登录白名单开关关闭 + 注册策略
-  // 拒绝」时出现：白名单开着时，未审批的人走更早的 WHITELIST 分支（那里才有内测申请入口），
-  // 已审批的人直接建号。所以这里不能给「申请内测」按钮——白名单都没启用，批准也不生效；
-  // 只解释真实成因（注册关闭 / 邮箱不在允许范围）并指向管理员。原实现是 6s toast + 把原因
-  // 说成「域名不在白名单」，既无解释也无出口。
-  function _showSignupClosedGuidance() {
-    var _lt = function (key, vars, fallback) {
-      try {
-        if (typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') {
-          var _v = I18N.t(key, vars, fallback);
-          if (_v !== undefined && _v !== null) return _v;
-        }
-      } catch (e) {}
-      return fallback !== undefined ? fallback : '';
-    };
-    var _fb = function (zh, en) {
-      try {
-        var l = (typeof localStorage !== 'undefined' && localStorage) ? localStorage.getItem('grapeLang') : null;
-        if (!l) l = (typeof location !== 'undefined' && location && typeof location.pathname === 'string' && location.pathname.indexOf('/en') === 0) ? 'en' : 'zh';
-        return l === 'en' ? en : zh;
-      } catch (e) { return zh; }
-    };
-    var overlay = document.createElement('div');
-    overlay.id = 'signupClosedModal';
-    overlay.style.cssText = 'position:fixed;inset:0;z-index:10001;background:rgba(0,0,0,0.35);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center';
-    overlay.innerHTML =
-      '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
-        + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.signup_closed_title', null, _fb('暂未开放自助注册', 'Self-service sign-up is not available')) + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.oauth_error_signup_closed', null, _fb('当前环境未开放第三方登录自动建号：注册通道关闭，或所用邮箱不在允许注册范围内', 'Third-party sign-in cannot create an account in this environment: registration is closed, or this mailbox is outside the allowed range')) + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.signup_closed_hint', null, _fb('本环境无法自助注册，如需开通账号请联系管理员。', 'Self-registration is unavailable here; contact the administrator to have an account provisioned.')) + '</p>'
-        + '<div style="display:flex;justify-content:center">'
-          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, _fb('关闭', 'Close')) + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);

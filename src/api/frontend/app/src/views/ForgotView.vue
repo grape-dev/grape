@@ -4,6 +4,11 @@
     <h1 data-i18n="app.login.forgot_title">{{ t('app.login.forgot_title', '重置密码') }}</h1>
     <p class="subtitle" data-i18n="app.login.forgot_sub">{{ t('app.login.forgot_sub', '输入注册邮箱获取验证码') }}</p>
 
+    <div id="forgotSignupModeNotice" class="auth-signup-mode-notice" v-if="signupNoticeKey" role="status">
+      <b v-if="signupNoticeTitleKey" :data-i18n="signupNoticeTitleKey">{{ t(signupNoticeTitleKey) }}</b>
+      <span :data-i18n="signupNoticeKey">{{ t(signupNoticeKey) }}</span>
+    </div>
+
     <div class="step-items" id="stepIndicator" v-show="stepsVisible">
       <div :class="stepClass(1)" id="dot1">
         <div class="step-item-circle">1</div>
@@ -58,6 +63,9 @@
 
     <!-- Step 2：验证码 + 新密码 -->
     <div id="forgotStep2" class="auth-panel" v-show="emailConfigured && step === 2">
+      <p id="forgotCodeSentHint" data-i18n="app.login.forgot_code_sent_hint" style="margin: 0 0 12px; font-size: 12px; color: var(--t2, #6e6e73); line-height: 1.5">
+        {{ t('app.login.forgot_code_sent_hint') }}
+      </p>
       <form @submit.prevent="resetPassword">
         <div class="field-group">
           <label class="field-label" for="forgotEmailDisplay" data-i18n="app.login.email">邮箱</label>
@@ -163,6 +171,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { useSignupMode } from '../composables/useSignupMode.js'
 
 const G = window
 const Auth = G.Auth
@@ -170,6 +179,7 @@ const API = G.API
 const logoUrl = '/static/img/grape-logo.jpg?v=1'
 
 const emailConfigured = ref(typeof G.__EMAIL_CONFIGURED__ !== 'undefined' ? !!G.__EMAIL_CONFIGURED__ : false)
+const { signupMode, signupClosed, signupNoticeTitleKey: signupNoticeTitleKeyRaw, signupNoticeKey: signupNoticeKeyRaw, reconcileSignupMode } = useSignupMode()
 const step = ref(emailConfigured.value ? 1 : 0)
 const lang = ref((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
 
@@ -180,6 +190,8 @@ function t(key, fallback) {
 }
 
 const stepsVisible = computed(() => emailConfigured.value && step.value !== 3)
+const signupNoticeTitleKey = computed(() => (emailConfigured.value ? signupNoticeTitleKeyRaw.value : ''))
+const signupNoticeKey = computed(() => (emailConfigured.value ? signupNoticeKeyRaw.value : ''))
 function stepClass(n) {
   if (step.value > n) return 'step-item done'
   if (step.value === n) return 'step-item active'
@@ -223,7 +235,7 @@ function sendForgotCode() {
   API.post('/auth/forgot-password/send-code', { email: e })
     .then(() => {
       Auth.setBtnLoading(btn, false)
-      Auth.showToast(t('app.login.toast_code_sent', '验证码已发送') + ' ' + e)
+      Auth.showToast(t('app.login.forgot_code_sent_hint'))
       step.value = 2
       const disp = $('forgotEmailDisplay')
       if (disp) disp.value = e
@@ -241,7 +253,7 @@ function resendForgotCode() {
   const e = ($('forgotEmail') || {}).value.trim()
   API.post('/auth/forgot-password/send-code', { email: e })
     .then(() => {
-      Auth.showToast(t('app.login.toast_code_resent', '验证码已重新发送'))
+      Auth.showToast(t('app.login.forgot_code_sent_hint'))
       Auth.startCountdown('forgotResendBtn')
     })
     .catch((err) => Auth.showToast((err && err.message) || t('app.login.toast_send_failed', '发送失败')))
@@ -291,11 +303,12 @@ function resetPassword() {
 
 onMounted(() => {
   if (G.I18N && G.I18N.applyI18nToDOM) G.I18N.applyI18nToDOM()
+  reconcileSignupMode(API)
   if (emailConfigured.value) {
     const el = $('forgotEmail')
     if (el) setTimeout(() => el.focus(), 50)
   }
 })
 
-defineExpose({ step })
+defineExpose({ step, signupMode })
 </script>

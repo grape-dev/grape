@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #6633: human-in-the-loop approval for agent Issue reopen",
-  "source_commit": "db1192c176"
+  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312); context scope discovery endpoint (context_scopes)",
+  "source_commit": "712f196e54"
 }

@@ -39,6 +39,9 @@ Status legend: `<undecided: ...>` means no final source has been established and
 | `MYSQL_COMPAT_MULTIROW_MIN_ROWS` | 8 | environment | Provisional minimum row count for multi-row INSERT expansion | Measured round-trip vs packet-size tradeoff on target MySQL deployments |
 | `MYSQL_COMPAT_MAX_PARAMS` | 1000 | environment | Provisional parameter budget per expanded INSERT | MySQL deployment placeholder limit and packet-size measurements |
 | `GRAPE_CONTEXT_RELEVANCE_CACHE_SECONDS` | 5 s | environment | Event-process cache for configured target-bindings check; collapses burst webhooks to one management query per window | Target-config propagation delay requirement versus webhook query load |
+| `GRAPE_CONTEXT_SCOPE_DISCOVERY_CACHE_SECONDS` | 5 s | environment | Provisional candidate scope cache TTL for `GET /api/context/scopes` | Membership-change propagation delay versus discovery query load |
+| `GRAPE_CONTEXT_SCOPE_DISCOVERY_CACHE_MAX` | 1024 | environment | Provisional bound for candidate scope cache entries | Concurrent-user count and per-user membership fan-out distribution |
+| `GRAPE_CONTEXT_LLM_MAX_CLAIMS` | 0 (unlimited) | environment | Claim-count cap for issue extraction; `0` keeps every extracted claim statement | Claim count distribution per issue and evidence artifact size budget |
 | `_CONFIRM_ATTEMPTS` / `_CONFIRM_INTERVAL_SECONDS` | 5 / 1 s | code constant | Bounded read-after-merge confirmation | VCS default-branch visibility lag after merge |
 | Linked PR pagination (`max_pages=2`) | 2 pages | code constant | Bound on upstream reads | Linked PR page distribution per issue |
 | `GITHUB_GET_ATTEMPTS` | `<undecided: 需要上游 GitHub 错误率/限流配额与重试收益测量>` | `GITHUB_GET_ATTEMPTS` | Placeholder only; unset disables retries (single upstream attempt) | Sustained upstream GitHub error rate, rate-limit quota, and retry gain measurement |

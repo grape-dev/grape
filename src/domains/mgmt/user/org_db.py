@@ -346,6 +346,57 @@ def get_org_member_pairs_map(org_ids, user_ids, *, strict: bool = False) -> set[
     return out
 
 
+def repo_org_ids(repo_key: str) -> list[str]:
+    rk = str(repo_key or "").strip()
+    if not rk:
+        return []
+    from src.kernel.repo_key import canonical_repo_key, repo_key_casefold, to_repo_key
+    from src.kernel.bulk_read import reader
+
+    canonical = canonical_repo_key(to_repo_key(rk))
+    folded = repo_key_casefold(canonical)
+    ids: list[str] = []
+    try:
+        with reader("mgmt") as c:
+            c.execute("SELECT COALESCE(org_id,'') FROM managed_repos WHERE repo_key=?", (canonical,))
+            row = c.fetchone()
+            if not row:
+                c.execute(
+                    "SELECT COALESCE(org_id,'') FROM managed_repos WHERE LOWER(repo_key)=?",
+                    (folded,),
+                )
+                row = c.fetchone()
+            if row and str(row[0] or "").strip() not in ("", "0"):
+                ids.append(str(row[0]).strip())
+    except Exception as e:
+        log.warning(f"repo_org_ids managed_repos lookup failed repo={rk}: {e}")
+    for org_id in get_org_ids_by_repo_key(canonical):
+        if org_id not in ids:
+            ids.append(org_id)
+    try:
+        with reader("mgmt") as c:
+            c.execute(
+                "SELECT DISTINCT org_id FROM grape_t_org_repo_map "
+                "WHERE repo_key=? AND COALESCE(org_id,'')<>''",
+                (canonical,),
+            )
+            rows = c.fetchall() or []
+            if not rows:
+                c.execute(
+                    "SELECT DISTINCT org_id FROM grape_t_org_repo_map "
+                    "WHERE LOWER(repo_key)=? AND COALESCE(org_id,'')<>''",
+                    (folded,),
+                )
+                rows = c.fetchall() or []
+            for row in rows:
+                org_id = str(row[0] or "").strip()
+                if org_id and org_id != "0" and org_id not in ids:
+                    ids.append(org_id)
+    except Exception as e:
+        log.debug(f"repo_org_ids org_repo_map lookup skipped repo={rk}: {e}")
+    return ids
+
+
 def list_user_orgs(user_id: str) -> list[dict]:
     from src.kernel.bulk_read import reader
     with reader("mgmt") as c:

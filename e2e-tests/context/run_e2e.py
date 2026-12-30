@@ -46,6 +46,8 @@ TOKEN_U1 = "grape_ctxe2eu1token"
 TOKEN_U2 = "grape_ctxe2eu2token"
 TOKEN_U3 = "grape_ctxe2eu3token"
 SCOPE = "repo:gitcode:acme/demo"
+ORG_ID = "ctx-e2e-org"
+ORG_SCOPE = f"org:{ORG_ID}"
 
 
 def _sha256(value: str) -> str:
@@ -150,13 +152,18 @@ def _seed(env: dict, configs_dir: str) -> None:
     sql = f"""
 DELETE FROM user_repos WHERE user_id IN ('u1','u2','u3');
 DELETE FROM managed_repos WHERE repo_key='gitcode:acme/demo';
+DELETE FROM org_member WHERE org_id='{ORG_ID}';
+DELETE FROM organization WHERE id='{ORG_ID}';
 DELETE FROM api_tokens WHERE name IN ('ctx-u1','ctx-u2','ctx-u3');
 DELETE FROM grape_t_repo_credentials WHERE repo_key='gitcode:acme/demo';
 INSERT IGNORE INTO grape_accounts (id, username, status, token_version, password_hash)
  VALUES ('u1','ctxu1',1,0,''),('u2','ctxu2',1,0,''),('u3','ctxu3',1,0,'');
+INSERT INTO organization (id, name, slug, owner_id, is_personal)
+ VALUES ('{ORG_ID}','Context E2E Org','{ORG_ID}','u1',0);
+INSERT INTO org_member (org_id, user_id, role) VALUES ('{ORG_ID}','u1','owner'),('{ORG_ID}','u2','member');
 INSERT INTO managed_repos
- (repo_key, repo_owner, repo_name, full_name, webhook_id, webhook_secret, bot_gitcode_token, bot_username, host_user_id, bot_token_status)
- VALUES ('gitcode:acme/demo','acme','demo','acme/demo',0,'wh-secret-1','vcs-bot-token','my_grape_bot','', '');
+ (repo_key, repo_owner, repo_name, full_name, webhook_id, webhook_secret, bot_gitcode_token, bot_username, host_user_id, bot_token_status, org_id)
+ VALUES ('gitcode:acme/demo','acme','demo','acme/demo',0,'wh-secret-1','vcs-bot-token','my_grape_bot','', '', '{ORG_ID}');
 INSERT INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join)
  VALUES ('u1','gitcode:acme/demo','acme','demo',1,1),('u2','gitcode:acme/demo','acme','demo',1,1);
 INSERT INTO api_tokens (user_id, token_sha256, name, scopes, revoked)
@@ -231,9 +238,23 @@ def _wait_version(version: int) -> dict:
     raise AssertionError(f"context version {version} was not published")
 
 
+def _wait_api(timeout: float = 120.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            status, _body = _call("GET", "/api/context/capabilities")
+            if status == 200:
+                return
+        except Exception:
+            pass
+        time.sleep(1)
+    raise AssertionError("context API did not become ready")
+
+
 def _run_checks() -> dict:
     result: dict = {}
 
+    _wait_api()
     status, caps = _call("GET", "/api/context/capabilities")
     _assert(status == 200 and caps.get("max_budget") == 32, "capabilities failed")
     _assert(caps.get("api_version") == "v1" and "v1" in (caps.get("supported_versions") or []), "capabilities missing ACI version")
@@ -299,6 +320,16 @@ def _run_checks() -> dict:
         None,
     )
     _assert(read_item and read_item.get("result_count") == 1, "access ledger read detail missing")
+    status, evidence = _call(
+        "GET",
+        f"/api/context/read?scope={SCOPE}&unit_key=issue:88&view=evidence&version={version}&clearance=team",
+    )
+    _evidence_doc = json.loads(evidence.get("content", "{}"))
+    _assert(status == 200
+            and any(c.get("id") == "claim:issue:88:1"
+                    and c.get("statement") == "退款重试改用指数退避"
+                    for c in (_evidence_doc.get("claims") or [])),
+            "issue evidence artifact failed")
     status, issue_claim = _call(
         "POST", "/api/context/claim-state",
         body={
@@ -499,6 +530,57 @@ def _run_checks() -> dict:
     )
     _assert(status == 200 and not access_denied.get("items"), "non-reviewer access lookup must be empty")
 
+    status, bad_scope = _call(
+        "POST", "/api/context/resolve", body={"scope": "team:not-a-scope", "clearance": "team"},
+    )
+    _assert(status == 400 and bad_scope.get("detail", {}).get("error_code") == "INVALID_SCOPE",
+            "invalid scope shape must be 400")
+    status, org_upload = _call(
+        "POST", "/api/context/upload",
+        body={"scope": ORG_SCOPE, "unit_key": "doc:org-handbook", "title": "org handbook",
+              "content": "org handbook", "visibility": "team", "idem_key": "org-scope-upload-1",
+              "clearance": "team"},
+    )
+    _assert(status == 200 and org_upload.get("outcome") == "ok", "org scope upload failed")
+    status, org_state = _call(
+        "POST", "/api/context/resolve", body={"scope": ORG_SCOPE, "clearance": "team"},
+    )
+    _assert(status == 200 and org_state.get("current_version") == org_upload["version"],
+            "org scope resolve failed")
+    org_version = org_state["current_version"]
+    status, member_read = _call(
+        "GET",
+        f"/api/context/read?scope={ORG_SCOPE}&unit_key=doc:org-handbook&view=source"
+        f"&version={org_version}&clearance=team",
+        token=TOKEN_U2,
+    )
+    _assert(status == 200 and member_read.get("content") == "org handbook",
+            "org member read must be 200")
+    status, outsider_read = _call(
+        "GET",
+        f"/api/context/read?scope={ORG_SCOPE}&unit_key=doc:org-handbook&view=source"
+        f"&version={org_version}&clearance=team",
+        token=TOKEN_U3,
+    )
+    _assert(status == 404, "non-member org read must be 404")
+    status, member_upload = _call(
+        "POST", "/api/context/upload", token=TOKEN_U2,
+        body={"scope": ORG_SCOPE, "unit_key": "doc:member", "title": "member",
+              "content": "member", "visibility": "team", "idem_key": "org-scope-upload-2",
+              "clearance": "team"},
+    )
+    _assert(status == 403, "org member upload must be 403")
+
+    status, scopes_u1 = _call("GET", "/api/context/scopes?limit=1")
+    _assert(status == 200 and len(scopes_u1.get("items", [])) == 1 and scopes_u1.get("has_more"),
+            "scope discovery first page failed")
+    status, scopes_u3 = _call("GET", "/api/context/scopes?limit=10", token=TOKEN_U3)
+    _assert(status == 200 and not scopes_u3.get("items"), "outsider scope discovery must be empty")
+    status, scopes_page2 = _call(
+        "GET", f"/api/context/scopes?limit=1&cursor={scopes_u1['next_cursor']}")
+    _assert(status == 200 and scopes_page2.get("items")
+            and scopes_page2["items"][0]["scope"] != scopes_u1["items"][0]["scope"],
+            "scope discovery second page failed")
 
     result["checks"] = "ok"
     return result

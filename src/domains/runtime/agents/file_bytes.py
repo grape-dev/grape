@@ -95,6 +95,8 @@ def encode_content(content: str) -> bytes:
 
 
 def decode_content(data: bytes) -> str:
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", "surrogateescape")
     return data.decode("utf-8", "surrogateescape")
 
 

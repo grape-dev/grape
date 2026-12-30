@@ -39,3 +39,11 @@ class TestWorkerDepsListsSync:
         assert not extra, (
             f"{script} bash WORKER_DEPS carries entries absent from "
             f"worker_package.WORKER_DEPS: {sorted(extra)}")
+
+
+class TestWorkerManifestImportClosure:
+    def test_manifest_covers_manifest_imports(self):
+        missing = wp.worker_manifest_import_closure()
+        assert not missing, (
+            "worker_package: MANIFEST 未覆盖顶层依赖模块: " + ", ".join(
+                f"{src} -> {dotted} -> {rel}" for src, dotted, rel in missing))

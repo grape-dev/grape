@@ -53,6 +53,22 @@ def test_compute_skill_hash_is_bom_insensitive(tmp_path):
     assert _compute_skill_hash(str(with_bom)) == _compute_skill_hash(str(without_bom))
 
 
+def test_binary_extension_without_nul_keeps_bom(tmp_path):
+    skill_dir = _make_skill_dir(tmp_path / "dir", with_bom=True)
+    (skill_dir / "asset.bin").write_bytes(BOM + b"\x01\x02")
+    (skill_dir / "UPPER.BIN").write_bytes(BOM + b"hello")
+
+    changed = _normalize_skill_dir_bom(str(skill_dir))
+    assert changed == 2, f"only SKILL.md + notes.txt should be rewritten, got {changed}"
+    assert (skill_dir / "asset.bin").read_bytes() == BOM + b"\x01\x02"
+    assert (skill_dir / "UPPER.BIN").read_bytes() == BOM + b"hello"
+
+    plain_dir = _make_skill_dir(tmp_path / "plain", with_bom=False)
+    (plain_dir / "asset.bin").write_bytes(b"\x01\x02")
+    (plain_dir / "UPPER.BIN").write_bytes(b"hello")
+    assert _compute_skill_hash(str(skill_dir)) != _compute_skill_hash(str(plain_dir))
+
+
 def test_pack_skill_zip_has_no_bom_after_normalize(tmp_path):
     skill_dir = _make_skill_dir(tmp_path, with_bom=True)
     _normalize_skill_dir_bom(str(skill_dir))
