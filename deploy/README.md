@@ -757,6 +757,30 @@ include conf.d/nginx-grape-proxy-mark.inc;   # proxy_set_header X-Grape-Proxy-Ma
 3. **部署次序**：先刷新网关模板并 `nginx -t && nginx -s reload`（每个 `proxy_pass`
    location 均覆写 XFF 并带标记头片段），再发布应用；升级安装脚本写入 mark 后重启应用。
 
+## 代理头信任收紧与 authz `/v1/*` 默认 fail-closed（Issue #8105）
+
+- **环回判定不再采信转发头**：`src/api/server_common.py` 的 `is_loopback()` / `is_direct_loopback()`
+  仅当 TCP 直连对端为回环地址**且**请求不带 `X-Forwarded-For` / `X-Real-IP` 时才为真；
+  `/health` `/healthz` `/readyz` `/health/realtime` 与 `InternalAuthMiddleware` 均基于该判定。
+  单机模式未配置 `SERVICE_SECRET` 时直连环回免密可用，带任意转发头一律 403；配置了
+  `SERVICE_SECRET` 时始终校验 `X-Service-Token`。
+- **uvicorn 不从转发头改写对端**：`deploy/docker-compose.yml` 四个应用服务与单容器
+  `deploy/Dockerfile` 均固定 `--no-proxy-headers`（Issue #6992），不写 `--forwarded-allow-ips=*`。
+  仅当显式传入 `--proxy-headers` 时，`deploy/hosted/entrypoint.sh` 按
+  `GRAPE_FORWARDED_ALLOW_IPS`（默认 `127.0.0.1`）补 `--forwarded-allow-ips`，不得使用通配。
+- **四份 nginx 模板逐 location 写全覆盖式转发头**：每个 `proxy_pass` location 均显式写
+  `X-Forwarded-For $remote_addr`、`X-Real-IP $remote_addr`、`X-Forwarded-Proto $scheme`、
+  `X-Forwarded-Host $host`（nginx `proxy_set_header` 按层级整体覆盖，缺行不能靠 server 级兜底）；
+  逐模板校验：`pytest tests/contracts/test_issue_3847_gateway_graceful.py -k forwarded_headers`。
+- **authz `/v1/*` 默认 fail-closed**：未配置 `GRAPE_AUTHZ_TOKEN` 时返回 503，令牌比较使用
+  `hmac.compare_digest`；仅显式设置 `GRAPE_AUTHZ_ALLOW_LOOPBACK=1` 且为真实直连环回
+  （不带 `X-Forwarded-For` / `X-Real-IP`）时允许免令牌调试。上线前在仓库根 `.env`
+  （Compose 经 `env_file`；systemd 经 `/etc/grape/grape.env`）配置强随机 `GRAPE_AUTHZ_TOKEN`，
+  调用方以 `X-Authz-Token` 携带同一值；见 `.env.example`。
+- **健康面**：authz `GET /health` 不经过 `require_service`，未配令牌仍返回 200；
+  应用侧 `/health` `/healthz` `/readyz` 只接受直连环回（经 nginx 携带转发头返回 403），
+  故容器/主机健康检查必须直连后端端口（如 `http://127.0.0.1:38080/api/health`），不得走网关入口。
+
 ## 网关通用防护：per-IP 限流 + 扫描特征直拦 + 4xx 降噪（Issue #4181）
 
 事故（2026-11-24 10:59:54–11:00:31 CST）：单 IP `203.0.113.44` 在 37 秒内打 1,334 次

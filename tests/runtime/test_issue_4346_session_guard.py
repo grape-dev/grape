@@ -543,8 +543,10 @@ def test_completed_task_clears_session_circuit(monkeypatch):
 
 class TestProviderCheck:
     def test_missing_config_is_skipped_not_rejected(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "nohome"))
+        home = tmp_path / "nohome"
+        monkeypatch.setenv("HERMES_HOME", str(home))
         env = {k: "" for k in provider_check._ENV_KEY_NAMES}
+        env["HERMES_HOME"] = str(home)
         res = provider_check.validate_engine_llm_provider("hermes-cred0", env=env)
         assert res["ok"] is True and res["source"] == "no_config"
 
@@ -553,13 +555,15 @@ class TestProviderCheck:
         cfg.write_text("model:\n  default: m\n", encoding="utf-8")
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         env = {k: "" for k in provider_check._ENV_KEY_NAMES}
+        env["HERMES_HOME"] = str(tmp_path)
         res = provider_check.validate_engine_llm_provider("hermes-cred0", env=env)
         assert res["ok"] is False, res
         assert "not usable" in res["reason"]
 
     def test_env_key_allows_missing_config(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "nohome"))
-        env = {"HERMES_API_KEY": "k-test"}
+        home = tmp_path / "nohome"
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        env = {"HERMES_API_KEY": "k-test", "HERMES_HOME": str(home)}
         res = provider_check.validate_engine_llm_provider("hermes-cred0", env=env)
         assert res["ok"] is True and res["source"] == "no_config"
         assert "HERMES_API_KEY" in res["reason"]

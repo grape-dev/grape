@@ -5,26 +5,24 @@ import pytest
 
 
 class TestC2TrustedHosts:
-    def test_c2_no_forwarded_host_without_whitelist(self):
+    def test_c2_no_trusted_hosts_rejects_host_and_forwarded(self):
         from src.domains.mgmt.user.db import detect_webhook_from_host
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TRUSTED_HOSTS", None)
-            r = detect_webhook_from_host("1.2.3.4:3000", "evil.com", "http")
-            assert r == "http://1.2.3.4:3000/webhook/gitcode", \
-                "C2: X-Forwarded-Host 在未设白名单时被采信（伪造风险）"
+            assert detect_webhook_from_host("1.2.3.4:3000", "evil.com", "http") == ""
+            assert detect_webhook_from_host("1.2.3.4:3000", "", "http") == ""
 
-    def test_c2c_known_proto_gap(self):
+    def test_c2c_no_trusted_hosts_rejects_forwarded_proto(self):
         from src.domains.mgmt.user.db import detect_webhook_from_host
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TRUSTED_HOSTS", None)
-            r = detect_webhook_from_host("1.2.3.4:3000", "evil.com", "https")
-            assert r == "https://1.2.3.4:3000/webhook/gitcode"
+            assert detect_webhook_from_host("1.2.3.4:3000", "evil.com", "https") == ""
 
     def test_c2b_whitelist_enables_forwarded_host(self):
         from src.domains.mgmt.user.db import detect_webhook_from_host
         with patch.dict(os.environ, {"TRUSTED_HOSTS": "example.com"}):
-            r = detect_webhook_from_host("internal:3000", "x.example.com", "https")
-            assert r == "https://x.example.com/webhook/gitcode"
+            r = detect_webhook_from_host("internal:3000", "example.com", "https")
+            assert r == "https://example.com/webhook/gitcode"
             r2 = detect_webhook_from_host("internal:3000", "evil.com", "https")
             assert r2 == "", "C2b: 白名单外 forwarded host 应被拒绝"
 
@@ -45,6 +43,7 @@ class TestC3AdminDefaultPassword:
 
 class TestC4EmailDegradation:
     def test_c4_send_code_degrades_gracefully(self):
+        from fastapi import HTTPException
         from src.domains.mgmt.routes.grape_auth import register_send_code
         from src.domains.mgmt.auth import email_service
         body = MagicMock()
@@ -53,10 +52,11 @@ class TestC4EmailDegradation:
         request = MagicMock()
         with patch.object(email_service, "is_email_configured", return_value=False), \
              patch("src.domains.mgmt.routes.grape_auth._get_client_ip", return_value="1.2.3.4"):
-            r = register_send_code(body, request)
-        assert r.get("error_code") == "EMAIL_NOT_CONFIGURED"
-        assert "username and password" in r.get("message", ""), \
-            "C4: 降级消息必须引导直接注册（Issue #372 R7 文案契约）"
+            with pytest.raises(HTTPException) as ei:
+                register_send_code(body, request)
+        assert ei.value.status_code == 503
+        assert ei.value.detail.get("error_code") == "EMAIL_NOT_CONFIGURED"
+        assert "not configured" in ei.value.detail.get("message", "").lower()
 
     def test_c4b_verify_creates_account_without_email(self):
         from src.domains.mgmt.routes import grape_auth

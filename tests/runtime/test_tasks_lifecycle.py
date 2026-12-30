@@ -201,7 +201,7 @@ class TestResumeTask:
         tid = _insert_task(status='active', issue_number=120)
         r = client.post(f"/api/issues/{tid}/resume", headers=_headers)
         assert r.status_code == 400
-        assert "仅已取消需求可恢复" in r.json()["detail"]["message"]
+        assert "仅已取消、失败或等待输入的需求可恢复（当前状态：active）" in r.json()["detail"]["message"]
 
     def test_resume_cancelled_task(self):
         _clean()

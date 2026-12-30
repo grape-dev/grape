@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from typing import Any
 
 from src.kernel.config import log
@@ -32,10 +34,16 @@ HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
 HANDOFF_RESUME_CODE = "HANDOFF_RESUME"
 HANDOFF_RESUME_SKIPPED_CODE = "HANDOFF_RESUME_SKIPPED"
 HANDOFF_RECOVERED_CODE = "HANDOFF_RECOVERED"
+# Issue #7760：等待后台命令等中间态流结束的续跑标记（与缺交接续跑分离，
+# 不计入交接校验次数；后续真正完成仍可走一次缺交接续跑）。
+INTERMEDIATE_RESUME_CODE = "STREAM_INTERMEDIATE_RESUME"
+# transient_retry 裁剪窗口必须保活的交接条目码（errors 只留 5 槽，计数/标记
+# 被挤出 = 续跑闸门失效；_pin_codes 经此单一事实源取值）。
 HANDOFF_CARRY_CODES = frozenset({
     HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE,
     HANDOFF_RESUME_CODE, HANDOFF_RESUME_SKIPPED_CODE,
     HANDOFF_RECOVERED_CODE,
+    INTERMEDIATE_RESUME_CODE,
 })
 ESCALATE_AT = 2
 
@@ -46,6 +54,7 @@ RESUME_SKIP_REASONS = (
     "status_not_active",
     "requeue_failed",
 )
+
 
 
 def _rt():
@@ -245,20 +254,161 @@ def _commands(repo_key: str, ident: str) -> list[str]:
     return [a2a, pending, awaiting]
 
 
-def _guidance(node_id: str) -> str:
-    """缺交接的续跑指引：下一棒交给谁由 agent 判断，出口之一是把决定权交给人。"""
-    return (
-        f"[交接校验] 本任务（节点 {node_id or '-'}）已经收尾，但没有检测到任何交接动作。"
-        "下一棒不会自己启动，直接结束 = 这条链停在这里。\n"
-        "下一棒交给谁由你判断，平台不替你指定；确实没有后续动作时，就交给人来收尾。\n"
-        "结束前必须完成下面三选一：\n"
+def _guidance(node_id: str, *, intermediate: bool = False) -> str:
+    """续跑指引：缺交接时给出交接三出口；中间态结束时先续接原任务。"""
+    exits = (
         "  1) 交下一棒（推荐）：调用 grape a2a handoff，agent 填你判断的下一站；\n"
         "     若返回 skipped（下游在跑/门禁拦截），不要重试，直接做 2)。\n"
         "  2) 挂待审核：grape issues pending-review，把后续决定交给人——\n"
         "     是否继续推进、是否结束本单，都由负责人定，写清需要人确认什么；\n"
         "  3) 挂待澄清：grape issues awaiting-input，写清需要用户回答什么才能继续。\n"
+    )
+    if intermediate:
+        return (
+            f"[续跑续接] 上一轮执行（节点 {node_id or '-'}）在任务尚未完成时结束，"
+            "例如仍在等待后台命令；平台没有收到交接动作，也没有把任务判为完成。"
+            "上一轮的工作区与进度快照已保留，请接着原任务继续，不要重做已完成部分。\n"
+            "确认任务真正完成后，再按下面三选一完成交接：\n" + exits +
+            "在此之前继续原任务，不要把未完成状态直接挂待审核。"
+        )
+    return (
+        f"[交接校验] 本任务（节点 {node_id or '-'}）已经收尾，但没有检测到任何交接动作。"
+        "下一棒不会自己启动，直接结束 = 这条链停在这里。\n"
+        "下一棒交给谁由你判断，平台不替你指定；确实没有后续动作时，就交给人来收尾。\n"
+        "结束前必须按下面三选一完成交接：\n" + exits +
         "现在不要结束本次会话，先执行上面其中一条命令。"
     )
+
+
+# 等待后台命令的中间态流结束信号：模型已输出进度说明但任务未完成（无结构化收尾）。
+_INTERMEDIATE_TEXT_PATTERNS = (
+    re.compile(r"(?:仍在|正在|继续).{0,24}(?:后台|运行|执行|安装|构建|等待)", re.I),
+    re.compile(r"后台.{0,24}(?:进行|运行|执行|安装|构建|任务)", re.I),
+    re.compile(r"(?:完成后|稍后|待.{0,12}完成).{0,12}(?:继续|接着|再)", re.I),
+    re.compile(
+        r"\b(?:in\s+the\s+background|running\s+in\s+(?:the\s+)?background|"
+        r"still\s+(?:running|installing|building|executing)|"
+        r"will\s+continue|continue\s+after|waiting\s+for\s+\S+\s+to\s+"
+        r"(?:finish|complete)|once\s+\S+\s+completes|while\s+\S+\s+"
+        r"(?:runs|installs|builds))\b",
+        re.I,
+    ),
+)
+_PREMATURE_END_MARK = "[PREMATURE_END_TURN]"
+_FINAL_SEGMENT_MARKERS = re.compile(
+    r"(?:任务已完成|实现已完成|已完成实现|全部完成|已全部完成|交付完成|"
+    r"已提交\s*PR|全部测试通过|已通过全部测试|结论[:：]|"
+    r"\b(?:task\s+completed?|all\s+done|completed\s+successfully)\b)", re.I)
+
+
+def is_intermediate_stream_end(result_text: str = "", *, structured_output=None,
+                               exit_code=0, task_errors=None) -> bool:
+    """流结束是否属于「中间态」（等待后台命令/疑似提前结束）而非任务真正完成。
+
+    中间态不进入缺交接校验回队（不以「任务已收尾」启动新一轮），改为续接原任务。
+    结构化完成记录优先判完成；PREMATURE_END 标记或明确的等待后台/稍后继续进度
+    文案判中间态，但带明确终态结论的句段不按进度文案误判。失败退出（非 0）不归此路径。
+    """
+    if exit_code not in (0, None):
+        return False
+    if isinstance(structured_output, dict) and (
+            structured_output.get("actions") or structured_output.get("conclusion")):
+        return False
+    text = str(result_text or "")
+    if _PREMATURE_END_MARK in text:
+        return True
+    for entry in (task_errors or []):
+        try:
+            raw = (entry if isinstance(entry, str)
+                   else json.dumps(entry, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            raw = str(entry)
+        if _PREMATURE_END_MARK in raw or "premature_end" in raw:
+            return True
+    for seg in re.split(r"[。！？!?\n]+", text):
+        if not seg.strip() or _FINAL_SEGMENT_MARKERS.search(seg):
+            continue
+        if any(_p.search(seg) for _p in _INTERMEDIATE_TEXT_PATTERNS):
+            return True
+    return False
+
+
+def _has_intermediate_marker(task: dict, row_errors=None) -> bool:
+    entries = _error_entries(row_errors if row_errors is not None
+                             else (task or {}).get("errors"))
+    return any(isinstance(e, dict) and e.get("error_code") == INTERMEDIATE_RESUME_CODE
+               for e in entries)
+
+
+def _intermediate_attempt(task: dict, row_errors=None) -> int:
+    entries = _error_entries(row_errors if row_errors is not None
+                             else (task or {}).get("errors"))
+    attempt = 0
+    for e in entries:
+        if isinstance(e, dict) and e.get("error_code") == INTERMEDIATE_RESUME_CODE:
+            try:
+                attempt = max(attempt, int(e.get("attempt") or 0))
+            except (TypeError, ValueError):
+                attempt = max(attempt, 1)
+    return attempt
+
+
+# 中间态续接次数上限（防识别过宽无限回队；超限后交给缺交接闸门收口）。
+# Env GRAPE_MAX_INTERMEDIATE_RESUMES overrides (default 3).
+# Decided: 对齐既有任务恢复上限 3（runtime.py:3487 RECOVER_MAX_ATTEMPTS），调整走 env。
+# See docs/issue-7793/pending-values.md.
+MAX_INTERMEDIATE_RESUMES = 3
+_mir_raw = os.environ.get("GRAPE_MAX_INTERMEDIATE_RESUMES")
+if _mir_raw and str(_mir_raw).strip():
+    try:
+        _mir_val = int(float(_mir_raw))
+    except (TypeError, ValueError, OverflowError):
+        log.warning(f"GRAPE_MAX_INTERMEDIATE_RESUMES={_mir_raw!r} is not numeric, using 3")
+    else:
+        if _mir_val < 1:
+            log.warning(f"GRAPE_MAX_INTERMEDIATE_RESUMES={_mir_raw!r} < 1, using 1")
+            _mir_val = 1
+        MAX_INTERMEDIATE_RESUMES = _mir_val
+
+
+def _skill_context_text(task: dict, row: dict) -> str:
+    agent = str((row or {}).get("agent_type") or (task or {}).get("agent_type") or "")
+    skill = str((row or {}).get("skill") or (task or {}).get("skill") or "")
+    repo = _repo_full(str((task or {}).get("repo_key") or ""))
+    ident = _issue_ident((task or {}).get("issue_id"))
+    bits = []
+    if agent:
+        bits.append(f"节点={agent}")
+    if skill:
+        bits.append(f"技能={skill}")
+    if repo:
+        bits.append(f"仓库={repo}")
+    if ident:
+        bits.append(f"Issue=#{ident}")
+    return ("[任务上下文] " + "；".join(bits) + "。") if bits else ""
+
+
+def _compose_resume_prompt(task: dict, row: dict, guidance: str, *,
+                           intermediate: bool = False) -> str:
+    """续跑 prompt = 原任务 prompt + 技能上下文 + 续跑指引（指引只追加不替换）。"""
+    original = str((row or {}).get("prompt") or (task or {}).get("prompt") or "")
+    if guidance and guidance in original:
+        return original
+    parts = []
+    if original.strip():
+        parts.append(original.rstrip())
+    ctx = _skill_context_text(task, row)
+    if ctx:
+        parts.append(ctx)
+    if not parts:
+        parts.append("[原任务] 继续完成上一轮未完成的任务。")
+    if intermediate:
+        parts.append(
+            "上一轮执行尚未完成（例如等待后台命令），工作区与进度快照已保留；"
+            "请从已有进度继续，不要重做已完成部分。")
+    if guidance:
+        parts.append(guidance)
+    return "\n\n".join(parts)
 
 
 def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
@@ -588,12 +738,13 @@ def _task_row(task_id: str) -> dict:
     db, _lock = _rt()
     row = db.cursor().execute(
         "SELECT id, status, runtime_id, runtime_session_id, issue_session_id, "
-        "errors, started_at, agent_type, repo_key FROM agent_tasks WHERE id=?",
+        "errors, started_at, agent_type, repo_key, prompt, skill FROM agent_tasks "
+        "WHERE id=?",
         (task_id,)).fetchone()
     if not row:
         return {}
     cols = ("id", "status", "runtime_id", "runtime_session_id", "issue_session_id",
-            "errors", "started_at", "agent_type", "repo_key")
+            "errors", "started_at", "agent_type", "repo_key", "prompt", "skill")
     return dict(zip(cols, row))
 
 
@@ -670,6 +821,50 @@ def _issue_session_pointer(task: dict, row: dict) -> str:
         return row.get("runtime_session_id") or ""
 
 
+def _make_resume_precheck(task: dict, task_id: str, svc, db):
+    """回队前终检（会话占用/交棒已完成），供 requeue_task 在锁内调用。
+
+    返回 (precheck, state)：state["reason"] 记录拒绝原因，交给调用方区分
+    session_busy / handoff_ok / requeue_failed。
+    """
+    state = {"reason": ""}
+
+    def _precheck() -> bool:
+        if not _session_free(svc, task_id, db):
+            state["reason"] = "session_busy"
+            return False
+        rep = check_task_handoff(task)
+        if str(rep.get("status") or "") == STATUS_OK:
+            state["reason"] = "handoff_ok"
+            return False
+        state["reason"] = ""
+        return True
+
+    return _precheck, state
+
+
+def _requeue_resume(task: dict, task_id: str, row: dict, guidance: str, *,
+                    intermediate: bool = False):
+    """Shared requeue core for resume_missing_handoff / resume_intermediate_stream_end.
+
+    Returns (requeued, pointer, pre_state). Callers own pre-checks, skip
+    handling, marker writing and failure/success logging.
+    """
+    from src.domains.runtime.engine import service as svc
+
+    pointer = _issue_session_pointer(task, row)
+    started_at = row.get("started_at") or ""
+    db, _domain_lock = _rt()
+    precheck, pre_state = _make_resume_precheck(task, task_id, svc, db)
+    resume_prompt = _compose_resume_prompt(task, row, guidance,
+                                           intermediate=intermediate)
+    requeued = svc.requeue_task(
+        task_id, force=True, expect_started_at=started_at or None,
+        resume_prompt=resume_prompt, resume_session_id=pointer or None,
+        resume_precheck=precheck)
+    return requeued, pointer, pre_state
+
+
 def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete") -> dict:
     task_id = str((task or {}).get("id") or "")
     if not task_id:
@@ -694,29 +889,19 @@ def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete"
                      f"engine={engine_name or '-'}")
             return {"started": False, "reason": skip}
 
-        from src.domains.runtime.engine import service as svc
-
-        pointer = _issue_session_pointer(task, row)
-        started_at = row.get("started_at") or ""
-        from src.kernel.session_manager import db_lock as _db_lock
-
-        db, _domain_lock = _rt()
-        with _db_lock:
-            if not _session_free(svc, task_id, db):
+        requeued, pointer, pre_state = _requeue_resume(
+            task, task_id, row, guidance)
+        if not requeued:
+            reason = pre_state.get("reason") or ""
+            if reason == "session_busy":
                 _mark_resume_skipped(task_id, "session_busy")
                 return {"started": False, "reason": "session_busy"}
-            _recheck = check_task_handoff(task)
-            if str(_recheck.get("status") or "") == STATUS_OK:
-                log.info(f"[handoff-guard] resume skipped task={task_id}: handoff ok "
-                         f"(reason={_recheck.get('reason') or 'ok'})")
+            if reason == "handoff_ok":
+                log.info(f"[handoff-guard] resume skipped task={task_id}: handoff ok")
                 return {"started": False, "reason": "handoff_ok"}
-            requeued = svc.requeue_task(
-                task_id, force=True, expect_started_at=started_at or None,
-                resume_prompt=guidance, resume_session_id=pointer or None)
-            if not requeued:
-                _mark_resume_skipped(task_id, "requeue_failed")
-                log.info(f"[handoff-guard] resume requeue failed task={task_id}")
-                return {"started": False, "reason": "requeue_failed"}
+            _mark_resume_skipped(task_id, "requeue_failed")
+            log.info(f"[handoff-guard] resume requeue failed task={task_id}")
+            return {"started": False, "reason": "requeue_failed"}
         _append_resume_marker(task, source)
         log.warning(f"[handoff-guard] resume scheduled task={task_id} source={source} "
                     f"engine={engine_name or '-'} pointer={bool(pointer)}")
@@ -724,6 +909,69 @@ def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete"
     except Exception as e:
         log.warning(f"[handoff-guard] resume failed task={task_id}: {e}")
         _mark_resume_skipped(task_id, "requeue_failed")
+        return {"started": False, "reason": "requeue_failed"}
+
+
+
+
+def resume_intermediate_stream_end(task: dict, report: dict, *,
+                                   source: str = "stream_end") -> dict:
+    """Issue #7760：中间态流结束续接原任务（不计入缺交接次数、不升级告警）。
+
+    与 resume_missing_handoff 同构（保留原会话指针 + 回队同事务写 prompt），但
+    prompt 为「原任务 prompt/技能上下文 + 续接指引」，标记独立，
+    上限 MAX_INTERMEDIATE_RESUMES 次后交由缺交接闸门收口。
+    """
+    task_id = str((task or {}).get("id") or "")
+    if not task_id:
+        return {"started": False, "reason": "status_not_active"}
+    try:
+        row = _task_row(task_id)
+        if not row:
+            return {"started": False, "reason": "status_not_active"}
+        attempt = _intermediate_attempt(task, row.get("errors"))
+        if attempt >= MAX_INTERMEDIATE_RESUMES:
+            log.info(f"[handoff-guard] intermediate resume limit reached task={task_id} "
+                     f"attempt={attempt}")
+            return {"started": False, "reason": "intermediate_limit"}
+        engine_name = _engine_name(row.get("runtime_id"))
+        _ok, skip = _resume_reason(engine_name, row)
+        if skip:
+            log.info(f"[handoff-guard] intermediate resume skipped task={task_id} "
+                     f"reason={skip} engine={engine_name or '-'}")
+            return {"started": False, "reason": skip}
+
+        node = str((report or {}).get("node") or row.get("agent_type") or "")
+        guidance = _guidance(node, intermediate=True)
+        requeued, pointer, pre_state = _requeue_resume(
+            task, task_id, row, guidance, intermediate=True)
+        if not requeued:
+            reason = pre_state.get("reason") or ""
+            if reason in ("session_busy", "handoff_ok"):
+                if reason == "handoff_ok":
+                    log.info(f"[handoff-guard] intermediate resume skipped "
+                             f"task={task_id}: handoff ok")
+                return {"started": False, "reason": reason}
+            log.info(f"[handoff-guard] intermediate resume requeue failed "
+                     f"task={task_id}")
+            return {"started": False, "reason": "requeue_failed"}
+        original = str(row.get("prompt") or (task or {}).get("prompt") or "")
+        try:
+            _store_resume_entry(task_id, {
+                "error_code": INTERMEDIATE_RESUME_CODE, "attempt": attempt + 1,
+                "source": source, "at": _now_iso(),
+                "prompt_chars": len(original),
+                "prompt_sha256_12": _digest12(original),
+            })
+        except Exception as _me:
+            log.warning(f"[handoff-guard] intermediate resume marker write failed "
+                        f"task={task_id} attempt={attempt + 1}: {_me}")
+        log.warning(f"[handoff-guard] intermediate stream end resumed task={task_id} "
+                    f"source={source} attempt={attempt + 1} engine={engine_name or '-'} "
+                    f"pointer={bool(pointer)}")
+        return {"started": True}
+    except Exception as e:  # noqa: BLE001 - 续接编排失败退回既有收尾闸门
+        log.warning(f"[handoff-guard] intermediate resume failed task={task_id}: {e}")
         return {"started": False, "reason": "requeue_failed"}
 
 
@@ -744,9 +992,11 @@ def _store_resume_entry(task_id: str, entry: dict, drop_codes=frozenset()):
                    if e.get("error_code") != code
                    and e.get("error_code") not in drop_codes]
         entries.append(entry)
-        keep_codes = HANDOFF_CARRY_CODES
-        pinned = [e for e in entries if e.get("error_code") in keep_codes]
-        rest = [e for e in entries if e.get("error_code") not in keep_codes]
+        # 交接类标记保持保活（被挤出 = 续跑/计数闸门失效）
+        pinned = [e for e in entries
+                  if e.get("error_code") in HANDOFF_CARRY_CODES]
+        rest = [e for e in entries
+                if e.get("error_code") not in HANDOFF_CARRY_CODES]
         budget = max(0, TASK_ERROR_SLOTS - len(pinned))
         final = (rest[-budget:] if budget else []) + pinned
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
@@ -798,7 +1048,8 @@ def resume_pending(task: dict) -> bool:
     if (task or {}).get("status") in ("completed", "failed", "cancelled",
                                       "timeout_failed", "blocked", "running"):
         return False
-    return _has_resume_marker(task)
+    return (_has_resume_marker(task)
+            or _has_intermediate_marker(task))
 
 
 def _alert_fields(task: dict, report: dict, attempt: int) -> list[tuple[str, str]]:

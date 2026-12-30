@@ -3144,7 +3144,8 @@ def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
 
 _PLATFORM_CARD_COLUMNS = (
     "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
-    "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
+    "event_header", "webhook_verify", "webhook_dialect",
+    "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
     "pr_comment_endpoint", "pr_labels_via_issues", "workflows_write", "legacy_token_symbol",
@@ -5701,11 +5702,11 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
     with _any_cursor() as c:
         if kind:
             c.execute(
-                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at "
+                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at, revoked_at "
                 "FROM session_api_tokens WHERE token_sha256=? AND kind=?", (token_sha256, kind))
         else:
             c.execute(
-                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at "
+                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at, revoked_at "
                 "FROM session_api_tokens WHERE token_sha256=?", (token_sha256,))
         return c.fetchone()
 
@@ -7075,6 +7076,19 @@ get_skill_path = skill_path
 get_server_base_url = server_base_url
 
 
+def get_configured_server_base_url() -> str:
+    from src.domains.mgmt.user.db import get_configured_server_base_url as _impl
+
+    return _impl()
+
+
+def resolve_trusted_base_url(host: str, forwarded_host: str = "",
+                             forwarded_proto: str = "") -> str:
+    from src.domains.mgmt.user.db import resolve_trusted_base_url as _impl
+
+    return _impl(host, forwarded_host, forwarded_proto)
+
+
 
 
 
@@ -7203,6 +7217,18 @@ def member_org_ids(user_id) -> set:
     return _impl(user_id)
 
 
+def repo_org_ids(repo_key: str) -> list[str]:
+    from src.domains.mgmt.user.org_db import repo_org_ids as _impl
+
+    return _impl(repo_key)
+
+
+def user_context_repo_keys(user_id) -> set:
+    from src.domains.mgmt.repo_visibility import user_context_repo_keys as _impl
+
+    return _impl(user_id)
+
+
 def org_managed_repos(user_id, org_id: str = "") -> list[dict]:
     from src.domains.mgmt.repo_visibility import org_managed_repos as _impl
 
@@ -7225,6 +7251,12 @@ def visible_repo_keys(user_id, org_id: str = "") -> list[str]:
     from src.domains.mgmt.repo_visibility import visible_repo_keys as _impl
 
     return _impl(user_id, org_id)
+
+
+def readable_repo_key_subset(user_id, repo_keys) -> set[str]:
+    from src.domains.mgmt.repo_visibility import readable_repo_key_subset as _impl
+
+    return _impl(user_id, repo_keys)
 
 
 def get_user_repos(user_id: int, org_id: int = 0) -> list[dict]:
@@ -7662,6 +7694,12 @@ def resolve_user_id_by_platform_login(provider: str, platform_login: str) -> Any
     return _impl(provider, platform_login)
 
 
+def resolve_user_id_by_pat_login(provider: str, platform_login: str) -> Any:
+    from src.domains.mgmt.auth.grape_account_db import resolve_user_id_by_pat_login as _impl
+
+    return _impl(provider, platform_login)
+
+
 def has_refresh_token(user_id: 'str | int', provider: str) -> bool:
     from src.domains.mgmt.auth.grape_account_db import _has_refresh_token as _impl
 
@@ -7679,6 +7717,13 @@ def log_audit(event_type: str, user_id: 'str | int' = 0, operator_id: 'str | int
     from src.domains.mgmt.auth.audit import log_audit as _impl
 
     return _impl(event_type, user_id=user_id, operator_id=operator_id, ip=ip, detail=detail)
+
+
+def count_recent_events(event_type: str, since_seconds: 'float | None' = None,
+                        repo_key: str = "") -> int:
+    from src.domains.mgmt.auth.audit import count_recent_events as _impl
+
+    return _impl(event_type, since_seconds=since_seconds, repo_key=repo_key)
 
 
 def encrypt(plaintext: str) -> str:
@@ -9542,6 +9587,28 @@ def repo_dev_scene(repo_key: str) -> str:
     return str(row[0] or "") if row else ""
 
 
+def user_owns_identity(username, user_id, owner_name: str = "", owner_id: str = "") -> bool:
+    from src.domains.mgmt.ownership import user_owns_identity as _impl
+
+    return _impl(username, user_id, owner_name, owner_id)
+
+
+def authz_mode() -> str:
+    from src.domains.mgmt.access_control import authz_mode as _impl
+
+    return _impl()
+
+
+def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> None:
+    from src.domains.mgmt.access_control import check_repo_write_access as _impl
+
+    return _impl(user, repo_key, capability)
+
+
+def check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
+    from src.domains.mgmt.access_control import check_runtime_owner_or_admin as _impl
+
+    return _impl(runtime_id, user)
 
 
 
@@ -9549,3 +9616,6 @@ def repo_dev_scene(repo_key: str) -> str:
 
 
 
+
+
+__all__ += ["prepare_grape_accounts_mirror_rows", "read_grape_accounts_mirror_source"]

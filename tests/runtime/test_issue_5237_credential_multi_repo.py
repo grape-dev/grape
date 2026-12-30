@@ -67,6 +67,11 @@ def _seed_user(username_suffix, repos):
             key = repo if ":" in repo else "gitcode:" + repo
             c.execute("INSERT INTO user_repos (user_id, repo_key, is_join) VALUES (?,?,1)",
                       (uid, key))
+            full = key.split(":", 1)[-1]
+            owner, name = full.split("/", 1)
+            c.execute("INSERT OR IGNORE INTO managed_repos "
+                      "(repo_key, repo_owner, repo_name, full_name, org_id) VALUES (?,?,?,?,'')",
+                      (key, owner, name, full))
         db.commit()
     return {"id": uid, "username": username, "auth_type": "jwt", "org_id": ""}
 
@@ -414,10 +419,11 @@ def test_update_credential_repos_auth_matrix():
         _call(owner, ["acme/a", "acme/other-org"])
     assert ei.value.status_code == 403
 
+    # 成功：全量替换；未显式指定主仓时保留原主仓（仍在集合），不依赖输入顺序
     out = _call(owner, ["acme/b", "acme/a"])
-    assert out["repo_key"] == "acme/b"
-    assert out["repo_keys"] == ["acme/b", "acme/a"]
-    assert _cred_row(cid)[0] == "gitcode:acme/b"
+    assert out["repo_key"] == "gitcode:acme/a"
+    assert out["repo_keys"] == ["gitcode:acme/a", "gitcode:acme/b"]
+    assert _cred_row(cid)[0] == "gitcode:acme/a"
 
 
 def test_update_credential_repos_requires_repo_scope_and_active():
@@ -451,11 +457,17 @@ def _seed_user_row_join(uid, repo, is_join):
 def test_repo_visible_but_not_joined_is_bindable():
     user = _seed_user("bind-nj", ["acme/own"])
     _seed_user_row_join(user["id"], "acme/other", is_join=0)
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT OR IGNORE INTO managed_repos "
+                  "(repo_key, repo_owner, repo_name, full_name, org_id) VALUES (?,?,?,?,'')",
+                  ("gitcode:acme/other", "acme", "other", "acme/other"))
+        db.commit()
     cid = _mk_cred("nj", scope="user", owner_name=user["username"])
 
     out = change_credential_scope(str(cid), CredScopeBody(scope="repo", repo_key="acme/other"), user=user)
     assert out["scope"] == "repo"
-    assert out["repo_keys"] == ["acme/other"]
+    assert out["repo_keys"] == ["gitcode:acme/other"]
 
 
 def test_repo_without_any_row_is_still_rejected():
@@ -518,7 +530,7 @@ def test_runtime_devices_output_carries_full_repo_keys():
                                       _make_visible_credential_fn("alice", {"acme/a", "acme/b"}),
                                       set(), [], _time.time())
     dev = next(d for d in devices if d["name"].endswith("dev-out"))
-    assert dev["repo_keys"] == ["acme/a", "acme/b"], "设备输出必须携带完整绑定集合"
+    assert dev["repo_keys"] == ["gitcode:acme/a", "gitcode:acme/b"], "设备输出必须携带完整绑定集合"
 
 
 def test_runtime_devices_dedupe_repo_keys_after_prefix_normalization():
@@ -541,7 +553,7 @@ def test_runtime_devices_dedupe_repo_keys_after_prefix_normalization():
                                       _make_visible_credential_fn("alice", {"acme/a", "acme/b"}),
                                       set(), [], _time.time())
     dev = next(d for d in devices if d["name"].endswith("dev-dup"))
-    assert dev["repo_keys"] == ["acme/a", "acme/b"], "归一化后同一仓库不得重复输出"
+    assert dev["repo_keys"] == ["gitcode:acme/a", "gitcode:acme/b"], "归一化后同一仓库不得重复输出"
 
 
 def test_scene_engine_validation_accepts_bound_repo():

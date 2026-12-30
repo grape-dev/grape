@@ -216,7 +216,10 @@ def test_empty_completion_fails_without_new_session(fake_cli, tmp_path, session_
     assert len(done) == 1 and done[0]["exit_code"] == 1
     assert done[0]["oc_session_id"] == (session_id or "native-session")
     assert "session preserved" in done[0]["errors"][-1]
-    assert len(fake_cli._atomcode_test_paths) == 1
+    # Issue #7621: an empty completion (exit=0, no text, no tool side effects)
+    # is auto-retried once with the session preserved; a tool-side-effect empty
+    # turn is not retried.
+    assert len(fake_cli._atomcode_test_paths) == (2 if mode == "empty" else 1)
     assert all(not path.exists() for path in fake_cli._atomcode_test_paths)
 
 

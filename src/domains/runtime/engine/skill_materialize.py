@@ -30,11 +30,124 @@ TMP_PREFIX = ".tmp"
 
 FALLBACK_FILENAME = "FALLBACK.md"
 
+
+# 技能入口文件名：物化是否可用的判据与写入顺序都以它为准（两条物化路径同一常量）。
 SKILL_MD_FILENAME = "SKILL.md"
+SKILL_ENTRY_MISSING = SKILL_MD_FILENAME
+SKILL_ENTRY_UNREADABLE = f"{SKILL_MD_FILENAME}:unreadable"
 
 OBS_REF_KEY = "__obs_key__"
 
 _CROSS_SKILL_LOGGED: set = set()
+
+_UTF8_BOM = b"\xef\xbb\xbf"
+
+# Binary extensions that must never be treated as text even if their bytes
+# happen to decode as UTF-8 (e.g. a BOM followed by control bytes).
+_BINARY_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff",
+    ".pdf", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".tar",
+    ".bin", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".pyc", ".pyo",
+    ".class", ".jar", ".wasm", ".whl",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".mp4", ".mov", ".avi", ".mkv", ".webm", ".wav", ".flac", ".ogg",
+    ".db", ".sqlite", ".sqlite3",
+})
+
+
+class SkillWriteMismatch(RuntimeError):
+    pass
+
+
+def strip_utf8_bom_text(text: str) -> str:
+    text = text if isinstance(text, str) else str(text)
+    while text.startswith("\ufeff"):
+        text = text[1:]
+    return text
+
+
+def normalize_skill_text(text: str) -> str:
+    """Shared text contract: strip only a leading UTF-8 BOM, preserve line endings."""
+    return strip_utf8_bom_text(text)
+
+
+def is_skill_text_file(name: str, data: bytes | None = None) -> bool:
+    """Unified text predicate shared by every materialization path.
+
+    A file is text only when all of these hold: its extension is not a known
+    binary type, its bytes decode as UTF-8, and its bytes contain no NUL
+    (NUL bytes indicate binary payloads such as a BOM-prefixed ``asset.bin``).
+    Anything else is binary and must be left byte-for-byte untouched. When
+    ``data`` is omitted the name is only a candidate; callers that touch bytes
+    pass them in to decide.
+    """
+    ext = os.path.splitext(str(name or "").lower())[1]
+    if ext in _BINARY_EXTS:
+        return False
+    if data is None:
+        return True
+    if b"\x00" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def normalize_skill_text_bytes(raw: bytes, name: str = "") -> bytes:
+    """Strip repeated UTF-8 BOM prefix from UTF-8 text; leave binary untouched."""
+    if not is_skill_text_file(name, raw):
+        return raw
+    while raw.startswith(_UTF8_BOM):
+        raw = raw[len(_UTF8_BOM):]
+    return raw
+
+
+def write_skill_text_exact(dest: str, content: str) -> int:
+    data = strip_utf8_bom_text(content).encode("utf-8")
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(dest, "wb") as f:
+        f.write(data)
+    with open(dest, "rb") as f:
+        actual = f.read()
+    if actual != data:
+        raise SkillWriteMismatch(
+            f"{dest}: wrote {len(data)} bytes, read back {len(actual)} bytes")
+    return len(data)
+
+
+def normalize_skill_dir_text(skill_dir: str) -> int:
+    if not os.path.isdir(skill_dir):
+        return 0
+    changed = 0
+    for root, dirs, files in os.walk(skill_dir):
+        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", "__MACOSX", ".git"))
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            try:
+                with open(path, "rb") as fp:
+                    raw = fp.read()
+                data = normalize_skill_text_bytes(raw, name)
+                if data == raw:
+                    continue
+                with open(path, "wb") as fp:
+                    fp.write(data)
+                with open(path, "rb") as fp:
+                    actual = fp.read()
+                if actual != data:
+                    raise SkillWriteMismatch(
+                        f"{path}: wrote {len(data)} bytes, read back {len(actual)} bytes")
+                changed += 1
+            except OSError as exc:
+                _log.warning(f"[skill] normalize text failed for {path}: {exc}")
+    return changed
+
+
+def strip_bom_skill_dir_text(skill_dir: str) -> int:
+    return normalize_skill_dir_text(skill_dir)
 
 
 def split_obs_reference(files) -> tuple[dict, str]:
@@ -120,21 +233,90 @@ def parse_skill_md_references_text(skill_md_text: str, skill_name: str = "") -> 
             _log.info(f"[skill] skipped {skipped} cross-skill refs for skill {skill_name}")
     return refs
 
+def classify_skill_entry(files) -> str:
+    """内存态 skill_files 的入口分类（与 ``validate_skill_dir`` 落盘口径同源）。
+
+    返回 ``"ok"`` / ``"empty"`` / ``"missing"``：SKILL.md 键在但正文空白 =
+    空入口（与落盘侧 ``SKILL_ENTRY_UNREADABLE`` 同一事实，走重拉/降级链）；
+    键不在或非字符串 = 入口缺失（fail-closed 拒绝写入）。调用方不得再用
+    错误文案子串区分这两种事实。
+    """
+    files = split_obs_reference(files)[0] if isinstance(files, dict) else {}
+    skill_md = files.get(SKILL_MD_FILENAME)
+    if not isinstance(skill_md, str):
+        return "missing"
+    if not skill_entry_text_readable(skill_md):
+        return "empty"
+    return "ok"
+
 def validate_skill_files(files, skill_name: str = "") -> tuple:
     files = split_obs_reference(files)[0] if isinstance(files, dict) else {}
     skill_md = files.get("SKILL.md")
-    if not isinstance(skill_md, str) or not skill_md.strip():
+    if not isinstance(skill_md, str) or not skill_entry_text_readable(skill_md):
         return False, ["SKILL.md"]
     missing = [ref for ref in parse_skill_md_references_text(skill_md, skill_name)
                if ref not in files]
     return (not missing), missing
 
+
+def skill_entry_text_readable(text) -> bool:
+    """入口正文是否可用：空串/纯空白/仅 BOM 一律不可用（文件侧与沙箱读回共用同一判据）。"""
+    if isinstance(text, (bytes, bytearray)):
+        try:
+            text = bytes(text).decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    elif not isinstance(text, str):
+        return False
+    return bool(strip_utf8_bom_text(text).strip())
+
+def format_skill_materialize_failure(skill_name: str = "", missing=None, detail: str = "",
+                                     *, skill_id: int = 0, version: str = "") -> str:
+    """物化失败的结构化原因：技能名 / skill_id / 版本 / 缺失文件名 + 具体原因。"""
+    parts = []
+    if skill_name:
+        parts.append(f"skill={skill_name}")
+    if int(skill_id or 0):
+        parts.append(f"skill_id={int(skill_id)}")
+    parts.append(f"version={version or 'unknown'}")
+    _missing = []
+    for item in (missing or []):
+        text = str(item).strip()
+        if text and text not in _missing:
+            _missing.append(text)
+    if _missing:
+        parts.append(f"missing={', '.join(_missing[:10])}")
+    if detail:
+        parts.append(detail)
+    return " ".join(parts)
+
+
 def skill_md_readable(skill_md_path: str) -> bool:
     try:
-        with open(skill_md_path, "r", encoding="utf-8", errors="ignore") as f:
-            return bool(f.read().strip())
+        with open(skill_md_path, "rb") as f:
+            raw = f.read()
     except Exception:
         return False
+    return skill_entry_text_readable(raw)
+
+def skill_entry_readable(skills_root: str, skill_name: str) -> bool:
+    """绑定技能的入口文档是否真的可用（存在且 strip 后非空）。"""
+    if not str(skill_name or "").strip():
+        return False
+    return skill_md_readable(os.path.join(skills_root, skill_name, SKILL_MD_FILENAME))
+
+def skill_entry_unreadable(meta: dict, skill_name: str) -> bool:
+    """物化诊断里的结构化入口不可读判定（不依赖 reason 文案）。"""
+    issues = ((meta or {}).get("entry_issues") or {}).get(str(skill_name or "").strip())
+    return SKILL_ENTRY_UNREADABLE in list(issues or [])
+
+def skill_detail_hint(skill_id=0) -> str:
+    """已绑定技能时直接给出 skill_id 取内容命令，免去调用方先按名搜索。"""
+    sid = int(skill_id or 0)
+    if not sid:
+        return ""
+    return (f" (bound skill_id: {sid}; "
+            f"`grape skills detail --skill_id {sid} --json-out`)")
 
 def validate_skill_dir(skill_dir: str, expected_files=None, baseline_dir=None,
                        scope: str = "") -> tuple:
@@ -142,16 +324,16 @@ def validate_skill_dir(skill_dir: str, expected_files=None, baseline_dir=None,
     if not os.path.isdir(skill_dir):
         return False, [skill_dir], [], {"baseline_available": False, "extra": [],
                                         "missing": [], "version": {}}
-    skill_md = os.path.join(skill_dir, "SKILL.md")
+    skill_md = os.path.join(skill_dir, SKILL_MD_FILENAME)
     if not os.path.isfile(skill_md):
-        missing.append("SKILL.md")
+        missing.append(SKILL_ENTRY_MISSING)
     for rel in (expected_files or []):
         try:
             rel = _normalize_rel_path(rel)
         except ValueError:
             missing.append(str(rel))
             continue
-        if rel and rel != "SKILL.md" and not os.path.isfile(os.path.join(skill_dir, rel)):
+        if rel and rel != SKILL_MD_FILENAME and not os.path.isfile(os.path.join(skill_dir, rel)):
             missing.append(rel)
     if os.path.isfile(skill_md):
         if not skill_md_readable(skill_md):
@@ -181,9 +363,25 @@ def _atomic_install(tmp_dir: str, dst_dir: str) -> None:
     os.makedirs(parent, exist_ok=True)
     os.rename(tmp_dir, dst_dir)
 
+def record_skill_materialize_failure(meta, skill_name: str,
+                                     version: str = "", missing=None) -> None:
+    """记录本次失败的版本与缺失条目，供调用方写入降级说明（不改变失败判定）。"""
+    if not isinstance(meta, dict) or not skill_name:
+        return
+    _missing = []
+    for item in (missing or []):
+        text = str(item).strip()
+        if text and text not in _missing:
+            _missing.append(text)
+    meta.setdefault("failures", {})[skill_name] = {
+        "version": version or "",
+        "missing": _missing,
+    }
+
+
 def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dict,
                                    baseline_dir=None, scope: str = "",
-                                   meta: dict | None = None) -> tuple:
+                                   meta: dict | None = None, skill_id: int = 0) -> tuple:
     if not skill_name:
         return False, "empty skill_name"
     files = split_obs_reference(files)[0] if isinstance(files, dict) else files
@@ -207,13 +405,18 @@ def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dic
             except ValueError:
                 return _fail(f"illegal relative path: {rel}")
             dest = os.path.join(tmp_dir, rel)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "w", encoding="utf-8", newline="") as f:
-                f.write(content if isinstance(content, str) else str(content))
+            write_skill_text_exact(dest, content if isinstance(content, str) else str(content))
             expected.append(rel)
         ok, missing, _extra, _vd = validate_skill_dir(tmp_dir, expected)
         if not ok:
-            return _fail(f"skill_files incomplete, missing: {', '.join(missing[:10])}")
+            if isinstance(meta, dict):
+                meta.setdefault("entry_issues", {})[skill_name] = list(missing)
+            _entry = files.get("SKILL.md")
+            _version = read_skill_version_text(_entry if isinstance(_entry, str) else "")
+            record_skill_materialize_failure(meta, skill_name, _version, missing)
+            return _fail(format_skill_materialize_failure(
+                skill_name, missing, "skill_files incomplete",
+                skill_id=skill_id, version=_version))
         _ok_drift, _drift_reason = _apply_baseline_check(
             tmp_dir, skill_name, baseline_dir, scope, meta)
         if not _ok_drift:
@@ -226,7 +429,7 @@ def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dic
 
 def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
                                  baseline_dir=None, scope: str = "",
-                                 meta: dict | None = None) -> tuple:
+                                 meta: dict | None = None, skill_id: int = 0) -> tuple:
     if not zip_bytes:
         return False, [], "empty zip bytes"
     os.makedirs(skills_root, exist_ok=True)
@@ -242,6 +445,7 @@ def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
                     p = os.path.join(tmp_root, info.filename)
                     if os.path.isfile(p):
                         os.chmod(p, mode & 0o777)
+        strip_bom_skill_dir_text(tmp_root)
         top_dirs = [d for d in sorted(os.listdir(tmp_root))
                     if os.path.isdir(os.path.join(tmp_root, d))]
         if not top_dirs:
@@ -258,7 +462,14 @@ def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
                     expected.append(os.path.relpath(full, src))
             ok, missing, _extra, _vd = validate_skill_dir(src, expected)
             if not ok:
-                reasons.append(f"{d}: missing {', '.join(missing[:10])}")
+                if isinstance(meta, dict):
+                    meta.setdefault("entry_issues", {})[d] = list(missing)
+                _ver = (read_skill_version(src) if os.path.isfile(
+                    os.path.join(src, "SKILL.md")) else "")
+                record_skill_materialize_failure(meta, d, _ver, missing)
+                reasons.append(format_skill_materialize_failure(
+                    d, missing, "skill zip incomplete",
+                    skill_id=skill_id, version=_ver))
                 continue
             _skill_meta = {}
             _ok_drift, _drift_reason = _apply_baseline_check(
@@ -282,7 +493,7 @@ def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
 
 def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str,
                                  baseline_dir=None, scope: str = "",
-                                 meta: dict | None = None) -> tuple:
+                                 meta: dict | None = None, skill_id: int = 0) -> tuple:
     if not skill_name or not os.path.isdir(src_dir):
         return False, f"local skill dir invalid: {src_dir}"
     os.makedirs(skills_root, exist_ok=True)
@@ -296,13 +507,21 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
 
     try:
         shutil.copytree(src_dir, tmp_dir)
+        strip_bom_skill_dir_text(tmp_dir)
         expected = []
         for root, _dirs, fnames in os.walk(tmp_dir):
             for fn in fnames:
                 expected.append(os.path.relpath(os.path.join(root, fn), tmp_dir))
         ok, missing, _extra, _vd = validate_skill_dir(tmp_dir, expected)
         if not ok:
-            return _fail(f"local skill incomplete, missing: {', '.join(missing[:10])}")
+            if isinstance(meta, dict):
+                meta.setdefault("entry_issues", {})[skill_name] = list(missing)
+            _ver = (read_skill_version(tmp_dir) if os.path.isfile(
+                os.path.join(tmp_dir, "SKILL.md")) else "")
+            record_skill_materialize_failure(meta, skill_name, _ver, missing)
+            return _fail(format_skill_materialize_failure(
+                skill_name, missing, "local skill incomplete",
+                skill_id=skill_id, version=_ver))
         _ok_drift, _drift_reason = _apply_baseline_check(
             tmp_dir, skill_name, baseline_dir, scope, meta)
         if not _ok_drift:
@@ -337,6 +556,16 @@ def _skill_recovery_target(skill_name: str, skill_dir: str) -> tuple[str, str]:
     placeholder = "<task-injected skills root>"
     return placeholder, (os.path.join(placeholder, name) if name else placeholder)
 
+SKILL_RECOVERY_HINT = (
+    "Recover with `grape skills detail --skill_id <skill_id> --json-out` "
+    "(it also accepts the skill name directly as `--skill_id <skill-name>`; "
+    "`grape skills search --q <skill> --json-out` resolves a name to its id). "
+    "The response carries `content` (the SKILL.md body), `files` (a path+size "
+    "manifest only, without file contents) and `zip_url` (a signed link to the "
+    "full package). To restore references/ files, download `zip_url` and extract "
+    "it under DEVOPS_SKILLS_DIR so the archive's top-level `<skill>/` directory "
+    "lands at DEVOPS_SKILLS_DIR/<skill>/, preserving Unix permission bits."
+)
 
 def _skill_zip_extract_script(skill_name: str = "", skill_dir: str = "") -> str:
     root, _dst = _skill_recovery_target(skill_name, skill_dir)
@@ -376,8 +605,8 @@ def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "") -> str:
         "2. Fetch the detail response (SKILL.md `content`, `files` manifest, `zip_url`):\n\n"
         f"    grape skills detail --skill_id {detail_arg} --json-out > {SKILL_DETAIL_FILE}\n\n"
         f"3. Download the `zip_url` archive and extract it into the task-injected skills\n"
-        f"   root `{root}` (restores `{dst}`; archive root is `{name}/`), preserving\n"
-        "   Unix permission bits:\n\n"
+        f"   root `{root}` (restores `{dst}`; archive root is `{name}/`), preserving "
+        "Unix permission bits:\n\n"
         f"{script}\n\n"
         "Then follow the recovered SKILL.md instructions. This matches the [Skill\n"
         "Materialization Notice] in the task prompt, which names the same recovery path.\n"
@@ -397,19 +626,29 @@ def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "") -> str:
         f"> {SKILL_DETAIL_FILE}` "
         f"(a skill name also works; SKILL.md is in `content`; the extractor below "
         f"reads this file) -> extract the "
-        f"`zip_url` archive into `{root}` to restore `{dst}` with Unix permission "
-        f"bits preserved:\n{script}"
+        f"`zip_url` archive into `{root}` to restore `{dst}`, preserving "
+        f"Unix permission bits:\n{script}"
     )
 
 
 def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "",
-                               skill_dir: str = "") -> str:
+                               skill_dir: str = "", *, skill_id: int = 0,
+                               version: str = "", missing=None) -> str:
     dst = os.path.join(skill_dir, skill_name) if skill_dir and skill_name else skill_dir
+    _extra_lines = ""
+    if int(skill_id or 0):
+        _extra_lines += f"- Skill id: {int(skill_id)}\n"
+    if version:
+        _extra_lines += f"- Skill version: {version}\n"
+    _missing = [str(m).strip() for m in (missing or []) if str(m).strip()]
+    if _missing:
+        _extra_lines += f"- Missing files: {', '.join(_missing[:10])}\n"
     return (
         "# Skill Materialization Fallback Notice\n\n"
         "This is NOT a SKILL.md - it is a degraded-delivery notice (Issue #607).\n"
         "Skill materialization failed and this directory has no skill content.\n\n"
         f"- Skill name: {skill_name}\n"
+        f"{_extra_lines}"
         f"- Failed stage: {stage or 'unknown'}\n"
         f"- Failure reason: {reason or 'unknown'}\n"
         f"- Local directory: {dst or 'unknown'}\n\n"
@@ -418,17 +657,19 @@ def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "
 
 
 def write_skill_fallback(skills_root: str, skill_name: str,
-                         reason: str = "", stage: str = "") -> bool:
+                         reason: str = "", stage: str = "", *,
+                         skill_id: int = 0, version: str = "", missing=None) -> bool:
     if not skill_name:
         return False
     dst = os.path.join(skills_root, skill_name)
     try:
-        if os.path.isfile(os.path.join(dst, "SKILL.md")):
+        if skill_entry_readable(skills_root, skill_name):
             return False
         os.makedirs(dst, exist_ok=True)
-        content = skill_fallback_notice_text(skill_name, reason, stage, skills_root)
-        with open(os.path.join(dst, FALLBACK_FILENAME), "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+        content = skill_fallback_notice_text(
+            skill_name, reason, stage, skills_root,
+            skill_id=skill_id, version=version, missing=missing)
+        write_skill_text_exact(os.path.join(dst, FALLBACK_FILENAME), content)
         _log_fallback.warning(
             f"[skill] fallback file written: skill={skill_name} "
             f"stage={stage or 'unknown'} dir={dst} reason={reason or 'unknown'}")
@@ -547,9 +788,9 @@ def _repull_fetch_and_install(skills_root: str, name: str, *, scope: str,
             detail = ""
         elif not detail:
             detail = f"registry dir materialize failed: {reason2}"
-    if ok and not os.path.isfile(os.path.join(skills_root, name, "SKILL.md")):
+    if ok and not skill_entry_readable(skills_root, name):
         ok = False
-        detail = f"bound skill '{name}' still absent after re-pull"
+        detail = f"bound skill '{name}' SKILL.md still empty or unreadable after re-pull"
     return ok, (detail or "")[:300], source
 
 
@@ -670,8 +911,7 @@ def _atomic_write_text(dest: str, content: str) -> None:
     os.makedirs(parent, exist_ok=True)
     tmp = f"{dest}.tmp-{uuid.uuid4().hex[:8]}"
     try:
-        with open(tmp, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+        write_skill_text_exact(tmp, content)
         os.replace(tmp, dest)
     except Exception:
         try:
@@ -689,11 +929,12 @@ def materialize_cli_reference_card(skills_root: str, agent_type: str) -> dict:
         return result
     rel = f"{CLI_REFERENCE_DIRNAME}/cli-reference-{role}.md"
     dest = os.path.join(skills_root, CLI_REFERENCE_DIRNAME, f"cli-reference-{role}.md")
-    result["sha"] = hashlib.sha1(content.encode("utf-8")).hexdigest()[:8]
+    expected = normalize_skill_text(content).encode("utf-8")
+    result["sha"] = hashlib.sha1(expected).hexdigest()[:8]
     try:
         if os.path.isfile(dest):
-            with open(dest, "r", encoding="utf-8", errors="ignore") as f:
-                if f.read() == content:
+            with open(dest, "rb") as f:
+                if f.read() == expected:
                     result.update(status="ok", path=dest, rel=rel)
                     return result
         _atomic_write_text(dest, content)
@@ -728,7 +969,7 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
                                      agent_type_fallback=None,
                                      scope: str = "", skill_type: str = "",
                                      skill_id: int = 0, baseline_dir=None) -> dict:
-    result = {"status": "degraded", "detail": "", "skill_dir": ""}
+    result: dict = {"status": "degraded", "detail": "", "skill_dir": ""}
     try:
         kind, payload = primary() if callable(primary) else ("none", "no primary source")
     except Exception as e:
@@ -751,21 +992,26 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     ok, reason = False, ""
     if kind == "zip":
         _zip_ok, _skills, reason = materialize_skill_zip_atomic(
-            skills_root, payload or b"", baseline_dir=_baseline, scope=scope, meta=_meta)
+            skills_root, payload or b"", baseline_dir=_baseline, scope=scope, meta=_meta,
+            skill_id=skill_id)
         ok = _zip_ok
         if ok and skill_name and skill_name not in (_skills or []):
             ok = False
-            reason = (f"target skill '{skill_name}' not in materialized list "
-                      f"[{', '.join(_skills or [])}]")
+            reason = format_skill_materialize_failure(
+                skill_name, skill_id=skill_id,
+                detail=(f"target skill '{skill_name}' not in materialized list "
+                        f"[{', '.join(_skills or [])}]"))
         if not ok and not reason:
-            reason = "zip materialize failed"
+            reason = format_skill_materialize_failure(
+                skill_name, skill_id=skill_id, detail="zip materialize failed")
     elif kind == "files":
         ok, reason = materialize_skill_files_atomic(
             skills_root, skill_name, payload or {},
-            baseline_dir=_baseline, scope=scope, meta=_meta)
+            baseline_dir=_baseline, scope=scope, meta=_meta, skill_id=skill_id)
     elif kind == "dir":
         ok, reason = materialize_skill_dir_atomic(
-            skills_root, skill_name, payload, baseline_dir=_baseline, scope=scope, meta=_meta)
+            skills_root, skill_name, payload, baseline_dir=_baseline, scope=scope,
+            meta=_meta, skill_id=skill_id)
 
     if ok:
         result["status"] = "ok"
@@ -784,7 +1030,8 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     if _official and os.path.isfile(_official):
         _fb_official_name = skill_name or os.path.basename(os.path.dirname(_official))
         ok2, reason2 = materialize_skill_dir_atomic(
-            skills_root, _fb_official_name, os.path.dirname(_official))
+            skills_root, _fb_official_name, os.path.dirname(_official),
+            meta=_meta)
         if ok2:
             result["status"] = "fallback"
             result["detail"] = f"primary skill source failed ({_fb_reason}); " \
@@ -809,7 +1056,8 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
         _fb_dir = str(_fb_skill.get("skill_dir") or "")
         _fb_id = int(_fb_skill.get("skill_id") or 0)
         if _fb_name and _fb_dir and os.path.isfile(os.path.join(_fb_dir, "SKILL.md")):
-            ok3, reason3 = materialize_skill_dir_atomic(skills_root, _fb_name, _fb_dir)
+            ok3, reason3 = materialize_skill_dir_atomic(
+                skills_root, _fb_name, _fb_dir, meta=_meta, skill_id=_fb_id)
             if ok3:
                 result["status"] = "fallback"
                 result["skill_dir"] = os.path.join(skills_root, _fb_name)
@@ -827,8 +1075,15 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
 
     result["status"] = "degraded"
     result["detail"] = _fb_reason
+    result["skill_id"] = int(skill_id or 0)
+    result["skill_name"] = skill_name
+    _failures = _meta.get("failures") or {}
+    _fail_info = _failures.get(skill_name) or next(iter(_failures.values()), {})
+    result["missing"] = list(_fail_info.get("missing") or [])
+    result["version"] = _fail_info.get("version") or ""
     result["source"] = {"skill_id": int(skill_id or 0), "scope": scope or "unknown",
-                        "type": skill_type or "", "version": "unknown", "digest": ""}
+                        "type": skill_type or "",
+                        "version": result.get("version") or "unknown", "digest": ""}
     result["drift"] = compute_skill_drift("", "")
     return result
 
@@ -838,7 +1093,7 @@ def _scan_materialized_skills(skill_dir: str) -> list:
         for entry in sorted(os.listdir(skill_dir)):
             if entry.startswith(TMP_PREFIX):
                 continue
-            if os.path.isfile(os.path.join(skill_dir, entry, "SKILL.md")):
+            if skill_entry_readable(skill_dir, entry):
                 skills.append(entry)
     except Exception:
         pass
@@ -885,7 +1140,7 @@ def _skills_dir_signature(skill_dir: str) -> str:
 def _wait_for_bound_skill(skill_dir: str, bound: str,
                           budget: float | None = None) -> dict:
     _budget = verify_wait_budget() if budget is None else max(0.0, float(budget))
-    out = {"found": os.path.isfile(os.path.join(skill_dir, bound, "SKILL.md")),
+    out = {"found": skill_entry_readable(skill_dir, bound),
            "attempts": 0, "waited_sec": 0.0, "progressed": False}
     if out["found"] or _budget <= 0:
         return out
@@ -901,7 +1156,7 @@ def _wait_for_bound_skill(skill_dir: str, bound: str,
             break
         time.sleep(min(_interval, _remaining))
         out["attempts"] += 1
-        if os.path.isfile(os.path.join(skill_dir, bound, "SKILL.md")):
+        if skill_entry_readable(skill_dir, bound):
             out["found"] = True
             break
         _sig_now = _skills_dir_signature(skill_dir)
@@ -966,15 +1221,24 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                        "reason": "no bound skill; engine local cache may apply as fallback"})
         return result
     from src.domains.runtime.engine.health import check_skill_consistency
-    if os.path.isfile(os.path.join(skill_dir, bound, "SKILL.md")):
+    if skill_entry_readable(skill_dir, bound):
         result["reason"] = "bound skill materialized"
         return result
     _fb_name = str(((skill_fallback or {}).get("skill_name")) or "").strip()
-    if _fb_name and os.path.isfile(os.path.join(skill_dir, _fb_name, "SKILL.md")):
+    if _fb_name and skill_entry_readable(skill_dir, _fb_name):
         _chk = check_skill_consistency(bound, _fb_name, declared=True)
         result.update({"actual": _fb_name, "source": "declared_fallback",
                        "ok": _chk["ok"], "reason": _chk["detail"]})
         return result
+    _bound_md = os.path.join(skill_dir, bound, SKILL_MD_FILENAME)
+    if os.path.isfile(_bound_md) and not skill_md_readable(_bound_md):
+        result.update({
+            "ok": False, "source": "empty_entry",
+            "reason": (f"bound skill '{bound}' {SKILL_MD_FILENAME} is empty or "
+                       f"unreadable; re-materialize before execution (Issue #7874)")})
+        return _with_skill_diagnostics(result, skill_dir, bound)
+    # 绑定未落盘且无明示回退时，先在预算内等它落盘（物化在跑、判定先到）。
+    # 明示回退已成立的分支不等——那场景绑定技能本就不该出现，等待只会白拖。
     _wait = _wait_for_bound_skill(skill_dir, bound)
     result["retries"] = _wait["attempts"]
     result["waited_sec"] = _wait["waited_sec"]
@@ -1005,7 +1269,7 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   "(Issue #607/#7638 recovery, actual stays bound)"),
                        "local_cache": _extra_others[:10]})
         return result
-    if any(os.path.isfile(os.path.join(_d, bound, "SKILL.md")) for _d in _extra):
+    if any(skill_entry_readable(_d, bound) for _d in _extra):
         result.update({"source": "engine_native",
                        "reason": ("bound skill not materialized in task skill dir but "
                                   "present in engine native skill cache; engine loads "

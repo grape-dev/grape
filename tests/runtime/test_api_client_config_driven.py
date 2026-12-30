@@ -111,6 +111,25 @@ def test_list_prs_head_filter_form_card_driven(monkeypatch):
     assert "head=feat-x&" in seen[-1].url, seen[-1].url
 
 
+def test_list_prs_timeout_optional_uses_request_default(monkeypatch):
+    c = VcsApiClient("gitcode", "TK", "own", "repo")
+    monkeypatch.setattr(
+        c, "_platform_card",
+        lambda: type("Card", (), {"pr_head_filter": "bare_ref"})())
+    monkeypatch.setattr(c, "_dialect_is_gitlab", lambda: False)
+    calls = []
+
+    def _request(method, path, **kwargs):
+        calls.append(kwargs)
+        return []
+
+    monkeypatch.setattr(c, "_request", _request)
+    c.list_prs(state="all", head="feat-x")
+    assert "timeout" not in calls[-1]
+    c.list_prs(state="all", head="feat-x", timeout=2.5)
+    assert calls[-1].get("timeout") == 2.5
+
+
 def test_s14_gitlab_dialect_new_platform_paths(monkeypatch, gitee_card):
     with db_lock:
         db.cursor().execute(

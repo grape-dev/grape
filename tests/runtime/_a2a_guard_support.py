@@ -44,6 +44,9 @@ class A2AGuardTestBase:
                 "DELETE FROM event_skipped WHERE repo_key LIKE 'gitcode:owner/repo%' "
                 "OR repo_key LIKE 'owner/repo%'")
             c.execute(
+                "DELETE FROM event_active_guard WHERE repo_key LIKE 'gitcode:owner/repo%' "
+                "OR repo_key LIKE 'owner/repo%'")
+            c.execute(
                 "DELETE FROM devops_agent_session WHERE repo_key LIKE 'gitcode:owner/repo%' "
                 "OR repo_key LIKE 'owner/repo%' OR id LIKE 'sess-guard-%'")
             c.execute(

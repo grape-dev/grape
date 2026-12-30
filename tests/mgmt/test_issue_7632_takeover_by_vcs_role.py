@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from src.domains.mgmt.user import hosting_repair as HR
+
 from src.domains.mgmt.user import repo_ownership as O
 
 import pytest
@@ -133,6 +135,7 @@ def test_repair_host_rejects_plain_member_takeover(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.repo_key_resolve.resolve_repo_key",
                         lambda full_name, provider="": (f"gitcode:{full_name}", []))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
     monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
     monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
@@ -152,6 +155,7 @@ def test_api_key_channel_is_not_platform_admin(monkeypatch):
     from src.domains.mgmt.routes import repos as R
 
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr("src.api.deps.is_worker_or_api_key", lambda u: True)
     monkeypatch.setattr(mdb, "get_host_user_id", lambda rk: "999")
     monkeypatch.setattr(mdb, "get_host_vcs_username", lambda rk: "other-user")
@@ -169,6 +173,7 @@ def test_platform_admin_flag_still_bypasses(monkeypatch):
     from src.domains.mgmt.routes import repos as R
 
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(mdb, "get_host_user_id", lambda rk: "999")
     monkeypatch.setattr(R, "_repo_takeover_override",
                         lambda *a, **k: pytest.fail("admin 不应触发归属探测"))
@@ -221,6 +226,7 @@ def test_repair_host_allows_vcs_admin(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.repo_key_resolve.resolve_repo_key",
                         lambda full_name, provider="": (f"gitcode:{full_name}", []))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
     monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
     monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
@@ -231,9 +237,10 @@ def test_repair_host_allows_vcs_admin(monkeypatch):
         "src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
         lambda p: (_ for _ in ()).throw(RuntimeError("reached-upstream")))
 
-    with pytest.raises(RuntimeError) as ei:
+    with pytest.raises(HTTPException) as ei:
         R.repair_host("o", "r", provider="gitcode", user=USER)
-    assert "reached-upstream" in str(ei.value)
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "REPO_HOSTED_BY_OTHER"
 
 
 def test_repair_host_fails_closed_when_ownership_lookup_errors(monkeypatch):
@@ -244,11 +251,16 @@ def test_repair_host_fails_closed_when_ownership_lookup_errors(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.repo_key_resolve.resolve_repo_key",
                         lambda full_name, provider="": (f"gitcode:{full_name}", []))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
     monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
     monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)
     monkeypatch.setattr(mdb, "get_managed_repo_owner_row_strict",
                         lambda rk: (_ for _ in ()).throw(RuntimeError("db locked")))
+    monkeypatch.setattr(HR, "can_repair_hosting", lambda *a, **k: {
+        "allowed": False, "allowed_actions": [], "retryable": True,
+        "reason_code": "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
+        "required_action": "retry"})
 
     with pytest.raises(HTTPException) as ei:
         R.repair_host("o", "r", provider="gitcode", user=USER)
@@ -265,6 +277,7 @@ def test_repair_host_gates_registered_orphan_row(monkeypatch, host_uid):
     monkeypatch.setattr("src.domains.mgmt.repo_key_resolve.resolve_repo_key",
                         lambda full_name, provider="": (f"gitcode:{full_name}", []))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "tok")
     monkeypatch.setattr(R, "_host_status_marker", lambda *a, **k: (lambda *x, **y: None))
     monkeypatch.setattr(mdb, "managed_repo_exists", lambda rk: True)

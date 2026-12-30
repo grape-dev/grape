@@ -48,7 +48,7 @@ class GitHubProvider(GenericVcsProvider):
     def get_user_login(self, token: str) -> str:
         return self._repo_scoped(_repos.get_user_github_login, token)
 
-    def add_collaborator(self, api_token, owner, repo, username, permission="push"):
+    def add_collaborator(self, api_token, owner, repo, username, permission="maintain"):
         return self._repo_scoped(_repos.add_github_collaborator, api_token, owner, repo,
                                  username, permission, _owner=owner, _repo=repo)
 
@@ -80,6 +80,36 @@ class GitHubProvider(GenericVcsProvider):
     def get_collaborator_permission(self, api_token, owner, repo, username):
         return self._repo_scoped(_repos.get_github_collaborator_permission, api_token,
                                  owner, repo, username, _owner=owner, _repo=repo)
+
+    host_roles = frozenset({"admin", "owner"})
+    admin_roles = frozenset({"admin", "owner"})
+
+    def is_upstream_repo_admin(self, api_token, owner, repo, username):
+        pre = self._upstream_admin_common(api_token, owner, username)
+        if pre is not None:
+            return pre
+        from src.domains.mgmt.user import repo_manager as _rm
+        from .base import admin_probe_status_result, structured_http_status
+        try:
+            res = _rm.get_github_collaborator_permission_status(
+                api_token, owner, repo, username)
+        except Exception as exc:
+            return admin_probe_status_result(structured_http_status(exc))
+        status = int((res or {}).get("status") or 0)
+        if status != 200:
+            return admin_probe_status_result(status)
+        role = str((res or {}).get("role") or "").strip().lower()
+        if not role:
+            return {"state": "unknown", "role": "", "access_level": 0,
+                    "reason": "no_permission_data", "upstream_status": 200}
+        if role in ("admin", "owner"):
+            return {"state": "allowed", "role": role, "access_level": 50,
+                    "reason": "admin", "upstream_status": 200}
+        if role in ("maintain", "write", "push", "triage", "read", "pull"):
+            return {"state": "denied", "role": role, "access_level": 0,
+                    "reason": "not_repo_admin", "upstream_status": 200}
+        return {"state": "unknown", "role": role, "access_level": 0,
+                "reason": "no_permission_data", "upstream_status": 200}
 
     def list_collaborators(self, api_token, owner, repo):
         return self._repo_scoped(_im._fetch_github_collaborators, owner, repo, api_token,

@@ -141,7 +141,14 @@ var I18N = (function () {
           err_confirm_new_required: '请再次输入新密码',
           err_identifier_required: '请输入用户名或邮箱',
           toast_code_sent: '验证码已发送到',
-          toast_code_sent_hint: '如果该邮箱可注册，验证码已发送，请查收邮件',
+          signup_unavailable_hint: '当前仅支持已有账号登录，如需开通账号请联系管理员或提交内测申请',
+          signup_whitelist_title: '仅限白名单邮箱注册',
+          signup_whitelist_hint: '当前环境仅允许白名单内的邮箱注册，如无法注册请联系管理员。',
+          toast_code_sent_hint: '如果该邮箱可注册，验证码已发送；如已注册，请直接登录或找回密码',
+          forgot_code_sent_hint: '如果该邮箱已注册，验证码已发送；未收到请检查邮箱或确认是否已注册',
+          oauth_associate_closed_hint: '当前环境已关闭自助注册，请关联已有账号或联系管理员开通',
+          oauth_error_email_not_allowed: '当前邮箱不在允许注册范围内，无法自动创建账号',
+          oauth_error_policy_unavailable: '注册策略暂时不可用，请稍后重试或联系管理员',
           code_not_received_hint: '没收到验证码？如果你已注册，请',
           or: '或',
           toast_code_resent: '验证码已重新发送',
@@ -183,6 +190,11 @@ var I18N = (function () {
         repo: {
           select: '选择仓库',
           load_failed: '无法加载仓库列表，请确认 GitCode Token 是否有效'
+        },
+        error: {
+          EMAIL_NOT_ALLOWED: '该邮箱不在允许注册范围内',
+          SIGNUP_CLOSED: '当前环境已关闭自助注册',
+          SIGNUP_POLICY_UNAVAILABLE: '注册策略暂时不可用，请稍后重试'
         },
         help: {
           drawer_title: '📖 使用帮助 & FAQ',
@@ -444,7 +456,14 @@ var I18N = (function () {
           err_confirm_new_required: 'Please enter new password again',
           err_identifier_required: 'Please enter username or email',
           toast_code_sent: 'Code sent to',
-          toast_code_sent_hint: 'If this email is available, a verification code has been sent. Please check your inbox.',
+          signup_unavailable_hint: 'Only existing accounts can sign in in this environment. Contact the administrator or apply for beta access to get an account.',
+          signup_whitelist_title: 'Whitelist registration only',
+          signup_whitelist_hint: 'Only whitelisted email addresses can register in this environment. Contact the administrator if you cannot register.',
+          toast_code_sent_hint: 'If this email is available, a verification code has been sent; if already registered, please sign in or reset your password',
+          forgot_code_sent_hint: 'If this email is registered, a verification code has been sent; if you do not receive it, check your inbox or confirm that the email is registered',
+          oauth_associate_closed_hint: 'Self-registration is closed in this environment. Link an existing account or contact the administrator.',
+          oauth_error_email_not_allowed: 'This mailbox is not allowed for registration, so an account cannot be created automatically',
+          oauth_error_policy_unavailable: 'The registration policy is temporarily unavailable. Please retry later or contact the administrator.',
           code_not_received_hint: 'Didn\'t receive the code? If you\'re already registered, please',
           or: 'or',
           toast_code_resent: 'Code resent',
@@ -486,6 +505,11 @@ var I18N = (function () {
         repo: {
           select: 'Select Repository',
           load_failed: 'Failed to load repository list. Please check your GitCode Token.'
+        },
+        error: {
+          EMAIL_NOT_ALLOWED: 'This email is not allowed for registration',
+          SIGNUP_CLOSED: 'Self-registration is closed on this server',
+          SIGNUP_POLICY_UNAVAILABLE: 'Registration policy is temporarily unavailable. Please try again later.'
         },
         help: {
           drawer_title: '📖 Help & FAQ',

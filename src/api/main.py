@@ -746,9 +746,11 @@ app.include_router(authz_config.router)
 app.include_router(authz_admin.router)
 
 from src.api.git_repo_api import router as git_repo_router
+from src.api.git_repo_api import reopen_approval_router as git_repo_approval_router
 from src.api.git_proxy import router as git_proxy_router
 
 app.include_router(git_repo_router)
+app.include_router(git_repo_approval_router)
 app.include_router(git_proxy_router)
 
 app.include_router(dashboard.router)

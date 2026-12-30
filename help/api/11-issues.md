@@ -64,6 +64,12 @@
 
 > 仓库列表为公开只读聚合（对齐原 `issues_list` 行为，无仓库权限门禁）。
 >
+> **Issue #7793：搜索索引与服务端超时**——`q`（标题/编号关键字）长度 ≥3 时走全文索引
+> （SQLite FTS5 trigram / MySQL ngram FULLTEXT，MySQL 要求 ngram parser），短关键词、
+> 非字母数字关键词及 MySQL 下索引不适用时回退 LIKE；单次搜索受
+> `SEARCH_TIMEOUT_SECONDS`（默认 5s）与 `SEARCH_MAX_RESULTS`（默认 100）约束，
+> 超时返回 HTTP 504 `{code: "search_timeout", message, timeout_seconds}`。
+>
 > **Issue #4162：`events_count` 读失败可区分**——事件聚合读失败时卡片
 > `events_count` 仍为 0，但同时带 `events_read_error: true`；调用方据此区分
 > 「确实没有事件」与「本次读不到事件」（同一标识也出现在 `issues detail`、
@@ -75,7 +81,7 @@
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
 > **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
-> **Issue #7789：分页聚合收窄与查重轻量模式**——分页请求只按当前页 issue 编号批量查询事件/stage/附件，PR 订阅伪卡片先以轻量投影参与合并排序、切页后只回填页内 PR 重字段；`fields=basic` 跳过事件/阶段/附件富化与 PR 重字段，仅返回查重所需 `number`/`title`/`state`/`status`。大仓库可用 `q`/`statuses` 收窄、调整 `per_page` 或使用 `fields=basic` 控制单次耗时。
+> **Issue #7789：分页聚合收窄与查重轻量模式**——分页请求只按当前页 issue 编号批量查询事件/stage/附件，PR 订阅伪卡片先以轻量投影参与合并排序、切页后只回填页内 PR 重字段；`fields=basic` 跳过事件/阶段/附件富化与 PR 字段回填，仅返回查重所需 `number`/`title`/`state`/`status`。大仓库可用 `q`/`statuses` 收窄、调整 `per_page` 或使用 `fields=basic` 控制单次耗时。
 
 Issue 对象字段：
 
@@ -462,8 +468,8 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
 | Path | `{issue_id}` int |
-| 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
-| 返回 | 200；400 仅已取消可恢复；403；404 |
+| 出参 | 可恢复状态：`{"ok": true, "issue_id": ..., "status": "processing", "resumed": true}`（回到取消前 stage 继续流转）；已处于 `processing` 时幂等返回 `{"ok": true, "issue_id": ..., "status": "processing", "resumed": false, "dispatch": "skipped"}`，不重复派发 |
+| 返回 | 200（可恢复状态 `cancelled`/`failed`/`awaiting_input` 重新进入处理；已处于 `processing` 幂等返回 `resumed=false`）；400 其他状态不可恢复，`detail.message` 携带当前状态；403；404 |
 
 ### POST /api/issues/{issue_id}/reactivate — 回迁中转/失败/取消态（Agent）
 
@@ -1257,8 +1263,8 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
 | Path | `{issue_id}` int |
-| 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
-| 返回 | 200；400 仅已取消可恢复；403；404 |
+| 出参 | 可恢复状态：`{"ok": true, "issue_id": ..., "status": "processing", "resumed": true}`（回到取消前 stage 继续流转）；已处于 `processing` 时幂等返回 `{"ok": true, "issue_id": ..., "status": "processing", "resumed": false, "dispatch": "skipped"}`，不重复派发 |
+| 返回 | 200（可恢复状态 `cancelled`/`failed`/`awaiting_input` 重新进入处理；已处于 `processing` 幂等返回 `resumed=false`）；400 其他状态不可恢复，`detail.message` 携带当前状态；403；404 |
 
 ### POST /api/issues/{issue_id}/reactivate — 回迁中转/失败/取消态（Agent）
 

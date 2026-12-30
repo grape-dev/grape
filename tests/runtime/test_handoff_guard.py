@@ -279,3 +279,58 @@ def test_repo_key_isolation():
     rep = hg.check_task_handoff(task)
     assert rep["status"] == hg.STATUS_NOT_REQUIRED
     assert rep["reason"] == "issue_missing"
+
+
+def test_max_intermediate_resumes_default(monkeypatch):
+    import importlib
+
+    import src.domains.runtime.handoff_guard as hg
+
+    monkeypatch.delenv("GRAPE_MAX_INTERMEDIATE_RESUMES", raising=False)
+    importlib.reload(hg)
+    try:
+        assert hg.MAX_INTERMEDIATE_RESUMES == 3
+    finally:
+        importlib.reload(hg)
+
+
+def test_max_intermediate_resumes_env_override(monkeypatch):
+    import importlib
+
+    import src.domains.runtime.handoff_guard as hg
+
+    monkeypatch.setenv("GRAPE_MAX_INTERMEDIATE_RESUMES", "5")
+    importlib.reload(hg)
+    try:
+        assert hg.MAX_INTERMEDIATE_RESUMES == 5
+    finally:
+        monkeypatch.delenv("GRAPE_MAX_INTERMEDIATE_RESUMES", raising=False)
+        importlib.reload(hg)
+
+
+def test_max_intermediate_resumes_garbage_falls_back(monkeypatch):
+    import importlib
+
+    import src.domains.runtime.handoff_guard as hg
+
+    monkeypatch.setenv("GRAPE_MAX_INTERMEDIATE_RESUMES", "abc")
+    importlib.reload(hg)
+    try:
+        assert hg.MAX_INTERMEDIATE_RESUMES == 3
+    finally:
+        monkeypatch.delenv("GRAPE_MAX_INTERMEDIATE_RESUMES", raising=False)
+        importlib.reload(hg)
+
+
+def test_max_intermediate_resumes_inf_falls_back(monkeypatch):
+    import importlib
+
+    import src.domains.runtime.handoff_guard as hg
+
+    monkeypatch.setenv("GRAPE_MAX_INTERMEDIATE_RESUMES", "inf")
+    importlib.reload(hg)
+    try:
+        assert hg.MAX_INTERMEDIATE_RESUMES == 3
+    finally:
+        monkeypatch.delenv("GRAPE_MAX_INTERMEDIATE_RESUMES", raising=False)
+        importlib.reload(hg)

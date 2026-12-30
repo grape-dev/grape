@@ -21,8 +21,8 @@ _INSERT_SQL = (
     f"INSERT OR IGNORE INTO {ddl.TABLE_EVENT} "
     "(id, event_id, day, name, type, app_id, app_version, channel, user_id, org_id, "
     " device_id, session_id, page_id, repo_dim_id, node_kind, anon, props_json, sample_rate, "
-    " client_ts, ip_hash, source) "
-    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    " client_ts, ip_hash, source, contract_version) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 )
 
 writer = BoundedRowWriter(
@@ -162,6 +162,7 @@ def build_row(evt: dict, meta: dict, *, user_id: str = "", org_id: str = "",
         ts,
         ip_hash,
         source,
+        meta.get("contract_version", ""),
     )
 
 

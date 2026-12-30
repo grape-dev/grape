@@ -136,31 +136,30 @@ def test_get_member_permission():
 
 def test_host_repo_global_bot_fail_rejects():
     import src.domains.mgmt.routes.repos as repos_mod
+    from fastapi import HTTPException
 
     class FakeBody:
         full_name = "owner/repo"
 
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
-    gbt_json = '{"gitcode_api_token": "gbt", "bot_usernames": ["hwc-dev-bot"]}'
-
-    with patch.object(repos_mod, "get_user_token", return_value="user_tok"), \
-         patch.object(repos_mod, "get_bot_token", return_value="bot_tok"), \
-         patch("src.domains.mgmt.user.db.get_meta_value", return_value="http://webhook"), \
-         patch("src.domains.mgmt.user.repo_manager._check_collaborator_admin", return_value=True), \
-         patch("src.domains.mgmt.user.repo_manager._req", return_value={"login": "tester"}), \
-         patch("src.domains.mgmt.user.repo_manager.add_collaborator", return_value=False) as mock_add, \
-         patch("src.domains.mgmt.user.repo_manager.find_existing_webhook", return_value=None), \
-         patch("builtins.open", MagicMock()) as mock_open:
-        mock_f = MagicMock()
-        mock_f.__enter__.return_value.read.return_value = gbt_json
-        mock_open.return_value = mock_f
+    import contextlib
+    with contextlib.ExitStack() as st:
+        for m in _host_repo_mocks():
+            st.enter_context(m)
+        mock_add = st.enter_context(patch(
+            "src.domains.mgmt.user.repo_manager.add_collaborator",
+            return_value=(False, "邀请失败")))
+        st.enter_context(patch(
+            "src.domains.mgmt.user.repo_manager.get_member_permission",
+            return_value={"access_level": 30, "role_name": "Developer"}))
         try:
-            _run(repos_mod.host_repo(FakeBody(), fake_user))
+            _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
             assert False, "should have raised HTTPException"
         except HTTPException as e:
-            assert e.status_code == 502
-            assert "全局 Bot" in e.detail["message"]
+            assert e.status_code == 409
+            assert e.detail.get("error_code") == "bot_permission_required"
         mock_add.assert_called_once()
+
 
 def test_host_repo_global_bot_success():
     import src.domains.mgmt.routes.repos as repos_mod
@@ -173,51 +172,57 @@ def test_host_repo_global_bot_success():
     with contextlib.ExitStack() as st:
         for m in _host_repo_mocks():
             st.enter_context(m)
-        st.enter_context(patch("src.domains.mgmt.user.repo_manager.add_collaborator", return_value=(True, "")))
-        mock_acc = st.enter_context(patch("src.domains.mgmt.user.repo_manager.accept_invite_for_repo", return_value=True))
-        mock_perm = st.enter_context(patch("src.domains.mgmt.user.repo_manager.get_member_permission",
-                                           return_value={"access_level": 40, "role_name": "Maintainer"}))
-        mock_setup = st.enter_context(patch("src.domains.mgmt.user.repo_manager.setup_webhook", return_value=1))
+        mock_add = st.enter_context(patch(
+            "src.domains.mgmt.user.repo_manager.add_collaborator",
+            return_value=(True, "")))
+        mock_acc = st.enter_context(patch(
+            "src.domains.mgmt.user.repo_manager.accept_invite_for_repo", return_value=True))
+        _perm_calls = {"n": 0}
+        def _perm(*_a, **_k):
+            _perm_calls["n"] += 1
+            return {"access_level": 30 if _perm_calls["n"] == 1 else 40,
+                    "role_name": "Developer" if _perm_calls["n"] == 1 else "Maintainer"}
+        mock_perm = st.enter_context(patch(
+            "src.domains.mgmt.user.repo_manager.get_member_permission",
+            side_effect=_perm))
         mock_udb = st.enter_context(patch.object(repos_mod, "user_db"))
         r = _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
         assert "托管成功" in r["message"]
         mock_udb.add_managed_repo.assert_called_once()
+        mock_add.assert_called_once()
         mock_acc.assert_called_once()
-        mock_perm.assert_called_once()
-        assert mock_setup.call_args.args[0] == "gbt"  
+        assert mock_perm.called
 
 def test_host_repo_global_bot_not_maintainer_rejects():
     import src.domains.mgmt.routes.repos as repos_mod
+    from fastapi import HTTPException
 
     class FakeBody:
         full_name = "owner/repo"
 
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
-    gbt_json = '{"gitcode_api_token": "gbt", "bot_usernames": ["hwc-dev-bot"]}'
-
-    with patch.object(repos_mod, "get_user_token", return_value="user_tok"), \
-         patch.object(repos_mod, "get_bot_token", return_value="bot_tok"), \
-         patch("src.domains.mgmt.user.db.get_meta_value", return_value="http://webhook"), \
-         patch("src.domains.mgmt.user.repo_manager._check_collaborator_admin", return_value=True), \
-         patch("src.domains.mgmt.user.repo_manager._req", return_value={"login": "tester"}), \
-         patch("src.domains.mgmt.user.repo_manager.add_collaborator", return_value=True), \
-         patch("src.domains.mgmt.user.repo_manager.accept_invite_for_repo", return_value=True), \
-         patch("src.domains.mgmt.user.repo_manager.get_member_permission", return_value={"access_level": 30, "role_name": "Developer"}), \
-         patch("src.domains.mgmt.user.repo_manager.find_existing_webhook", return_value=None), \
-         patch.object(repos_mod, "setup_webhook", return_value=1), \
-         patch.object(repos_mod, "user_db") as mock_udb, \
-         patch("src.api.session_store.ensure_default_agent_sessions"), \
-         patch("builtins.open", MagicMock()) as mock_open:
-        mock_f = MagicMock()
-        mock_f.__enter__.return_value.read.return_value = gbt_json
-        mock_open.return_value = mock_f
+    import contextlib
+    with contextlib.ExitStack() as st:
+        for m in _host_repo_mocks():
+            st.enter_context(m)
+        st.enter_context(patch(
+            "src.domains.mgmt.user.repo_manager.add_collaborator",
+            return_value=(True, "")))
+        st.enter_context(patch(
+            "src.domains.mgmt.user.repo_manager.accept_invite_for_repo",
+            return_value=True))
+        st.enter_context(patch(
+            "src.domains.mgmt.user.repo_manager.get_member_permission",
+            return_value={"access_level": 30, "role_name": "Developer"}))
+        mock_udb = st.enter_context(patch.object(repos_mod, "user_db"))
         try:
-            _run(repos_mod.host_repo(FakeBody(), fake_user))
+            _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
             assert False, "should have raised HTTPException"
         except HTTPException as e:
-            assert e.status_code == 502
-            assert "维护者" in e.detail["message"]
+            assert e.status_code == 409
+            assert e.detail.get("error_code") == "bot_permission_required"
         mock_udb.add_managed_repo.assert_not_called()
+
 
 def test_set_repo_bot_token_updates_username():
     import src.domains.mgmt.routes.repos as repos_mod
@@ -235,14 +240,16 @@ def test_set_repo_bot_token_updates_username():
         (None,),         
     ]
 
-    with patch.object(repos_mod, "update_managed_repo_bot_token", return_value={"ok": True, "warning": "", "related_repos": []}) as mock_upd, \
+    with patch.object(repos_mod, "_require_repo_bot_token_owner"), \
+         patch.object(repos_mod, "update_managed_repo_bot_token", return_value={"ok": True, "warning": "", "related_repos": []}) as mock_upd, \
          patch.object(repos_mod, "update_managed_repo_bot_username") as mock_upd_username, \
          patch("src.kernel.session_manager.db") as mock_db, \
          patch("src.kernel.session_manager.db_lock"), \
          patch("src.domains.mgmt.vcs.GitCodeProvider.verify_token", return_value={"login": "repo-bot-login"}), \
+         patch("src.domains.mgmt.vcs.GitCodeProvider.verify_token_with_headers", return_value=({"login": "repo-bot-login"}, {})), \
          patch("src.domains.mgmt.vcs.GitCodeProvider.add_collaborator", return_value=True) as mock_add, \
          patch("src.domains.mgmt.user.db.get_host_user_id", return_value=0), \
-         patch("src.api.deps.get_user_token_for", return_value="owner_tok"), \
+         patch.object(repos_mod, "get_user_token_for", return_value="owner_tok"), \
          patch("src.api.deps.check_repo_access"):
         mock_db.cursor.return_value = _fake_cursor
         _run(repos_mod.set_repo_bot_token(FakeBody(), fake_user))
@@ -267,9 +274,11 @@ def test_set_repo_bot_token_invalid_token_returns_400():
     _fake_cursor = MagicMock()
     _fake_cursor.fetchone.return_value = (1,)  
 
-    with patch("src.kernel.session_manager.db") as mock_db, \
+    with patch.object(repos_mod, "_require_repo_bot_token_owner"), \
+         patch("src.kernel.session_manager.db") as mock_db, \
          patch("src.kernel.session_manager.db_lock"), \
          patch("src.domains.mgmt.vcs.GitCodeProvider.verify_token", side_effect=RuntimeError("401")), \
+         patch("src.domains.mgmt.vcs.GitCodeProvider.verify_token_with_headers", side_effect=RuntimeError("401")), \
          patch("src.domains.mgmt.user.db.get_host_user_id", return_value=0), \
          patch("src.api.deps.check_repo_access"), \
          patch.object(repos_mod, "update_managed_repo_bot_token") as mock_upd:
@@ -294,7 +303,8 @@ def test_set_repo_bot_token_clear_empty():
     _fake_cursor = MagicMock()
     _fake_cursor.rowcount = 1  
 
-    with patch("src.kernel.session_manager.db") as mock_db, \
+    with patch.object(repos_mod, "_require_repo_bot_token_owner"), \
+         patch("src.kernel.session_manager.db") as mock_db, \
          patch("src.kernel.session_manager.db_lock"), \
          patch("src.api.deps.check_repo_access"), \
          patch.object(repos_mod, "_remove_old_bot_collaborator"):
@@ -303,8 +313,8 @@ def test_set_repo_bot_token_clear_empty():
         assert result["message"] == "Bot Token 已清除"
         assert result["bot_username"] == ""
         
-        _sql = _fake_cursor.execute.call_args[0][0]
-        assert "bot_token_status=''" in _sql
+        _sqls = [c.args[0] for c in _fake_cursor.execute.call_args_list]
+        assert any("bot_token_status=''" in _sql for _sql in _sqls)
 
 def test_remove_managed_repo_removes_collaborators():
     import src.domains.mgmt.routes.repos as repos_mod
@@ -328,8 +338,9 @@ def test_remove_managed_repo_removes_collaborators():
                      "bot_gitcode_token": "repo_tok", "bot_username": "repo-bot-login"}]
 
         from src.domains.mgmt.vcs import GitCodeProvider
-        with patch.object(GitCodeProvider, "get_user_login", return_value="owner"), \
-                patch("src.api.deps.get_user_token_for", return_value="user_tok"), \
+        with patch.object(repos_mod, "_check_unmanage_vcs_permission"), \
+                patch.object(GitCodeProvider, "get_user_login", return_value="owner"), \
+                patch.object(repos_mod, "get_user_token_for", return_value="user_tok"), \
                 patch.object(repos_mod, "get_bot_token", return_value="bot_tok"), \
                 patch.object(repos_mod, "with_oauth_token",
                              side_effect=lambda u, p, fn, *a, **k: fn("user_tok")), \
@@ -486,9 +497,24 @@ def test_req_with_headers_keeps_headers_after_pat_scope_fallback():
     assert headers == {"total_count": "7"}, f"回落丢了响应头：{headers!r}"
 
 
+def _fake_global_cred():
+    from src.domains.mgmt.auth.credential_resolver import CredentialResolution
+    return CredentialResolution(ok=True, token="gbt", source="global",
+                                login="hwc-dev-bot", level="global_bot",
+                                agent_identity="bot")
+
+
 def _host_repo_mocks():
     from src.domains.mgmt.vcs import GitCodeProvider
     return [
+        patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
+              return_value=_fake_global_cred()),
+        patch("src.domains.mgmt.user.repo_manager._req",
+              side_effect=lambda method, url, token="", body=None, **kw: (
+                  {"login": "tester"} if str(url).endswith("/user")
+                  else ([] if "/hooks" in str(url) and method == "GET"
+                        else ({"id": 1} if "/hooks" in str(url)
+                              else {"access_level": 40, "role_name": "Maintainer"})))),
         patch.object(repos_mod_import(), "get_user_token_for", return_value="user_tok"),
         patch.object(repos_mod_import(), "with_oauth_token",
                      side_effect=lambda u, p, fn, *a, **k: fn("user_tok")),
@@ -497,6 +523,7 @@ def _host_repo_mocks():
         patch("src.domains.mgmt.user.db.get_global_bot_token_for", return_value="gbt"),
         patch("src.domains.mgmt.user.repo_manager.resolve_bot_username", return_value="hwc-dev-bot"),
         patch("src.domains.mgmt.user.repo_manager.find_existing_webhook", return_value=None),
+        patch.object(repos_mod_import(), "find_existing_webhook", return_value=None),
         patch("src.domains.mgmt.user.db.set_host_status"),
         patch("src.api.session_store.ensure_default_agent_sessions"),
         patch("src.domains.runtime.onboarding.cleanup_stale_repo_data"),
@@ -508,6 +535,7 @@ def repos_mod_import():
 
 def test_host_repo_global_bot_not_maintainer_falls_back_path_b():
     import src.domains.mgmt.routes.repos as repos_mod
+    from fastapi import HTTPException
 
     class FakeBody:
         full_name = "owner/repo"
@@ -520,17 +548,17 @@ def test_host_repo_global_bot_not_maintainer_falls_back_path_b():
         st.enter_context(patch("src.domains.mgmt.user.repo_manager.add_collaborator", return_value=(False, "无权限")))
         st.enter_context(patch("src.domains.mgmt.user.repo_manager.get_member_permission",
                                return_value={"access_level": 30, "role_name": "Developer"}))
-        mock_setup = st.enter_context(patch("src.domains.mgmt.user.repo_manager.setup_webhook", return_value=2))
-        mock_udb = st.enter_context(patch.object(repos_mod, "user_db"))
-        r = _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
-        assert "托管成功" in r["message"]  
-        kw = mock_udb.add_managed_repo.call_args.kwargs
-        assert kw.get("bot_gitcode_token") == ""  
-        assert kw.get("webhook_secret")  
-        assert mock_setup.call_args.args[0] == "user_tok"  
+        st.enter_context(patch.object(repos_mod, "user_db"))
+        try:
+            _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
+            assert False, "global bot 已配置且无维护者权限时应拒绝托管"
+        except HTTPException as e:
+            assert e.status_code == 409
+            assert e.detail.get("error_code") == "bot_permission_required"
 
 def test_host_repo_global_bot_fail_falls_back_path_b():
     import src.domains.mgmt.routes.repos as repos_mod
+    from fastapi import HTTPException
 
     class FakeBody:
         full_name = "owner/repo"
@@ -540,14 +568,14 @@ def test_host_repo_global_bot_fail_falls_back_path_b():
     with contextlib.ExitStack() as st:
         for m in _host_repo_mocks():
             st.enter_context(m)
-        mock_add = st.enter_context(patch("src.domains.mgmt.user.repo_manager.add_collaborator",
-                                          return_value=(False, "邀请失败")))
+        st.enter_context(patch("src.domains.mgmt.user.repo_manager.add_collaborator",
+                               return_value=(False, "邀请失败")))
         st.enter_context(patch("src.domains.mgmt.user.repo_manager.get_member_permission",
                                side_effect=RuntimeError("perm check failed")))
-        st.enter_context(patch("src.domains.mgmt.user.repo_manager.setup_webhook", return_value=3))
-        mock_udb = st.enter_context(patch.object(repos_mod, "user_db"))
-        r = _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
-        assert "托管成功" in r["message"]
-        mock_add.assert_called_once()
-        kw = mock_udb.add_managed_repo.call_args.kwargs
-        assert kw.get("host_user_id") == 1  
+        st.enter_context(patch.object(repos_mod, "user_db"))
+        try:
+            _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
+            assert False, "全局 bot 邀请失败时应拒绝托管"
+        except HTTPException as e:
+            assert e.status_code == 409
+            assert e.detail.get("error_code") == "bot_permission_required"

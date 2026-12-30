@@ -83,6 +83,23 @@ def _host_credential_in_use(host_uid: str) -> bool:
     return True
 
 
+def record_credential_failure(user_id, provider: str, kind: str, http_status,
+                              reason: str = "") -> "dict | None":
+    health = health_from_http_status(http_status)
+    uid = str(user_id or "").strip()
+    if not health or not uid:
+        return None
+    provider = str(provider or "")
+    checked_at = _now()
+    reason_text = (reason or _REASON.get(health, ""))[:255]
+    _public().set_credential_health_any(uid, provider, kind or "pat",
+                                        health, reason_text, checked_at)
+    _record_health_metric(provider, health)
+    log.info(f"credential_health: credential {provider}/{kind or 'pat'} user={uid} -> {health}")
+    return {"push_credential_health": health, "reason": reason_text,
+            "checked_at": checked_at}
+
+
 def record_repo_use_failure(repo_key: str, http_status, reason: str = "") -> "dict | None":
     health = health_from_http_status(http_status)
     if not health or not repo_key:

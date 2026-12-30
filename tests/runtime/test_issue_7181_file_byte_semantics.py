@@ -17,10 +17,18 @@ import src.domains.runtime.engine.registry
 from src.domains.runtime.agents import file_bytes
 
 _AGENTS_DIR = os.path.dirname(os.path.abspath(file_bytes.__file__))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _CLIENT_BASES = {"_ACPSimpleClient", "_ACPSimpleClientBase"}
+#: What a module declaring each fs capability must reference to serve it.
+_FS_SERVICE_REFS = {
+    "readTextFile": {"_fs_read_text_file", "_serve_fs_read_text_file"},
+    "writeTextFile": {"_fs_write_text_file", "_serve_fs_write_text_file"},
+}
 
 
-def _declares_fs(tree):
+def _fs_declarations(tree):
+    """[(lineno, declared methods)] for every ``fs`` capability dict."""
+    found = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Dict):
             continue
@@ -30,9 +38,66 @@ def _declares_fs(tree):
             if not isinstance(value, ast.Dict):
                 continue
             declared = {k.value for k in value.keys if isinstance(k, ast.Constant)}
-            if {"readTextFile", "writeTextFile"} <= declared:
-                return True
-    return False
+            methods = declared & set(_FS_SERVICE_REFS)
+            if methods:
+                found.append((node.lineno, methods))
+    return found
+
+
+def _declares_fs(tree):
+    """initialize 载荷是否声明了 ``fs`` 下的 ``readTextFile`` / ``writeTextFile``。"""
+    return any(
+        {"readTextFile", "writeTextFile"} <= methods
+        for _, methods in _fs_declarations(tree)
+    )
+
+
+def _service_refs(tree):
+    refs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            refs.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            refs.add(node.attr)
+    return refs
+
+
+def _production_py_files(root):
+    for top in ("src", "apps"):
+        base = os.path.join(root, top)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in {"__pycache__", ".venv", "node_modules"})
+            for filename in sorted(filenames):
+                if filename.endswith(".py"):
+                    yield os.path.join(dirpath, filename)
+
+
+def _fs_declaration_violations(root):
+    """``(violations, declaration_count)`` for ``fs`` declarations under ``root``.
+
+    Each violation renders as ``file:line`` with the unserved methods.
+    """
+    violations = []
+    declaration_count = 0
+    for path in _production_py_files(root):
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=path)
+        declarations = _fs_declarations(tree)
+        if not declarations:
+            continue
+        refs = _service_refs(tree)
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        for lineno, methods in declarations:
+            declaration_count += 1
+            missing = sorted(m for m in methods if not (refs & _FS_SERVICE_REFS[m]))
+            if missing:
+                violations.append(
+                    f"{rel}:{lineno}: declares fs {', '.join(sorted(methods))} "
+                    f"without serving {', '.join(missing)}")
+    return violations, declaration_count
 
 
 def _fs_clients():
@@ -83,6 +148,14 @@ def _fs_call(client, stdin, req_id, method, **params):
     return json.loads(stdin.written[-1])
 
 
+def _write_receipt(resp):
+    """The write response carries no standard result fields, only ``_meta.grape``."""
+    result = resp["result"]
+    assert "_meta" not in resp
+    assert {k for k in result if k != "_meta"} == set(), result
+    grape = result["_meta"]["grape"]
+    assert set(grape) == {"bytesWritten", "change"}
+    return grape
 
 
 def test_write_keeps_content_without_trailing_newline(tmp_path):
@@ -421,6 +494,36 @@ def test_declared_fs_capability_has_a_serving_client():
                 "——继承基类会回 -32601")
 
 
+def test_fs_capability_declarations_are_served_repo_wide():
+    """Every ``fs`` capability declaration in ``src/**`` / ``apps/**`` has a service."""
+    violations, declarations = _fs_declaration_violations(_REPO_ROOT)
+    assert declarations >= 1, "扫描未命中任何 fs 声明——守卫面为空"
+    assert not violations, "\n".join(violations)
+
+
+def test_guard_flags_fs_declaration_in_agent_with_file_and_line(tmp_path):
+    """Injecting the declaration into agent.py turns the guard red with file:line."""
+    agent_rel = os.path.join("src", "domains", "runtime", "engine", "agent.py")
+    source = open(os.path.join(_REPO_ROOT, agent_rel), encoding="utf-8").read()
+    injected = tmp_path / agent_rel
+    injected.parent.mkdir(parents=True)
+    suffix = (
+        '\ndef _injected_probe():\n'
+        '    return {"clientCapabilities": {"fs": {'
+        '"readTextFile": True, "writeTextFile": True}}}\n'
+    )
+    injected_source = source + suffix
+    injected.write_text(injected_source, encoding="utf-8")
+    lines = injected_source.splitlines()
+    probe_start = next(i for i, line in enumerate(lines)
+                       if line.startswith("def _injected_probe("))
+    return_line = next(i + 1 for i in range(probe_start, len(lines))
+                       if lines[i].lstrip().startswith("return "))
+    expected = f"{agent_rel.replace(os.sep, '/')}:{return_line}"
+    violations, declarations = _fs_declaration_violations(str(tmp_path))
+    assert declarations == 1
+    assert violations
+    assert any(v.startswith(expected + ":") for v in violations), violations
 
 
 @pytest.mark.parametrize("client_cls", _CLIENTS)
@@ -429,12 +532,15 @@ def test_fs_write_lands_requested_bytes(client_cls, tmp_path):
     plain = tmp_path / "plain.txt"
     resp = _fs_call(client, stdin, 1, "fs/write_text_file", sessionId="s1",
                     path=str(plain), content="a\nb")
-    assert resp["result"]["bytesWritten"] == 3
+    receipt = _write_receipt(resp)
+    assert receipt["bytesWritten"] == 3
+    assert receipt["change"] == file_bytes.CHANGE_CREATED
     assert plain.read_bytes() == b"a\nb"
 
     with_eol = tmp_path / "with_eol.txt"
-    _fs_call(client, stdin, 2, "fs/write_text_file", sessionId="s1",
-             path=str(with_eol), content="a\nb\n")
+    resp = _fs_call(client, stdin, 2, "fs/write_text_file", sessionId="s1",
+                    path=str(with_eol), content="a\nb\n")
+    assert _write_receipt(resp)["bytesWritten"] == 4
     assert with_eol.read_bytes() == b"a\nb\n"
 
 
@@ -446,7 +552,7 @@ def test_fs_write_of_only_a_newline_applies(client_cls, tmp_path):
              path=str(target), content="a\nb")
     resp = _fs_call(client, stdin, 2, "fs/write_text_file", sessionId="s1",
                     path=str(target), content="a\nb\n")
-    assert resp["result"]["change"] == file_bytes.CHANGE_TRAILING
+    assert _write_receipt(resp)["change"] == file_bytes.CHANGE_TRAILING
     assert target.read_bytes() == b"a\nb\n"
 
 
@@ -458,8 +564,20 @@ def test_fs_write_of_identical_content_reports_identical(client_cls, tmp_path):
              path=str(target), content="a\nb\n")
     resp = _fs_call(client, stdin, 2, "fs/write_text_file", sessionId="s1",
                     path=str(target), content="a\nb\n")
-    assert resp["result"]["change"] == file_bytes.CHANGE_IDENTICAL
+    assert _write_receipt(resp)["change"] == file_bytes.CHANGE_IDENTICAL
     assert target.read_bytes() == b"a\nb\n"
+
+
+@pytest.mark.parametrize("client_cls", _CLIENTS)
+def test_fs_write_of_changed_content_reports_content(client_cls, tmp_path):
+    client, stdin = _make_client(client_cls)
+    target = tmp_path / "changed.txt"
+    _fs_call(client, stdin, 1, "fs/write_text_file", sessionId="s1",
+             path=str(target), content="a\nb\n")
+    resp = _fs_call(client, stdin, 2, "fs/write_text_file", sessionId="s1",
+                    path=str(target), content="a\nc\n")
+    assert _write_receipt(resp)["change"] == file_bytes.CHANGE_CONTENT
+    assert target.read_bytes() == b"a\nc\n"
 
 
 @pytest.mark.parametrize("client_cls", _CLIENTS)
@@ -481,3 +599,57 @@ def test_fs_write_rejects_non_string_content(client_cls, tmp_path):
     resp = _fs_call(client, stdin, 1, "fs/write_text_file", sessionId="s1",
                     path=str(tmp_path / "bad.txt"), content=None)
     assert resp["error"]["code"] == -32602
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fake CLI needs a posix executable script")
+def test_aishell_probe_declares_no_fs_and_rejects_undeclared_request(tmp_path):
+    """Probe must not claim fs it cannot serve; undeclared inbound requests get -32601."""
+    record = tmp_path / "probe-record.json"
+    cli = tmp_path / "fake-aishell-acp"
+    cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, json\n"
+        f"RECORD = {str(record)!r}\n"
+        "def send(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for line in sys.stdin:\n"
+        "    try:\n"
+        "        msg = json.loads(line)\n"
+        "    except Exception:\n"
+        "        continue\n"
+        "    method = msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        with open(RECORD, 'w') as f:\n"
+        "            json.dump({'params': msg.get('params', {})}, f)\n"
+        "        send({'jsonrpc': '2.0', 'id': 900, 'method': 'fs/read_text_file',\n"
+        "              'params': {'path': '/nonexistent'}})\n"
+        "        for reply_line in sys.stdin:\n"
+        "            try:\n"
+        "                reply = json.loads(reply_line)\n"
+        "            except Exception:\n"
+        "                continue\n"
+        "            if reply.get('id') == 900:\n"
+        "                with open(RECORD) as f:\n"
+        "                    data = json.load(f)\n"
+        "                data['reply'] = reply\n"
+        "                with open(RECORD, 'w') as f:\n"
+        "                    json.dump(data, f)\n"
+        "                break\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'],\n"
+        "              'result': {'agentInfo': {'version': 'probe-test'}}})\n"
+        "    elif method == 'session/new':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'],\n"
+        "              'result': {'sessionId': 's-1', 'configOptions': []}})\n"
+        "    elif method == 'session/prompt':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'],\n"
+        "              'result': {'stopReason': 'end_turn'}})\n",
+        encoding="utf-8",
+    )
+    cli.chmod(cli.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    from src.domains.runtime.engine.agent import _probe_aishell_dsh_acp
+    result = _probe_aishell_dsh_acp(str(cli))
+    assert result["status"] == "ok", result
+    data = json.loads(record.read_text(encoding="utf-8"))
+    assert data["params"].get("clientCapabilities") == {}
+    assert data["reply"]["error"]["code"] == -32601

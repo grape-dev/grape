@@ -36,16 +36,24 @@ agent 会话 token 的写权限按**动作**登记（`src/api/auth_caps.py::SCOP
 | 评论（建/改） | `POST/PATCH .../issues/{n}/comments`、`.../pulls/{n}/comments` | release guard |
 | 建 Issue | `POST /{owner}/{repo}/issues` | release guard |
 | **关本任务 Issue** | `POST /{owner}/{repo}/issues/{n}/close` | `n` 必须是本任务所属 Issue（release_guard `target` 判定，跨单需 `allow_cross_issue` 授权）；落 `git_repo_write` 审计 + INFO 日志 |
-| **改 Issue 元数据 / 追加正文** | `PATCH /{owner}/{repo}/issues/{n}` | 仅 `labels`/`assignee`/`milestone_id` + 正文**只追加**（新正文必须以现值正文为前缀，读回失败 fail-closed）；`state` 一律 403（关闭走上面的专用端点，reopen 属治理动作仍需用户级凭据） |
+| **改 Issue 元数据 / 追加正文** | `PATCH /{owner}/{repo}/issues/{n}` | 仅 `labels`/`assignee`/`milestone_id` + 正文**只追加**（新正文必须以现值正文为前缀，读回失败 fail-closed）；`state` 变更不走元数据直写 |
+| **发起 reopen 人工审批** | `PATCH /{owner}/{repo}/issues/{n}` `state=reopen` | 只对本任务 Issue 生效；登记审批单并返回 `202`（`request_id` / `status=pending_approval` / `approve_url` / `expires_at`），一次请求只接受 `state` 字段。该 Issue 归属人（或 admin）在 `approve_url` 批准后，平台以用户凭据一次性代执行 reopen，agent 不接触用户令牌；未批准/超时保持 closed。限频 1 次/分钟，短窗口超阈值拒绝并告警 |
 | **合并本链 PR** | `PUT /{owner}/{repo}/pulls/{n}/merge` | PR 关联 Issue 必须包含本任务（release_guard `related` 判定）；**同一任务不得合并自己创建的 PR**（`agent_self_merge_denied`，台账 `origin_task` 判定；存量/外部 PR 无台账记录时放行并告警）；仍然要过 QA 结论门禁 / merge readiness / 冲突标记扫描 |
 
 仍默认拒绝（需用户级凭据 `grape_` API Key 或 Web JWT，或维护者手动执行）：
-删评论、清 artifacts、PR/Issue 的 `state` 改（reopen）、labels/milestones 的独立创建/更新端点、
+删评论、清 artifacts、PR/Issue 的 `state` 改（close / 非本任务 reopen）、labels/milestones 的独立创建/更新端点、
 以及**关联仓（linked repo）**上除「建 Issue / 评论 / 读」之外的一切写操作。
 
 拒绝形状统一为 `403 + error_code`，便于 agent 直接收敛：
 `issue_state_denied` / `issue_body_append_only` / `issue_body_readback_required` /
 `agent_self_merge_denied`，其余治理写仍为 `takeover_governance_denied`。
+reopen 审批拒绝/限频另给 `reopen_rate_limited` / `reopen_threshold_exceeded`（429）与
+`reopen_approve_forbidden`（403），批准/代执行结果写 `issue_reopen_approval` 审计。
+
+reopen 审批的固定参数（`src/domains/mgmt/approvals/__init__.py`，均为固定阈值，不提供配置项）：
+- 审批单 TTL 30 分钟：Issue #6633 验收 3「未批准或超时保持 closed」；超时转 `expired`，需重新发起，避免悬空审批被事后利用。
+- 发起限频 60 秒/次：Issue #6633 验收 3「如 1 次/分钟」防重试风暴。
+- 防循环窗口 10 分钟、最多 3 次已批准 reopen：Issue #6633 验收 5「短窗口内 reopen 超阈值拒绝并告警」的落地阈值；第 4 次返回 429 `reopen_threshold_exceeded` 并告警。
 
 ---
 
@@ -513,6 +521,10 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 ### GET /api/git-repo/{owner}/{repo}/pulls/{number}
 
 **返回（200）**：单个 PR 对象（结构同上）。**错误**：404。
+
+> **Issue #7696（PR 标识三字段回读与 create 同构）**：响应恒带 `source_branch` / `target_branch` / `web_url`，分别取上游 PR 对象的 `head.ref` / `base.ref` / `html_url`（provider 原生 `source_branch` / `target_branch` / `web_url` 形态兼容读取），与 `pulls create` 返回的三字段同口径。三字段均为可空 `string | null`：上游未给出或为空值时输出**显式 `null`**（不出现空串）。
+
+> **Issue #8177（分支与 sha 字段归一）**：响应同时恒带 `sha`，取上游 PR 的 `head.sha`（GitLab 优先 `head.sha`，缺失时依次回退顶层 `sha`/`head_sha` 与 `diff_refs.head_sha`），并与 `source_branch` / `target_branch` / `web_url` 一起经 provider 入站映射归一；上述身份字段均为可空 `string | null`，上游未给出或为空值时输出**显式 `null`**，原有 `head` / `base` 结构保持不变。`pulls get` 另从归一结果派生四个扁平字段：`head_sha`（= `sha`）、`base_sha`、`head_ref`（= `source_branch`）、`base_ref`（= `target_branch`），缺省时输出空串 `""`（与身份字段的显式 `null` 形态区分）。
 
 > **Issue #5204（head 分支删除重建后的重解析）**：当 PR 的 head 同名分支被删除后重建、首次推送或 force-push，provider 可能仍返回旧 `head.sha`（只有 close→open 才刷新）。本接口会比对记录 `head.sha` 与远端 head 分支 tip：失配时用远端 tip 覆盖 `head.sha`（`head_sha_refreshed=true`、`head_sha_source=remote_branch_tip`、`recorded_head_sha=<旧值>`），并附加显式告警块：
 > ```json

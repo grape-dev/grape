@@ -685,7 +685,7 @@ class _EmptyEnvClient:
 @pytest.mark.parametrize("path", ["file_only", "explicit_same_task_file"])
 def test_preflight_refresh_failure_clears_file_channel_and_does_not_resurrect(
         tmp_path, monkeypatch, path):
-    """D2-R1：预检刷新失败必须一并清掉文件通道，二次 normalize 不得复活陈旧 token。"""
+    """D2-R1/#7772：预检失败返回 ok=False 并清掉双通道，二次 normalize 不得复活陈旧 token。"""
     auth = _auth_file(tmp_path, "tk_stale_refresh\n")
     if path == "file_only":
         env = {AUTH_FILE_ENV: auth}
@@ -697,12 +697,15 @@ def test_preflight_refresh_failure_clears_file_channel_and_does_not_resurrect(
     assert env[SESSION_TOKEN_ENV] == "tk_stale_refresh"
     assert env[AUTH_FILE_ENV] == auth
 
+    # #7772 worker 侧预检不做本地查表，本地可判失败面为格式无效；置无效值覆盖刷新失败清理路径。
+    env[SESSION_TOKEN_ENV] = "not-a-session-token"
     from src.domains.runtime.engine import agent as ag
-    monkeypatch.setattr(ag, "_session_token_verify_state", lambda *a, **k: False)
     task = {"id": "t_4758", "repo_key": "gitcode:o/r", "agent_type": "coding",
-            "env_extra": {}}
-    assert asyncio.run(ag._refresh_session_token_before_execution(
-        _EmptyEnvClient(), "t_4758", task, env)) is False
+            "event_seq": 4758, "env_extra": {}}
+    result = asyncio.run(ag._refresh_session_token_before_execution(
+        _EmptyEnvClient(), "t_4758", task, env))
+    assert result["ok"] is False
+    assert result["error_code"] == "SESSION_TOKEN_INVALID"
     assert SESSION_TOKEN_ENV not in env
     assert AUTH_FILE_ENV not in env
 

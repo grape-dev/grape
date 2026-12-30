@@ -80,6 +80,8 @@ def _clean():
 
 
 def _seed_scene():
+    _seed_managed(RK, name="linked5083")
+    _seed_user_repo(RK, name="linked5083")
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -133,6 +135,8 @@ class _Body:
     def __init__(self, work_branch="main", custom_fields=None, linked_repos=None):
         self.work_branch = work_branch
         self.custom_fields = custom_fields or []
+        self.a2a_tail_template = None
+        self.evaluation_type = None
         self.linked_repos = linked_repos or []
 
 
@@ -185,7 +189,8 @@ def _put_scene_route(headers, linked_repos, org_id=None):
     return client.put(
         f"/api/scenes/{SCENE_ID}",
         params={"repo": REPO_PARAM},
-        json={"nodes": [{"id": "coding", "tag": "coding"}], "linked_repos": linked_repos},
+        json={"nodes": [{"id": "coding", "tag": "coding", "enabled": False}],
+              "linked_repos": linked_repos},
         headers=h)
 
 
@@ -241,6 +246,7 @@ def test_cross_org_isolation_enforced():
 
 def test_route_cross_org_isolation_enforced(route_user):
     _seed_scene()
+    _seed_user_repo(RK, name="linked5083", user_id=route_user["id"])
     _seed_org(ORG_A)
     _seed_org(ORG_B)
     _seed_member(ORG_A, route_user["id"])
@@ -272,6 +278,8 @@ def test_route_session_token_rejected(route_user):
 
 
 def _seed_cross_org(route_user):
+    _seed_managed(RK, name="linked5083")
+    _seed_user_repo(RK, name="linked5083", user_id=route_user["id"])
     _seed_org(ORG_A)
     _seed_org(ORG_B)
     _seed_member(ORG_A, route_user["id"])
@@ -294,6 +302,7 @@ def test_route_create_scene_cross_org_isolation(route_user):
 
 def test_route_update_scene_cross_org_isolation(route_user):
     _seed_scene()
+    _seed_user_repo(RK, name="linked5083", user_id=route_user["id"])
     _seed_cross_org(route_user)
 
     r = _put_scene_route(route_user["headers"],
@@ -368,9 +377,11 @@ def _create(linked_repos, user_id=USER_ID):
     from src.domains.mgmt.routes.scenes import (
         CreateSceneRequest, SceneNodeInput, create_scene,
     )
+    _seed_managed(RK, name="linked5083")
+    _seed_user_repo(RK, name="linked5083", user_id=user_id)
     body = CreateSceneRequest(
         name="s5083-create",
-        nodes=[SceneNodeInput(id="coding", tag="coding", skill="")],
+        nodes=[SceneNodeInput(id="coding", tag="coding", enabled=False)],
         linked_repos=linked_repos)
     _orig = _scenes._validate_scene_pool_capability
     _scenes._validate_scene_pool_capability = lambda *a, **k: None
@@ -385,8 +396,9 @@ def _update(linked_repos, user_id=USER_ID):
     from src.domains.mgmt.routes.scenes import (
         SceneNodeInput, UpdateSceneRequest, update_scene,
     )
+    _seed_user_repo(RK, name="linked5083", user_id=user_id)
     body = UpdateSceneRequest(
-        nodes=[SceneNodeInput(id="coding", tag="coding", skill="")],
+        nodes=[SceneNodeInput(id="coding", tag="coding", enabled=False)],
         linked_repos=linked_repos)
     return update_scene(
         SCENE_ID, body, user={"id": user_id, "username": "t5083"}, repo=REPO_PARAM)

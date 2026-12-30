@@ -19,8 +19,9 @@ def _run(provider, login, email="", verified=False,
 
     with patch("src.kernel.config.is_user_allowed", side_effect=_wl), \
          patch("src.kernel.config._is_login_whitelist_enabled", return_value=wl_enabled), \
-         patch("src.domains.mgmt.auth.signup_policy.check_oauth_signup_allowed",
-               return_value=policy):
+         patch("src.domains.mgmt.auth.signup_policy.evaluate_oauth_signup_policy",
+               return_value={"decision": "allowed" if policy else "signup_closed",
+                             "mode": "open" if policy else "closed"}):
         return helper(provider, login, email, verified)
 
 

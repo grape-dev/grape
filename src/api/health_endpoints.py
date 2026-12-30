@@ -32,18 +32,9 @@ def _skill_consistency_agg_cached(days: int = 7) -> dict:
 
 
 def _is_loopback(request: Request) -> bool:
-    client = request.client
-    if client and client.host in ("127.0.0.1", "::1", "localhost"):
-        return True
-    xff = request.headers.get("x-forwarded-for", "")
-    if xff:
-        first = xff.split(",")[0].strip()
-        if first in ("127.0.0.1", "::1"):
-            return True
-    xri = request.headers.get("x-real-ip", "")
-    if xri in ("127.0.0.1", "::1"):
-        return True
-    return False
+    from src.api.server_common import is_loopback
+
+    return is_loopback(request)
 
 
 def _health_get(app: FastAPI, path: str, **kwargs):

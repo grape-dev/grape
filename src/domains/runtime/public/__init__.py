@@ -1,3 +1,8 @@
+"""Runtime 域公共出口。
+
+数值来源（B2 台账）：
+- CREDENTIAL_REJECT_REASON_MAX_CHARS（GRAPE_CREDENTIAL_REJECT_REASON_MAX_CHARS）：未配置/非法=不截断；来源=五源登记：<undecided: 缺 credential_reject_reason 字段消费方展示长度约束>；待决策占位，非最终策略值；env 配置正整数时按该长度截断；登记见 docs/issue-8051/pending-values.md。
+"""
 from __future__ import annotations
 from src.kernel.config import log
 
@@ -17,6 +22,44 @@ from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
 from src.kernel.log_dedupe import WindowDeduper
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
+from src.domains.runtime.search_policy import (
+    SearchTimeoutError,
+    global_event_limit,
+    guard_search_cursor,
+    mysql_backend,
+    run_search,
+    search_max_results,
+    search_timeout_detail,
+)
+from src.domains.runtime.search_sql import (
+    events_search_clause,
+    global_event_query,
+)
+
+ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS = "GRAPE_CREDENTIAL_REJECT_REASON_MAX_CHARS"
+
+
+def _credential_reject_reason_max_chars() -> int | None:
+    """Optional positive cap for stored reject reason; unset means no truncation.
+
+    B2 pending value (docs/issue-8051/pending-values.md): no unsourced numeric
+    default enters runtime behaviour. Configure the env var explicitly to bound
+    the stored text.
+    """
+    raw = (os.environ.get(ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning(f"{ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS}={raw!r} not integer; "
+                    "keeping full reject reason (pending measurement)")
+        return None
+    if value <= 0:
+        log.warning(f"{ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS}={value} must be positive; "
+                    "keeping full reject reason (pending measurement)")
+        return None
+    return value
 
 
 def restore_device_state_by_id_cursor(c, credential_id: int, now: str) -> int:
@@ -95,6 +138,12 @@ def reject_pull_credential(request, token: str, reason: str,
         log.debug(f"pull credential reject diagnostics unavailable: {_ie}")
     credential_id = int(row[0]) if row else 0
     credential_status = str(row[3] or "") if row else ""
+    if credential_id:
+        try:
+            record_credential_reject_state(credential_id, reason)
+        except Exception as _se:
+            log.warning(f"pull credential reject state persist failed: "
+                        f"{type(_se).__name__}: {_se}")
     outcome = _gate.record_failure(ip, fp, _path, peer=_peer_ip(request))
     if outcome.log_line:
         log.warning(outcome.log_line + f" pull reason={reason} hash8={hash8}"
@@ -907,6 +956,102 @@ def list_credential_rows() -> list[tuple]:
     with _any_cursor() as c:
         c.execute(f"SELECT {cols} FROM runtime_credentials")
         return [tuple(r) for r in c.fetchall()]
+
+
+def list_credential_reject_states() -> dict[int, dict[str, str]]:
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT id, credential_rejected_at, credential_reject_reason, "
+                "credential_state_reset_at FROM runtime_credentials")
+            out = {}
+            for r in c.fetchall() or []:
+                out[int(r[0])] = {
+                    "credential_rejected_at": str(r[1] or ""),
+                    "credential_reject_reason": str(r[2] or ""),
+                    "credential_state_reset_at": str(r[3] or ""),
+                }
+            return out
+    except Exception as e:
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.warning(f"list_credential_reject_states unavailable "
+                        f"(schema missing reject-state columns): {e}")
+        else:
+            log.warning(f"list_credential_reject_states failed: "
+                        f"{type(e).__name__}: {e}")
+        return {}
+
+
+def record_credential_reject_state(credential_id: int, reason: str,
+                                   *, now_iso: str = "") -> bool:
+    try:
+        cid = int(credential_id or 0)
+    except (TypeError, ValueError):
+        return False
+    if cid <= 0:
+        return False
+    from datetime import datetime, timezone
+
+    now = str(now_iso or "").strip() or datetime.now(timezone.utc).isoformat()
+    why = str(reason or "rejected")
+    _max_chars = _credential_reject_reason_max_chars()
+    if _max_chars is not None:
+        why = why[:_max_chars]
+    try:
+        with _any_cursor(write=True) as c:
+            c.execute(
+                "UPDATE runtime_credentials SET credential_rejected_at=?, "
+                "credential_reject_reason=? WHERE id=? AND "
+                "(credential_rejected_at IS NULL OR credential_rejected_at='' "
+                "OR credential_reject_reason<>?)",
+                (now, why, cid, why))
+            return True
+    except Exception as e:
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.warning(f"record_credential_reject_state skipped "
+                        f"(schema missing reject-state columns): cid={cid}: {e}")
+        else:
+            log.warning(f"record_credential_reject_state failed: cid={cid}: "
+                        f"{type(e).__name__}: {e}")
+        return False
+
+
+def reset_credential_reject_state(credential_id: int,
+                                  *, now_iso: str = "") -> dict | None:
+    try:
+        cid = int(credential_id or 0)
+    except (TypeError, ValueError):
+        return None
+    if cid <= 0:
+        return None
+    from datetime import datetime, timezone
+
+    now = str(now_iso or "").strip() or datetime.now(timezone.utc).isoformat()
+    with _any_cursor(write=True) as c:
+        row = c.execute(
+            "SELECT id, name, status, device_name, cred_type, platform "
+            "FROM runtime_credentials WHERE id=?", (cid,)).fetchone()
+        if not row:
+            return None
+        credential_uid = ensure_credential_uid(cid, c)
+        c.execute(
+            "UPDATE runtime_credentials SET credential_rejected_at='', "
+            "credential_reject_reason='', credential_state_reset_at=? WHERE id=?",
+            (now, cid))
+    return {
+        "credential_id": cid,
+        "credential_uid": credential_uid,
+        "name": row[1] or "",
+        "status": row[2] or "",
+        "device_name": row[3] or "",
+        "cred_type": (row[4] if len(row) > 4 else "") or "",
+        "platform": (row[5] if len(row) > 5 else "") or "",
+        "credential_rejected_at": "",
+        "credential_reject_reason": "",
+        "credential_state_reset_at": now,
+    }
 
 
 def list_user_credential_rows(owner_name: str) -> list[tuple]:
@@ -1934,6 +2079,16 @@ def credential_id_by_name_any(name: str) -> str | None:
     return str(row[0]) if row else None
 
 
+def credential_id_by_name_owned_any(name: str, owner_name: str, scope: str = "user") -> str | None:
+    _name = name or ""
+    _owner = (owner_name or "").strip()
+    _scope = (scope or "").strip()
+    if not _name or not _owner or not _scope:
+        return None
+    row = read_one_any("credential_id_by_name_owned", (_name, _owner, _scope))
+    return str(row[0]) if row else None
+
+
 def credential_id_by_uid_any(credential_uid: str) -> int | None:
     _uid = (credential_uid or "").strip()
     if not _uid:
@@ -1974,10 +2129,24 @@ def runtime_credential_owner_name(credential_id) -> str:
     return str(row[0]) if row else ""
 
 
-def purge_env_credential_any(env_name: str) -> dict[str, Any]:
+def purge_env_credential_any(env_name: str, owner_name: str = "",
+                             credential_id=None) -> dict[str, Any]:
     out: dict[str, Any] = {"found": False, "cid": "", "rids": [], "sessions": 0,
                            "caps": 0, "engines": 0, "deleted": 0}
-    cid = credential_id_by_name_any(env_name)
+    _owner = (owner_name or "").strip()
+    if not _owner:
+        return out
+    cid = ""
+    _cid = str(credential_id).strip() if credential_id is not None else ""
+    if _cid and _cid != "0":
+        row = read_one_any("runtime_credential_owner_scope_by_id", (_cid,))
+        if not row:
+            return out
+        if str(row[0] or "").strip() != _owner or str(row[1] or "").strip() != "user":
+            return out
+        cid = _cid
+    else:
+        cid = credential_id_by_name_owned_any(env_name, _owner, "user") or ""
     if not cid:
         return out
     out["found"] = True
@@ -2848,7 +3017,9 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            'ensure_issue_card', 'update_issue_card_fields', 'ensure_agent_session', 'update_agent_session_fields', 'delete_agent_sessions', 'update_issue_agent_session_fields', "available", "list_runtimes", "list_runtimes_rows", "get_runtime",
            "task_stats", "append_task_message", "aggregate_counts", "get_skill_by_id",
            "get_skill_content_hash", "count_skills", "latest_task_for_event",
-           "task_brief", "list_credential_rows", "list_repo_credentials", "has_engine_capability", "list_engine_capabilities",
+           "task_brief", "list_credential_rows", "list_credential_reject_states",
+           "record_credential_reject_state", "reset_credential_reject_state",
+           "list_repo_credentials", "has_engine_capability", "list_engine_capabilities",
            "runtime_credentials_visible_rows",
            "list_engine_tags", "query_events", "count_events", "group_events", "get_autopilot_execution", "upsert_engine_capability",
            "delete_engine_capability", "update_engine_capability", "renew_channel_lease", "acquire_channel_lease", "release_channel_lease",
@@ -3241,12 +3412,6 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
         return []
     from src.kernel.id_gen import uuid7_str
     with _any_cursor(write=True) as c:
-        if scope == "repo":
-            c.execute("SELECT COALESCE(repo_key,''), COALESCE(owner_id,'') "
-                      "FROM runtime_credentials WHERE id=?", (cid,))
-            row = c.fetchone()
-        else:
-            row = None
         c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?", (cid,))
         if scope == "repo":
             for _seq, key in enumerate(keys):
@@ -3255,10 +3420,37 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
                           (uuid7_str(), cid, key, _seq))
             if keys:
                 primary = keys[0]
-                if not row or (row[0] or "", row[1] or "") != (primary, primary):
-                    c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=?",
-                              (primary, primary, cid))
+                c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=? "
+                          "AND (COALESCE(repo_key,'')<>? OR COALESCE(owner_id,'')<>?)",
+                          (primary, primary, cid, primary, primary))
+                # Issue #6713：主仓变更同步引擎注册行（agent_runtimes.repo_key/owner_id），
+                # 否则删/换主仓后引擎仍指向已解绑仓库，派发与场景同步读到旧归属。
+                # 按引擎行自身值判断漂移：凭据行已对齐而引擎行指旧仓的存量行同样要被拉回。
+                c.execute("UPDATE agent_runtimes SET repo_key=?, owner_id=? "
+                          "WHERE credential_id=? "
+                          "AND (COALESCE(repo_key,'')<>? OR COALESCE(owner_id,'')<>?)",
+                          (primary, primary, cid, primary, primary))
     return keys if scope == "repo" else []
+
+
+def set_credential_org_id(credential_id: int, org_id: str) -> int:
+    """只更新凭据行与其引擎行的兼容列 `org_id`（不改 scope / 主仓 / 绑定集合）。
+
+    `org_id` 只是默认仓所属组织的展示沿用值，不参与授权；改绑定把它带到新组织时
+    不应借 scope 切换原语——那会改写 scope/主仓并对同凭据重名引擎行做合并删除。
+    返回被更新的凭据行数。
+    """
+    cid = int(credential_id or 0)
+    if cid <= 0:
+        return 0
+    _org = str(org_id or "")
+    with _any_cursor(write=True) as c:
+        c.execute("UPDATE runtime_credentials SET org_id=? WHERE id=? "
+                  "AND COALESCE(org_id,'')<>?", (_org, cid, _org))
+        changed = int(c.rowcount or 0)
+        c.execute("UPDATE agent_runtimes SET org_id=? WHERE credential_id=? "
+                  "AND COALESCE(org_id,'')<>?", (_org, cid, _org))
+    return changed
 
 
 def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> list[dict[str, Any]]:
@@ -3775,7 +3967,7 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_max_concurrent": (
         "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?"),
     "runtime_credential_scope_owner_status": (
-        "SELECT scope, owner_name, status FROM runtime_credentials WHERE id=?"),
+        "SELECT scope, owner_name, status, COALESCE(org_id,'') FROM runtime_credentials WHERE id=?"),
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
     "runtime_credentials_worker_active": (
         "SELECT id, name, device_name, scope, owner_name, status, cred_type, platform, "
@@ -3814,6 +4006,13 @@ _ANY_QUERIES: dict[str, str] = {
         "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at, "
         "runtime_info FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
+    "runtime_visibility_any": (
+        "SELECT COALESCE(ar.credential_id,0), COALESCE(ar.scope,''), "
+        "COALESCE(ar.owner_id,''), COALESCE(ar.repo_key,''), "
+        "COALESCE(rc.scope,''), COALESCE(rc.owner_id,''), "
+        "COALESCE(rc.owner_name,''), COALESCE(rc.repo_key,'') "
+        "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc "
+        "ON rc.id = ar.credential_id WHERE ar.id=?"),
     "runtime_credential_ref_any": "SELECT credential_id FROM agent_runtimes WHERE id=?",
     "runtime_credential_owner_org_any": (
         "SELECT COALESCE(owner_name,''), COALESCE(org_id,'') FROM runtime_credentials WHERE id=?"),
@@ -4271,6 +4470,10 @@ _ANY_QUERIES: dict[str, str] = {
     "credential_health_rows": (
         "SELECT name, status, last_seen_at FROM runtime_credentials WHERE status != 'revoked'"),
     "credential_id_by_name": "SELECT id FROM runtime_credentials WHERE name=?",
+    "credential_id_by_name_owned": (
+        "SELECT id FROM runtime_credentials WHERE name=? AND owner_name=? AND scope=?"),
+    "runtime_credential_owner_scope_by_id": (
+        "SELECT owner_name, scope FROM runtime_credentials WHERE id=?"),
     "rollup_task_counts_by_created": (
         "SELECT repo_key, status, COUNT(*) FROM agent_tasks"
         " WHERE created_at >= ? AND created_at < ?"
@@ -4357,13 +4560,24 @@ _ANY_QUERIES: dict[str, str] = {
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),
+    # ── 全局搜索（insight/routes/search.py 跨域收口）────────────────────────
+    # events / agent_type 归本域；具名查询承载跨域读，调用方不持有 SQL。
+    # Issue #7793：events 按 title/event_type/repo_key 列过滤走 FTS5 trigram
+    # （grape_t_events_search_fts）或 MySQL FULLTEXT；短关键词与全文索引不适用时回退 LIKE。
+    # 两条都**不按仓库过滤**、也不过滤 `enable`：库层 LIMIT 先于调用方
+    # Python 侧的「可见仓库」过滤生效，权限判定仍留调用方。
     "events_search_global": (
         "SELECT seq, repo_key, event_type, title, status FROM events"
+        " WHERE seq IN (SELECT rowid FROM grape_t_events_search_fts"
+        " WHERE grape_t_events_search_fts MATCH ?)"
+        " ORDER BY seq DESC LIMIT ?"),
+    "events_search_global_like": (
+        "SELECT seq, repo_key, event_type, title, status FROM events"
         " WHERE LOWER(title) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(repo_key) LIKE ?"
-        " ORDER BY seq DESC LIMIT 10"),
+        " ORDER BY seq DESC LIMIT ?"),
     "agent_type_search_global": (
         "SELECT agent_type, display_name, icon FROM agent_type"
-        " WHERE LOWER(agent_type) LIKE ? OR LOWER(display_name) LIKE ?"),
+        " WHERE LOWER(agent_type) LIKE ? OR LOWER(display_name) LIKE ? LIMIT ?"),
     "runtime_credentials_619821": (
         "SELECT rc.id, rc.device_name, rc.cpu_percent, rc.memory_percent, rc.disk_percent,"
         " rc.bandwidth_percent, COALESCE(hs.health_score, 0), rc.status, rc.last_seen_at"
@@ -4432,6 +4646,22 @@ _ANY_QUERIES: dict[str, str] = {
         "ORDER BY id LIMIT ?"),
 }
 
+# Issue #7793：MySQL 侧搜索语句（FULLTEXT 索引与 SQLite FTS5 表不同，按后端切换）。
+_ANY_QUERIES_MYSQL = {
+    "events_search_global": (
+        "SELECT seq, repo_key, event_type, title, status FROM events"
+        " WHERE MATCH(title, event_type, repo_key) AGAINST (? IN BOOLEAN MODE)"
+        " AND (LOWER(title) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(repo_key) LIKE ?)"
+        " ORDER BY seq DESC LIMIT ?"),
+    "events_search_global_like": (
+        "SELECT seq, repo_key, event_type, title, status FROM events"
+        " WHERE LOWER(title) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(repo_key) LIKE ?"
+        " ORDER BY seq DESC LIMIT ?"),
+    "agent_type_search_global": (
+        "SELECT agent_type, display_name, icon FROM agent_type"
+        " WHERE LOWER(agent_type) LIKE ? OR LOWER(display_name) LIKE ? LIMIT ?"),
+}
+
 
 @contextmanager
 def _any_cursor(write: bool = False, hold_process_lock: bool = True):
@@ -4448,7 +4678,8 @@ def _any_cursor(write: bool = False, hold_process_lock: bool = True):
     """
     if write:
         with db_registry.cursor_for("runtime", write=True) as c:
-            yield c
+            with guard_search_cursor(c):
+                yield c
         return
     if not hold_process_lock:
         with db_registry.cursor_for("runtime", hold_process_lock=False) as c:
@@ -4456,10 +4687,12 @@ def _any_cursor(write: bool = False, hold_process_lock: bool = True):
         return
     if db_registry.db_lock_held():
         with db_registry.cursor_for("runtime") as c:
-            yield c
+            with guard_search_cursor(c):
+                yield c
         return
     with db_registry.read_cursor_for("runtime") as c:
-        yield c
+        with guard_search_cursor(c):
+            yield c
 
 
 @contextmanager
@@ -4479,14 +4712,15 @@ _MYSQL_INDEX_HINTS = {
 
 def _any_sql(name: str) -> str:
     sql = _ANY_QUERIES.get(name)
+    _mysql = mysql_backend()
+    if _mysql and name in _ANY_QUERIES_MYSQL:
+        sql = _ANY_QUERIES_MYSQL[name]
     if sql is None:
         raise KeyError(f"unknown portable query: {name}")
     hint = _MYSQL_INDEX_HINTS.get(name)
-    if hint:
-        from src.kernel.session_manager import _is_mysql_backend
-        if _is_mysql_backend():
-            sql = sql.replace("FROM agent_tasks ",
-                              f"FROM agent_tasks FORCE INDEX ({hint}) ", 1)
+    if hint and _mysql:
+        sql = sql.replace("FROM agent_tasks ",
+                          f"FROM agent_tasks FORCE INDEX ({hint}) ", 1)
     return sql
 
 
@@ -4500,6 +4734,80 @@ def read_all_any(name: str, params: tuple = ()) -> list[Any]:
     with _any_cursor() as c:
         c.execute(_any_sql(name), params)
         return list(c.fetchall() or [])
+
+
+_BATCH_IN_CHUNK = 200
+
+
+def _coerce_int_id(val) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _chunk_ids(ids) -> list[list[int]]:
+    vals = []
+    for i in ids or ():
+        v = _coerce_int_id(i)
+        if v:
+            vals.append(v)
+    return [vals[i:i + _BATCH_IN_CHUNK] for i in range(0, len(vals), _BATCH_IN_CHUNK)]
+
+
+def runtimes_by_credentials_full(credential_ids) -> dict[int, list[tuple]]:
+    """批量按凭据读引擎行（一次/分块 IN 查询），返回 {credential_id: rows}。"""
+    chunks = _chunk_ids(credential_ids)
+    if not chunks:
+        return {}
+    out: dict[int, list[tuple]] = {}
+    with _any_cursor() as c:
+        for chunk in chunks:
+            marks = ",".join("?" * len(chunk))
+            c.execute(
+                "SELECT credential_id, id, name, version, healthy, installed, status, "
+                "last_seen_at, local_skills, skill_scan_result, worker_version, scene_tags, alias "
+                f"FROM agent_runtimes WHERE credential_id IN ({marks})",
+                tuple(chunk))
+            for r in c.fetchall() or []:
+                out.setdefault(int(r[0]), []).append(tuple(r[1:]))
+    return out
+
+
+def engine_cap_flags_batch(runtime_ids) -> dict[int, list[tuple]]:
+    """批量读引擎启用标签（tag/priority/enabled），返回 {runtime_id: rows}。"""
+    chunks = _chunk_ids(runtime_ids)
+    if not chunks:
+        return {}
+    out: dict[int, list[tuple]] = {}
+    with _any_cursor() as c:
+        for chunk in chunks:
+            marks = ",".join("?" * len(chunk))
+            c.execute(
+                "SELECT runtime_id, tag, priority, enabled FROM engine_capabilities "
+                f"WHERE runtime_id IN ({marks}) AND enabled=1 ORDER BY runtime_id, tag",
+                tuple(chunk))
+            for r in c.fetchall() or []:
+                out.setdefault(int(r[0]), []).append((r[1], r[2], r[3]))
+    return out
+
+
+def engine_cap_tags_sorted_batch(runtime_ids) -> dict[int, list[str]]:
+    """批量读引擎启用标签名（按 tag 排序），返回 {runtime_id: [tag, ...]}。"""
+    chunks = _chunk_ids(runtime_ids)
+    if not chunks:
+        return {}
+    out: dict[int, list[str]] = {}
+    with _any_cursor() as c:
+        for chunk in chunks:
+            marks = ",".join("?" * len(chunk))
+            c.execute(
+                "SELECT runtime_id, tag FROM engine_capabilities "
+                f"WHERE runtime_id IN ({marks}) AND enabled=1 ORDER BY runtime_id, tag",
+                tuple(chunk))
+            for r in c.fetchall() or []:
+                out.setdefault(int(r[0]), []).append(r[1])
+    return out
 
 def named_query_sql(name: str) -> str:
     return _any_sql(name)
@@ -7012,28 +7320,44 @@ _EVENT_SEARCH_COLS = (
     "seq, event_type, title, actor, summary, status, created_at, runtime, "
     "skill, exit_code, duration, started_at, completed_at, issue_id, repo_key")
 
+# Keyword clause/matching helpers live in search_sql (shared with issue search).
+
 
 def events_search(repo_keys, agent_type: str, keyword: str = "", page: int = 1,
-                  page_size: int = 10) -> tuple[int, list[tuple]]:
+                  page_size: int = 10, timeout_s: float | None = None,
+                  max_results: int | None = None) -> tuple[int, list[tuple]]:
+    """事件历史搜索（keyword 命中 seq/issue_id/event_type/title/summary/actor）。
+
+    返回 (total, rows)。keyword 在 owner 域构造并受服务端超时/页大小上限约束
+    （Issue #7793）：SQLite 命中按命中列过滤的 FTS5 trigram，MySQL 命中对应列的
+    FULLTEXT + 精确 LIKE 校验；短关键词或索引不适用的关键词回退 LIKE，同样受
+    timeout 与 SEARCH_MAX_RESULTS 上限约束。
+    """
     keys = [str(k) for k in (repo_keys or []) if k]
     if not keys:
         return 0, []
-    ph = ",".join(["?"] * len(keys))
-    where = [f"repo_key IN ({ph})", "agent_type=?"]
-    params: list = list(keys) + [agent_type]
-    if keyword:
-        kw = f"%{keyword}%"
-        where.append("(CAST(seq AS CHAR) LIKE ? OR issue_id LIKE ? OR event_type LIKE ? "
-                     "OR title LIKE ? OR summary LIKE ? OR actor LIKE ?)")
-        params += [kw] * 6
-    where_sql = " AND ".join(where)
-    offset = max(0, (int(page) - 1) * int(page_size))
-    with _any_cursor() as c:
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql}", params)
-        total = int((c.fetchone() or [0])[0] or 0)
-        c.execute(f"SELECT {_EVENT_SEARCH_COLS} FROM events WHERE {where_sql} "
-                  "ORDER BY seq DESC LIMIT ? OFFSET ?", params + [int(page_size), offset])
-        return total, [tuple(r) for r in (c.fetchall() or [])]
+    cap = search_max_results() if max_results is None else max(1, int(max_results))
+    page_size = max(1, min(int(page_size or 10), cap))
+    page = max(1, int(page or 1))
+
+    def _run(_deadline):
+        ph = ",".join(["?"] * len(keys))
+        where = [f"repo_key IN ({ph})", "agent_type=?"]
+        params: list = list(keys) + [agent_type]
+        clause = events_search_clause(keyword, params)
+        if clause:
+            where.append(clause)
+        where_sql = " AND ".join(where)
+        offset = max(0, (page - 1) * page_size)
+        with _any_cursor() as c:
+            c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql}", params)
+            total = int((c.fetchone() or [0])[0] or 0)
+            c.execute(f"SELECT {_EVENT_SEARCH_COLS} FROM events WHERE {where_sql} "
+                      "ORDER BY seq DESC LIMIT ? OFFSET ?",
+                      params + [page_size, offset])
+            return total, [tuple(r) for r in (c.fetchall() or [])]
+
+    return run_search(_run, label="events_search", timeout_s=timeout_s)
 
 
 def attach_event_trace_origins(events) -> None:
@@ -7042,7 +7366,12 @@ def attach_event_trace_origins(events) -> None:
 
 
 def event_seq_page(repo_keys, agent_type: str, seq: int, keyword: str = "",
-                   page_size: int = 10) -> "int | None":
+                   page_size: int = 10, timeout_s: float | None = None) -> "int | None":
+    """目标事件在事件历史（seq 倒序）中的页码；不在过滤结果内返回 None。
+
+    与 events_search 使用同一 repo_key/agent_type/keyword 过滤口径，供 Agent
+    详情按 seq 深链定位时计算 page（Issue #5394）。
+    """
     keys = [str(k) for k in (repo_keys or []) if k]
     if not keys:
         return None
@@ -7053,34 +7382,63 @@ def event_seq_page(repo_keys, agent_type: str, seq: int, keyword: str = "",
         return None
     if seq <= 0 or page_size <= 0:
         return None
-    ph = ",".join(["?"] * len(keys))
-    where = [f"repo_key IN ({ph})", "agent_type=?"]
-    params: list = list(keys) + [agent_type]
-    if keyword:
-        kw = f"%{keyword}%"
-        where.append("(CAST(seq AS CHAR) LIKE ? OR issue_id LIKE ? OR event_type LIKE ? "
-                     "OR title LIKE ? OR summary LIKE ? OR actor LIKE ?)")
-        params += [kw] * 6
-    where_sql = " AND ".join(where)
-    with _any_cursor() as c:
-        c.execute(f"SELECT 1 FROM events WHERE {where_sql} AND seq=? LIMIT 1",
-                  params + [seq])
-        if not c.fetchone():
-            return None
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql} AND seq>?",
-                  params + [seq])
-        rank = int((c.fetchone() or [0])[0] or 0)
-    return rank // page_size + 1
+
+    def _run(_deadline):
+        ph = ",".join(["?"] * len(keys))
+        where = [f"repo_key IN ({ph})", "agent_type=?"]
+        params: list = list(keys) + [agent_type]
+        clause = events_search_clause(keyword, params)
+        if clause:
+            where.append(clause)
+        where_sql = " AND ".join(where)
+        with _any_cursor() as c:
+            c.execute(f"SELECT 1 FROM events WHERE {where_sql} AND seq=? LIMIT 1",
+                      params + [seq])
+            if not c.fetchone():
+                return None
+            c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql} AND seq>?",
+                      params + [seq])
+            rank = int((c.fetchone() or [0])[0] or 0)
+        return rank // page_size + 1
+
+    return run_search(_run, label="event_seq_page", timeout_s=timeout_s)
 
 
-def events_search_global(keyword: str) -> list[tuple]:
-    kw = f"%{str(keyword or '').lower()}%"
-    return [tuple(r) for r in read_all_any("events_search_global", (kw, kw, kw))]
+def events_search_global(keyword: str, timeout_s: float | None = None,
+                         max_results: int | None = None) -> list[tuple]:
+    """全局事件搜索候选行（5 列：seq, repo_key, event_type, title, status）。
+
+    `keyword` 命中 title / event_type / repo_key，seq 倒序取**前 10 行**
+    （SEARCH_MAX_RESULTS 可进一步压低上限）。SQLite 走按命中列过滤的 FTS5，
+    MySQL 走对应列 FULLTEXT + 精确 LIKE；短关键词或索引不适用的关键词回退 LIKE。
+    不按仓库过滤 —— 可见仓库过滤与权限判定留在调用方，库层 LIMIT 先于过滤生效。
+    """
+    limit = global_event_limit(max_results)
+
+    def _run(_deadline):
+        name, params = global_event_query(keyword, limit)
+        rows = read_all_any(name, params)
+        return [tuple(r) for r in rows][:limit]
+
+    return run_search(_run, label="events_search_global", timeout_s=timeout_s)
 
 
-def agent_types_search_global(keyword: str) -> list[tuple]:
-    kw = f"%{str(keyword or '').lower()}%"
-    return [tuple(r) for r in read_all_any("agent_type_search_global", (kw, kw))]
+def agent_types_search_global(keyword: str, timeout_s: float | None = None,
+                              max_results: int | None = None) -> list[tuple]:
+    """全局智能体类型搜索（3 列：agent_type, display_name, icon）。
+
+    `keyword` 命中 agent_type / display_name（两侧 LOWER，`%…%` 在本域拼）。
+    不过滤 `enable`、不排序；Issue #7793 起受服务端超时与 SEARCH_MAX_RESULTS
+    结果上限约束。
+    """
+    cap = search_max_results() if max_results is None else max(1, int(max_results))
+
+    def _run(_deadline):
+        kw = f"%{str(keyword or '').lower()}%"
+        rows = read_all_any("agent_type_search_global", (kw, kw, cap))
+        return [tuple(r) for r in rows][:cap]
+
+    return run_search(_run, label="agent_types_search_global", timeout_s=timeout_s)
 
 
 def vod_conversations_delete(agent_session_ids=None) -> int:
@@ -7611,7 +7969,7 @@ def _triage_build_waiting(c, rows, *, now: float, wait_threshold_seconds: int,
             phase = None
         timeline = build_timeline(
             created_at=created_at, serial_wait_since=serial_wait_since,
-            task_started_at=started_at,
+            task_started_at=started_at, status=status,
             first_message_at=first_msgs.get(str(tid), ""),
             now=now)
         waiting.append({
@@ -7854,7 +8212,7 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
                 phase = None
             timeline = build_timeline(
                 created_at=created_at, serial_wait_since=serial_wait_since,
-                task_started_at=started_at,
+                task_started_at=started_at, status=status,
                 first_message_at=_first_message_at(c, tid),
                 now=_now)
             out["waiting"].append({
@@ -8344,7 +8702,8 @@ def _cred_visibility_where(org_id: str = "", personal_org: bool = True,
         ph = ",".join(["?"] * len(_expanded))
         return (
             " AND (scope='global' OR (scope='user' AND owner_name=?)"
-            f" OR repo_key IN ({ph}) OR owner_id IN ({ph})"
+            f" OR (scope='repo' AND repo_key IN ({ph}))"
+            f" OR (scope='repo' AND owner_id IN ({ph}))"
             " OR id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
             f" WHERE repo_key IN ({ph}) AND runtime_credentials.scope='repo'))",
             [uname, *_expanded, *_expanded, *_expanded])
@@ -8425,13 +8784,13 @@ def dashboard_recent_events_any(repo_keys, agent_types, per_type_limit: int = 2,
     lim = max(1, int(per_type_limit))
     ol = max(1, int(overall_limit))
     parts: list[str] = [
-        "SELECT 'all' AS k, * FROM ("
+        f"SELECT 'all' AS k, {sel} FROM ("
         f"SELECT {sel} FROM events WHERE repo_key IN ({ph})"
         f" ORDER BY seq DESC LIMIT {ol}) AS overall_events"]
     args: list[Any] = list(keys)
     for atype in types:
         parts.append(
-            "SELECT 'type' AS k, * FROM ("
+            f"SELECT 'type' AS k, {sel} FROM ("
             f"SELECT {sel} FROM events WHERE repo_key IN ({ph}) AND agent_type=?"
             f" ORDER BY seq DESC LIMIT {lim}) AS type_events")
         args.extend(keys)
@@ -11628,3 +11987,12 @@ def issue_backfill_list_items(repo_key: str, batch_id: str):
 def issue_backfill_enqueue_hosting(repo_key: str):
     from src.domains.runtime.issue_backfill import enqueue_hosting_backfill as _impl
     return _impl(repo_key)
+
+
+__all__ += [
+    "apply_mirrored_grape_accounts",
+    "grape_accounts_mirror_status",
+    "mirror_grape_accounts",
+    "read_mirrored_account_email",
+    "revert_grape_accounts_mirror",
+]

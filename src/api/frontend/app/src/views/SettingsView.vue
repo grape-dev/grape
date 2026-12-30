@@ -428,8 +428,8 @@ function t(key, params) {
   return G.I18N.t(key, params)
 }
 // tOr pattern (batch 13): t() returns the key itself on miss — never use || fallback
-function tOr(key, fallback) {
-  const v = G.I18N.t(key)
+function tOr(key, fallback, params) {
+  const v = G.I18N.t(key, params)
   return v === key ? fallback : v
 }
 
@@ -566,10 +566,9 @@ function _reloadRepoData() {
       loaded.value = true
     })
 }
-// Issue #7037：一键修复。用户只点一次，两步都在这一个动作里：
+// Issue #7037：一键修复。用户只点一次：
 //   ① webhook/rebuild —— 平台用已有令牌链（托管人 → 平台列 → rc → bot）重建 hook 并生成验签密钥；
-//   ② rehost —— ①没修好时，用「我」自己的令牌重建 hook 并把「我」设为托管人（推送凭据=我的令牌）。
-// 两步都失败才把最后一条人话原因抛给用户（如「本仓托管人是 X，需仓库管理员授权」）。
+//   ② repair-host —— ①仍缺项时修复凭据/状态；Issue #8322 起不再自动调用 rehost 换主。
 // 失败文案由前端本地化（与 api.js 统一错误映射同约定）：后端 message 是中文单语，
 // 直接上屏会让英文界面出现中文。命中顺序为 message_key（后端下发的本地化键）→
 // _ERR_KEYS[error_code] → 全局 error.<code> 表 → 最后才回退后端原文。
@@ -583,7 +582,12 @@ const _ERR_KEYS = {
   REPO_CREDENTIAL_INCOMPLETE: 'settings.host.err_credential_incomplete',
   REHOST_REPAIR_FAILED: 'settings.host.err_rehost_repair_failed',
   REPO_NOT_FOUND: 'settings.host.err_repo_not_found',
-  // 下面这些码由「一键修复」两条腿（webhook/rebuild、rehost）各自的上游失败抛出；
+  REHOST_FORBIDDEN: 'settings.host.err_rehost_forbidden',
+  REPO_HOST_CLAIM_FAILED: 'settings.host.err_host_claim_failed',
+  REPO_HOST_CONFLICT: 'settings.host.err_host_conflict',
+  REPO_UNOWNED_REQUIRES_CLAIM: 'settings.host.err_unowned_requires_claim',
+  WEBHOOK_VERIFY_FAILED: 'settings.host.err_webhook_verify_failed',
+  // 下面这些码由「一键修复」两条腿（webhook/rebuild、repair-host）各自的上游失败抛出；
   // 漏登一个就会回退中文原文。覆盖关系由
   // tests/api/test_issue_7037_error_code_locale_coverage.py 从后端 raise 站点派生校验。
   REPO_CREDENTIAL_REJECTED: 'settings.host.err_credential_rejected',
@@ -601,12 +605,26 @@ const _ERR_KEYS = {
   REPO_NO_HOST: 'settings.host.err_repo_no_host',
   REPO_PLATFORM_AMBIGUOUS: 'settings.host.err_repo_platform_ambiguous',
 }
+// 权限闸门错误两个修复入口（webhook/rebuild、repair-host）共用，命中后不再重复请求第二步。
+const _REPAIR_GATE_CODES = new Set([
+  'REPO_HOSTED_BY_OTHER', 'REPO_UNOWNED_REQUIRES_CLAIM', 'REPO_CLAIM_FORBIDDEN',
+  'CAPABILITY_REQUIRED', 'TOKEN_NOT_BOUND', 'REPO_OWNERSHIP_CHECK_UNAVAILABLE',
+  'REPO_ADMIN_REQUIRED', 'UPSTREAM_RATE_LIMITED', 'REHOST_FORBIDDEN',
+])
+
 function _errText(e) {
   const det = (e && (e.detail || {})) || {}
   const code = String(det.error_code || '')
   // 三级命中：后端下发的本地化键 → 本视图词条 → 全局 error.<code> 表
   // （`shell/locales/*/app.json`，NOT_REPO_OWNER 等存量码在那里）。
   const key = det.message_key || _ERR_KEYS[code]
+  if (code === 'REPO_HOSTED_BY_OTHER' || key === 'settings.host.err_hosted_by_other') {
+    const host = String(det.host_user || '').trim()
+    const hostedKey = host ? 'settings.host.err_hosted_by_other'
+                           : 'settings.host.err_hosted_by_other_unknown'
+    const hostedText = tOr(hostedKey, '', { host })
+    if (hostedText) return hostedText
+  }
   if (key) {
     // tOr：命中返回词条，未命中返回空串（t() 本身会把 key 原样返回，不能当命中）
     const text = tOr(key, '')
@@ -623,18 +641,19 @@ function repairHosting() {
   if (!repo.value || actionRunning.value) return
   actionRunning.value = true
   const errs = []
+  let skipRepair = false
   G.API.post(_actionUrl('webhook/rebuild'), {})
-    .catch((e) => { errs.push(_errText(e)); return null })
-    .then((d) => {
-      if (d && Array.isArray(d.missing) && !d.missing.length) return d
-      return G.API.post(_actionUrl('rehost'), {}).catch((e) => { errs.push(_errText(e)); return null })
+    .catch((e) => {
+      errs.push(_errText(e))
+      const code = String(((e && e.detail) || {}).error_code || '')
+      if (_REPAIR_GATE_CODES.has(code)) skipRepair = true
+      return null
     })
     .then((d) => {
-      if (d) return d
-      // Issue #7661：webhook/rebuild 与 rehost 都写长期凭据（bot token / 验签密钥），
-      // 归属口径只认原托管人或平台管理员，所以「同仓 VCS 管理员」在这一步会 403。
-      // 降级走 /repair-host：它用同一套三档归属闸门（组织 owner/admin，或该仓 VCS
-      // 管理员/组织所有者 admin/owner），且失败出口自带一次上游对账。
+      if (d && Array.isArray(d.missing) && !d.missing.length) return d
+      if (skipRepair) return null
+      // Issue #8322：一键修复只做 webhook/凭据/状态自愈，不得自动调用 rehost 换主；
+      // 换托管人必须走单独认领/转移流程。repair-host 不修改 host_user_id。
       return G.API.post(_actionUrl('repair-host'), {})
         .catch((e) => { errs.push(_errText(e)); return null })
     })
