@@ -251,8 +251,8 @@ def cmd_handoff(a):
     ok({"to": target, "dispatch": out if isinstance(out, dict) else {"raw": out}})
 
 def cmd_done(a):
-    actions = [x for x in re.split(r"[;\n]+", a.actions or "") if x.strip()]
-    artifacts = [x for x in re.split(r"[;\n]+", a.artifacts or "") if x.strip()]
+    actions = [x.strip() for x in re.split(r"[;\n]+", a.actions or "") if x.strip()]
+    artifacts = [x.strip() for x in re.split(r"[;\n]+", a.artifacts or "") if x.strip()]
     payload = {
         "result_text": a.result or "本轮处理完成。",
         "next_step": a.next or "done",

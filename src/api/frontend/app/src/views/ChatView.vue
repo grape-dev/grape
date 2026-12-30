@@ -1406,10 +1406,7 @@ function switchConversation(convId) {
           .then(function (st) {
             if (st.status === 'running' && !hasAgentReply) {
               if (currentConvId.value !== convId) return
-              // 复用上次的气泡 id，并**先立起 thinking 气泡**：startStream 只在首个
-              // text 事件才建气泡，agent 还在思考（无 text）时不会有任何指示，
-              // 表现就是「切走再切回来，流式气泡不见了」（走外部菜单回来时有
-              // resumeChatTask 帮忙立气泡，所以那条路径正常）。
+              // 复用上次的气泡 id，并记录任务态供切回后恢复流式。
               const _stored = getStoredTask(convId)
               const elId = (_stored && _stored.el_id) || 't' + Date.now()
               setStoredTask(convId, {
@@ -1524,7 +1521,7 @@ function autoResize(ev) {
 }
 
 // ── 发送 + SSE 流式（v31 submit/stream 分离）──
-const streaming = ref(null) // {taskId}
+const streaming = ref(null) // {taskId?: string}
 const stopping = ref(false)
 let pendingStop = false // submit 在途（无 task_id）时的停止意图，task_id 一到即补发取消
 function sendChatStream() {

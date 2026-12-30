@@ -223,8 +223,8 @@
             @click="openEngineDetail(rt.id)"
           >
             <img
-              v-if="watermark(rt.page_type)"
-              :src="watermark(rt.page_type)"
+              v-if="engineWatermark(rt.page_type)"
+              :src="engineWatermark(rt.page_type)"
               class="rtv-watermark"
               alt=""
             />
@@ -509,6 +509,10 @@
                     >{{ d.credential_status || '' }}</b
                   >
                 </div>
+                <div v-if="d.credential_id" class="rtv-kv">
+                  <span class="rtv-k">{{ t('credential.max_concurrent') }}</span>
+                  <span :title="t('credential.max_concurrent_desc')">{{ workerMaxLabel(d) }}</span>
+                </div>
                 <div v-if="(d.scope || 'global') === 'repo'" class="rtv-kv rtv-kv-repos">
                   <span class="rtv-k">{{ t('label.repo_keys') }}</span>
                   <span class="rtv-repo-chips">
@@ -598,6 +602,12 @@
                 </template>
                 <template v-else>—</template>
               </span>
+              <details v-if="deviceSourceRows(d).length > 1" class="rtv-cli-offline" @click.stop>
+                <summary class="rtv-cli rtv-cli-off">{{ t('label.merged_sources', { n: deviceSourceRows(d).length }) }}</summary>
+                <span v-for="s in deviceSourceRows(d)" :key="'ds' + d.credential_id + '-' + s.id" class="rtv-cli rtv-cli-off">
+                  {{ sourceItemText(s) }}
+                </span>
+              </details>
             </div>
           </div>
         </div>
@@ -2302,9 +2312,6 @@ function copyText(txt) {
     app().showToast(t('credential.toast_copied'))
   }
 }
-function watermark(pageType) {
-  return engineWatermark(pageType)
-}
 function healthScoreHtml(rt) {
   const s = rt.health_score
   if (s === null || s === undefined) return '—'
@@ -2792,6 +2799,18 @@ function hostedOnlineEngines(d) {
 function hostedOfflineEngines(d) {
   const list = (d && d.runtimes) || []
   return list.filter((rt) => !_runtimeEffective(rt))
+}
+function deviceSourceRows(d) {
+  const out = []
+  const seen = new Set()
+  ;((d && d.runtimes) || []).forEach((rt) => {
+    ;(rt.sources || []).forEach((s) => {
+      if (s.id === undefined || seen.has(s.id)) return
+      seen.add(s.id)
+      out.push(s)
+    })
+  })
+  return out
 }
 function sourceItemText(s) {
   const parts = []
@@ -3524,6 +3543,11 @@ function renameCredential(cid) {
         .catch((e) => app().showToast(t('credential.toast_rename_failed', { msg: e.message })))
     },
   })
+}
+// Issue #6734：卡片展示凭据当前总并发上限；0 = 不限额。
+function workerMaxLabel(d) {
+  const n = d && d.max_concurrent != null ? Number(d.max_concurrent) : 0
+  return n > 0 ? String(n) : '∞'
 }
 // Issue #6734：设置 worker（凭据）维度总并发上限（0=不限额），独立于改名。
 function setWorkerMaxConcurrent(d) {
