@@ -123,7 +123,9 @@ class SkillMaterializer:
             _path = os.path.join(self._skill_target_dir(), _cand, SKILL_MD_FILENAME)
             try:
                 _text = self._sink.read_file(_path)
-            except Exception:
+            except Exception as e:
+                log.warning(f"{self._log_tag}read back candidate {_path} for "
+                            f"skill '{skill_name}' failed: {e}")
                 continue
             if _text is not None and skill_entry_text_readable(_text):
                 self._active_subdirs[_safe] = _cand
@@ -166,7 +168,8 @@ class SkillMaterializer:
                 for _ename in self._skill_names(task, _skills, _ref_keys):
                     try:
                         await asyncio.to_thread(self._settle_uploaded_subdir, _ename)
-                    except ValueError:
+                    except ValueError as e:
+                        log.warning(f"{self._log_tag}skip settling skill '{_ename}': {e}")
                         continue
                 _unreadable = await asyncio.to_thread(
                     self._unreadable_entries,
