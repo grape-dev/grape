@@ -401,6 +401,7 @@ class HwcloudACPBackend:
             label=label,
             on_message=lambda msg_type, content: None,
             workspace_root=cwd,
+            task_id=(env or {}).get("GRAPE_TASK_ID") or session_id,
         )
         client.output_tail_lines = _output_tail_lines(env)
         client.no_wrap_all = _no_wrap_enabled(env)

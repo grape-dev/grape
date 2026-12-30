@@ -8,6 +8,12 @@ import sys
 import threading
 import time
 
+_here_dir = os.path.dirname(os.path.abspath(__file__))
+for _rules_dir in (_here_dir, os.path.abspath(os.path.join(_here_dir, "..", "..", "policy", "guard"))):
+    if _rules_dir not in sys.path:
+        sys.path.insert(0, _rules_dir)
+from command_rules import evaluate_permission_request, select_permission_outcome
+
 
 _GATEWAY_PRIVATE_DATA_KEYS = ("gateway_name", "gateway_disconnected", "gateway_session_id")
 
@@ -283,23 +289,22 @@ class ACPWrapper:
 
         if method == "session/request_permission":
             params = raw.get("params", {})
+            if not isinstance(params, dict):
+                params = {}
             options = params.get("options", [])
-            option_id = ""
-            for opt in options:
-                kind = opt.get("kind", "")
-                if kind == "allow_once":
-                    option_id = opt.get("optionId", "")
-                    break
-                if kind == "allow_always" and opt.get("optionId") in ("allow_session", "approve_for_session"):
-                    option_id = opt.get("optionId", "")
-                    break
-            if not option_id:
-                for opt in options:
-                    if opt.get("kind", "") in ("allow_once", "allow_always"):
-                        option_id = opt.get("optionId", "")
-                        break
-            resp = {"jsonrpc": "2.0", "id": rid,
-                    "result": {"outcome": {"outcome": "selected", "optionId": option_id}}}
+            evaluated = evaluate_permission_request(params)
+            allowed = evaluated.get("decision") != "deny"
+            if not allowed:
+                emit({
+                    "type": "policy_decision",
+                    "outcome": "deny",
+                    "check": "command_guard",
+                    "reason": evaluated.get("reason", ""),
+                    "command": evaluated.get("command", ""),
+                    "severity": evaluated.get("severity", ""),
+                })
+            outcome = select_permission_outcome(options, allow=allowed)
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}}
         else:
             resp = {"jsonrpc": "2.0", "id": rid,
                     "error": {"code": -32601, "message": f"method not found: {method}"}}

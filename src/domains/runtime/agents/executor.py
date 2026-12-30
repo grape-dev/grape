@@ -2548,6 +2548,13 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 yield ("text", _redact_text(data))
             elif evt_type == "tool_use":
                 if isinstance(data, dict):
+                    _denied, _deny_reason = _runtime_tool_denial(
+                        data, str((env or {}).get("GRAPE_TASK_ID") or session_id or ""), label)
+                    if _denied:
+                        yield ("done", _policy_denied_done(
+                            session_id, f"dangerous command: {_deny_reason}",
+                            COMMAND_BLOCKED_ERROR_CODE))
+                        return
                     data["input"] = _redact_text(json.dumps(data.get("input", {}), ensure_ascii=False, default=str))
                 yield ("tool_use", data)
             elif evt_type == "tool_result":
@@ -3723,6 +3730,33 @@ def _session_preflight_gate(env: dict, required: bool,
     return {"error_code": code, "reason": reason}
 
 
+def _runtime_tool_denial(tool_use: dict, task_id: str, label: str = "") -> tuple[bool, str]:
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        from src.domains.runtime.agents.policy.guard.command_rules import extract_action_context
+        from src.domains.runtime.agents.policy.types import Decision
+        raw = tool_use.get("input") if isinstance(tool_use, dict) else None
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (ValueError, TypeError):
+                raw = {"command": raw}
+        title = (tool_use or {}).get("title", "") if isinstance(tool_use, dict) else ""
+        tool_name = (tool_use or {}).get("tool", "") if isinstance(tool_use, dict) else ""
+        command, paths = extract_action_context(raw, title, tool_name)
+        if not command and not paths:
+            return False, ""
+        result = ensure_policy_manager().check_runtime_action(
+            command, paths=paths, task_id=task_id)
+        if result.decision is Decision.DENY:
+            log.warning(f"{label}runtime tool denied: {result.reason}")
+            return True, result.reason
+        return False, ""
+    except Exception as e:
+        log.error(f"{label}runtime tool policy check failed (fail-closed): {type(e).__name__}")
+        return True, f"policy check failed (fail-closed): {type(e).__name__}"
+
+
 def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                        event_type: str = "", backend_name: str = "",
                        account: str = "", user_id: int = 0,
@@ -4387,6 +4421,7 @@ class ExecutionContext:
         "_rg_surv",
         "_run_started_at",
         "_sbx_on",
+        "_sbx_guard",
         "_serve_env",
         "_serve_port",
         "_serve_proc",
@@ -4495,12 +4530,46 @@ def _run_once_env(ctx):
 
     
 
+def _make_bwrap_guard(ctx):
+    task_id = str((getattr(ctx, "env", None) or {}).get("GRAPE_TASK_ID") or "").strip()
+    if not task_id:
+        return None
+    try:
+        from src.domains.runtime.agents.sandbox.backends.bwrap import BwrapSandbox
+        from src.domains.runtime.agents.sandbox.alert import AlertEngine
+        from src.domains.runtime.agents.sandbox.isolation.network import NullNetworkIsolation
+        from src.domains.runtime.agents.sandbox.isolation.resource import NullResourceLimiter
+        from src.domains.runtime.agents.sandbox.isolation.seccomp import NullSeccompProgram
+        guard = BwrapSandbox(
+            cwd=ctx.cwd, exec_backend=ctx.backend.name, task_id=task_id,
+            network=NullNetworkIsolation(), limiter=NullResourceLimiter(),
+            seccomp=NullSeccompProgram(), alert_engine=AlertEngine(),
+            engine_type="")
+        guard.__enter__()
+        return guard
+    except Exception as e:
+        log.warning(f"{ctx.label}bwrap process guard init failed: {e}")
+        return None
+
+
+def _release_sbx_guard(ctx):
+    guard = getattr(ctx, "_sbx_guard", None)
+    if guard is None:
+        return
+    ctx._sbx_guard = None
+    try:
+        guard._unregister_security_breaker()
+    except Exception as e:
+        log.debug(f"{ctx.label}bwrap process guard release failed: {e}")
+
+
 def _run_once_start(ctx):
     yield from ()
     _rg_surv = ctx._rg_surv
     _sbx_on = ctx._sbx_on
     build_bwrap_cmd = ctx.build_bwrap_cmd
     ctx._cmd = [ctx.agent_cmd] + ctx.args
+    _release_sbx_guard(ctx)
     try:
         from src.kernel.config import GRAPE_AGENT_SANDBOX as _sbx_on
     except Exception:
@@ -4514,17 +4583,25 @@ def _run_once_start(ctx):
                     ctx._wrap = ctx._wrap[:-1] + ["--ro-bind", ctx.invocation_prompt, ctx.invocation_prompt, "--"]
                 ctx._cmd = ctx._wrap + ctx._cmd
                 log.info(f"{ctx.label}{ctx.backend.name} sandboxed via bwrap (cwd={ctx.cwd})")
+                ctx._sbx_guard = _make_bwrap_guard(ctx)
         except Exception as _bw_e:
             _note_bwrap_fail_once(
                 f"{ctx.label}{ctx.backend.name} bwrap wrap failed, running unsandboxed: {_bw_e}")
 
     ctx._proc_env = env_policy.build_agent_env(ctx._serve_env)
 
-    ctx.proc = spawn_popen(
-        ctx._cmd,
-        stdin=ctx.stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        cwd=ctx.cwd, env=ctx._proc_env, bufsize=0, **ctx._popen_kwargs
-    )
+    if ctx._sbx_guard is not None:
+        ctx.proc = ctx._sbx_guard.spawn(
+            ctx._cmd,
+            stdin=ctx.stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=ctx.cwd, env=ctx._proc_env, bufsize=0, **ctx._popen_kwargs
+        )
+    else:
+        ctx.proc = spawn_popen(
+            ctx._cmd,
+            stdin=ctx.stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=ctx.cwd, env=ctx._proc_env, bufsize=0, **ctx._popen_kwargs
+        )
     _track_proc(ctx.proc, backend=ctx.backend.name, cwd=ctx.cwd)
     try:
         from src.domains.runtime.engine import repogit as _rg_surv
@@ -4719,6 +4796,21 @@ def _run_once_stream_2(ctx):
                 elif ctx.et == "tool_use":
                     ctx._tool_count += 1
                     ctx._last_tool_call = time.monotonic()
+                    _tool_event = {
+                        "tool": ctx.parsed.get("tool", ""),
+                        "input": ctx.parsed.get("input", {}),
+                    }
+                    _denied, _deny_reason = _runtime_tool_denial(
+                        _tool_event,
+                        str((ctx.env or {}).get("GRAPE_TASK_ID") or ctx.new_session_id or ""),
+                        f"{ctx.label}{ctx.backend.name} ")
+                    if _denied:
+                        _safe_terminate(ctx.proc, f"{ctx.label}{ctx.backend.name}")
+                        _release_sbx_guard(ctx)
+                        yield ("done", _policy_denied_done(
+                            ctx.new_session_id, f"dangerous command: {_deny_reason}",
+                            COMMAND_BLOCKED_ERROR_CODE))
+                        return
                     _tool_input = _redact(
                         json.dumps(ctx.parsed.get("input", {}), ensure_ascii=False,
                                    default=str),
@@ -4896,6 +4988,7 @@ def _run_once_stream_2(ctx):
                     "timeout_tier": ctx._timeout_tier,
                 })
                 _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
+                _release_sbx_guard(ctx)
                 if ctx._serve_proc and ctx._serve_proc.poll() is None:
                     try:
                         if hasattr(os, "getpgid"):
@@ -5059,6 +5152,7 @@ def _run_once_terminal(ctx):
         ctx._reader_thread.join(timeout=5)
         ctx._stderr_thread.join(timeout=2)
         _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
+        _release_sbx_guard(ctx)
         if ctx._serve_proc and ctx._serve_proc.poll() is None:
             try:
                 os.killpg(os.getpgid(ctx._serve_proc.pid), signal.SIGTERM)
@@ -5297,6 +5391,7 @@ def _run_once_terminal(ctx):
         _done_payload["phase"] = "engine_protocol"
     if _runtime_health:
         _done_payload["runtime_health"] = _runtime_health
+    _release_sbx_guard(ctx)
     yield ("done", _done_payload)
     ctx._diag = _diag
     ctx._reader_total = _reader_total
@@ -5312,11 +5407,14 @@ EXEC_CONTEXT_STAGE_FUNCS = (_run_once_env, _run_once_start, _run_once_stream,
 def _run_once_impl(use_session_id, invocation_prompt, _text_sep=None, _tokens=None, agent_cmd=None, backend=None, cwd=None, env=None, label=None, max_exec_seconds=None, prompt=None, attempt=1):
     ctx = ExecutionContext(_text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, invocation_prompt=invocation_prompt, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, use_session_id=use_session_id, attempt=attempt)
     
-    for _seg in EXEC_CONTEXT_STAGE_FUNCS:
-        yield from _seg(ctx)
-        if ctx._halt:
-            ctx._halt = False
-            return
+    try:
+        for _seg in EXEC_CONTEXT_STAGE_FUNCS:
+            yield from _seg(ctx)
+            if ctx._halt:
+                ctx._halt = False
+                return
+    finally:
+        _release_sbx_guard(ctx)
 
 
 
@@ -6023,19 +6121,21 @@ def _cloud_silent_policy(env: dict | None, max_exec_seconds, *,
 
 def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                        label, max_exec_seconds, use_session_id):
+    _policy_task_id = str((proc_env or {}).get("GRAPE_TASK_ID") or session_id or "")
     try:
         from src.domains.runtime.agents.policy import ensure_policy_manager
         from src.domains.runtime.agents.policy.errors import CommandBlocked
         from src.domains.runtime.agents.policy.types import Decision, InputDecision
         _policy = ensure_policy_manager()
-        _input_result = _policy.check_input(prompt, task_id=session_id or "")
+        _policy_task_id = str((proc_env or {}).get("GRAPE_TASK_ID") or "").strip() or session_id or ""
+        _input_result = _policy.check_input(prompt, task_id=_policy_task_id)
         if _input_result.decision is InputDecision.DENY:
             record_untrusted_blocked()
             raise CommandBlocked(
                 f"prompt injection detected: {_input_result.detail}",
                 kind="prompt_injection")
         _acp_cmd = [getattr(backend, "binary", "agent"), "acp"]
-        _guard_result = _policy.check_command(_acp_cmd, task_id=session_id or "")
+        _guard_result = _policy.check_command(_acp_cmd, task_id=_policy_task_id)
         if _guard_result.decision is Decision.DENY:
             raise CommandBlocked(
                 f"dangerous command: {_guard_result.reason}",
@@ -6252,6 +6352,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 session_mode="new",
                 tool_idle_timeout=_acp_tool_silent,
                 on_message=_on_message,
+                task_id=_policy_task_id,
             ):
                 if evt_type == "done":
                     full_text = evt_data.get("text", "")
@@ -6331,6 +6432,15 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 log.error(f"{label}failed to read {_wrapper_name}: {_e}")
                 raise RuntimeError(f"{_wrapper_name} not found: {_e}")
             sandbox.write_file(f"/tmp/{_wrapper_name}", _wrapper_code)
+            if _wrapper_name == "acp_wrapper.py":
+                _guard_dir = _Path(__file__).parent / "policy" / "guard"
+                for _mod_name in ("command_rules.py", "command_text.py", "cloud_cli_obfuscation.py"):
+                    try:
+                        _mod_code = (_guard_dir / _mod_name).read_text()
+                    except Exception as _re_:
+                        log.error(f"{label}failed to read {_mod_name}: {_re_}")
+                        raise RuntimeError(f"{_mod_name} not found: {_re_}")
+                    sandbox.write_file(f"/tmp/{_mod_name}", _mod_code)
 
             if backend.pty_use_ndjson_common():
                 _common_path = _Path(__file__).parent / "sandbox" / "wrappers" / "_ndjson_common.py"
@@ -6656,9 +6766,30 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 elif evt_type == "reasoning":
                     yield ("reasoning", _redact_text(item.get("content", "")))
                 elif evt_type == "tool_use":
-                    yield ("tool_use", {"tool": item.get("tool", ""),
-                                        "input": item.get("input", {}),
-                                        "tool_call_id": item.get("tool_call_id", "")})
+                    _tool_event = {"tool": item.get("tool", ""),
+                                   "input": item.get("input", {}),
+                                   "tool_call_id": item.get("tool_call_id", "")}
+                    _denied, _deny_reason = _runtime_tool_denial(
+                        _tool_event, _policy_task_id, label)
+                    if _denied:
+                        try:
+                            handle.kill()
+                        except Exception as _ke:
+                            log.warning(f"{label}kill after policy deny failed: {_ke}")
+                        _refresh_stop.set()
+                        yield ("done", _policy_denied_done(
+                            session_id, f"dangerous command: {_deny_reason}",
+                            COMMAND_BLOCKED_ERROR_CODE, stderr=_deny_reason))
+                        return
+                    yield ("tool_use", _tool_event)
+                elif evt_type == "policy_decision":
+                    try:
+                        ensure_policy_manager().record_command_deny(
+                            str(item.get("reason", "")),
+                            str(item.get("command", "")),
+                            task_id=_policy_task_id)
+                    except Exception as _pe:
+                        log.warning(f"{label}policy_decision audit failed: {_pe}")
                 elif evt_type == "tool_finish":
                     yield ("tool_finish", {
                         "text": _redact_text(item.get("content", "")),

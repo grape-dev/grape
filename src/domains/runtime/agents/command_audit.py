@@ -1,45 +1,49 @@
 from __future__ import annotations
 
 import os
-import re
 
-from src.domains.runtime.agents.command_paths import extract_write_targets
+from src.domains.runtime.agents.policy.guard.command_rules import (
+    evaluate_write_paths,
+    path_enforcement_enabled,
+)
 from src.kernel.config import log
 
-_MAX_AUDIT_CHARS = 256 * 1024
 
-_PROTECTED_PATTERNS = (
-    (re.compile(r"(^|/)\.git/"), "vcs-internal"),
-    (re.compile(r"(^|/)\.env(\.|$)"), "env-secret"),
-    (re.compile(r"(^|/)\.ssh/"), "credential"),
-    (re.compile(r"(^|/)(id_rsa|id_ed25519|\.npmrc|\.pypirc|credentials\.json)$"), "credential"),
-    (re.compile(r"^/etc/"), "system"),
-    (re.compile(r"^/root/"), "system"),
-)
+def enforce_enabled() -> bool:
+    return path_enforcement_enabled()
 
 
 def audit_enabled() -> bool:
     return os.environ.get("GRAPE_COMMAND_PATH_AUDIT", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _evaluate_paths(command: str, explicit_paths=()) -> dict:
+    try:
+        evaluated = evaluate_write_paths(command, explicit_paths)
+    except Exception as e:
+        log.warning(f"command path audit: extract failed: {e}")
+        return {"targets": [], "protected": [], "skipped": False}
+    return {
+        "targets": evaluated["targets"],
+        "protected": evaluated["protected"],
+        "skipped": bool(evaluated.get("skipped")),
+    }
+
+
+def check_write_paths(command: str, explicit_paths=()) -> dict:
+    evaluated = _evaluate_paths(command, explicit_paths)
+    evaluated["enforced"] = enforce_enabled()
+    return evaluated
+
+
 def audit_command(command: str) -> dict:
     info = {"targets": [], "protected": [], "skipped": False, "enabled": audit_enabled()}
     if not info["enabled"] or not command or not isinstance(command, str):
         return info
-    if len(command) > _MAX_AUDIT_CHARS:
-        info["skipped"] = True
-        return info
-    try:
-        targets = extract_write_targets(command)
-    except Exception as e:
-        log.warning(f"command path audit: extract failed: {e}")
-        return info
-    info["targets"] = targets
-    for path in targets:
-        for rx, kind in _PROTECTED_PATTERNS:
-            if rx.search(path):
-                info["protected"].append((path, kind))
-                break
+    evaluated = _evaluate_paths(command)
+    info["targets"] = evaluated["targets"]
+    info["protected"] = evaluated["protected"]
+    info["skipped"] = evaluated["skipped"]
     return info
 
 

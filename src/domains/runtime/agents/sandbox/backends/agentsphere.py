@@ -945,6 +945,7 @@ class AgentSphereSandbox(
         purpose: str = "task",
         task_id: str = "",
         audit=None,
+        alert_engine=None,
     ):
         cfg = dict(config or {})
         super().__init__(
@@ -956,6 +957,9 @@ class AgentSphereSandbox(
             engine_type=engine_type,
             state_reporter=state_reporter,
             provider_id=provider_id,
+            task_id=task_id or "",
+            audit=audit,
+            alert_engine=alert_engine,
         )
         self._config = cfg
         self._client = client
@@ -973,7 +977,6 @@ class AgentSphereSandbox(
         self._proxy_base = ""
         self._proxy_credential = ""
         self._repo_probe = False
-        self._audit = audit
         self._repo = AgentSphereRepoManager(self)
         self._long_cmd = AgentSphereLongCmdRunner(self)
 
@@ -1151,6 +1154,7 @@ class AgentSphereProvider(CloudProviderBase):
             purpose=kwargs.get("purpose", "task"),
             task_id=kwargs.get("task_id") or task_id,
             audit=self._audit_external_call,
+            alert_engine=self._alert_engine,
         )
 
     def _new_connect_sandbox(self, client, *, sandbox_id: str, issue_id: str,
@@ -1168,6 +1172,7 @@ class AgentSphereProvider(CloudProviderBase):
             timeout=self._config.get("timeout", _DEFAULT_TIMEOUT),
             provider_id=coerce_provider_id(self._config.get("provider_id", 0)),
             audit=self._audit_external_call,
+            alert_engine=self._alert_engine,
         )
         inst._sandbox_id = sandbox_id
         return inst

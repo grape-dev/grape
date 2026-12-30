@@ -99,6 +99,13 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_8111_idor_authz.py \
             tests/runtime/test_issue_8095_sandbox_isolation.py
+      - name: "Security rollup regression suites (issues #8115 #8223 #8229)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8115_cgroup_limiter.py \
+            tests/runtime/test_issue_8223_command_guard_runtime.py \
+            tests/runtime/test_issue_8229_runtime_security_fuse.py \
+            tests/runtime/test_command_audit.py \
+            tests/arch/test_a13_observability_contract.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。

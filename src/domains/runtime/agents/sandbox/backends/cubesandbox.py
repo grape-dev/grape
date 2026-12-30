@@ -10,6 +10,7 @@ import shlex
 from typing import Any, Iterator
 
 from src.kernel.git_limits import resolve_clone_timeout
+from src.domains.runtime.agents.common.audit import AUDIT_TEXT_MAX_LEN
 
 from .cloud_base import (
     CloudSandboxBase, CloudProviderBase, E2BAdapterBase, ExecSession, _now_iso,
@@ -62,7 +63,8 @@ class CubeSandboxInstance(CloudSandboxBase):
     def __init__(self, *, issue_id: str, repo_key: str, user_id: int,
                  config: dict, template_id: str = "", state_reporter=None,
                  engine_type: str = "", work_branch: str = "",
-                 purpose: str = "task", task_id: str = ""):
+                 purpose: str = "task", task_id: str = "",
+                 audit=None, alert_engine=None):
         super().__init__(
             issue_id=issue_id,
             repo_key=repo_key,
@@ -72,6 +74,9 @@ class CubeSandboxInstance(CloudSandboxBase):
             engine_type=engine_type,
             state_reporter=state_reporter,
             provider_id=coerce_provider_id(config.get("provider_id", 0)),
+            task_id=task_id or "",
+            audit=audit,
+            alert_engine=alert_engine,
         )
         self._config = config
         self._sandbox: Any = None
@@ -301,6 +306,11 @@ class CubeSandboxInstance(CloudSandboxBase):
             self._do_connect(self._sandbox_id)
 
     def _do_run_command(self, cmd: str, envs: dict | None = None, timeout: float = 600, **kwargs) -> Any:
+        if self.apply_security_gate(
+                "sandbox_access", "allow",
+                detail={"op": "run_command",
+                        "command": (cmd or "")[:AUDIT_TEXT_MAX_LEN]}):
+            raise RuntimeError("security circuit breaker tripped")
         if not self._sandbox:
             raise RuntimeError("sandbox not connected")
         import time as _t
@@ -381,6 +391,10 @@ touch {marker_done}
 
 
     def read_file(self, path: str) -> str:
+        if self.apply_security_gate(
+                "sandbox_access", "allow", path=str(path),
+                detail={"op": "read_file"}):
+            return ""
         return self._do_read_file(path)
 
     def read_file_bytes(self, path: str) -> bytes:
@@ -423,9 +437,10 @@ touch {marker_done}
         if self._sandbox:
             try:
                 self._sandbox.close()
-            except Exception:
-                pass
+            except Exception as _ce:
+                log.warning(f"[cubesandbox] cleanup close failed: {_ce}")
             self._sandbox = None
+        super().cleanup()
 
 
     def configure_repo(self, *, repo_url, bot_token, work_branch, username=""):
@@ -493,13 +508,27 @@ touch {marker_done}
         pass
 
     def run_cmd(self, cmd: str, timeout: int = 60, envs: dict | None = None) -> tuple[int, str]:
+        if self.apply_security_gate(
+                "sandbox_access", "allow",
+                detail={"op": "run_cmd",
+                        "command": (cmd or "")[:AUDIT_TEXT_MAX_LEN]}):
+            return (-1, "security circuit breaker tripped")
         r = self._sandbox.commands.run(cmd, envs=envs, timeout=timeout)
         return (getattr(r, "exit_code", -1), getattr(r, "stdout", "") or "")
 
     def run_long_cmd(self, cmd: str, timeout: int, envs: dict | None = None) -> tuple[int, str]:
+        if self.apply_security_gate(
+                "sandbox_access", "allow",
+                detail={"op": "run_long_cmd",
+                        "command": (cmd or "")[:AUDIT_TEXT_MAX_LEN]}):
+            return (-1, "security circuit breaker tripped")
         return self._run_long_command(cmd, timeout=timeout, envs=envs)
 
     def write_file(self, path: str, content: str | bytes) -> None:
+        if self.apply_security_gate(
+                "sandbox_access", "allow", path=str(path),
+                detail={"op": "write_file"}):
+            return None
         self._sandbox.files.write(path, content)
 
     def get_home(self) -> str:
@@ -740,6 +769,8 @@ class CubeSandboxProvider(CloudProviderBase):
             engine_type=kwargs.get("engine_type", ""),
             purpose=kwargs.get("purpose", "task"),
             task_id=kwargs.get("task_id", "") or task_id,
+            audit=self._audit,
+            alert_engine=self._alert_engine,
         )
         return inst
 
@@ -752,6 +783,8 @@ class CubeSandboxProvider(CloudProviderBase):
                 repo_key=repo_key,
                 user_id=0,
                 config=self._config,
+                audit=self._audit,
+                alert_engine=self._alert_engine,
             )
             inst._sandbox_id = sandbox_id
             inst._do_connect(sandbox_id)

@@ -275,6 +275,7 @@ class HermesACPBackend:
             stdout=proc.stdout,
             label=label,
             on_message=lambda msg_type, content: None,
+            task_id=(env or {}).get("GRAPE_TASK_ID") or session_id,
         )
 
         event_queue: list[tuple[str, object]] = []
@@ -1920,6 +1921,7 @@ def _run_acp_session(
     text_idle_timeout: float = 300.0,
     tool_idle_timeout: float = 300.0,
     on_message: Callable | None = None,
+    task_id: str = "",
 ) -> Generator[tuple[str, object], None, None]:
     collected_text: list[str] = []
     new_session_id = session_id
@@ -1994,6 +1996,7 @@ def _run_acp_session(
     client = _HermesACPSimpleClient(
         transport=transport,
         label=label,
+        task_id=task_id or session_id,
         on_message=_on_message_internal,
         on_prompt_done=lambda result: (
             prompt_result.update(result),

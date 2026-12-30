@@ -85,25 +85,28 @@ def test_multi_target_flags_only_protected(monkeypatch):
     assert info["protected"] == [("/etc/pa", "system")]
 
 
-def test_non_redirect_write_commands_not_covered(monkeypatch):
+def test_non_redirect_write_commands_covered(monkeypatch):
     _on(monkeypatch)
     info = ca.audit_command("cp k /etc/passwd && mv a .env")
-    assert info["targets"] == [] and info["protected"] == []
+    assert info["targets"] == ["/etc/passwd", ".env"]
+    assert info["protected"] == [("/etc/passwd", "system"), (".env", "env-secret")]
 
 
 
 def test_size_guard_skips_huge_command(monkeypatch):
     _on(monkeypatch)
+    from src.domains.runtime.agents.policy.guard.command_rules import MAX_COMMAND_CHARS
     big = "cat > /tmp/x.md <<'EOF'\n" + ("line > /tmp/fake\n" * 30000) + "EOF\n"
-    assert len(big) > ca._MAX_AUDIT_CHARS
+    assert len(big) > MAX_COMMAND_CHARS
     info = ca.audit_command(big)
     assert info["skipped"] is True and info["targets"] == []
 
 
 def test_size_guard_boundary_parses(monkeypatch):
     _on(monkeypatch)
-    cmd = "echo x > /tmp/a.log".ljust(ca._MAX_AUDIT_CHARS - 10, " ")
-    assert len(cmd) <= ca._MAX_AUDIT_CHARS
+    from src.domains.runtime.agents.policy.guard.command_rules import MAX_COMMAND_CHARS
+    cmd = "echo x > /tmp/a.log".ljust(MAX_COMMAND_CHARS - 10, " ")
+    assert len(cmd) <= MAX_COMMAND_CHARS
     info = ca.audit_command(cmd)
     assert info["skipped"] is False and info["targets"] == ["/tmp/a.log"]
 
@@ -133,6 +136,6 @@ def test_tool_use_invalid_inputs_do_not_raise(monkeypatch):
 
 def test_audit_failure_is_swallowed(monkeypatch):
     _on(monkeypatch)
-    monkeypatch.setattr(ca, "extract_write_targets", lambda _c: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(ca, "evaluate_write_paths", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
     info = ca.audit_command("echo x > /tmp/a")
     assert info["targets"] == [] and info["enabled"] is True

@@ -13,6 +13,10 @@ from src.domains.runtime.agents.acp_tool_names import (
     resolve_tool_name,
     tool_name_from_call_id,
 )
+from src.domains.runtime.agents.policy.guard.command_rules import (
+    extract_permission_context,
+    select_permission_outcome,
+)
 from src.domains.runtime.agents.file_bytes import (
     FileByteMismatch,
     write_text_exact,
@@ -111,12 +115,13 @@ def _command_from_raw_input(raw) -> str:
 class _ACPSimpleClient:
 
     def __init__(self, stdin=None, stdout=None, label="", on_message=None, on_prompt_done=None, on_prompt_error=None,
-                 transport=None, workspace_root=""):
+                 transport=None, workspace_root="", task_id: str = ""):
         self.transport = transport
         self.workspace_root = workspace_root or ""
         self.stdin = stdin
         self.stdout = stdout
         self.label = label
+        self.task_id = task_id
         self.on_message = on_message or (lambda t, c: None)
         self.on_prompt_done = on_prompt_done or (lambda r: None)
         self.on_prompt_error = on_prompt_error or (lambda e: None)
@@ -373,25 +378,14 @@ class _ACPSimpleClient:
 
         if method == "session/request_permission":
             params = raw.get("params", {})
+            if not isinstance(params, dict):
+                params = {}
             options = params.get("options", [])
-            option_id = ""
-            for opt in options:
-                kind = opt.get("kind", "")
-                if kind == "allow_once":
-                    option_id = opt.get("optionId", "")
-                    break
-                if kind == "allow_always" and opt.get("optionId") in ("allow_session", "approve_for_session"):
-                    option_id = opt.get("optionId", "")
-                    break
-            if not option_id:
-                for opt in options:
-                    if opt.get("kind", "") in ("allow_once", "allow_always"):
-                        option_id = opt.get("optionId", "")
-                        break
-
+            allowed, _reason = self._permission_policy_allows(params)
+            outcome = select_permission_outcome(options, allow=allowed)
             resp = {
                 "jsonrpc": "2.0", "id": req_id,
-                "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
+                "result": {"outcome": outcome},
             }
         else:
             resp = {
@@ -400,6 +394,19 @@ class _ACPSimpleClient:
             }
 
         self._write_response(resp)
+
+    def _permission_policy_allows(self, params: dict) -> tuple[bool, str]:
+        command, paths = extract_permission_context(params)
+        task_id = self.task_id or str(params.get("sessionId") or "")
+        try:
+            from src.domains.runtime.agents.policy import ensure_policy_manager
+            from src.domains.runtime.agents.policy.types import Decision
+            result = ensure_policy_manager().check_runtime_action(
+                command, paths=paths, task_id=task_id)
+            return result.decision is not Decision.DENY, result.reason
+        except Exception as e:
+            log.warning(f"{self.label}ACP permission policy check failed (fail-closed): {e}")
+            return False, f"policy check failed: {type(e).__name__}"
 
     def _fs_read_text_file(self, raw: dict, req_id):
         self._write_response({"jsonrpc": "2.0", "id": req_id,

@@ -1687,6 +1687,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         return {"_error": _hint}
 
     env = {}
+    env["GRAPE_TASK_ID"] = tid or ""
     env["DEVOPS_EVENT_TYPE"] = task.get("event_type") or ""
     env["REPO_FULL_NAME"] = task.get("repo_key") or ""
     if _broker_env_flag_on(task_env.get("GRAPE_LLM_BROKER_ENABLED")):
@@ -1956,6 +1957,15 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
 
     _bootstrap_t0 = time.monotonic()
     from src.domains.runtime.agents.sandbox import sandbox_manager
+    try:
+        from src.domains.runtime.agents.sandbox.alert import (
+            AlertEngine, wrap_streaming_audit,
+        )
+        if getattr(sandbox_manager, "_alert_engine", None) is None:
+            sandbox_manager._alert_engine = AlertEngine()
+        sandbox_manager._audit = wrap_streaming_audit(sandbox_manager._audit)
+    except Exception as _re:
+        log.warning(f"{_engine_tag}alert engine fallback wiring failed: {_re}")
     _sandbox = None
     try:
         await _log("sandbox_prepare", f"provider={_ctx.sandbox_provider or 'bwrap'} template={_ctx.template_id}")
@@ -2291,6 +2301,23 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 _record_activity(tid, phase=str(evt_type or ""))
             except Exception:
                 pass
+            _sandbox_ref = None
+            _observe = getattr(_sandbox, "observe_stream_event", None) if _sandbox is not None else None
+            if callable(_observe):
+                _sandbox_ref = _sandbox
+                try:
+                    _observe(evt_type, data)
+                except Exception as _sse:
+                    log.warning(f"{_engine_tag}sandbox stream security observe failed: {_sse}")
+                if getattr(_sandbox_ref, "security_tripped", False):
+                    try:
+                        await _services.revoke_proxy_token(tid)
+                    except Exception as _sre:
+                        log.warning(f"{_engine_tag}security trip revoke failed: {_sre}")
+                    await _log("security_tripped", f"task={tid}")
+                    _result = {"_error": "security circuit breaker tripped",
+                               "security_tripped": True}
+                    break
             if _task_cancelled.is_set():
                 _result = {"_error": "cancelled", "cancelled": True}
                 break
@@ -3496,8 +3523,10 @@ def main():
                      f"{_tid[:24]} ...")
 
             def _probe_one(tid=_tid):
+                from src.domains.runtime.agents.sandbox.alert import AlertEngine
                 prov = adapter.build_provider(
-                    audit=None, credential=None, seccomp=None, alert_engine=None,
+                    audit=None, credential=None, seccomp=None,
+                    alert_engine=AlertEngine(),
                     config=dict(pcfg, template_id=tid))
                 inst = prov.create_sandbox(task_id=f"probe-{device[:12]}-{tid[:8]}",
                                            template_id=tid, purpose="probe")
@@ -3904,8 +3933,10 @@ def main():
                     "probe ledger missing: sandbox-status for probe job "
                     f"{job_id} was not accepted"
                     + (f" ({_state_report['error']})" if _state_report["error"] else ""))
+            from src.domains.runtime.agents.sandbox.alert import AlertEngine
             prov = adapter.build_provider(
-                audit=None, credential=None, seccomp=None, alert_engine=None,
+                audit=None, credential=None, seccomp=None,
+                alert_engine=AlertEngine(),
                 config=dict(pcfg, template_id=template_ref))
             inst = prov.create_sandbox(
                 task_id="",
