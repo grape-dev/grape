@@ -45,7 +45,7 @@ class TestSingleVsConsecutive:
         db, lock = _patch_row(99, "online", ts)
         with patch.object(health_scorer, "_db", return_value=db), \
              patch.object(health_scorer, "_lock", return_value=lock):
-            return health_scorer._fetch_heartbeat(3969001)
+            return health_scorer._fetch_heartbeat(3969001)[0]
 
     def test_single_missed_heartbeat_stays_alive(self, monkeypatch):
         assert self._alive(15, monkeypatch) is True
@@ -55,3 +55,31 @@ class TestSingleVsConsecutive:
 
     def test_three_missed_intervals_goes_offline(self, monkeypatch):
         assert self._alive(35, monkeypatch) is False
+
+
+class TestSingleThresholdSource:
+    """REQ-D14: health_live(mgmt) 与 health_scorer 必须共用同一阈值与判据。"""
+
+    def test_health_live_matches_scorer_under_tuned_env(self, monkeypatch):
+        from src.domains.runtime.engine import health
+        monkeypatch.setenv("HEALTH_HEARTBEAT_STALE_SECONDS", "5")
+        monkeypatch.setenv("RUNTIME_HEARTBEAT_INTERVAL", "10")
+        monkeypatch.setenv("HEALTH_HEARTBEAT_MISSES_THRESHOLD", "3")
+        assert health_scorer._heartbeat_stale_threshold() == 30
+        assert health.heartbeat_stale_threshold() == 30
+        fresh = (datetime.now(timezone.utc) - timedelta(seconds=25)).isoformat()
+        stale = (datetime.now(timezone.utc) - timedelta(seconds=35)).isoformat()
+        assert health.heartbeat_live("online", fresh) is True
+        assert health.heartbeat_live("online", stale) is False
+        assert health.heartbeat_failure_reason("online", fresh) == ""
+        assert health.heartbeat_failure_reason("online", stale) == "heartbeat_expired"
+        assert health.heartbeat_failure_reason("offline", fresh) == "heartbeat_lost"
+        # health_scorer 远端分支复用同一判据：同一 last_seen 结论一致。
+        for ts, alive, reason in ((fresh, True, ""), (stale, False, "heartbeat_expired")):
+            db, lock = _patch_row(99, "online", ts)
+            with patch.object(health_scorer, "_db", return_value=db), \
+                 patch.object(health_scorer, "_lock", return_value=lock):
+                st = health_scorer._heartbeat_state(3969002)
+            assert st["alive"] is alive
+            assert st["reason"] == reason
+            assert (st["reason"] == "") is health.heartbeat_live("online", ts)

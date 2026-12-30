@@ -360,19 +360,71 @@ def find_cli(cli_name: str) -> str:
     return candidates[0] if candidates else ""
 
 
-def engine_skill_dirs(engine_name: str) -> list[str]:
+def _engine_skill_dirs_map() -> dict[str, list[str]]:
+    """engine → skill 目录列表的单一登记表（跨平台）。"""
     home = home_dir()
-    key = (engine_name or "").strip().lower()
-    mapping = {
+    # dsh(DeepSeek Harness)：用户级 skill 根为 <dshHome>/skills（默认 ~/.dsh/skills）。
+    # 依据 dsh-skill-filesystem/lib/index.js:roots() —— 它扫三处：
+    #   project-dsh  <projectRoot>/.dsh/skills      （项目级，随任务工作区走）
+    #   project-agents <projectRoot>/.agents/skills
+    #   user-dsh     <dshHome>/skills               （← 平台投送落点，本行即此）
+    # 另有 customSkillDirs 可配置，但平台按现有约定只投 user 级。
+    dsh_dirs = [os.path.join(home, ".dsh", "skills")]
+    return {
         "hermes": [os.path.join(home, ".hermes", "skills")],
-        "opencode": [os.path.join(home, ".config", "opencode", "skills")],
+        # opencode 双路径：~/.config/opencode/skills 为 grape 侧约定根，
+        # ~/.agents/skills 为 opencode 官方全局兼容根（agent 实载口径）。
+        # 两者都扫，否则实载约 120 个用户级技能只有 7 个进台账（Issue #6243）。
+        "opencode": [os.path.join(home, ".config", "opencode", "skills"),
+                     os.path.join(home, ".agents", "skills")],
         "codearts": [os.path.join(home, ".codeartsdoer", "cli-data", "system", "skills")],
+        # hwcloud(AIShell) 双路径：~/.agents/skills 是 openagent 原生全局 skill 根
+        # （acp/server.go:1846 约定，agent 任务执行时实际读取），~/.hwcloud/skills 为
+        # grape 侧自定义。多路径列表天然支持——另可用 RUNTIME_EXTRA_SKILL_DIRS
+        # env（os.pathsep 分隔）追加任意目录，扫描时合并进所有引擎。
         "hwcloud": [os.path.join(home, ".agents", "skills"),
                     os.path.join(home, ".hwcloud", "skills")],
-        "dsh": [os.path.join(home, ".dsh", "skills")],
+        "dsh": dsh_dirs,
+        # aishell-dsh 规范键：任务侧物化 dest=<cwd>/.dsh/skills，用户级落点与 dsh 同根。
+        # 详扫传 canonical_engine() 结果（aishell-dsh），必须能命中，见 Issue #6243。
+        "aishell-dsh": list(dsh_dirs),
         "atomcode": [os.path.join(os.path.expanduser(os.environ.get("ATOMCODE_HOME") or "~/.atomcode"), "skills")],
     }
-    return mapping.get(key, [])
+
+
+# 台账/详扫统一遍历的登记键：直接从 _engine_skill_dirs_map() 派生（单一来源，
+# 杜绝登记表与键表双写漂移；曾因键表漏 dsh/aishell-dsh 导致详扫恒空）。
+# Issue #6243 REQ-D14 / CS1-14。
+ENGINE_SKILL_DIR_KEYS: tuple[str, ...] = tuple(_engine_skill_dirs_map().keys())
+
+
+def engine_skill_dir_keys() -> tuple[str, ...]:
+    """统一登记键（worker 台账与详扫共用；始终从登记表派生防漂移）。"""
+    return tuple(_engine_skill_dirs_map().keys())
+
+
+def engine_skill_dirs(engine_name: str) -> list[str]:
+    """引擎 skill 目录（跨平台）。
+
+    Unix:
+      hermes: ~/.hermes/skills
+      opencode: ~/.config/opencode/skills + ~/.agents/skills（后者为 opencode 官方
+      全局兼容根，与 hwcloud 同属多引擎 shared 层；只登记单个根会把 ~/.agents 下技能
+      挡在台账之外，见 Issue #6243）
+      codearts: ~/.codeartsdoer/cli-data/system/skills
+      dsh(DeepSeek Harness): ~/.dsh/skills（规范键 aishell-dsh 同根）
+      hwcloud(AIShell): ~/.hwcloud/skills + ~/.agents/skills（后者为 openagent
+      原生全局 skill 根——acp/server.go buildSessionSkillProvider 约定，
+      任务执行时 agent 实际读取的目录；前者为 grape 侧自定义路径，两者都扫）
+      atomcode: $ATOMCODE_HOME/skills（默认 ~/.atomcode/skills）
+    Windows:
+      hermes: %USERPROFILE%\\.hermes\\skills
+      opencode: %USERPROFILE%\\.config\\opencode\\skills + %USERPROFILE%\\.agents\\skills
+      codearts: %USERPROFILE%\\.codeartsdoer\\cli-data\\system\\skills
+      hwcloud(AIShell): %USERPROFILE%\\.hwcloud\\skills + %USERPROFILE%\\.agents\\skills
+    """
+    key = (engine_name or "").strip().lower()
+    return _engine_skill_dirs_map().get(key, [])
 
 
 def extra_skill_dirs() -> list[str]:

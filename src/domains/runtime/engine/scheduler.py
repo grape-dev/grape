@@ -35,6 +35,8 @@ from src.domains.runtime.engine import payload_dispatch_guard as _payload_guard_
 
 from src.kernel.task_states import ACTIVE_TASK_STATUSES
 
+from src.domains.runtime.agents.failure_info import NO_SESSION_REDISPATCH_CODE
+
 from src.kernel.db_registry import cursor_for as _rt_cursor_for
 
 from src.domains.runtime.engine import failure_accounting as _failure_accounting
@@ -2385,8 +2387,8 @@ def _parse_pending_since(value: str) -> float | None:
             return parse_dt(s)
     return dt.timestamp()
 
-NO_SESSION_REDISPATCH_CODE = "NO_SESSION_REDISPATCH"
-NO_SESSION_REDISPATCH_MAX = 1
+from src.domains.runtime.engine.no_session_redispatch import (
+    NO_SESSION_REDISPATCH_MAX)
 
 
 from src.domains.runtime.engine.queued_baseline import (
@@ -2410,85 +2412,50 @@ def _has_no_session_redispatch(errs: list) -> bool:
 def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
                                 pool_type: str, agent_type: str, errs: list,
                                 original_reason: str) -> bool:
-    from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS
     from src.domains.runtime.agents.failure_info import claim_no_session_fail_seconds
+    from src.domains.runtime.engine.no_session_redispatch import (
+        RedispatchContext, record_runtime_no_session_failure,
+        redispatch_no_session_task)
     _CLAIM_NO_SESSION_FAIL_SECONDS = claim_no_session_fail_seconds()
-    _now = datetime.now(timezone.utc).isoformat()
     _tag = (pool_tag or agent_type or "").strip()
     _ptype = (pool_type or agent_type or "").strip()
-    _entry = {
-        "error_code": NO_SESSION_REDISPATCH_CODE,
-        "redispatch_attempt": 1,
-        "reason": "PENDING_NO_SESSION_TIMEOUT",
-        "original_reason": (original_reason or "")[:200],
-        "target_pool_tag": _tag,
-        "target_pool_agent_type": _ptype,
-        "at": _now,
-    }
-    _cols = _scheduler_agent_task_columns()
-    _rc_assign = ("no_session_redispatch_count=COALESCE(no_session_redispatch_count,0)+1"
-                  if (not _cols or "no_session_redispatch_count" in _cols)
-                  else "attempts=COALESCE(attempts,0)+1")
-    from src.domains.runtime.engine.recovery_budget import recovery_increment_sql
-    _recovery_inc = recovery_increment_sql(_cols)
-    if rid and int(rid) > 0:
-        try:
-            from src.domains.runtime.engine.backend_health import (
-                note_no_session_blacklist)
-            note_no_session_blacklist(
+    try:
+        if rid and int(rid) > 0:
+            record_runtime_no_session_failure(
                 c, int(rid),
                 detail=f"task {tid} no engine session for "
                        f">{_CLAIM_NO_SESSION_FAIL_SECONDS}s (pending_self_report)")
-        except Exception as _be:
-            log.debug(f"sweeper: no-session blacklist runtime {rid} failed: {_be}")
-    _pool_reset = []
-    if not _cols or "pool_engine_ids" in _cols:
-        _pool_reset.append("pool_engine_ids=''")
-    if not _cols or "pool_engine_uids" in _cols:
-        _pool_reset.append("pool_engine_uids=''")
-    if not _cols or "pool_engine_source" in _cols:
-        _pool_reset.append("pool_engine_source='degraded'")
-    _pool_reset_sql = (", " + ", ".join(_pool_reset)) if _pool_reset else ""
-    _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
-    try:
-        cur = c.execute(
-            "UPDATE agent_tasks SET status='queued', started_at=NULL, pending_since=NULL, "
-            f"runtime_id=0, {_rc_assign}{_recovery_inc}, stream_ended=0, self_reported=0, "
-            "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?"
-            f"{_pool_reset_sql}, "
-            "errors=?"
-            f"{_qbs_sql} WHERE id=? AND status='pending_self_report'",
-            (_tag, _ptype, _now,
-             json.dumps((list(errs) + [_entry])[-TASK_ERROR_SLOTS:], ensure_ascii=False))
-            + _qbs_param + (tid,))
-        if not (getattr(cur, "rowcount", 0) or 0):
-            return False
-        if rid and int(rid) > 0:
+        _ok = redispatch_no_session_task(
+            c, tid, rid, evt_seq, errs,
+            ctx=RedispatchContext(
+                reason="PENDING_NO_SESSION_TIMEOUT",
+                statuses=("pending_self_report",),
+                original_reason=original_reason,
+                target_pool_tag=_tag,
+                target_pool_agent_type=_ptype))
+        if _ok:
             try:
-                from src.domains.runtime.engine.service import release_busy_slot
-                release_busy_slot(int(rid), cursor=c)
-            except Exception as _re:
-                log.warning(f"sweeper: release busy slot {rid} failed: {_re}")
-        if evt_seq:
-            try:
-                c.execute("UPDATE events SET status='pending' "
-                          "WHERE seq=? AND status IN ('running','pending')", (evt_seq,))
-            except Exception as _ee:
-                log.warning(f"sweeper: reset event {evt_seq} to pending failed: {_ee}")
-        try:
-            db.commit()
-        except Exception:
-            pass
-        log.info(f"sweeper: task {tid} no engine session after "
-                 f"{_CLAIM_NO_SESSION_FAIL_SECONDS}s -> redispatched once "
-                 f"(pool_tag={_tag or '-'}, pool_type={_ptype or '-'}, Issue #3635)")
-        return True
+                db.commit()
+            except Exception as _ce:
+                log.warning(f"sweeper: commit after no-session redispatch "
+                            f"task {tid} failed: {_ce}")
+                try:
+                    db.rollback()
+                except Exception as _rbe:
+                    log.warning(f"sweeper: rollback after no-session redispatch "
+                                f"task {tid} failed: {_rbe}")
+                return False
+            log.info(f"sweeper: task {tid} no engine session after "
+                     f"{_CLAIM_NO_SESSION_FAIL_SECONDS}s -> redispatched once "
+                     f"(pool_tag={_tag or '-'}, pool_type={_ptype or '-'}, Issue #3635)")
+        return _ok
     except Exception as _e:
         log.warning(f"sweeper: redispatch no-session task {tid} failed: {_e}")
         try:
             db.rollback()
-        except Exception:
-            pass
+        except Exception as _rbe:
+            log.warning(f"sweeper: rollback after redispatch failure task "
+                        f"{tid} failed: {_rbe}")
         return False
 
 

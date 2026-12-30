@@ -2362,9 +2362,16 @@ def _engine_startup_gate(*, label: str, backend_name: str, binary: str,
             session_id=session_id, stderr=detail, stdout_tail=[], argv=[binary])
     except Exception as exc:
         log.debug(f"{label}startup health exit evidence skipped: {exc}")
+    from src.domains.runtime.agents.failure_info import (
+        SESSION_START_SPAWN_FAILED, session_start_failure_entry)
+    _entry = session_start_failure_entry(
+        SESSION_START_SPAWN_FAILED,
+        f"{backend_name} startup health check failed: {detail}")
     return {"exit_code": -1, "text": "", "oc_session_id": session_id,
-            "errors": [f"{backend_name} startup health check failed: {detail}"],
-            "stderr": detail, "error_frames": []}
+            "errors": [_entry["message"]],
+            "stderr": detail, "error_frames": [],
+            "error_code": SESSION_START_SPAWN_FAILED,
+            "diagnostics": [_entry]}
 
 
 def _acp_exit_evidence(done: dict) -> tuple[str, list, dict]:
@@ -3877,9 +3884,15 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     agent_cmd = find_cli(backend.binary)
     if not agent_cmd:
         log.error(f"{label}{backend.name} CLI not found in PATH")
+        from src.domains.runtime.agents.failure_info import (
+            SESSION_START_SPAWN_FAILED, session_start_failure_entry)
+        _not_found_msg = f"{backend.name} not found"
         yield ("done", {
             "exit_code": -1, "text": "", "oc_session_id": session_id,
-            "errors": [f"{backend.name} not found"], "stderr": ""
+            "errors": [_not_found_msg], "stderr": "",
+            "error_code": SESSION_START_SPAWN_FAILED,
+            "diagnostics": [session_start_failure_entry(
+                SESSION_START_SPAWN_FAILED, _not_found_msg)],
         })
         return
     if is_shell_wrapper(agent_cmd):
@@ -4556,22 +4569,18 @@ def _run_once_stream(ctx):
         from src.domains.runtime.engine import timeout_policy as _tp
         ctx._policy = _tp.resolve_policy_for_injection(task=None, task_env=ctx.env)
         ctx._policy_silent = float(ctx._policy["silent_window"])
-        ctx._explicit_silent = ctx.env.get("AGENT_SILENT_WINDOW") or os.environ.get(
-            "AGENT_SILENT_WINDOW")
-        if ctx._explicit_silent:
-            ctx._silent_window = float(ctx._explicit_silent)
-        else:
-            ctx._silent_window = min(ctx._policy_silent, float(ctx.max_exec_seconds))
+        # Issue #6094 F3：窗口/tier 解析与云沙箱分支同源（_resolve_cloud_silent_window
+        # 单一实现，显式值经 _positive_float 归一）；心跳派生在调用侧单独处理。
+        ctx._silent_window, ctx._timeout_tier = _resolve_cloud_silent_window(
+            ctx.env, ctx.max_exec_seconds)
         ctx._heartbeat_interval = _tp.derive_heartbeat_interval(
             ctx._silent_window, ctx.env.get("RUNTIME_HEARTBEAT_INTERVAL")
             or os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
-        ctx._timeout_tier = str(ctx._policy.get("tier") or "standard")
     except Exception:
         _tp = None
-        ctx._silent_window = float(ctx.env.get("AGENT_SILENT_WINDOW",
-            os.environ.get("AGENT_SILENT_WINDOW", str(min(600, ctx.max_exec_seconds)))))
+        ctx._silent_window, ctx._timeout_tier = _resolve_cloud_silent_window(
+            ctx.env, ctx.max_exec_seconds)
         ctx._heartbeat_interval = 0.0
-        ctx._timeout_tier = "standard"
     ctx._heartbeat_enabled = ctx._heartbeat_interval >= 1.0
     ctx._last_heartbeat = time.monotonic()
     ctx._silent_extend_total = 0.0
@@ -5511,6 +5520,53 @@ def _build_cloud_sandbox_env(proc_env: dict, bot_token: str, *,
     return env
 
 
+def _resolve_cloud_silent_window(proc_env, max_exec_seconds):
+    """解析静默窗口与超时档位（Issue #6094；stream_agent 与云沙箱分支同源消费）。
+
+    优先级与 stream_agent 口径一致：任务级/进程级显式 ``AGENT_SILENT_WINDOW`` >
+    ``timeout_policy`` 档位派生值（对大 max_exec_seconds 缩放）> 默认。
+    显式值一律经 ``timeout_policy.normalize_positive_float`` 归一：非法（非数值/负/NaN）
+    回落策略派生值，不再对同一非法值二次 ``float()`` 抛未捕获 ValueError（#6094 F4）。
+    返回 ``(silent_window, tier)``。
+    """
+    env = proc_env or {}
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tp
+        _positive = _tp.normalize_positive_float
+        _policy = _tp.resolve_policy(env=env)
+        _policy_silent = float(_policy["silent_window"])
+        _explicit_silent = _positive(env.get("AGENT_SILENT_WINDOW")
+            or os.environ.get("AGENT_SILENT_WINDOW"))
+        if _explicit_silent is not None:
+            _silent_window = _explicit_silent
+        else:
+            _silent_window = min(_policy_silent, float(max_exec_seconds))
+        return _silent_window, str(_policy.get("tier") or "standard")
+    except Exception as _pe:
+        log.warning(
+            f"cloud silent window policy resolve failed, degrade to default: "
+            f"{type(_pe).__name__}: {_pe}")
+        _explicit_silent = None
+        try:
+            from src.domains.runtime.engine.timeout_policy import (
+                normalize_positive_float)
+            _explicit_silent = normalize_positive_float(
+                env.get("AGENT_SILENT_WINDOW")
+                or os.environ.get("AGENT_SILENT_WINDOW"))
+        except (ImportError, AttributeError, TypeError, ValueError) as _fe:
+            log.warning(
+                "cloud silent window explicit fallback unusable: "
+                f"{type(_fe).__name__}: {_fe}")
+        if _explicit_silent is not None:
+            return _explicit_silent, "standard"
+        return float(min(600, max_exec_seconds)), "standard"
+
+
+def _cloud_silent_timeout_text(window, tier):
+    """云沙箱静默超时的失败文案（保留实际生效窗口与档位，便于归因/排障）。"""
+    return f"silent timeout after {window:.0f}s (tier={tier})"
+
+
 def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                        label, max_exec_seconds, use_session_id):
     try:
@@ -5919,12 +5975,19 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             return text
         return _redact_engine.redact(str(text)).text
 
+    # 流式读 stdout（脱敏后 yield）+ 静默超时窗口解析
+    # 用独立线程读 stream_stdout/iter_events，主线程轮询检查静默超时
+    # 解决 agent 完全 hang 时 for 循环不 yield 导致超时检查不触发的问题
     import queue as _queue
     import threading as _threading
 
     collected_text = []
     _last_output = time.time()
-    _SILENT_TIMEOUT = 300
+    # Issue #6094：云沙箱分支此前硬编码 300s，超时策略注入（#5165）在 cloud_worker
+    # 已写入 proc_env，但本分支不读取 → 长任务 300s 无输出即被误杀。按与 stream_agent
+    # 一致的优先级解析：任务级/进程级显式 AGENT_SILENT_WINDOW > timeout_policy 档位 > 默认。
+    _silent_window, _timeout_tier = _resolve_cloud_silent_window(
+        proc_env, max_exec_seconds)
     _stream_q = _queue.Queue()
     _stream_done = _threading.Event()
 
@@ -6006,18 +6069,25 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             try:
                 item = _stream_q.get(timeout=5)
             except _queue.Empty:
-                if time.time() - _last_output > _SILENT_TIMEOUT:
-                    log.warning(f"{label}cloud sandbox silent timeout {_SILENT_TIMEOUT}s, killing")
+                # 没有输出——检查静默超时
+                if time.time() - _last_output > _silent_window:
+                    log.warning(f"{label}cloud sandbox silent timeout {_silent_window:.0f}s "
+                                f"(tier={_timeout_tier}), killing")
                     try:
                         handle.kill()
                     except Exception:
                         pass
+                    # BUG-B 修复：不调 sandbox.__exit__——让 cloud_worker finally 统一处理 kill + exit
                     yield ("done", {
                         "exit_code": -1, "text": "".join(collected_text),
                         "oc_session_id": session_id,
-                        "errors": [f"silent timeout after {_SILENT_TIMEOUT}s"],
+                        "errors": [_cloud_silent_timeout_text(
+                            _silent_window, _timeout_tier)],
                         "stderr": "",
                         "sandbox_id": getattr(sandbox, "_sandbox_id", ""),
+                        "term_cause": "task_timeout",
+                        "term_cause_detail": (f"cloud sandbox silent window "
+                                              f"{_silent_window:.0f}s (tier={_timeout_tier})"),
                     })
                     return
                 continue

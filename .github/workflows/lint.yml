@@ -182,6 +182,9 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_8062_runtime_governance.py \
                             tests/api/test_device_credential_primitive.py
+      - name: "Issue #8327 no-session engine start failure regression (pytest)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8327_no_session_engine_start.py
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -508,6 +511,19 @@ jobs:
           python -m pytest -q tests/api/test_issue_6501_engine_dispatch_block.py \
                             tests/runtime/test_issue_5208_dispatch_decision.py
           node tests/js/test_issue_6501_engine_dispatch_badge.js
+      - name: "Replay ok self-heal vs probe-fail counter regression (issue #6556)"
+        # CI 为逐文件登记、无全量 pytest 兜底：本套件不进清单就等于没跑。
+        # 重放 ok 自愈、probe_fail_count 清零（ok 与主观测同口径）与不可达归因
+        # 三类断言在此直接复算（Issue #6556 CS8-05：注释与代码一致，不留“保留”误述）。
+        run: |
+          python -m pytest -q tests/runtime/test_6556_replay_ok_health_selfheal.py
+      - name: "Runtime health scorer & pending event regression suites (Issue #6556 QA §3-6)"
+        # 合规 §3-6：这三个改写套件此前无 CI 入口（逐文件登记制，不登记即静默）。
+        # 守护健康分/心跳阈值、pending 事件收敛与健康原因词表回归。
+        run: |
+          python -m pytest -q tests/runtime/test_health_scorer.py \
+                            tests/runtime/test_3969_health_scorer_threshold.py \
+                            tests/runtime/test_event_status_pending.py
       - name: "Chat engines degraded contract regression (PR #2865 QA F1)"
         # PR #2865 QA F1：/chat/config 的 engines_degraded/engines_unavailable_reason
         # 契约（正常 False / 真空引擎 False / 查询失败 True+query_failed）此前只在
@@ -1738,17 +1754,20 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4767_env_assembly_errors.py
 
-      - name: "PR !2367 sandbox hardening regression suites (arch A11/B1 + #4449/#4453/#4448)"
+      - name: "PR !2367 sandbox hardening regression suites (arch A11/B1 + #4449/#4453/#4448/#6094)"
         # 架构守护规则外门禁事实 2：本批新增回归套件此前只在本地跑过，CI 0 命中
         # ——B1 类双后端回归可能静默重返。与 PR 描述「测试」段同一组命令。
         # （#4479 套件及 dev-workflow SKILL.md 前置检查块按 owner 裁定随轮撤下，
         #  scripts/check_grape_cli_env.py 工具本体保留。）
+        # Issue #6094（QA F1/REQ-D15）：云沙箱静默窗口解析 + timeout 归因回归套件
+        # ——静默窗口回退 300 或解析函数被删改时本 step 必须变红，不再依赖本地跑。
         run: |
           python -m pytest -q tests/runtime/test_pr2367_a11_b1_public_sandbox_table.py \
                             tests/runtime/test_issue_4453_cloud_worker_hardening.py \
                             tests/runtime/test_issue_4449_sandbox_setup_retry.py \
                             tests/runtime/test_issue_4448_complete_force_cause.py \
                             tests/runtime/test_issue_4448_term_cause.py \
+                            tests/runtime/test_issue_6094_cloud_silent_timeout.py \
                             tests/runtime/test_cloud_usage_report.py
 
       - name: "Cloud sandbox no-worktree delivery gate regression (issue #5398)"

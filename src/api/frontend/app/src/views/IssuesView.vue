@@ -4275,7 +4275,7 @@ function buildSceneWarn(sceneId, d) {
   if (lowScore.length) parts.push(td('engine_low_score_nodes', { nodes: lowScore.join('、') }))
   const reasons = ((d && d.engines) || [])
     .filter(function (e) {
-      return e.reason
+      return e.reason || e.health_reason
     })
     .map(function (e) {
       // Issue #5208：后端 reason 已含实际值/阈值/差距（与派发错误体同口径），
