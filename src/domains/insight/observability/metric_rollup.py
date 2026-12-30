@@ -671,12 +671,15 @@ def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
                 _check_lease()
                 try:
                     rows = compute_bucket(b, b + timedelta(minutes=1), _usage)
+                    _check_lease()
                     n = write_bucket(RES_MINUTE, b, rows)
                     if b in _missing:
                         stats["rows"] += n
                         stats["minute_done"] += 1
                     else:
                         stats["minute_recomputed"] += 1
+                except LeaseLostError:
+                    raise
                 except Exception as e:
                     log.warning(f"obs rollup minute {b} failed: {e}")
                     failed = True
@@ -701,12 +704,15 @@ def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
                 _check_lease()
                 try:
                     rows = compute_bucket(b, b + timedelta(hours=1), _usage_h)
+                    _check_lease()
                     n = write_bucket(RES_HOUR, b, rows)
                     if b in _missing_h:
                         stats["rows"] += n
                         stats["hour_done"] += 1
                     else:
                         stats["hour_recomputed"] += 1
+                except LeaseLostError:
+                    raise
                 except Exception as e:
                     log.warning(f"obs rollup hour {b} failed: {e}")
                     failed = True

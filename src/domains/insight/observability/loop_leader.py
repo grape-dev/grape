@@ -6,8 +6,8 @@
 - 锁 TTL 默认 = 2 × tick（alert 60s、rollup 120s），保证单个 tick 执行窗口内租约不提前
   过期，并与 repo_pipeline 既有 loop_lease_ttl=max(180, tick×3) 的「TTL 覆盖多个周期」
   口径及 Issue #8615「保留可观测心跳、覆盖锁失效窗口」验收一致；
-- 续期间隔 = ttl / 3（下限 1.0s），与 repo_pipeline refresh_with_lock 心跳同口径，
-  连续 2 次续期失败后租约才过期；
+- 续期间隔 = ttl / 3（下限 1.0s），与 repo_pipeline refresh_with_lock 心跳同口径；
+  单次续期失败即置失主并中止后续写入（TTL 内同 holder 可重新接管），避免失租写窗口；
 - TTL/续期比例均可用环境变量覆盖：GRAPE_OBS_ALERT_LOCK_TTL、GRAPE_OBS_ROLLUP_LOCK_TTL、
   GRAPE_OBS_LEADER_RENEW_DIVISOR。
 """
@@ -86,8 +86,8 @@ def _metric(name: str, loop: str, op: str, value: float = 1) -> None:
             m.inc()
         elif op == "set":
             m.set(value)
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug(f"obs loop leader metric update failed: name={name} loop={loop} {e}")
 
 
 def _env_enabled(name: str) -> bool:
@@ -127,6 +127,7 @@ class LeaderLease:
         self.lock_key = lock_key
         self.ttl = max(1, int(ttl))
         self._leader = False
+        self._ever_leader = False
         self._renew_task = None
         self._closed = False
         self._state_lock = asyncio.Lock()
@@ -136,11 +137,13 @@ class LeaderLease:
         return self._leader
 
     def _set_leader(self, value: bool) -> None:
+        if value:
+            self._ever_leader = True
         self._leader = value
         _metric("is_leader", self.loop, "set", 1 if value else 0)
         _metric("state_since", self.loop, "set", time.time())
 
-    async def _renew_once(self) -> bool:
+    async def _renew_once(self, count_failure: bool = True) -> bool:
         from src.kernel.lock import renew_lock
         from src.kernel.otel import feature_span
         from src.kernel.profiling import feature_profile
@@ -151,7 +154,7 @@ class LeaderLease:
             except Exception as e:
                 log.warning(f"obs leader renew error: loop={self.loop} key={self.lock_key} {e}")
                 ok = False
-            if not ok:
+            if not ok and count_failure:
                 _metric("renew_failures", self.loop, "inc")
             return ok
 
@@ -166,7 +169,7 @@ class LeaderLease:
                 return True
             with feature_span("obs.loop_leader.acquire", {"loop": self.loop}), \
                     feature_profile({"feature": f"obs_{self.loop}", "operation": "leader_acquire"}):
-                reclaimed = await self._renew_once()
+                reclaimed = await self._renew_once(count_failure=False)
                 if reclaimed:
                     self._set_leader(True)
                     log.info(f"obs leader reclaimed: loop={self.loop} key={self.lock_key} ttl={self.ttl}")
@@ -213,6 +216,7 @@ class LeaderLease:
             self._renew_task = None
         if self._leader:
             self._set_leader(False)
+        if self._ever_leader:
             from src.kernel.lock import release_lock
             try:
                 await asyncio.to_thread(release_lock, self.lock_key)

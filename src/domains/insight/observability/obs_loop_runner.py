@@ -33,10 +33,10 @@ async def run_leader_loop(loop, lock_key, ttl, tick_sec, enabled_fn, tick_fn):
                 set_kill_switch(loop, False)
                 log.info(f"Observability {loop} stopped by kill switch")
                 return
-            state["tick"] = int(state["tick"]) + 1
             try:
                 if not await lease.acquire_or_renew():
                     continue
+                state["tick"] = int(state.get("tick") or 0) + 1
                 with feature_span(f"obs.{loop}.tick", {"loop": loop}), \
                         feature_profile({"feature": f"obs_{loop}", "operation": "tick"}):
                     await tick_fn(lease, state)
@@ -69,48 +69,54 @@ async def obs_alert_tick(lease, state):
         log.info(f"Observability alerts: "
                  f"{ {k: v for k, v in _r.items() if k != 'new_events'} }")
     _new = _r.get("new_events") or []
-    if _new:
-        _require_leader(lease, "obs alert notify")
-        _n = await _obs_alerts.notify_fired_events(_new)
-        log.info(f"Observability alert notifications: {_n}")
-    _require_leader(lease, "obs alert aggregate flush")
-    _a = await _obs_alerts.flush_aggregates()
-    if _a.get("summaries"):
-        log.info(f"Observability alert aggregates: {_a}")
-    if tick % 10 == 0:
-        _require_leader(lease, "obs alert device lifecycle")
-        try:
-            from src.domains.runtime import public as _rt_public
-            await asyncio.to_thread(_rt_public.mark_silent_devices)
-        except LeaseLostError:
-            raise
-        except Exception as e:
-            _obs_loops.fail("obs_alert", e)
-            log.warning(f"Observability device lifecycle migrate failed: {e}")
-    if tick % 120 == 0:
-        _require_leader(lease, "obs alert cleanup")
-        _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
-        if _n2:
-            log.info(f"Observability alert events cleaned: {_n2} rows")
-        _require_leader(lease, "obs alert stale resolve")
-        _sw = await asyncio.to_thread(_obs_alerts.resolve_stale_events)
-        if _sw.get("total"):
-            log.info(f"Observability alerts stale sweep: {_sw}")
-        _obs_loops.beat("obs_alert_retention")
-    if loop.time() >= float(state.get("slo_next") or 0.0):
-        _require_leader(lease, "obs slo evaluation")
-        state["slo_next"] = loop.time() + _obs_slo.eval_interval_sec()
-        try:
-            _s = await asyncio.to_thread(_obs_slo.evaluate_all)
-            if _s.get("firing") or _s.get("resolved"):
-                log.info(f"Observability SLO: {_s}")
-            if _s.get("cleaned"):
-                log.info(f"Observability SLO snapshots cleaned: {_s['cleaned']} rows")
-            _obs_loops.beat("obs_slo")
-        except LeaseLostError:
-            raise
-        except Exception as e:
-            log.warning(f"Observability SLO loop failed: {e}")
+    try:
+        if _new:
+            _require_leader(lease, "obs alert notify")
+            _n = await _obs_alerts.notify_fired_events(
+                _new, lock_lost=lambda: not lease.is_leader)
+            log.info(f"Observability alert notifications: {_n}")
+        _require_leader(lease, "obs alert aggregate flush")
+        _a = await _obs_alerts.flush_aggregates()
+        if _a.get("summaries"):
+            log.info(f"Observability alert aggregates: {_a}")
+        if tick % 10 == 0:
+            _require_leader(lease, "obs alert device lifecycle")
+            try:
+                from src.domains.runtime import public as _rt_public
+                await asyncio.to_thread(_rt_public.mark_silent_devices)
+            except LeaseLostError:
+                raise
+            except Exception as e:
+                _obs_loops.fail("obs_alert", e)
+                log.warning(f"Observability device lifecycle migrate failed: {e}")
+        if tick % 120 == 0:
+            _require_leader(lease, "obs alert cleanup")
+            _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
+            if _n2:
+                log.info(f"Observability alert events cleaned: {_n2} rows")
+            _require_leader(lease, "obs alert stale resolve")
+            _sw = await asyncio.to_thread(_obs_alerts.resolve_stale_events)
+            if _sw.get("total"):
+                log.info(f"Observability alerts stale sweep: {_sw}")
+            _obs_loops.beat("obs_alert_retention")
+        if loop.time() >= float(state.get("slo_next") or 0.0):
+            _require_leader(lease, "obs slo evaluation")
+            state["slo_next"] = loop.time() + _obs_slo.eval_interval_sec()
+            try:
+                _s = await asyncio.to_thread(_obs_slo.evaluate_all)
+                if _s.get("firing") or _s.get("resolved"):
+                    log.info(f"Observability SLO: {_s}")
+                if _s.get("cleaned"):
+                    log.info(f"Observability SLO snapshots cleaned: {_s['cleaned']} rows")
+                _obs_loops.beat("obs_slo")
+            except LeaseLostError:
+                raise
+            except Exception as e:
+                log.warning(f"Observability SLO loop failed: {e}")
+    except LeaseLostError:
+        if _new:
+            _obs_alerts.defer_unnotified_events(_new)
+        raise
 
 
 async def obs_rollup_tick(lease, state):

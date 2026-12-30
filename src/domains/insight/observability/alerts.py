@@ -1424,7 +1424,7 @@ def _joint_bucket_stats(bucket_dt) -> Dict[str, Any]:
             "first_upstream": first_upstream}
 
 
-def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+def evaluate_joint_incident(now: Optional[datetime] = None, lock_lost=None) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     now = now or _now()
     stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
                              "alert_new": 0, "ledger_new": 0, "replay": 0}
@@ -1434,6 +1434,14 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
         return stats, new_events
     from src.domains.insight.observability import metric_rollup as _mr
     from src.kernel.owner_db import db_pair
+    from src.domains.insight.observability.loop_leader import LeaseLostError
+
+    def _check_lease() -> None:
+        if lock_lost is not None and lock_lost():
+            log.warning("obs joint incident aborted: leader lease lost")
+            if new_events:
+                defer_unnotified_events(new_events, _iso(now))
+            raise LeaseLostError("obs joint incident lost leader lease")
     try:
         db, db_lock = db_pair("insight")
     except Exception as e:
@@ -1450,8 +1458,10 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
     cur_dim = _joint_dim_key(bucket_iso, inputs["first_upstream"]) if hit else ""
     now_iso = _iso(now)
     try:
+        _check_lease()
         with db_lock:
             c = db.cursor()
+            _check_lease()
             for ev in _joint_firing_events(c, int(rule["id"])):
                 if hit and ev["dim_key"] == cur_dim:
                     c.execute("UPDATE obs_alert_events SET value=?, last_seen_at=?, updated_at=?"
@@ -1461,6 +1471,7 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
                           " last_seen_at=?, updated_at=? WHERE id=?",
                           (now_iso, now_iso, now_iso, ev["id"]))
             if not hit:
+                _check_lease()
                 db.commit()
                 return stats, new_events
             dedup = _policy.joint_dedup_key(bucket_iso, inputs["first_upstream"])
@@ -1476,6 +1487,7 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
                 c.execute(f"UPDATE {JOINT_LEDGER_TABLE} SET replay_count=replay_count+1,"
                           " updated_at=? WHERE id=?", (now_iso, ledger["id"]))
                 stats["replay"] += 1
+                _check_lease()
                 db.commit()
                 return stats, new_events
             link = _covering_issue_link(c, bucket_iso, inputs["first_upstream"])
@@ -1495,6 +1507,7 @@ def evaluate_joint_incident(now: Optional[datetime] = None) -> Tuple[Dict[str, A
                 (_uuid.uuid4().hex, dedup, bucket_iso, inputs["first_upstream"],
                  int(inputs["http_5xx"]), int(inputs["lock_over"]), float(inputs["lock_p99"]),
                  int(ev_id or 0), link, now_iso, now_iso))
+            _check_lease()
             db.commit()
             stats["alert_new"] += 1
             stats["ledger_new"] += 1
@@ -1641,6 +1654,30 @@ def count_firing_alert_events(ids: tuple[int, ...]) -> int:
     return int(row[0] or 0) if row else 0
 
 
+def defer_unnotified_events(events: List[Dict[str, Any]], now_iso: Optional[str] = None) -> int:
+    ids = sorted({int(e.get("id") or 0) for e in (events or []) if int(e.get("id") or 0) > 0})
+    if not ids:
+        return 0
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    stamp = now_iso or _iso(_now())
+    changed = 0
+    try:
+        with db_lock:
+            c = db.cursor()
+            for eid in ids:
+                c.execute(
+                    "UPDATE obs_alert_events SET notify_deferred=1, updated_at=?"
+                    " WHERE id=? AND status='firing'"
+                    " AND (last_notified_at IS NULL OR last_notified_at='')",
+                    (stamp, eid))
+                changed += int(getattr(c, "rowcount", 0) or 0)
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs alert mark deferred failed: {e}")
+    return changed
+
+
 def evaluate_rules(lock_lost=None) -> Dict[str, Any]:
     global _joint_fallback_last_hour, _repo_metrics_ok
     from src.kernel.owner_db import db_pair
@@ -1649,6 +1686,8 @@ def evaluate_rules(lock_lost=None) -> Dict[str, Any]:
     def _check_lease() -> None:
         if lock_lost is not None and lock_lost():
             log.warning("obs alert evaluation aborted: leader lease lost")
+            if new_events:
+                defer_unnotified_events(new_events, now_iso)
             raise LeaseLostError("obs alert evaluation lost leader lease")
 
     db, db_lock = db_pair("insight")
@@ -1868,6 +1907,7 @@ def evaluate_rules(lock_lost=None) -> Dict[str, Any]:
         gap_stats = _gap.probe_all(_open_cache)
     except Exception as e:
         log.warning(f"obs gap probe failed: {e}")
+    _check_lease()
     _gap_events = gap_stats.get("events") or []
     for _ge in _gap_events:
         if int(_ge.get("id") or 0):
@@ -1884,13 +1924,15 @@ def evaluate_rules(lock_lost=None) -> Dict[str, Any]:
     fallback_stats: Dict[str, Any] = {}
     try:
         _flush_joint_windows()
-        joint_stats, joint_new = evaluate_joint_incident(now)
+        joint_stats, joint_new = evaluate_joint_incident(now, lock_lost=lock_lost)
         new_events.extend(joint_new)
         _hour_key = now.strftime("%Y%m%d%H")
         if (not joint_new and fired == 0 and not gap_stats.get("gap_fired")
                 and _joint_fallback_last_hour != _hour_key):
             _joint_fallback_last_hour = _hour_key
             fallback_stats = fallback_scan_6h(now)
+    except LeaseLostError:
+        raise
     except Exception as e:
         log.warning(f"obs joint incident stage failed: {e}")
     if joint_stats:
@@ -1902,6 +1944,7 @@ def evaluate_rules(lock_lost=None) -> Dict[str, Any]:
                  "lock_over={lock_over_total} hits={hits} created={created} skipped={skipped}"
                  .format(**fallback_stats))
 
+    _check_lease()
     return {"fired": fired + gap_stats.get("gap_fired", 0),
             "resolved": resolved + gap_stats.get("gap_resolved", 0),
             "evaluated": evaluated + gap_stats.get("gap_evaluated", 0),
@@ -2128,7 +2171,7 @@ async def _send_event_text(rule: Dict[str, Any], ev: Dict[str, Any], text: str,
     return did_send
 
 
-async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
+async def notify_fired_events(events: List[Dict[str, Any]], lock_lost=None) -> Dict[str, int]:
     stats = {"sent": 0, "failed": 0, "skipped": 0, "no_recipient": 0,
              "deferred": 0, "aggregated": 0}
     if not events:
@@ -2136,7 +2179,12 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
     now = _now()
     now_iso = _iso(now)
 
-    for ev in events:
+    for idx, ev in enumerate(events):
+        if lock_lost is not None and lock_lost():
+            defer_unnotified_events(events[idx:], now_iso)
+            from src.domains.insight.observability.loop_leader import LeaseLostError
+            log.warning("obs alert notify aborted: leader lease lost")
+            raise LeaseLostError("obs alert notify lost leader lease")
         rule = _rule_by_name(ev.get("rule_name") or "")
         if ev.get("_escalate_channels"):
             rule = {**rule, "notify_channels": ev["_escalate_channels"]}
