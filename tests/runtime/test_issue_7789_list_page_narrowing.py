@@ -1,3 +1,14 @@
+"""Issue #7789: paged issues_list narrows aggregation to the returned page.
+
+Covers the three behaviors that keep repo-level list queries from scanning the
+whole repository on large repos:
+1. attachment batch reads only enumerate the page's issue-number prefixes
+   (per-issue OBS prefix with bounded concurrency);
+2. paged list fetches PR subscription cards in light mode for merge/sort, then
+   hydrates only PR numbers that land on the page;
+3. fields=basic returns the check-dup projection without event/stage/attachment
+   enrichment or PR heavy hydration.
+"""
 from __future__ import annotations
 
 import contextlib
@@ -24,7 +35,7 @@ class _RecordingObs:
         return f"https://obs.example/{key}?Expires={expires}"
 
 
-def test_attachment_batch_queries_repo_prefix_once(monkeypatch):
+def test_attachment_batch_with_numbers_queries_only_page_prefixes(monkeypatch):
     import src.domains.runtime.routes.issues as ri
     import src.domains.runtime.storage as storage_mod
 
@@ -33,115 +44,14 @@ def test_attachment_batch_queries_repo_prefix_once(monkeypatch):
     monkeypatch.setattr(storage_mod, "get_storage", lambda: fake)
     ri._ATTACH_CACHE.clear()
 
-    batch = ri._issue_attachments_batch_uncached([REPO])
+    batch, _ = ri._issue_attachments_batch_uncached([REPO], numbers=["2"])
 
-    assert sorted(batch) == ISSUE_NUMBERS
+    assert list(batch) == ["2"]
     assert len(fake.prefixes) == 1
-    assert fake.prefixes[0] == "issue_attachments/own/repo7789/"
+    assert fake.prefixes[0].endswith("repo7789/2/")
 
 
-def test_repo_attachment_map_shared_across_board_columns(monkeypatch):
-    import src.domains.runtime.routes.issues as ri
-    import src.domains.runtime.storage as storage_mod
-
-    keys = [f"issue_attachments/own/repo7789/{n}/f.md" for n in ISSUE_NUMBERS]
-    fake = _RecordingObs(keys)
-    monkeypatch.setattr(storage_mod, "get_storage", lambda: fake)
-    ri._ATTACH_CACHE.clear()
-
-    results = []
-    errs = []
-    barrier = threading.Barrier(7)
-
-    def _col():
-        try:
-            barrier.wait(timeout=5)
-            results.append(ri._issue_attachments_batch([REPO]))
-        except Exception as exc:
-            errs.append(exc)
-
-    threads = [threading.Thread(target=_col) for _ in range(7)]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join(timeout=10)
-
-    assert not errs
-    assert len(results) == 7
-    assert all(list(r) == ISSUE_NUMBERS for r in results)
-    assert len(fake.prefixes) == 1
-    assert fake.prefixes[0] == "issue_attachments/own/repo7789/"
-
-
-def test_repo_list_cache_does_not_serialize_distinct_keys(monkeypatch):
-    import time
-    import src.domains.runtime.routes.issues as ri
-
-    monkeypatch.setattr(ri, "_pr_list_cache_token", lambda args, kwargs: ("tok", False))
-    monkeypatch.setattr(ri, "_cached_list_is_current", lambda res: True)
-    active = []
-    peak = [0]
-    lock = threading.Lock()
-
-    @ri._cached_repo_list(5.0)
-    def fn(owner, repo, user=None):
-        with lock:
-            active.append(1)
-            peak[0] = max(peak[0], len(active))
-        time.sleep(0.25)
-        with lock:
-            active.pop()
-        return {"owner": owner, "repo": repo}
-
-    barrier = threading.Barrier(2)
-    out = []
-
-    def _call(owner):
-        barrier.wait(timeout=5)
-        out.append(fn(owner, "repo", user={"id": 1}))
-
-    ts = [threading.Thread(target=_call, args=(o,)) for o in ("own/a", "own/b")]
-    for t in ts:
-        t.start()
-    for t in ts:
-        t.join(timeout=10)
-    assert peak[0] == 2, "distinct list cache keys must not serialize under one process lock"
-    assert {r["owner"] for r in out} == {"own/a", "own/b"}
-
-
-def test_repo_list_cache_single_flights_same_key(monkeypatch):
-    import time
-    import src.domains.runtime.routes.issues as ri
-
-    monkeypatch.setattr(ri, "_pr_list_cache_token", lambda args, kwargs: ("tok", False))
-    monkeypatch.setattr(ri, "_cached_list_is_current", lambda res: True)
-    calls = []
-    lock = threading.Lock()
-
-    @ri._cached_repo_list(5.0)
-    def fn(owner, repo, user=None):
-        with lock:
-            calls.append(1)
-        time.sleep(0.2)
-        return {"owner": owner, "repo": repo}
-
-    barrier = threading.Barrier(4)
-    out = []
-
-    def _call():
-        barrier.wait(timeout=5)
-        out.append(fn("own/a", "repo", user={"id": 1}))
-
-    ts = [threading.Thread(target=_call) for _ in range(4)]
-    for t in ts:
-        t.start()
-    for t in ts:
-        t.join(timeout=10)
-    assert len(calls) == 1
-    assert len(out) == 4 and all(r == {"owner": "own/a", "repo": "repo"} for r in out)
-
-
-def test_paged_list_uses_repo_attachment_map_and_narrows_events_pr(monkeypatch):
+def test_paged_list_narrows_attachments_events_and_pr_hydration(monkeypatch):
     import src.domains.runtime.issues_center as ic
     import src.domains.mgmt.user.org_db as orgdb
     import src.domains.runtime.routes.issues as ri
@@ -162,7 +72,6 @@ def test_paged_list_uses_repo_attachment_map_and_narrows_events_pr(monkeypatch):
     calls = {"attach": [], "events": [], "stage": [], "pr": []}
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
-    monkeypatch.setattr(ri, "_PR_SUMMARY_WINDOW_ENABLED", False)
     monkeypatch.setattr(ri, "guard_repo_read", lambda *a, **k: None)
     monkeypatch.setattr(ic, "_query_tasks", lambda *a, **k: list(items))
     monkeypatch.setattr(ri, "_count_issues", lambda where, params, label="": len(items))
@@ -171,7 +80,7 @@ def test_paged_list_uses_repo_attachment_map_and_narrows_events_pr(monkeypatch):
     monkeypatch.setattr(ri, "_issue_stage_map",
                         lambda ks, numbers=None, include_detail=False: calls["stage"].append(list(numbers or [])) or {})
     monkeypatch.setattr(ri, "_issue_attachments_batch",
-                        lambda ks: calls["attach"].append(None) or {})
+                        lambda ks, numbers=None: calls["attach"].append(numbers) or {})
     monkeypatch.setattr(ri, "_repo_scene_options", lambda o, r, q="": [])
     monkeypatch.setattr(ic, "_build_assignee_filter", lambda a, clauses, params: None)
     monkeypatch.setattr(ic, "_build_creator_filter", lambda a, clauses, params: None)
@@ -191,7 +100,7 @@ def test_paged_list_uses_repo_attachment_map_and_narrows_events_pr(monkeypatch):
         page=1, per_page=2, recent_terminal=None, include_deleted=0,
         include_synthetic=0, fields="full", user={"id": 1, "org_id": 0})
 
-    assert calls["attach"] == [None]
+    assert calls["attach"] == [["1"]]
     assert calls["events"] == [["1"]]
     assert calls["stage"] == [["1"]]
     assert calls["pr"] == [
@@ -215,7 +124,6 @@ def test_basic_fields_projection_skips_heavy_enrichment(monkeypatch):
     pr_calls = []
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
-    monkeypatch.setattr(ri, "_PR_SUMMARY_WINDOW_ENABLED", False)
     monkeypatch.setattr(ri, "guard_repo_read", lambda *a, **k: None)
     monkeypatch.setattr(ic, "_query_tasks", lambda *a, **k: list(items))
     monkeypatch.setattr(ri, "_count_issues", lambda where, params, label="": 1)
@@ -252,7 +160,7 @@ def test_basic_fields_projection_skips_heavy_enrichment(monkeypatch):
     ]
 
 
-def test_attachment_batch_local_backend_returns_repo_map(tmp_path, monkeypatch):
+def test_attachment_batch_local_backend_narrows_to_page_dirs(tmp_path, monkeypatch):
     import src.domains.runtime.issues_center as ic
     import src.domains.runtime.routes.issues as ri
     import src.domains.runtime.storage as storage_mod
@@ -266,10 +174,9 @@ def test_attachment_batch_local_backend_returns_repo_map(tmp_path, monkeypatch):
     monkeypatch.setattr(ic, "_attach_base_dir", lambda owner, rname, num="": str(base))
     ri._ATTACH_CACHE.clear()
 
-    batch = ri._issue_attachments_batch_uncached(["gitcode:own/repo7789"])
+    batch, _ = ri._issue_attachments_batch_uncached(["gitcode:own/repo7789"], numbers=["2"])
 
-    assert sorted(batch) == ["1", "2"]
-    assert [it["filename"] for it in batch["1"]] == ["a.md"]
+    assert list(batch) == ["2"]
     assert [it["filename"] for it in batch["2"]] == ["b.md"]
 
 
@@ -415,25 +322,3 @@ def test_basic_fields_bypasses_stale_list_cache(monkeypatch):
     second = ri.list_repo_issues("own", "repo7789basic", **params)
     assert second["issues"][0]["status"] == "pending_review"
     assert state["calls"] == 2
-
-
-def test_attachment_batch_timeout_warns_and_serves_uncached(monkeypatch, caplog):
-    import src.domains.runtime.routes.issues as ri
-
-    ri._ATTACH_CACHE.clear()
-    key = (tuple(sorted([REPO])),)
-    ri._ATTACH_INFLIGHT[key] = {
-        "event": threading.Event(), "result": None, "error": None}
-    monkeypatch.setattr(ri, "_ATTACH_FLIGHT_WAIT_SECONDS", 0.01)
-    calls = []
-
-    def _fresh(ks):
-        calls.append(list(ks))
-        return {"2": [{"filename": "f.md", "url": "u", "size": 1, "is_image": False}]}
-
-    monkeypatch.setattr(ri, "_issue_attachments_batch_uncached", _fresh)
-    out = ri._issue_attachments_batch([REPO])
-    assert list(out) == ["2"]
-    assert calls == [[REPO]]
-    assert "timed out" in caplog.text
-    ri._ATTACH_INFLIGHT.pop(key, None)

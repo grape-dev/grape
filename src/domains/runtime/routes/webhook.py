@@ -765,6 +765,21 @@ def _a2a_dedup_suggested_actions(agent_name: str, existing_seq: int = 0) -> list
     ]
 
 
+def _a2a_trigger_channel(event_type: str) -> str:
+    """Existing event type → caller-facing trigger channel.
+
+    ``a2a``, ``issue_comment`` and ``issue_updated`` are named; any other or
+    unbound event type normalizes to ``unknown`` so the response stays a closed
+    vocabulary.
+    """
+    _et = str(event_type or "").strip()
+    if _et == "a2a_event":
+        return "a2a"
+    if _et in ("issue_comment", "issue_updated"):
+        return _et
+    return "unknown"
+
+
 def _duplicate_a2a_skip_response(agent_name: str, repo_key: str, existing_seq: int,
                                  reason: str = "active_a2a_event", source_seq: int = 0):
     _orig = _duplicate_a2a_original_refs(repo_key, existing_seq)
@@ -944,77 +959,88 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         # event_active_guard 抢占），本路跳过并复用已有执行，不新建 runtime。
         # Issue #7613：Issue 级在途互斥（issue_node_inflight_mutex）下 queue=true
         # 也无法入队，响应按 mutex_reason 分型给出 queue_allowed=false。
+        # Issue #7776：结构化回传持有者通道/agent/状态与建议动作，调用方可直接
+        # 判断等待或跳过，无需解析文案。
         _reason = f"cross_channel_active:{_seq}"
         _existing_state = str(info.get("status") or "")
         _queue_allowed = _mutex_reason != ISSUE_NODE_INFLIGHT_REASON
+        _trigger_channel = _a2a_trigger_channel((info or {}).get("event_type", ""))
+        _agent_type = str((info or {}).get("agent") or agent_name or "")
+        _existing_status = str((info or {}).get("status") or "")
+        _mutex_reason = str((info or {}).get("mutex_reason") or "")
+        _channel_fields = {
+            "agent_type": _agent_type,
+            "trigger_channel": _trigger_channel,
+            "suggested_action": "wait_or_skip",
+        }
         _detail = (f"target={agent_name} stage={info.get('stage_key', '')} "
                    f"existing_seq={_seq} existing_state={_existing_state} "
                    f"queue_allowed={'true' if _queue_allowed else 'false'} "
                    f"mutex_reason={_mutex_reason} "
                    f"event_type={info.get('event_type', '')} "
-                   f"status={_existing_state}")
+                   f"agent_type={_agent_type} trigger_channel={_trigger_channel} "
+                   f"status={_existing_status}")
         _resp_detail.update({
             "existing_status": info.get("status", ""),
-            "status": _existing_state,
+            "status": _existing_status,
             "existing_state": _existing_state,
             "queue_allowed": _queue_allowed,
             "mutex_reason": _mutex_reason,
             "event_type": info.get("event_type", ""),
             "stage_key": info.get("stage_key", ""),
+            **_channel_fields,
         })
         if _seq <= 0:
             _resp_detail["pending_claim"] = True
-        if _queue_allowed:
-            _queue_fields = {
-                "queueable": True,
-                "retry_with_queue": True, "action": "retry_with_queue_true",
-            }
-            _queue_message = (
-                f"same issue+agent stage already has a running event from another "
-                f"trigger channel (issue_updated/a2a; agent={agent_name}, "
-                f"existing_seq={_seq}); duplicate dispatch skipped and the existing "
-                "execution is reused. Retry after it reaches a terminal state, or "
-                "retry with queue=true to queue it behind the blocking execution "
-                "(returns skipped=queued). "
-                + _a2a_force_resend_hint())
-        else:
-            _queue_fields = {
-                "queueable": False,
-                "retry_with_queue": False, "action": "wait_for_terminal",
-            }
-            _queue_message = (
-                f"same issue already has an in-flight issue node "
-                f"(agent={agent_name}, existing_seq={_seq}); this handoff was NOT "
-                "queued and NOT dispatched (queue=true cannot enqueue a second "
-                "in-flight issue node). Retry after the existing node reaches a "
-                "terminal state. "
-                + _a2a_force_resend_hint())
         _extra.update(
-            existing_seq=_seq, active_event=info,
-            stage_key=info.get("stage_key", ""),
-            **_queue_fields,
-            pending_claim=_seq <= 0,
+            existing_seq=_seq, existing_status=_existing_status,
+            active_event=info, stage_key=info.get("stage_key", ""),
+            pending_claim=_seq <= 0, **_channel_fields,
             existing_state=info.get("status", ""),
             queue_allowed=_queue_allowed,
-            mutex_reason=_mutex_reason,
-            message=_queue_message)
-        if str((info or {}).get("mutex_reason") or "") == "coding_node_inflight_mutex":
-            _task = str(info.get("inflight_task_id") or "")
-            _branch = str(info.get("inflight_branch") or "")
-            _where = (f"task_id={_task or '未创建（排队中）'}"
-                      + (f", branch={_branch}" if _branch else ""))
-            _resp_detail.update({"inflight_task_id": _task,
-                                 "inflight_branch": _branch,
-                                 "mutex_reason": "coding_node_inflight_mutex"})
-            _extra.pop("action", None)
+            mutex_reason=_mutex_reason)
+        # Issue #6892 / #7120：issue 与 coding 节点在途互斥不可排队（入队会再落
+        # 一条在途事件）；清除排队提示，避免与 suggested_action 自相矛盾。
+        if _mutex_reason in ("coding_node_inflight_mutex",
+                             "issue_node_inflight_mutex"):
+            _extra.update(queueable=False, retry_with_queue=False)
+            if _mutex_reason == "coding_node_inflight_mutex":
+                _task = str(info.get("inflight_task_id") or "")
+                _branch = str(info.get("inflight_branch") or "")
+                _where = (f"task_id={_task or '未创建（排队中）'}"
+                          + (f", branch={_branch}" if _branch else ""))
+                _resp_detail.update({"inflight_task_id": _task,
+                                     "inflight_branch": _branch,
+                                     "mutex_reason": _mutex_reason})
+                _extra.update(
+                    inflight_task_id=_task, inflight_branch=_branch,
+                    mutex_reason=_mutex_reason, dedup_reason="active",
+                    message=(f"同一 Issue 已有在途编码会话（existing_seq={_seq}, "
+                             f"{_where}）；本次派发未执行，避免两个编码会话重复交付。"
+                             "请等待在途会话结束，勿并发重试。"))
+            else:
+                _resp_detail["mutex_reason"] = _mutex_reason
+                _extra.update(
+                    mutex_reason=_mutex_reason, dedup_reason="active",
+                    message=(f"same issue already has an in-flight issue-stage event "
+                             f"(existing_seq={_seq}, trigger_channel={_trigger_channel}, "
+                             f"agent={_agent_type}); this handoff was NOT dispatched and "
+                             "NOT queued. Wait for the existing event to reach a terminal "
+                             "state (downstream advances with it) or skip this handoff; "
+                             "do not retry with queue=true. "
+                             + _a2a_force_resend_hint()))
+        else:
             _extra.update(
-                inflight_task_id=_task, inflight_branch=_branch,
-                mutex_reason="coding_node_inflight_mutex",
-                queueable=False, retry_with_queue=False,
-                dedup_reason="active",
-                message=(f"同一 Issue 已有在途编码会话（existing_seq={_seq}, "
-                         f"{_where}）；本次派发未执行，避免两个编码会话重复交付。"
-                         "请等待在途会话结束，勿并发重试。"))
+                queueable=True, retry_with_queue=True,
+                action="retry_with_queue_true",
+                message=f"same issue+agent stage already has a running event from another "
+                        f"trigger channel ({_trigger_channel}; agent={_agent_type}, "
+                        f"existing_seq={_seq}); duplicate dispatch skipped and the existing "
+                        "execution is reused. Wait for the existing event to reach a "
+                        "terminal state (downstream advances with it) or skip this "
+                        "handoff; retry with queue=true to queue it behind the blocking "
+                        "execution (returns skipped=queued). "
+                        + _a2a_force_resend_hint())
     else:
         _reason = f"duplicate_key:{_seq}"
         _dedup_reason = str((info or {}).get("dedup_reason") or "window")
@@ -1048,9 +1074,11 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
     if _observed_head:
         _resp_detail["observed_head_sha"] = _observed_head
         _extra["observed_head_sha"] = _observed_head
-    _queueable = (kind in _A2A_QUEUEABLE_SKIPS
-                  and not (kind == "cross_channel_active"
-                           and _mutex_reason == ISSUE_NODE_INFLIGHT_REASON))
+    _queueable = kind in _A2A_QUEUEABLE_SKIPS
+    if str((info or {}).get("mutex_reason") or "") in (
+            "coding_node_inflight_mutex", "issue_node_inflight_mutex"):
+        # 编码/issue 节点在途互斥不可排队：入队会再落一条在途事件。
+        _queueable = False
     if kind in ("downstream_running", "active_dispatch", "cross_channel_active"):
         _extra.setdefault("dedup_reason_code", "duplicate_active_event")
     _idempotent = kind in _A2A_IDEMPOTENT_DISPATCH_KINDS

@@ -12673,6 +12673,7 @@ from src.domains.runtime.migrations.events_pr_number_column import (
 register_migration(**_M_EVENTS_PR_NUMBER)
 
 
+
 from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     add_opencode_metrics_columns as _fn_opencode_metrics_columns,
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,
@@ -12914,6 +12915,15 @@ from src.domains.mgmt.migrations.context_scope_indexes import (
     MIGRATION as _M_CONTEXT_SCOPE_INDEXES,
 )
 register_migration(**_M_CONTEXT_SCOPE_INDEXES)
+
+# ===== Issue #7793：关键字搜索 FTS/FULLTEXT 索引（202612230009）=====
+# issues_list / issues_mine 的 q 与 events_search* 的关键字过滤此前走 %kw% LIKE
+# 全表扫描；SQLite 建 FTS5 trigram 虚拟表 + 同步触发器，MySQL 建 FULLTEXT 索引，
+# 两方言均补 events(repo_key, agent_type, seq) 限定事件检索范围。
+from src.domains.runtime.migrations.search_fts_indexes import (  # noqa: E402
+    MIGRATION as _M_SEARCH_FTS_INDEXES,
+)
+register_migration(**_M_SEARCH_FTS_INDEXES)
 
 from src.domains.mgmt.migrations.autopilot_orphan_task_owner import (
     run as _fn_autopilot_orphan_task_owner,

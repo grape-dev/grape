@@ -17,6 +17,19 @@ from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
 from src.kernel.log_dedupe import WindowDeduper
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
+from src.domains.runtime.search_policy import (
+    SearchTimeoutError,
+    global_event_limit,
+    guard_search_cursor,
+    mysql_backend,
+    run_search,
+    search_max_results,
+    search_timeout_detail,
+)
+from src.domains.runtime.search_sql import (
+    events_search_clause,
+    global_event_query,
+)
 
 
 def restore_device_state_by_id_cursor(c, credential_id: int, now: str) -> int:
@@ -4371,13 +4384,24 @@ _ANY_QUERIES: dict[str, str] = {
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),
+    # ── 全局搜索（insight/routes/search.py 跨域收口）────────────────────────
+    # events / agent_type 归本域；具名查询承载跨域读，调用方不持有 SQL。
+    # Issue #7793：events 按 title/event_type/repo_key 列过滤走 FTS5 trigram
+    # （grape_t_events_search_fts）或 MySQL FULLTEXT；短关键词与全文索引不适用时回退 LIKE。
+    # 两条都**不按仓库过滤**、也不过滤 `enable`：库层 LIMIT 先于调用方
+    # Python 侧的「可见仓库」过滤生效，权限判定仍留调用方。
     "events_search_global": (
         "SELECT seq, repo_key, event_type, title, status FROM events"
+        " WHERE seq IN (SELECT rowid FROM grape_t_events_search_fts"
+        " WHERE grape_t_events_search_fts MATCH ?)"
+        " ORDER BY seq DESC LIMIT ?"),
+    "events_search_global_like": (
+        "SELECT seq, repo_key, event_type, title, status FROM events"
         " WHERE LOWER(title) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(repo_key) LIKE ?"
-        " ORDER BY seq DESC LIMIT 10"),
+        " ORDER BY seq DESC LIMIT ?"),
     "agent_type_search_global": (
         "SELECT agent_type, display_name, icon FROM agent_type"
-        " WHERE LOWER(agent_type) LIKE ? OR LOWER(display_name) LIKE ?"),
+        " WHERE LOWER(agent_type) LIKE ? OR LOWER(display_name) LIKE ? LIMIT ?"),
     "runtime_credentials_619821": (
         "SELECT rc.id, rc.device_name, rc.cpu_percent, rc.memory_percent, rc.disk_percent,"
         " rc.bandwidth_percent, COALESCE(hs.health_score, 0), rc.status, rc.last_seen_at"
@@ -4446,6 +4470,22 @@ _ANY_QUERIES: dict[str, str] = {
         "ORDER BY id LIMIT ?"),
 }
 
+# Issue #7793：MySQL 侧搜索语句（FULLTEXT 索引与 SQLite FTS5 表不同，按后端切换）。
+_ANY_QUERIES_MYSQL = {
+    "events_search_global": (
+        "SELECT seq, repo_key, event_type, title, status FROM events"
+        " WHERE MATCH(title, event_type, repo_key) AGAINST (? IN BOOLEAN MODE)"
+        " AND (LOWER(title) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(repo_key) LIKE ?)"
+        " ORDER BY seq DESC LIMIT ?"),
+    "events_search_global_like": (
+        "SELECT seq, repo_key, event_type, title, status FROM events"
+        " WHERE LOWER(title) LIKE ? OR LOWER(event_type) LIKE ? OR LOWER(repo_key) LIKE ?"
+        " ORDER BY seq DESC LIMIT ?"),
+    "agent_type_search_global": (
+        "SELECT agent_type, display_name, icon FROM agent_type"
+        " WHERE LOWER(agent_type) LIKE ? OR LOWER(display_name) LIKE ? LIMIT ?"),
+}
+
 
 @contextmanager
 def _any_cursor(write: bool = False, hold_process_lock: bool = True):
@@ -4462,7 +4502,8 @@ def _any_cursor(write: bool = False, hold_process_lock: bool = True):
     """
     if write:
         with db_registry.cursor_for("runtime", write=True) as c:
-            yield c
+            with guard_search_cursor(c):
+                yield c
         return
     if not hold_process_lock:
         with db_registry.cursor_for("runtime", hold_process_lock=False) as c:
@@ -4470,10 +4511,12 @@ def _any_cursor(write: bool = False, hold_process_lock: bool = True):
         return
     if db_registry.db_lock_held():
         with db_registry.cursor_for("runtime") as c:
-            yield c
+            with guard_search_cursor(c):
+                yield c
         return
     with db_registry.read_cursor_for("runtime") as c:
-        yield c
+        with guard_search_cursor(c):
+            yield c
 
 
 @contextmanager
@@ -4493,14 +4536,15 @@ _MYSQL_INDEX_HINTS = {
 
 def _any_sql(name: str) -> str:
     sql = _ANY_QUERIES.get(name)
+    _mysql = mysql_backend()
+    if _mysql and name in _ANY_QUERIES_MYSQL:
+        sql = _ANY_QUERIES_MYSQL[name]
     if sql is None:
         raise KeyError(f"unknown portable query: {name}")
     hint = _MYSQL_INDEX_HINTS.get(name)
-    if hint:
-        from src.kernel.session_manager import _is_mysql_backend
-        if _is_mysql_backend():
-            sql = sql.replace("FROM agent_tasks ",
-                              f"FROM agent_tasks FORCE INDEX ({hint}) ", 1)
+    if hint and _mysql:
+        sql = sql.replace("FROM agent_tasks ",
+                          f"FROM agent_tasks FORCE INDEX ({hint}) ", 1)
     return sql
 
 
@@ -7026,28 +7070,44 @@ _EVENT_SEARCH_COLS = (
     "seq, event_type, title, actor, summary, status, created_at, runtime, "
     "skill, exit_code, duration, started_at, completed_at, issue_id, repo_key")
 
+# Keyword clause/matching helpers live in search_sql (shared with issue search).
+
 
 def events_search(repo_keys, agent_type: str, keyword: str = "", page: int = 1,
-                  page_size: int = 10) -> tuple[int, list[tuple]]:
+                  page_size: int = 10, timeout_s: float | None = None,
+                  max_results: int | None = None) -> tuple[int, list[tuple]]:
+    """事件历史搜索（keyword 命中 seq/issue_id/event_type/title/summary/actor）。
+
+    返回 (total, rows)。keyword 在 owner 域构造并受服务端超时/页大小上限约束
+    （Issue #7793）：SQLite 命中按命中列过滤的 FTS5 trigram，MySQL 命中对应列的
+    FULLTEXT + 精确 LIKE 校验；短关键词或索引不适用的关键词回退 LIKE，同样受
+    timeout 与 SEARCH_MAX_RESULTS 上限约束。
+    """
     keys = [str(k) for k in (repo_keys or []) if k]
     if not keys:
         return 0, []
-    ph = ",".join(["?"] * len(keys))
-    where = [f"repo_key IN ({ph})", "agent_type=?"]
-    params: list = list(keys) + [agent_type]
-    if keyword:
-        kw = f"%{keyword}%"
-        where.append("(CAST(seq AS CHAR) LIKE ? OR issue_id LIKE ? OR event_type LIKE ? "
-                     "OR title LIKE ? OR summary LIKE ? OR actor LIKE ?)")
-        params += [kw] * 6
-    where_sql = " AND ".join(where)
-    offset = max(0, (int(page) - 1) * int(page_size))
-    with _any_cursor() as c:
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql}", params)
-        total = int((c.fetchone() or [0])[0] or 0)
-        c.execute(f"SELECT {_EVENT_SEARCH_COLS} FROM events WHERE {where_sql} "
-                  "ORDER BY seq DESC LIMIT ? OFFSET ?", params + [int(page_size), offset])
-        return total, [tuple(r) for r in (c.fetchall() or [])]
+    cap = search_max_results() if max_results is None else max(1, int(max_results))
+    page_size = max(1, min(int(page_size or 10), cap))
+    page = max(1, int(page or 1))
+
+    def _run(_deadline):
+        ph = ",".join(["?"] * len(keys))
+        where = [f"repo_key IN ({ph})", "agent_type=?"]
+        params: list = list(keys) + [agent_type]
+        clause = events_search_clause(keyword, params)
+        if clause:
+            where.append(clause)
+        where_sql = " AND ".join(where)
+        offset = max(0, (page - 1) * page_size)
+        with _any_cursor() as c:
+            c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql}", params)
+            total = int((c.fetchone() or [0])[0] or 0)
+            c.execute(f"SELECT {_EVENT_SEARCH_COLS} FROM events WHERE {where_sql} "
+                      "ORDER BY seq DESC LIMIT ? OFFSET ?",
+                      params + [page_size, offset])
+            return total, [tuple(r) for r in (c.fetchall() or [])]
+
+    return run_search(_run, label="events_search", timeout_s=timeout_s)
 
 
 def attach_event_trace_origins(events) -> None:
@@ -7056,7 +7116,12 @@ def attach_event_trace_origins(events) -> None:
 
 
 def event_seq_page(repo_keys, agent_type: str, seq: int, keyword: str = "",
-                   page_size: int = 10) -> "int | None":
+                   page_size: int = 10, timeout_s: float | None = None) -> "int | None":
+    """目标事件在事件历史（seq 倒序）中的页码；不在过滤结果内返回 None。
+
+    与 events_search 使用同一 repo_key/agent_type/keyword 过滤口径，供 Agent
+    详情按 seq 深链定位时计算 page（Issue #5394）。
+    """
     keys = [str(k) for k in (repo_keys or []) if k]
     if not keys:
         return None
@@ -7067,34 +7132,63 @@ def event_seq_page(repo_keys, agent_type: str, seq: int, keyword: str = "",
         return None
     if seq <= 0 or page_size <= 0:
         return None
-    ph = ",".join(["?"] * len(keys))
-    where = [f"repo_key IN ({ph})", "agent_type=?"]
-    params: list = list(keys) + [agent_type]
-    if keyword:
-        kw = f"%{keyword}%"
-        where.append("(CAST(seq AS CHAR) LIKE ? OR issue_id LIKE ? OR event_type LIKE ? "
-                     "OR title LIKE ? OR summary LIKE ? OR actor LIKE ?)")
-        params += [kw] * 6
-    where_sql = " AND ".join(where)
-    with _any_cursor() as c:
-        c.execute(f"SELECT 1 FROM events WHERE {where_sql} AND seq=? LIMIT 1",
-                  params + [seq])
-        if not c.fetchone():
-            return None
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql} AND seq>?",
-                  params + [seq])
-        rank = int((c.fetchone() or [0])[0] or 0)
-    return rank // page_size + 1
+
+    def _run(_deadline):
+        ph = ",".join(["?"] * len(keys))
+        where = [f"repo_key IN ({ph})", "agent_type=?"]
+        params: list = list(keys) + [agent_type]
+        clause = events_search_clause(keyword, params)
+        if clause:
+            where.append(clause)
+        where_sql = " AND ".join(where)
+        with _any_cursor() as c:
+            c.execute(f"SELECT 1 FROM events WHERE {where_sql} AND seq=? LIMIT 1",
+                      params + [seq])
+            if not c.fetchone():
+                return None
+            c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql} AND seq>?",
+                      params + [seq])
+            rank = int((c.fetchone() or [0])[0] or 0)
+        return rank // page_size + 1
+
+    return run_search(_run, label="event_seq_page", timeout_s=timeout_s)
 
 
-def events_search_global(keyword: str) -> list[tuple]:
-    kw = f"%{str(keyword or '').lower()}%"
-    return [tuple(r) for r in read_all_any("events_search_global", (kw, kw, kw))]
+def events_search_global(keyword: str, timeout_s: float | None = None,
+                         max_results: int | None = None) -> list[tuple]:
+    """全局事件搜索候选行（5 列：seq, repo_key, event_type, title, status）。
+
+    `keyword` 命中 title / event_type / repo_key，seq 倒序取**前 10 行**
+    （SEARCH_MAX_RESULTS 可进一步压低上限）。SQLite 走按命中列过滤的 FTS5，
+    MySQL 走对应列 FULLTEXT + 精确 LIKE；短关键词或索引不适用的关键词回退 LIKE。
+    不按仓库过滤 —— 可见仓库过滤与权限判定留在调用方，库层 LIMIT 先于过滤生效。
+    """
+    limit = global_event_limit(max_results)
+
+    def _run(_deadline):
+        name, params = global_event_query(keyword, limit)
+        rows = read_all_any(name, params)
+        return [tuple(r) for r in rows][:limit]
+
+    return run_search(_run, label="events_search_global", timeout_s=timeout_s)
 
 
-def agent_types_search_global(keyword: str) -> list[tuple]:
-    kw = f"%{str(keyword or '').lower()}%"
-    return [tuple(r) for r in read_all_any("agent_type_search_global", (kw, kw))]
+def agent_types_search_global(keyword: str, timeout_s: float | None = None,
+                              max_results: int | None = None) -> list[tuple]:
+    """全局智能体类型搜索（3 列：agent_type, display_name, icon）。
+
+    `keyword` 命中 agent_type / display_name（两侧 LOWER，`%…%` 在本域拼）。
+    不过滤 `enable`、不排序；Issue #7793 起受服务端超时与 SEARCH_MAX_RESULTS
+    结果上限约束。
+    """
+    cap = search_max_results() if max_results is None else max(1, int(max_results))
+
+    def _run(_deadline):
+        kw = f"%{str(keyword or '').lower()}%"
+        rows = read_all_any("agent_type_search_global", (kw, kw, cap))
+        return [tuple(r) for r in rows][:cap]
+
+    return run_search(_run, label="agent_types_search_global", timeout_s=timeout_s)
 
 
 def vod_conversations_delete(agent_session_ids=None) -> int:

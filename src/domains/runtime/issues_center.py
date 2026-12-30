@@ -32,6 +32,7 @@ from src.kernel.issue_ident import (SYNTHETIC_CARD_STAGE, card_stage_for_new_iss
 from src.kernel.config import log, WORKSPACE_DIR
 
 from src.domains.runtime.db_read import runtime_read
+from src.domains.runtime.search_policy import is_search_timeout_error as _is_search_timeout_error
 from src.domains.runtime import issues_center_repo as _issue_repo
 from src.domains.runtime.text_integrity import assert_text_integrity
 
@@ -7621,6 +7622,8 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             _stage_idx = _col_idx.get("stage")
             _scene_idx = _col_idx.get("scene_id")
         except Exception as e:
+            if _is_search_timeout_error(e):
+                raise
             log.warning(f"Task query failed: {e}")
             rows = []
     if not rows:

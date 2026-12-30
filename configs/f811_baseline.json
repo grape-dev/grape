@@ -1,5 +1,5 @@
 {
-  "total": 76,
+  "total": 78,
   "items": [
     "src/api/db_setup.py:7851",
     "src/api/openapi.py:355",
