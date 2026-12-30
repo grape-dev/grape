@@ -217,6 +217,50 @@ def ensure_task_business_base_env(env: dict, *, fallback: str = "",
         f"resolve_task_server_env 重新注入；RUNTIME_SERVER_URL={_redact_url(runtime_url) or '-'}。")
     return False, message
 
+def recover_degraded_business_base(env: dict, *bases: str) -> str:
+    """Issue #7717：worker 用自身可达实证恢复被判 degraded 的业务 API 基址。
+
+    派发侧从服务端视角探测候选全部失败时注入空 ``GRAPE_SERVER_URL`` + degraded 标记。
+    claim 已按 worker 实际访问地址回填 ``task.server_url``（worker 视角的可达实证），
+    若该地址（或其回连基址）在 worker 内网探测为业务 API，则恢复注入并清除 degraded；
+    否则保留 degraded 让下游继续 fail-closed，绝不回填未验证地址。
+
+    探测走一次全新 attempt（不经进程内负缓存）——派发侧的负缓存反映的是服务端网络，
+    worker 的网络视角不同，必须以 worker 侧探测结论为准。返回恢复的基址，未恢复为空。
+    """
+    if not is_task_business_base_degraded(env):
+        return ""
+    seen: set = set()
+    ordered: list[str] = []
+    for base in bases:
+        nb = _norm_business_base(base)
+        if nb and nb not in seen:
+            seen.add(nb)
+            ordered.append(nb)
+    for base in ordered:
+        try:
+            ok, detail = _run_business_probe_attempt(base, _business_probe_timeout())
+        except Exception:
+            ok, detail = False, {}
+        _remember_probe_result(base, ok, detail)
+        if not ok:
+            continue
+        env["GRAPE_SERVER_URL"] = base
+        env.pop(SERVER_URL_DEGRADED_ENV, None)
+        env.pop(SERVER_URL_PROBE_DETAIL_ENV, None)
+        runtime_url = (env.get("RUNTIME_SERVER_URL") or "").strip()
+        try:
+            env.update(_build_service_base_env(base, "worker_recovery", runtime_url))
+        except Exception:
+            pass
+        _log_safe(
+            "info",
+            "business API base recovered on worker: "
+            f"GRAPE_SERVER_URL={_redact_url(base)} (source=worker_recovery)")
+        return base
+    return ""
+
+
 _PROJECT_INFO_SUMMARY_CHARS = DEFAULT_SUMMARY_CHARS
 _PROJECT_INFO_SUMMARY_CHARS_DEGRADED = 900
 

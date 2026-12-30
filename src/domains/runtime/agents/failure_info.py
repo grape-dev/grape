@@ -1231,6 +1231,28 @@ def sanitize_evidence(evidence) -> dict:
     return out
 
 
+_UPSTREAM_NUMERIC_KEYS = ("upstream_http_status", "upstream_retry_attempts",
+                          "upstream_retry_max")
+
+
+def _normalize_upstream_evidence(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    host = _clip(raw.get("upstream_gateway"), MAX_ACTOR)
+    if host:
+        out["upstream_gateway"] = host
+    for key in _UPSTREAM_NUMERIC_KEYS:
+        val = raw.get(key)
+        if val is None:
+            continue
+        try:
+            out[key] = int(val)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
@@ -1257,7 +1279,8 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        ledger_vcs_mismatch=None, repo_key: str = "",
                        patch_delivery=None,
                        evidence=None, runtime_health: str = "",
-                       attempt=None, secondary=None) -> dict:
+                       attempt=None, secondary=None,
+                       timeout_snapshot=None, upstream_evidence=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1436,7 +1459,37 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _secondary = _sanitize_engine_secondary(secondary)
     if _secondary:
         info["secondary"] = _secondary
+    info.update(_normalize_timeout_snapshot(timeout_snapshot))
+    info.update(_normalize_upstream_evidence(upstream_evidence))
     return info
+
+
+def _normalize_timeout_snapshot(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    _lep = _clip(raw.get("last_effective_progress_at"), MAX_ACTOR)
+    if _lep:
+        out["last_effective_progress_at"] = _lep
+    _nodes_raw = raw.get("completed_nodes")
+    if isinstance(_nodes_raw, list):
+        _nodes = []
+        for _node in _nodes_raw[:MAX_ENGINES]:
+            _n = _clip(_node, MAX_ACTOR)
+            if _n and _n not in _nodes:
+                _nodes.append(_n)
+        out["completed_nodes"] = _nodes
+    for _key in _TIMEOUT_SNAPSHOT_NUMERIC_KEYS:
+        _val = raw.get(_key)
+        if _val is None:
+            continue
+        try:
+            _num = int(float(_val))
+        except (TypeError, ValueError):
+            continue
+        if _num >= 0:
+            out[_key] = _num
+    return out
 
 
 def _sanitize_worktree_archive(value) -> dict:
@@ -1500,6 +1553,7 @@ def parse_failure_info(raw) -> dict:
         out["worktree_archive"] = _wa
     if "recoverable" in data and data.get("recoverable") is not None:
         out["recoverable"] = bool(data.get("recoverable"))
+    out.update(_normalize_upstream_evidence(data))
     if data.get("repo_state_fault") is not None:
         out["repo_state_fault"] = bool(data.get("repo_state_fault"))
     if data.get("upstream_repo_unavailable") is not None:
@@ -1905,6 +1959,20 @@ def _gateway_fields(error_frames=None, errors=None) -> dict:
     return {}
 
 
+def _upstream_fields(error_frames=None, errors=None) -> dict:
+    """Issue #7621：从结构化错误条目提取上游 provider 证据（网关主机/状态码/重试次数）。"""
+    keys = ("upstream_gateway", "upstream_http_status",
+            "upstream_retry_attempts", "upstream_retry_max")
+    for entry in list(error_frames or []) + list(errors or []):
+        if not isinstance(entry, dict):
+            continue
+        found = {k: entry[k] for k in keys
+                 if entry.get(k) is not None and str(entry.get(k)).strip()}
+        if found:
+            return found
+    return {}
+
+
 def _attribution_entry(errors):
     """从结构化失败条目里选出收口要落库/按码归因的那一条。
 
@@ -2006,6 +2074,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     message = resolved["message"]
     _explicit = _explicit_attribution_entry(error_frames, errors)
     _error_kind, _frame_retriable = _structured_frame_fields(error_frames)
+    _upstream = _upstream_fields(error_frames, errors)
     _frame_cls = _structured_frame_classification(error_frames)
     # 真实信号终止时帧分类描述的是 worker 死因，不是可重试的任务失败分类。
     _term_retry = (_terminated_retry_fields()
@@ -2133,7 +2202,8 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         repo_key=str(_structured.get("repo_key") or ""),
         patch_delivery=_structured.get("patch_delivery"),
         evidence=evidence, runtime_health=runtime_health, attempt=attempt,
-        secondary=engine_failure_secondary(error_frames=error_frames, errors=errors))
+        secondary=engine_failure_secondary(error_frames=error_frames, errors=errors),
+        upstream_evidence=_upstream)
     _wb_attr = _work_branch_attribution(errors, error_frames)
     if _wb_attr:
         _info.update(_wb_attr)

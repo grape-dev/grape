@@ -434,7 +434,7 @@ def test_cloud_execute_task_missing_cli_logs_and_continues(monkeypatch):
         return "unknown"
 
     async def _fake_probe_egress(sandbox, env):
-        return True, "", env.get("GRAPE_SERVER_URL", "")
+        return True, "", env.get("GRAPE_SERVER_URL", ""), "ok"
 
     async def _fake_dispatch(*a, **k):
         yield "done", {"ok": True}

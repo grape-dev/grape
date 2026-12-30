@@ -1329,8 +1329,44 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                        scope: str = "", repo: str = "", range: RTRange = "",
                        q: str = "", type: str = "", scene: str = "", tag: str = "",
                        include_archived: int = 0):
+    return _get_agent_runtimes_impl(
+        user, page=page, page_size=page_size, scope=scope, repo=repo, range=range,
+        q=q, type=type, scene=scene, tag=tag, include_archived=include_archived)
+
+
+def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
+                             scope: str = "", repo: str = "", range: RTRange = "",
+                             q: str = "", type: str = "", scene: str = "", tag: str = "",
+                             include_archived: int = 0,
+                             include_devices: bool = True, only_id: int | None = None):
+    """从 DB 读取 Agent 执行引擎列表，含健康态派生与唯一引擎名（instance_name）。
+
+    可见性（按当前登录用户）：全局 + 个人（owner=当前用户）+ 我所在仓库的仓库级（仓库所有成员可见，不只 owner）。
+    派生字段：instance_name / worker_name / worker_ip / scope / owner（见 runtime-admin-two-view-design.md §7）。
+
+    分页（Issue #185）：page/page_size 为可选参数。
+    - page_size=0 或不传 → 返回全量（向后兼容旧调用方）
+    - page_size>0 → 返回 {runtimes: [...page slice...], total: N, page: P, page_size: S}
+    可见性过滤在应用层完成（依赖 credential scope + 用户仓库列表），无法纯 SQL 分页，
+    因此先全量过滤再切片——total 为过滤后总数。
+
+    筛选（Issue #472 全局口径）：q/type/scene/tag 在分页切片前对全量可见集过滤
+    （谓词与原前端 _filterEngines 一致），health_stats 为筛选后整体搜索结果的
+    健康分布（total + online/recently_lost/offline/about_to_gc）——统计栏与分页解耦。
+
+    Issue #277 数据隔离：repo 参数非空时，repo scope 引擎仅返回该仓库的引擎，
+    避免跨仓库看到其他仓库的 worker 设备和引擎。
+
+    Issue #338：个人组织视图下，个人归属 worker 设备（scope=user 且 owner=当前用户）
+    不受凭据创建时绑定的 org_id 隔离（与 dashboard 个人组织视图语义一致）。
+
+    Issue #473 范围筛选：range 参数收窄查看范围——空/all=全量口径（默认），
+    repo=仅 repo scope（配合 repo 参数复用 #277 收窄到当前仓库），
+    user=仅当前登录用户名下 user scope（含 owner=当前用户的本机引擎）。
+    """
     from src.domains.mgmt.user import db as user_db
     from src.domains.runtime.public import instance_name
+    from src.domains.runtime import public as _rt_pub
     from src.kernel.session_manager import db, db_lock
     from src.domains.runtime.engine import stale_uid as _stale_uid
     _stale_reps_cache: dict = {}
@@ -1352,6 +1388,19 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     def _cred_org_role(org_id: str) -> str:
         return resolve_user_org_role(user, org_id, _tag_perm_org_role)
 
+    _org_personal_cache: dict = {}
+
+    def _org_is_personal(org_id: str) -> bool:
+        if org_id not in _org_personal_cache:
+            from src.domains.mgmt.user.org_db import is_org_personal
+            try:
+                _org_personal_cache[org_id] = bool(is_org_personal(org_id))
+            except Exception as _e_org:
+                log.warning(f"settings: is_org_personal({org_id}) failed: {_e_org}")
+                _org_personal_cache[org_id] = False
+        return _org_personal_cache[org_id]
+
+    # 获取全部有效用户名，用于判断已删除用户的本地引擎
     valid_users = set()
     with db_lock:
         c = db.cursor()
@@ -1373,8 +1422,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     _org_id = user.get("org_id", "")
     _is_personal_org = False
     if _org_id:
-        from src.domains.mgmt.user.org_db import is_org_personal
-        _is_personal_org = is_org_personal(_org_id)
+        _is_personal_org = _org_is_personal(_org_id)
     _filter_org_id = "" if _is_personal_org else _org_id
     _org_self_key = _org_key(_org_id)
     _org_filter_key = _org_key(_filter_org_id)
@@ -1392,13 +1440,30 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
         if _is_personal_org and _k and _k != _org_self_key:
             if cscope == "user" and cowner_name == uname:
                 return True
-            from src.domains.mgmt.user.org_db import is_org_personal as _is_personal
-            return _is_personal(_k)
+            return _org_is_personal(_k)
         return True
     now = __import__("time").time()
+    from src.domains.runtime.public import to_display as _to_display
+    from src.domains.runtime.engine.instances import (
+        canonical_engine_exact as _canon_seg,
+        canonical_engine_of_runtime as _canon_of_runtime,
+    )
+    from src.domains.runtime.engine.descriptor import get_registry as _engine_reg
+    _sb_engine_names = _engine_reg().sandbox_engine_names()
+    try:
+        from src.kernel.worker_package import (
+            worker_code_version as _worker_code_version,
+            normalize_worker_version as _norm_worker_version,
+        )
+        _latest_wv = _worker_code_version()
+    except Exception:
+        _norm_worker_version = None
+        _latest_wv = ""
     visible_runtimes = []
     archived_total = 0
     for rt in cached:
+        if only_id is not None and rt.get("id") != only_id:
+            continue
         _cred_early = cred_map.get(rt.get("credential_id") or 0) or {}
         if not _org_visible(rt.get("org_id"), _cred_early.get("scope") or "",
                             _cred_early.get("owner_name") or ""):
@@ -1424,9 +1489,10 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             if rt_owner and rt_owner not in valid_users:
                 log.info(f"agent-runtimes: skipping local engine '{rt['name']}' owned by deleted user '{rt_owner}'")
                 continue
-        if cred.get("status") == "revoked":
+        if cred.get("status") == "revoked" and not (cred.get("credential_rejected_at") or "").strip():
             continue
-        if cid > 0 and (not cred_map.get(cid) or cred.get("status") != "active"):
+        if cid > 0 and (not cred_map.get(cid)
+                        or cred.get("status") not in ("active", "revoked")):
             continue
         if not include_archived and rt.get("detached_from_scenes_at"):
             archived_total += 1
@@ -1438,10 +1504,12 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             rt["credential_name"] = rt.get("host_name") or ""
         rt["instance_name"] = instance_name(rt["name"], cred["device_name"], cid)
         rt["worker_name"] = cred["name"]
-        from src.domains.runtime.public import to_display
+        # AIShell 显示名（2026-10-13）：display_name 在此经 to_display 生效；name 只在本段
+        # 暂存展示形，供下方沙箱平台段读取复合名 platform（那里仍按原始冒号分段），最终
+        # name 由 canonical 归一覆盖——前端读 rt.name 得到的是 canonical 引擎键。
         _rt_name_raw = rt.get("name") or ""
-        rt["display_name"] = to_display(rt.get("display_name") or _rt_name_raw)
-        rt["name"] = to_display(_rt_name_raw)
+        rt["display_name"] = _to_display(rt.get("display_name") or _rt_name_raw)
+        rt["name"] = _to_display(_rt_name_raw)
         rt["worker_ip"] = cred["last_ip"]
         if cid == 0:
             rt["owner"] = cred["owner_name"]
@@ -1456,6 +1524,9 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             rt["repo_key"] = from_repo_key(cred.get("repo_key", ""))
         rt["is_local"] = (cid == 0)
         rt["spec"] = cred.get("spec") or ""
+        rt["credential_rejected_at"] = cred.get("credential_rejected_at") or ""
+        rt["credential_reject_reason"] = cred.get("credential_reject_reason") or ""
+        rt["credential_state_reset_at"] = cred.get("credential_state_reset_at") or ""
         rt["engine_uid_stale_reports"] = _stale_reps_for(cid)
         rt["engine_uid_status"] = ("stale" if any(
             rt.get("id") in (rep.get("runtime_ids") or [])
@@ -1471,10 +1542,11 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
         _ri_platform = (_ri.get("platform") or "").strip() if isinstance(_ri, dict) else ""
         _name_platform = ""
         _name_parts = (rt.get("name") or "").split(":")
-        from src.domains.runtime.engine.instances import canonical_engine_exact as _canon_seg
-        from src.domains.runtime.engine.descriptor import get_registry as _engine_reg
+        # [B5] 引擎名白名单派生自 descriptor（sandbox_installable 引擎的 canonical id
+        # 与箱内 CLI 名 aishell 两面）——写侧归一后复合名首段是 canonical，只认 CLI 名
+        # 会让 hwcloud:... 行漏判；比对前先把首段按同一 meta 归一到 canonical。
         _name_engine = _canon_seg(_name_parts[0]) or _name_parts[0].strip().lower()
-        if _name_parts and _name_engine in _engine_reg().sandbox_engine_names():
+        if _name_parts and _name_engine in _sb_engine_names:
             if len(_name_parts) >= 4:
                 _name_platform = _name_parts[2]
             elif len(_name_parts) == 3:
@@ -1492,18 +1564,50 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             rt["sandbox_platform_tech"] = ""
             rt["sandbox_template"] = ""
         try:
-            from src.kernel.worker_package import worker_code_version, normalize_worker_version
-            _latest_wv = worker_code_version()
             _worker_wv = rt.get("worker_version", "")
-            if _latest_wv and _worker_wv:
-                rt["worker_version_stale"] = normalize_worker_version(_latest_wv) != normalize_worker_version(_worker_wv)
+            if _norm_worker_version is not None and _latest_wv and _worker_wv:
+                rt["worker_version_stale"] = (
+                    _norm_worker_version(_latest_wv) != _norm_worker_version(_worker_wv))
             else:
                 rt["worker_version_stale"] = False
         except Exception:
             rt["worker_version_stale"] = False
+        # Issue #7041：出口归一（读时兜底，不回写库）——以 engines meta 的
+        # canonical/aliases 为唯一真值源，不用前缀推断、不看 page_type。
+        # 未命中时 engine 置空、name 保留原值（fail-closed）；复合名的 uid/身份段
+        # 只留在 instance_name/engine_uid，name 收敛为 canonical 引擎键。
+        _rt_engine = _canon_of_runtime(_rt_name_raw, rt.get("runtime_info"))
+        rt["engine"] = _rt_engine
+        rt["name"] = _rt_engine or _rt_name_raw
+        visible_runtimes.append(rt)
+
+    # 健康分与标签批量附加：各一次 IN 查询，避免逐引擎进入全局锁
+    _vis_ids = [int(rt.get("id") or 0) for rt in visible_runtimes if rt.get("id")]
+    _health_map: dict = {}
+    if _vis_ids:
         try:
-            from src.domains.runtime.public import get_health_score
-            _hd = get_health_score(rt["id"])
+            _health_map = _rt_pub.get_health_scores(_vis_ids) or {}
+        except Exception as _e_hs:  # noqa: BLE001
+            log.warning(f"settings: bulk health scores failed: {_e_hs}")
+            _health_map = {}
+    _cap_map: dict = {}
+    if _vis_ids:
+        try:
+            _cap_map = _rt_pub.engine_cap_flags_batch(_vis_ids) or {}
+        except Exception as _e_cf:  # noqa: BLE001
+            log.warning(f"settings: bulk engine cap flags failed: {_e_cf}")
+            _cap_map = {}
+    for rt in visible_runtimes:
+        _rid = int(rt.get("id") or 0)
+        # Issue #498: 透出统一异常口径（health_abnormal/health_reason）与自愈留痕
+        _hd = _health_map.get(_rid) if isinstance(_health_map, dict) else None
+        if not isinstance(_hd, dict):
+            try:
+                from src.domains.runtime.public import get_health_score as _get_hs
+                _hd = _get_hs(rt["id"])
+            except Exception:
+                _hd = None
+        if isinstance(_hd, dict):
             rt["health_score"] = _hd.get("health_score")
             rt["health_total_tasks"] = _hd.get("total_tasks", 0)
             rt["health_failed_tasks"] = _hd.get("failed_tasks", 0)
@@ -1513,37 +1617,39 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             rt["health_last_failure_at"] = _hd.get("last_failure_at", "")
             rt["health_abnormal"] = _hd.get("health_abnormal", False)
             rt["health_reason"] = _hd.get("health_reason", "")
-        except Exception:
+        else:
             rt["health_score"] = None
-        try:
-            rt["tags"] = [{"tag": r[0], "priority": r[1], "enabled": bool(r[2])} for r in
-                          _rt.read_all_any("engine_cap_flags", (rt["id"],))]
-        except Exception:
+        _rt_tags = _cap_map.get(_rid) if isinstance(_cap_map, dict) else None
+        if isinstance(_rt_tags, list):
+            rt["tags"] = [{"tag": t[0], "priority": t[1], "enabled": bool(t[2])}
+                          for t in _rt_tags]
+        else:
             rt["tags"] = []
-        from src.domains.runtime.engine.instances import canonical_engine_of_runtime
-        _rt_engine = canonical_engine_of_runtime(_rt_name_raw, rt.get("runtime_info"))
-        rt["engine"] = _rt_engine
-        rt["name"] = _rt_engine or _rt_name_raw
-        visible_runtimes.append(rt)
 
-    _devices_cred_map = cred_map
-    _devices_cached = cached
-    if _filter_org_id:
-        _devices_cred_map = {k: v for k, v in cred_map.items()
-                             if not _org_unassigned(v) and _org_key(v) == _org_filter_key
-                             or v.get("scope") == "repo"}
-        _devices_cached = [rt for rt in cached if not _org_key(rt) or _org_key(rt) == _org_filter_key
-                           or (rt.get("credential_id") and (cred_map.get(rt.get("credential_id")) or {}).get("scope") == "repo")]
-    elif _is_personal_org:
-        _devices_cred_map = {k: v for k, v in cred_map.items()
-                             if _org_unassigned(v) or _org_key(v) == _org_self_key
-                             or v.get("scope") == "repo"
-                             or (v.get("scope") == "user" and (v.get("owner_name") or "") == uname)}
-        _devices_cached = [rt for rt in cached if _org_key(rt) in ("", _org_self_key)
-                           or (rt.get("credential_id") and (cred_map.get(rt.get("credential_id")) or {}).get("scope") == "repo")]
-    devices = _build_runtime_devices(db, db_lock, _devices_cred_map, _visible_credential,
-                                     valid_users, _devices_cached, now,
-                                     include_archived=bool(include_archived))
+    # 设备级视图（共享 helper，Issue #185 审查修复：消除重复代码）
+    # org_id 过滤 cred_map 和 cached（与 runtime-devices 端点一致，防止闪现其他组织设备）
+    # Issue #371：非个人组织严格隔离分支为 repo scope 增加豁免（与 #338 个人组织分支同口径），
+    # repo scope 设备对仓库成员可见，可见性由 _visible_credential 的 repo_key in user_repos 收敛。
+    devices = []
+    if include_devices:
+        _devices_cred_map = cred_map
+        _devices_cached = cached
+        if _filter_org_id:
+            _devices_cred_map = {k: v for k, v in cred_map.items()
+                                 if not _org_unassigned(v) and _org_key(v) == _org_filter_key
+                                 or v.get("scope") == "repo"}
+            _devices_cached = [rt for rt in cached if not _org_key(rt) or _org_key(rt) == _org_filter_key
+                               or (rt.get("credential_id") and (cred_map.get(rt.get("credential_id")) or {}).get("scope") == "repo")]
+        elif _is_personal_org:
+            _devices_cred_map = {k: v for k, v in cred_map.items()
+                                 if _org_unassigned(v) or _org_key(v) == _org_self_key
+                                 or v.get("scope") == "repo"
+                                 or (v.get("scope") == "user" and (v.get("owner_name") or "") == uname)}
+            _devices_cached = [rt for rt in cached if _org_key(rt) in ("", _org_self_key)
+                               or (rt.get("credential_id") and (cred_map.get(rt.get("credential_id")) or {}).get("scope") == "repo")]
+        devices = _build_runtime_devices(db, db_lock, _devices_cred_map, _visible_credential,
+                                         valid_users, _devices_cached, now,
+                                         include_archived=bool(include_archived))
 
     if range:
         visible_runtimes = [rt for rt in visible_runtimes
@@ -1789,6 +1895,17 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
             except (TypeError, IndexError):
                 continue
     try:
+        _reject_states = _rt.list_credential_reject_states()
+    except Exception as _e_rej:
+        log.warning(f"settings: list_credential_reject_states failed: "
+                    f"{type(_e_rej).__name__}: {_e_rej}")
+        _reject_states = {}
+    for _cid_rej, _rec in cred_map.items():
+        _rst = _reject_states.get(int(_cid_rej)) or {}
+        _rec["credential_rejected_at"] = _rst.get("credential_rejected_at") or ""
+        _rec["credential_reject_reason"] = _rst.get("credential_reject_reason") or ""
+        _rec["credential_state_reset_at"] = _rst.get("credential_state_reset_at") or ""
+    try:
         _bound_map = _rt.credential_repo_map(list(cred_map.keys()))
     except Exception as _e_bound:
         log.debug(f"settings: credential_repo_map failed, fallback to primary only: {_e_bound}")
@@ -1869,19 +1986,57 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             c = db.cursor()
     else:
         _cred_ids = _rt.read_all_any("runtime_credentials_active_ids")
+    _seen_cids = set()
+    _merged_cred_ids = []
+    for _item in _cred_ids:
+        try:
+            _raw_cid = _item[0]
+        except (TypeError, IndexError, KeyError):
+            _raw_cid = _item
+        try:
+            _cid_item = int(_raw_cid)
+        except (TypeError, ValueError):
+            continue
+        if _cid_item not in _seen_cids:
+            _seen_cids.add(_cid_item)
+            _merged_cred_ids.append((_cid_item,))
+    for _cid_extra, _rec_extra in cred_map.items():
+        if (_cid_extra not in _seen_cids
+                and str(_rec_extra.get("credential_rejected_at") or "").strip()):
+            _seen_cids.add(_cid_extra)
+            _merged_cred_ids.append((_cid_extra,))
+    _cred_ids = _merged_cred_ids
+    _visible_creds = []
     for (cid,) in _cred_ids:
         cred = cred_map.get(cid)
         if not cred:
             continue
         if not visible_credential(cid, cred.get("scope", "global"), cred.get("owner_name", ""), cred.get("owner_id", ""), from_repo_key(cred.get("repo_key", "")), cred.get("repo_keys") or ()):
             continue
-        from src.kernel.domain_read import runtime_lib as _rt_lib_lr
-        _lr_lib = _rt_lib_lr(foreign_only=True)
+        _visible_creds.append((cid, cred))
+    from src.kernel.domain_read import runtime_lib as _rt_lib_lr
+    _lr_lib = _rt_lib_lr(foreign_only=True)
+    _rows_by_cid: dict = {}
+    for cid, _cred in _visible_creds:
         if _lr_lib is not None:
-            _lr_rows = _lr_lib.read_all("runtimes_by_credential", (cid,))
+            _rows_by_cid[int(cid)] = _lr_lib.read_all("runtimes_by_credential", (cid,))
         else:
-            _lr_rows = _rt.read_all_any("runtimes_by_credential_full", (cid,))
-        from src.domains.runtime.public import to_display as _td2
+            _rows_by_cid[int(cid)] = _rt.read_all_any("runtimes_by_credential_full", (cid,))
+    _tags_by_rid = _rt.engine_cap_tags_sorted_batch(
+        [int(x[0]) for rows in _rows_by_cid.values() for x in rows if x])
+    _dev_latest_wv = ""
+    _dev_norm_wv = None
+    try:
+        from src.kernel.worker_package import (
+            worker_code_version as _wcv, normalize_worker_version as _nwv)
+        _dev_latest_wv = _wcv()
+        _dev_norm_wv = _nwv
+    except Exception as _e_wv:
+        log.debug(f"settings: worker version import failed: {_e_wv}")
+    from src.domains.runtime.public import to_display as _td2
+    for cid, cred in _visible_creds:
+        _lr_rows = _rows_by_cid.get(int(cid), [])
+        # AIShell 显示名（2026-10-13 收口补漏）：worker 设备视图的承载引擎列表
         runtimes = [
             {"id": x[0], "name": _td2(x[1]), "version": x[2], "healthy": bool(x[3]),
              "installed": bool(x[4]),
@@ -1903,28 +2058,17 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         ]
         if not include_archived:
             runtimes = [rt for rt in runtimes if not rt.get("detached_from_scenes_at")]
-        from src.kernel.domain_read import runtime_lib as _runtime_lib_tags
-        _rtl = _runtime_lib_tags()
         for rt in runtimes:
             rt["effective"] = _runtime_effective_online(rt, now)
-            if _rtl is not None:
-                try:
-                    from src.kernel.gsb.provider import get_service as _gs_et
-                    rt["agent_tags"] = _gs_et("runtime").list_engine_tags(rt["id"], enabled_only=True)
-                except Exception as _ge_et:
-                    log.debug(f"settings: provider list_engine_tags failed, fallback: {_ge_et}")
-                    rt["agent_tags"] = _rtl.list_engine_tags(rt["id"], enabled_only=True)
-                continue
-            rt["agent_tags"] = [r[0] for r in
-                                _rt.read_all_any("engine_cap_tags_sorted", (rt["id"],))]
+            rt["agent_tags"] = list(_tags_by_rid.get(int(rt["id"]), []))
+        # B5: worker 版本落后标记（设备级，取首个引擎的 worker_version）
         _dev_wv = runtimes[0].get("worker_version", "") if runtimes else ""
         _dev_wv_stale = False
-        if _dev_wv:
+        if _dev_wv and _dev_latest_wv and _dev_norm_wv is not None:
             try:
-                from src.kernel.worker_package import worker_code_version, normalize_worker_version
-                _dev_wv_stale = normalize_worker_version(worker_code_version()) != normalize_worker_version(_dev_wv)
-            except Exception:
-                pass
+                _dev_wv_stale = _dev_norm_wv(_dev_latest_wv) != _dev_norm_wv(_dev_wv)
+            except Exception as _e_wv2:
+                log.debug(f"settings: worker version compare failed: {_e_wv2}")
         devices.append({"credential_id": cid, "name": cred.get("name", ""), "device_name": cred.get("device_name", ""),
                         "credential_status": cred.get("status", "active"), "last_seen_at": cred.get("last_seen_at"),
                         "worker_ip": cred.get("last_ip", ""), "scope": cred.get("scope", "global"),
@@ -1938,6 +2082,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                         "worker_version": _dev_wv,
                         "worker_version_stale": _dev_wv_stale,
                         "max_concurrent": cred.get("max_concurrent", 0) or 0,
+                        "credential_rejected_at": cred.get("credential_rejected_at") or "",
+                        "credential_reject_reason": cred.get("credential_reject_reason") or "",
+                        "credential_state_reset_at": cred.get("credential_state_reset_at") or "",
                         "runtimes": runtimes})
 
     _local_hostname = ""
@@ -1991,6 +2138,8 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                     "credential_status": "active", "last_seen_at": None,
                     "worker_ip": "127.0.0.1", "scope": "local",
                     "owner": "", "health": "online", "runtimes": [],
+                    "credential_rejected_at": "", "credential_reject_reason": "",
+                    "credential_state_reset_at": "",
                     "local_owner_id": rt_owner}
                 devices.append(_local_dev)
                 _device_by_name[_local_dev_key] = _local_dev
@@ -2010,7 +2159,8 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                 "scene_tags": _dev_rt.get("scene_tags", ["default"]),
                 "alias": _dev_rt.get("alias", "")})
 
-    devices = [d for d in devices if d.get("runtimes") or (d.get("credential_id", 0) > 0 and d.get("credential_status") == "active")]
+    devices = [d for d in devices if d.get("runtimes") or (d.get("credential_id", 0) > 0 and (
+        d.get("credential_status") == "active" or bool(d.get("credential_rejected_at"))))]
 
     for d in devices:
         if _mounts_to(0, None, d.get("device_name", "")):
@@ -2079,8 +2229,11 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         ("local" if d.get("credential_id") == 0 else (d.get("scope") or "global"))
         for d in devices
     ))
+    _dev_type_engines = None
+    from src.domains.runtime.engine.descriptor import get_registry as _get_engine_registry
+    _dev_type_engines = _get_engine_registry().device_type_engines()
     _avail_types = list(set(
-        _t for d in devices for _t in _device_engine_types(d)
+        _t for d in devices for _t in _device_engine_types(d, _dev_type_engines)
     ))
 
     if range:
@@ -2103,7 +2256,7 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         )]
 
     facets = {
-        "types": sorted({t for d in devices for t in _device_engine_types(d) if t}),
+        "types": sorted({t for d in devices for t in _device_engine_types(d, _dev_type_engines) if t}),
         "scenes": sorted({s for d in devices for r in d.get("runtimes", [])
                           for s in (r.get("scene_tags") or []) if s}),
         "tags": sorted({t for d in devices for r in d.get("runtimes", [])
@@ -2146,9 +2299,14 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
             "archive_policy": archive_policy,
             "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
 
-def _device_engine_types(d: dict) -> list:
-    from src.domains.runtime.engine.descriptor import get_registry
-    _engines = get_registry().device_type_engines()
+def _device_engine_types(d: dict, engines: list | None = None) -> list:
+    """从设备的引擎列表派生引擎类型标签（与前端 _availTypes 的 includes 判定一致）。
+    [B3 点 7] 清单经 registry.device_type_engines() descriptor 派生（原手抄
+    _KNOWN 5 家元组）；includes 历史名扫描留代码。"""
+    if engines is None:
+        from src.domains.runtime.engine.descriptor import get_registry
+        engines = get_registry().device_type_engines()
+    _engines = engines
     found = []
     for rt in d.get("runtimes", []):
         n = (rt.get("name") or "").lower()
@@ -2194,8 +2352,8 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
 
 
 def _visible_runtime(rid: int, user: dict, repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
-                                include_archived=1)
+    result = _get_agent_runtimes_impl(user=user, page=1, page_size=0, scope="", repo=repo,
+                                      include_archived=1, include_devices=False, only_id=rid)
     return next((rt for rt in result.get("runtimes", []) if rt.get("id") == rid), None)
 
 

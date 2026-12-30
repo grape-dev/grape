@@ -1,3 +1,8 @@
+"""Runtime 域公共出口。
+
+数值来源（B2 台账）：
+- CREDENTIAL_REJECT_REASON_MAX_CHARS（GRAPE_CREDENTIAL_REJECT_REASON_MAX_CHARS）：未配置/非法=不截断；来源=五源登记：<undecided: 缺 credential_reject_reason 字段消费方展示长度约束>；待决策占位，非最终策略值；env 配置正整数时按该长度截断；登记见 docs/issue-8051/pending-values.md。
+"""
 from __future__ import annotations
 from src.kernel.config import log
 
@@ -30,6 +35,31 @@ from src.domains.runtime.search_sql import (
     events_search_clause,
     global_event_query,
 )
+
+ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS = "GRAPE_CREDENTIAL_REJECT_REASON_MAX_CHARS"
+
+
+def _credential_reject_reason_max_chars() -> int | None:
+    """Optional positive cap for stored reject reason; unset means no truncation.
+
+    B2 pending value (docs/issue-8051/pending-values.md): no unsourced numeric
+    default enters runtime behaviour. Configure the env var explicitly to bound
+    the stored text.
+    """
+    raw = (os.environ.get(ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning(f"{ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS}={raw!r} not integer; "
+                    "keeping full reject reason (pending measurement)")
+        return None
+    if value <= 0:
+        log.warning(f"{ENV_CREDENTIAL_REJECT_REASON_MAX_CHARS}={value} must be positive; "
+                    "keeping full reject reason (pending measurement)")
+        return None
+    return value
 
 
 def restore_device_state_by_id_cursor(c, credential_id: int, now: str) -> int:
@@ -108,6 +138,12 @@ def reject_pull_credential(request, token: str, reason: str,
         log.debug(f"pull credential reject diagnostics unavailable: {_ie}")
     credential_id = int(row[0]) if row else 0
     credential_status = str(row[3] or "") if row else ""
+    if credential_id:
+        try:
+            record_credential_reject_state(credential_id, reason)
+        except Exception as _se:
+            log.warning(f"pull credential reject state persist failed: "
+                        f"{type(_se).__name__}: {_se}")
     outcome = _gate.record_failure(ip, fp, _path, peer=_peer_ip(request))
     if outcome.log_line:
         log.warning(outcome.log_line + f" pull reason={reason} hash8={hash8}"
@@ -920,6 +956,102 @@ def list_credential_rows() -> list[tuple]:
     with _any_cursor() as c:
         c.execute(f"SELECT {cols} FROM runtime_credentials")
         return [tuple(r) for r in c.fetchall()]
+
+
+def list_credential_reject_states() -> dict[int, dict[str, str]]:
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT id, credential_rejected_at, credential_reject_reason, "
+                "credential_state_reset_at FROM runtime_credentials")
+            out = {}
+            for r in c.fetchall() or []:
+                out[int(r[0])] = {
+                    "credential_rejected_at": str(r[1] or ""),
+                    "credential_reject_reason": str(r[2] or ""),
+                    "credential_state_reset_at": str(r[3] or ""),
+                }
+            return out
+    except Exception as e:
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.warning(f"list_credential_reject_states unavailable "
+                        f"(schema missing reject-state columns): {e}")
+        else:
+            log.warning(f"list_credential_reject_states failed: "
+                        f"{type(e).__name__}: {e}")
+        return {}
+
+
+def record_credential_reject_state(credential_id: int, reason: str,
+                                   *, now_iso: str = "") -> bool:
+    try:
+        cid = int(credential_id or 0)
+    except (TypeError, ValueError):
+        return False
+    if cid <= 0:
+        return False
+    from datetime import datetime, timezone
+
+    now = str(now_iso or "").strip() or datetime.now(timezone.utc).isoformat()
+    why = str(reason or "rejected")
+    _max_chars = _credential_reject_reason_max_chars()
+    if _max_chars is not None:
+        why = why[:_max_chars]
+    try:
+        with _any_cursor(write=True) as c:
+            c.execute(
+                "UPDATE runtime_credentials SET credential_rejected_at=?, "
+                "credential_reject_reason=? WHERE id=? AND "
+                "(credential_rejected_at IS NULL OR credential_rejected_at='' "
+                "OR credential_reject_reason<>?)",
+                (now, why, cid, why))
+            return True
+    except Exception as e:
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.warning(f"record_credential_reject_state skipped "
+                        f"(schema missing reject-state columns): cid={cid}: {e}")
+        else:
+            log.warning(f"record_credential_reject_state failed: cid={cid}: "
+                        f"{type(e).__name__}: {e}")
+        return False
+
+
+def reset_credential_reject_state(credential_id: int,
+                                  *, now_iso: str = "") -> dict | None:
+    try:
+        cid = int(credential_id or 0)
+    except (TypeError, ValueError):
+        return None
+    if cid <= 0:
+        return None
+    from datetime import datetime, timezone
+
+    now = str(now_iso or "").strip() or datetime.now(timezone.utc).isoformat()
+    with _any_cursor(write=True) as c:
+        row = c.execute(
+            "SELECT id, name, status, device_name, cred_type, platform "
+            "FROM runtime_credentials WHERE id=?", (cid,)).fetchone()
+        if not row:
+            return None
+        credential_uid = ensure_credential_uid(cid, c)
+        c.execute(
+            "UPDATE runtime_credentials SET credential_rejected_at='', "
+            "credential_reject_reason='', credential_state_reset_at=? WHERE id=?",
+            (now, cid))
+    return {
+        "credential_id": cid,
+        "credential_uid": credential_uid,
+        "name": row[1] or "",
+        "status": row[2] or "",
+        "device_name": row[3] or "",
+        "cred_type": (row[4] if len(row) > 4 else "") or "",
+        "platform": (row[5] if len(row) > 5 else "") or "",
+        "credential_rejected_at": "",
+        "credential_reject_reason": "",
+        "credential_state_reset_at": now,
+    }
 
 
 def list_user_credential_rows(owner_name: str) -> list[tuple]:
@@ -2861,7 +2993,9 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            'ensure_issue_card', 'update_issue_card_fields', 'ensure_agent_session', 'update_agent_session_fields', 'delete_agent_sessions', 'update_issue_agent_session_fields', "available", "list_runtimes", "list_runtimes_rows", "get_runtime",
            "task_stats", "append_task_message", "aggregate_counts", "get_skill_by_id",
            "get_skill_content_hash", "count_skills", "latest_task_for_event",
-           "task_brief", "list_credential_rows", "list_repo_credentials", "has_engine_capability", "list_engine_capabilities",
+           "task_brief", "list_credential_rows", "list_credential_reject_states",
+           "record_credential_reject_state", "reset_credential_reject_state",
+           "list_repo_credentials", "has_engine_capability", "list_engine_capabilities",
            "runtime_credentials_visible_rows",
            "list_engine_tags", "query_events", "count_events", "group_events", "get_autopilot_execution", "upsert_engine_capability",
            "delete_engine_capability", "update_engine_capability", "renew_channel_lease", "acquire_channel_lease", "release_channel_lease",
@@ -4558,6 +4692,80 @@ def read_all_any(name: str, params: tuple = ()) -> list[Any]:
     with _any_cursor() as c:
         c.execute(_any_sql(name), params)
         return list(c.fetchall() or [])
+
+
+_BATCH_IN_CHUNK = 200
+
+
+def _coerce_int_id(val) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _chunk_ids(ids) -> list[list[int]]:
+    vals = []
+    for i in ids or ():
+        v = _coerce_int_id(i)
+        if v:
+            vals.append(v)
+    return [vals[i:i + _BATCH_IN_CHUNK] for i in range(0, len(vals), _BATCH_IN_CHUNK)]
+
+
+def runtimes_by_credentials_full(credential_ids) -> dict[int, list[tuple]]:
+    """批量按凭据读引擎行（一次/分块 IN 查询），返回 {credential_id: rows}。"""
+    chunks = _chunk_ids(credential_ids)
+    if not chunks:
+        return {}
+    out: dict[int, list[tuple]] = {}
+    with _any_cursor() as c:
+        for chunk in chunks:
+            marks = ",".join("?" * len(chunk))
+            c.execute(
+                "SELECT credential_id, id, name, version, healthy, installed, status, "
+                "last_seen_at, local_skills, skill_scan_result, worker_version, scene_tags, alias "
+                f"FROM agent_runtimes WHERE credential_id IN ({marks})",
+                tuple(chunk))
+            for r in c.fetchall() or []:
+                out.setdefault(int(r[0]), []).append(tuple(r[1:]))
+    return out
+
+
+def engine_cap_flags_batch(runtime_ids) -> dict[int, list[tuple]]:
+    """批量读引擎启用标签（tag/priority/enabled），返回 {runtime_id: rows}。"""
+    chunks = _chunk_ids(runtime_ids)
+    if not chunks:
+        return {}
+    out: dict[int, list[tuple]] = {}
+    with _any_cursor() as c:
+        for chunk in chunks:
+            marks = ",".join("?" * len(chunk))
+            c.execute(
+                "SELECT runtime_id, tag, priority, enabled FROM engine_capabilities "
+                f"WHERE runtime_id IN ({marks}) AND enabled=1 ORDER BY runtime_id, tag",
+                tuple(chunk))
+            for r in c.fetchall() or []:
+                out.setdefault(int(r[0]), []).append((r[1], r[2], r[3]))
+    return out
+
+
+def engine_cap_tags_sorted_batch(runtime_ids) -> dict[int, list[str]]:
+    """批量读引擎启用标签名（按 tag 排序），返回 {runtime_id: [tag, ...]}。"""
+    chunks = _chunk_ids(runtime_ids)
+    if not chunks:
+        return {}
+    out: dict[int, list[str]] = {}
+    with _any_cursor() as c:
+        for chunk in chunks:
+            marks = ",".join("?" * len(chunk))
+            c.execute(
+                "SELECT runtime_id, tag FROM engine_capabilities "
+                f"WHERE runtime_id IN ({marks}) AND enabled=1 ORDER BY runtime_id, tag",
+                tuple(chunk))
+            for r in c.fetchall() or []:
+                out.setdefault(int(r[0]), []).append(r[1])
+    return out
 
 def named_query_sql(name: str) -> str:
     return _any_sql(name)
@@ -7719,7 +7927,7 @@ def _triage_build_waiting(c, rows, *, now: float, wait_threshold_seconds: int,
             phase = None
         timeline = build_timeline(
             created_at=created_at, serial_wait_since=serial_wait_since,
-            task_started_at=started_at,
+            task_started_at=started_at, status=status,
             first_message_at=first_msgs.get(str(tid), ""),
             now=now)
         waiting.append({
@@ -7962,7 +8170,7 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
                 phase = None
             timeline = build_timeline(
                 created_at=created_at, serial_wait_since=serial_wait_since,
-                task_started_at=started_at,
+                task_started_at=started_at, status=status,
                 first_message_at=_first_message_at(c, tid),
                 now=_now)
             out["waiting"].append({

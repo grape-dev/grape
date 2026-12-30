@@ -54355,8 +54355,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "be4d9858f4",
-  "x-generated-at": "2026-12-30T02:53:03.160861+00:00",
+  "x-source-commit": "892c7eb7a8",
+  "x-generated-at": "2026-12-30T03:19:37.819999+00:00",
   "change_reason": "8142 voice feedback baseline; Issue #7130/#904: autopilot user endpoints user_scope authz",
-  "updated_at": "2026-12-30T02:53:42.617579+00:00"
+  "updated_at": "2026-12-30T03:20:11.430099+00:00"
 }

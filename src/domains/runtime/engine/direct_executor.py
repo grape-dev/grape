@@ -1,5 +1,5 @@
 
-import json, os, threading
+import json, os, threading, time
 
 from concurrent.futures import ThreadPoolExecutor, Future
 
@@ -18,6 +18,23 @@ from src.domains.runtime.engine.repogit import (
     _build_qa_delivery_env,
     record_qa_delivery_env_build_failed,
 )
+
+def _inject_session_token_with_retries(env_extra: dict, reuse_fn, kwargs: dict):
+    from src.domains.runtime.engine.acp_bootstrap import (
+        SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS, SESSION_TOKEN_PREFLIGHT_RETRIES)
+    from src.domains.runtime.engine.service import SESSION_TOKEN_CONTEXT_MISSING
+    diag = reuse_fn(env_extra, **kwargs)
+    for _attempt in range(SESSION_TOKEN_PREFLIGHT_RETRIES):
+        code = diag.get("error_code") if isinstance(diag, dict) else ""
+        if not code or code == SESSION_TOKEN_CONTEXT_MISSING:
+            break
+        env_extra.pop("GRAPE_SESSION_TOKEN", None)
+        time.sleep(SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS)
+        diag = reuse_fn(env_extra, **kwargs)
+    if isinstance(diag, dict) and diag.get("error_code"):
+        env_extra.pop("GRAPE_SESSION_TOKEN", None)
+    return diag
+
 
 def _terminal_side_write(fn, *args, **kwargs):
     try:
@@ -1137,7 +1154,7 @@ if (_delivery_ctx or _pr_num) else "",
                 if task_id:
                     try:
                         from src.domains.runtime.engine.service import fail_task as _fail_svc
-                        _fail_svc(task_id, _svc_msg, exit_code=1)
+                        _fail_svc(task_id, _svc_msg, exit_code=1, error_code=_svc_code)
                     except Exception as _fse:
                         log.warning(f"Exec agent: fail_task for server url missing failed: {_fse}")
                 _fail_event(seq, _svc_msg, diag={
@@ -1185,10 +1202,23 @@ if (_delivery_ctx or _pr_num) else "",
         from src.kernel.config import log as _uid_log
         _uid_log.warning(f"session token owner uid resolve failed: {_uid_e}")
     from src.domains.runtime.engine.service import reuse_or_issue_session_token_safe
-    reuse_or_issue_session_token_safe(
-        env_extra, log_scope="Exec agent", session_key=task_id or f"d_{seq}",
+    _tk_kwargs = dict(
+        log_scope="Exec agent", session_key=task_id or f"d_{seq}",
         repo_key=repo_key, agent_type=agent_type, user_id=_tk_uid,
         task_id=task_id, scope="direct", context_log_level="error")
+    _tk_diag = _inject_session_token_with_retries(
+        env_extra, reuse_or_issue_session_token_safe, _tk_kwargs)
+    if isinstance(_tk_diag, dict) and _tk_diag.get("error_code"):
+        log.warning(f"Exec agent: session token preflight failed after retries: "
+                    f"code={_tk_diag.get('error_code')} task={task_id or seq}")
+    elif env_extra.get("GRAPE_SESSION_TOKEN"):
+        from src.domains.runtime.engine.acp_bootstrap import preflight_acp_session_token
+        from src.kernel.auth_sdk.auth_token import verify_session_token
+        _token_pf = preflight_acp_session_token(env_extra, verify=verify_session_token)
+        if not _token_pf.get("ok"):
+            env_extra.pop("GRAPE_SESSION_TOKEN", None)
+            log.warning(f"Exec agent: session token preflight rejected token: "
+                        f"code={_token_pf.get('error_code')} task={task_id or seq}")
 
     try:
         from src.domains.runtime.engine.session_tmpdir import (

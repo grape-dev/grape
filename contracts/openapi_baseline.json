@@ -49,5 +49,5 @@
     "version"
   ],
   "change_reason": "8142 voice feedback baseline; Issue #7130/#904: autopilot user endpoints user_scope authz",
-  "source_commit": "be4d9858f4"
+  "source_commit": "892c7eb7a8"
 }

@@ -52,6 +52,7 @@ from .aishell_acp import AishellDshACPBackend
 from .mock_acp import MockACPBackend
 from .codearts_acp import CodeArtsACPBackend
 from .sandbox import env_policy
+from ..engine.finish_reason_terms import FINISH_PROVIDER_EMPTY_RESPONSE
 from ..engine.task_env_file import ENV_FILE_GLOB, ENV_FILE_PREFIX, ENV_FILE_VAR, split_task_env
 from ..engine.child_process_ownership import (
     register_popen,
@@ -63,6 +64,11 @@ from ..engine.session_token_env import (
     audit_credential_file_event,
     ensure_auth_file_shell_shim,
     normalize_session_token_env,
+)
+from ..engine.acp_bootstrap import (
+    preflight_acp_session_token,
+    session_token_format_ok,
+    session_token_preflight_required,
 )
 
 _bwrap_fail_notified = False
@@ -225,6 +231,24 @@ _ENGINE_PROMPT_PARAM_RE = re.compile(
     r"|prompt\s+(?:too\s+)?(?:large|exceeds?|max(?:imum)?\s+(?:length|tokens?))",
     re.I)
 _ENGINE_CRASH_SIGNALS = frozenset({"SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE"})
+
+#: 引擎空输出/零文本异常的日志等级与去重窗口。
+#: 该类异常落 ERROR 以便巡检检索；同键窗口内只发一条，否则同一
+#: worker/引擎/分支/退出码的重复事件会淹没巡检。
+ENGINE_ANOMALY_ERROR_CODE = "ENGINE_EXECUTION_ANOMALY"
+_FRAME_STRUCTURED_KEYS = (
+    "error_kind", "error_class", "upstream_gateway",
+    "upstream_http_status", "upstream_retry_attempts", "upstream_retry_max",
+)
+# B2 数值五源（架构守护 MR !4448 复审，Issue #7179）：
+# 五源注释（pending-values 登记：docs/issue-7179/pending-values.md）：
+#   1. 取值来源：本批 executor.py 新增，非既有配置迁移
+#   2. 上游约束：无——本服务自管
+#   3. 影响面：同键异常告警的聚合窗口=值本身（过大同键反复刷屏，过小巡检
+#      采集不到首例之外的事件）
+#   4. 回退路径：env GRAPE_ENGINE_ANOMALY_DEDUP_SECONDS 可覆盖
+#   5. 定案证据：<undecided: 需要同 worker/引擎/分支/退出码异常复发频率实测
+#      来收敛（过大淹没巡检，过小丢失重复信号）>
 ENGINE_ANOMALY_DEDUP_SECONDS = float(
     os.environ.get("GRAPE_ENGINE_ANOMALY_DEDUP_SECONDS", "300") or 300)
 _engine_anomaly_dedup_lock = threading.Lock()
@@ -478,6 +502,102 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
     if side_effects:
         record["side_effects"] = side_effects
     return _bound_diag_record(record)
+
+
+def _merge_completion_counts(first: dict, retry: dict | None = None) -> tuple[int, int]:
+    retry = retry or {}
+    return (int(first.get("text_count") or 0) + int(retry.get("text_count") or 0),
+            int(first.get("tool_count") or 0) + int(retry.get("tool_count") or 0))
+
+
+def _side_effects_from_counts(text_count: int, tool_count: int) -> str:
+    return "unknown" if (text_count > 0 or tool_count > 0) else "none"
+
+
+def _run_once_passthrough(run_once, session_id: str):
+    run_gen = run_once(session_id)
+    done = None
+    for evt_type, data in run_gen:
+        if evt_type == "done":
+            done = data
+        else:
+            yield (evt_type, data)
+    return done
+
+
+def _record_invalid_retry(target, first, *, backend_name: str, retry_outcome: str,
+                          side_effects: str, retry: dict | None = None,
+                          details: dict | None = None, text_count=None,
+                          tool_count=None, retry_attempt=1) -> dict:
+    if text_count is None:
+        text_count = first.get("text_count") or 0
+    if tool_count is None:
+        tool_count = first.get("tool_count") or 0
+    record = engine_anomaly_record(
+        message=(f"{backend_name} invalid completion (exit=0, empty text)"
+                 f" - auto-retry {retry_outcome}"
+                 + (f", side_effects={side_effects}" if side_effects else "")),
+        backend_name=backend_name, exit_code=first.get("exit_code"),
+        parsed_count=first.get("parsed_count"),
+        text_count=text_count, tool_count=tool_count,
+        diagnostics={"stdout_tail": (first.get("stdout_tail")
+                                     or first.get("text") or "")},
+        retry_attempt=retry_attempt, retry_outcome=retry_outcome,
+        side_effects=side_effects)
+    if retry is not None:
+        record["first_text_count"] = int(first.get("text_count") or 0)
+        record["first_tool_count"] = int(first.get("tool_count") or 0)
+        record["retry_text_count"] = int(retry.get("text_count") or 0)
+        record["retry_tool_count"] = int(retry.get("tool_count") or 0)
+        record["retry_exit_code"] = retry.get("exit_code")
+    if details:
+        record.update(details)
+    target["diagnostics"] = list(target.get("diagnostics") or []) + [record]
+    return record
+
+
+def _finalize_atomcode_empty_completion(done: dict, first_invalid: dict, *,
+                                        backend_name: str, label: str,
+                                        retry_done: dict | None,
+                                        retry_outcome: str, side_effects: str,
+                                        text_total: int, tool_total: int) -> None:
+    from src.domains.runtime.engine.provider_check import (
+        extract_upstream_error_details)
+    details = extract_upstream_error_details(
+        " ".join(str(e) for e in (done.get("errors") or []))
+        + " " + (done.get("stderr") or ""))
+    if retry_outcome == "still_failed":
+        done.setdefault("errors", [])
+        log_msg = (f"{label}{backend_name} invalid completion retry failed "
+                   f"(exit={done.get('exit_code')}, side_effects={side_effects})")
+        log_kind = "atomcode_invalid_completion_retry_failed"
+    else:
+        msg = "AtomCode completed without a text response; session preserved"
+        if details:
+            msg += " (" + " ".join(
+                f"{key}={val}" for key, val in sorted(details.items())) + ")"
+        done["exit_code"] = 1
+        done.setdefault("errors", [])
+        if not any("AtomCode completed without a text response" in str(e)
+                   for e in done["errors"]):
+            done["errors"] = list(done["errors"]) + [msg]
+        frame = {"message": msg,
+                 "error_kind": FINISH_PROVIDER_EMPTY_RESPONSE,
+                 "retriable": True}
+        frame.update(details)
+        done.setdefault("error_frames", [])
+        done["error_frames"] = list(done["error_frames"]) + [frame]
+        log_msg = (f"{label}{backend_name} invalid completion still empty after retry, "
+                   f"marking terminal failure (side_effects={side_effects})")
+        log_kind = "atomcode_invalid_completion_result"
+    _record_invalid_retry(
+        done, first_invalid, backend_name=backend_name,
+        retry_outcome=retry_outcome, side_effects=side_effects,
+        retry=retry_done, details=details,
+        text_count=text_total, tool_count=tool_total,
+        retry_attempt=(1 if retry_outcome != "no-retry" else None))
+    log_engine_anomaly(log_msg, backend_name=backend_name,
+                       exit_code=done.get("exit_code"), kind=log_kind)
 
 
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
@@ -2319,6 +2439,8 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     _file_channel = bool(getattr(acp, "task_env_file_channel", False)
                          and callable(getattr(acp, "prepare_env", None)))
     _auth_file_channel = _backend_auth_file_channel(acp)
+    _require_token = session_token_preflight_required(env_extra, event_seq)
+    _strip_ambient_auth_env(env, env_extra, _require_token)
     if _file_channel:
         env_extra, _task_env_items = split_task_env(env_extra)
     if env_extra:
@@ -2380,8 +2502,10 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
-    _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
-                             backend_name=(getattr(backend, "name", "") or ""))
+    # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
+    _auth_contract = _check_auth_env_contract(
+        env, file_channel=_auth_file_channel, label=label,
+        backend_name=(getattr(backend, "name", "") or ""), required=_require_token)
     if _auth_file:
         ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
                                     task_id=str(env.get("GRAPE_TASK_ID") or ""))
@@ -2403,6 +2527,12 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
         return s
 
     try:
+        _gate = _session_preflight_gate(env, _require_token, _auth_contract)
+        if _gate is not None:
+            log.error(f"{label}{getattr(backend, 'name', '') or 'agent'} {_gate['reason']}")
+            yield ("done", _session_preflight_failed_done(
+                session_id, _gate["error_code"], _gate["reason"]))
+            return
         for evt_type, data in acp.stream_execute(
             prompt, cwd, session_id=session_id, env=env,
             max_exec_seconds=max_exec_seconds, agent_label=label,
@@ -2989,6 +3119,45 @@ def _resolve_import_failure_detail(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _apply_pnpm_store_env_contract(env: dict, *, label: str = "",
+                                   backend_name: str = "", event_seq: int = 0) -> dict:
+    """会话可写 pnpm store 注入 + 启动探活（Issue #7600）。
+
+    pnpm 默认存储根是 ``$PNPM_HOME/store``（未设时 ``~/.local/share/pnpm/store``），worker
+    上该挂载只读，`pnpm -r typecheck|test` 首次 mkdir 即 ENOENT 全批失败。任务暂存目录可写
+    且随会话清理，故按 setdefault 语义把 store/home 落到那里：显式 ``env_extra`` 值一律保留。
+    探活不可写 → 结构化告警 + 降级提示（fail-open，不阻断任务）。
+    """
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import (
+            inject_pnpm_store_env, probe_pnpm_store,
+        )
+        from src.domains.runtime.engine.dependency_check import (
+            PNPM_STORE_READONLY_DEGRADE_HINT,
+        )
+    except Exception as exc:  # noqa: BLE001 - 契约模块缺失不阻断任务
+        log.warning(f"{label}runtime env contract: pnpm store contract import failed "
+                    f"(backend={backend_name or '-'}): {exc}")
+        return env
+    try:
+        inject_pnpm_store_env(env)
+    except Exception as exc:  # noqa: BLE001 - 注入失败不阻断任务
+        log.warning(f"{label}runtime env contract: pnpm store inject failed "
+                    f"(backend={backend_name or '-'}): {exc}")
+    try:
+        _probe = probe_pnpm_store(env)
+    except Exception as exc:  # noqa: BLE001 - 探活失败不阻断任务
+        log.warning(f"{label}runtime env contract: pnpm store probe failed "
+                    f"(backend={backend_name or '-'}): {exc}")
+        return env
+    if not _probe.get("readonly"):
+        return env
+    log.warning(f"{label}runtime env contract: pnpm store not writable "
+                f"(seq={event_seq or '-'} store={_probe.get('path') or '?'} "
+                f"reason={_probe.get('reason') or 'read-only'} backend={backend_name or '-'}); "
+                f"task continues fail-open. {PNPM_STORE_READONLY_DEGRADE_HINT}")
+    return env
+
 
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
@@ -3002,7 +3171,9 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     - GRAPE_WORK_BRANCH 缺失/不一致时以场景声明为准补齐并显式告警（Issue #6419，
       见 ``_injected_wb``/``_declared_wb`` 一致性校验；查询故障经 strict=True 上抛）；
     - REPO_FULL_NAME/REPO_OWNER/REPO_NAME 逐变量 setdefault 补齐（derive_repo_identity
-      同源派生，不再以 REPO_OWNER 存在性为整块闸门）。
+      同源派生，不再以 REPO_OWNER 存在性为整块闸门）；
+    - pnpm store/home 按 setdefault 落到会话暂存目录并当场探活可写性（Issue #7600，
+      见 ``_apply_pnpm_store_env_contract``；不属于下方缺失评级集合）。
     - GRAPE_AUTH_READY 不在本函数推导：就绪标记统一由装配入口在凭据就绪后发布
       （``_publish_auth_ready``），避免同一判据多处实现、语义分叉（#6562）。
     任一必需变量仍缺失 → WARNING（只列变量名 + 引擎/agent 标签，不打印值），不阻断；
@@ -3111,6 +3282,8 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     _fill_repo_identity_env(env, repo_key=repo_key, label=label,
                             backend_name=backend_name,
                             converge=not _is_chat_context)
+    _apply_pnpm_store_env_contract(env, label=label, backend_name=backend_name,
+                                   event_seq=event_seq)
     _scope = _runtime_contract_scope(env, event_type, agent_type=_agent_type,
                                      label_kind=_runtime_label_kind(label))
     _missing, _skipped = _grade_contract_vars(env, _scope, _not_applicable,
@@ -3213,6 +3386,10 @@ def _persist_env_visibility(state: dict, backend_name: str = "") -> dict:
                 "verdict": state.get("verdict", "unknown"),
                 "backend": backend_name or "",
                 "at": int(time.time())}
+    if state.get("warning"):
+        reported["warning"] = str(state.get("warning"))
+    if state.get("missing"):
+        reported["missing"] = list(state.get("missing") or [])
     try:
         import re as _re
         base = os.environ.get("GRAPE_WORKER_CONFIG_DIR") or os.path.expanduser("~/.grape")
@@ -3247,10 +3424,33 @@ def _persist_env_visibility(state: dict, backend_name: str = "") -> dict:
     return reported
 
 
+def _strip_ambient_auth_env(env: dict, env_extra: dict | None,
+                            require_token: bool) -> None:
+    if env_extra is not None or require_token:
+        for key in ("GRAPE_SESSION_TOKEN", "GRAPE_AUTH_FILE", "GRAPE_AUTH_READY"):
+            env.pop(key, None)
+
+
 def _check_auth_env_contract(env: dict, *, file_channel: bool = False,
-                             label: str = "", backend_name: str = "") -> dict:
+                             label: str = "", backend_name: str = "",
+                             required: bool = False) -> dict:
+    """认证就绪的对外契约自检。
+
+    - 通道按后端形态判定：file 通道必须有 ``GRAPE_AUTH_FILE``；env 通道必须有
+      ``GRAPE_SESSION_TOKEN`` 且通过统一格式判据；
+    - ``GRAPE_AUTH_READY`` 必须为 ``1``（由唯一发布点 ``_publish_auth_ready`` 保证）；
+    - ``required=True`` 时缺失/无效会携带 ``warning``/``missing`` 并告警，且该结果
+      与 ``_session_preflight_gate`` 共同决定 ACP 会话是否启动。
+
+    返回诊断字典（供指标/探针消费）；不满足时 WARNING（只列变量名与引擎，不打印值）。
+    """
     channel_var = "GRAPE_AUTH_FILE" if file_channel else "GRAPE_SESSION_TOKEN"
-    channel_ok = bool((env.get(channel_var) or "").strip())
+    _channel_raw = str(env.get(channel_var) or "").strip()
+    channel_ok = bool(_channel_raw) if file_channel else session_token_format_ok(_channel_raw)
+    # 本任务到底有没有被签发凭据。父 env 的三样东西都算「签发了」的证据：
+    #   · env 通道：GRAPE_SESSION_TOKEN（dsh 只在子进程里 scrub，父进程仍可见）；
+    #   · file 通道：GRAPE_AUTH_FILE（0600 文件路径）+ GRAPE_AUTH_READY=1。
+    # 判据写成显式三通道，别再依赖「父 env 一定留着 token」这条隐式契约（QA HR-1）。
     ready = (env.get("GRAPE_AUTH_READY") or "").strip() == "1"
     has_credential = bool((env.get("GRAPE_SESSION_TOKEN") or "").strip()) or (
         bool(file_channel) and (bool((env.get("GRAPE_AUTH_FILE") or "").strip()) or ready))
@@ -3263,11 +3463,35 @@ def _check_auth_env_contract(env: dict, *, file_channel: bool = False,
     elif not channel_ok:
         verdict = "fail"
     else:
-        verdict = "unknown"
+        verdict = "unknown"   # 有文件但 READY 未发布 = 发布点异常，不据此隔离整机
+    warning = ""
+    missing_value = ""
+    if not channel_ok:
+        missing_value = channel_var
+        if required or has_credential:
+            if channel_var == "GRAPE_SESSION_TOKEN":
+                warning = ("session_token_invalid" if _channel_raw
+                           else "session_token_missing")
+            else:
+                warning = "auth_file_missing"
+    elif not ready:
+        missing_value = "GRAPE_AUTH_READY"
+        if required or has_credential:
+            warning = "auth_ready_missing"
     state = {"channel": channel_var, "channel_ok": channel_ok, "ready": ready,
              "verdict": verdict}
+    if warning:
+        state["warning"] = warning
+        if warning != "session_token_invalid":
+            state["missing"] = [missing_value]
     state = _persist_env_visibility(state, backend_name)
-    if state.get("verdict") == "ok":
+    if state.get("verdict") == "ok" and not warning:
+        return state
+    if warning:
+        log.warning(f"{label}auth env contract alert (backend={backend_name or '-'}, "
+                    f"channel={channel_var}, channel_ok={channel_ok}, ready={ready}, "
+                    f"missing={missing_value}, warning={warning}, "
+                    f"verdict={state.get('verdict')})")
         return state
     _log = log.warning if state.get("verdict") == "fail" else log.debug
     _log(f"{label}auth env contract not ok (backend={backend_name or '-'}, "
@@ -3326,8 +3550,10 @@ def _publish_auth_ready(env: dict, *, cwd: str = "", file_channel: bool = False,
             ready, reason = False, "file_unusable"
         _channel = "file"
     else:
-        ready = bool((env.get("GRAPE_SESSION_TOKEN") or "").strip())
-        reason, _channel = ("ok" if ready else "no_token"), "env"
+        _token = str(env.get("GRAPE_SESSION_TOKEN") or "").strip()
+        ready = session_token_format_ok(_token)
+        reason = "ok" if ready else ("invalid_token" if _token else "no_token")
+        _channel = "env"
     if ready:
         env["GRAPE_AUTH_READY"] = "1"
     log.debug(f"{label}auth-ready channel={_channel} ready={ready} reason={reason}")
@@ -3454,6 +3680,42 @@ def _policy_denied_done(session_id: str, message: str,
     }
 
 
+def _session_preflight_failed_done(session_id: str, error_code: str, reason: str) -> dict:
+    return {
+        "exit_code": 1,
+        "text": "",
+        "_error": reason,
+        "_error_code": error_code,
+        "error_code": error_code,
+        "errors": [reason],
+        "diagnostics": [{"message": reason, "error_code": error_code, "synthetic": True}],
+        "stderr": "",
+        "oc_session_id": session_id or "",
+    }
+
+
+def _session_preflight_gate(env: dict, required: bool,
+                            auth_contract: dict) -> dict | None:
+    """ACP/会话启动门禁：与 direct 共用 preflight 判官，但不在 worker 侧做查表校验。
+
+    worker 可能运行在独立主机且不持有服务端 session_api_tokens 存储；token 有效期与
+    轮换已由服务端 /env 同步（sync_task_session_token renew_window）保证，worker 只校验
+    注入令牌的格式与认证通道就绪。direct 在本地凭据库可用时额外汇总 verify_session_token。
+    """
+    if not required:
+        return None
+    preflight = preflight_acp_session_token(env)
+    if (preflight.get("ok")
+            and auth_contract.get("channel_ok") and auth_contract.get("ready")):
+        return None
+    code = preflight.get("error_code") or "AUTH_CHANNEL_NOT_READY"
+    reason = preflight.get("reason")
+    if not reason:
+        reason = (f"会话认证通道未就绪（channel_ok={auth_contract.get('channel_ok')}, "
+                  f"ready={auth_contract.get('ready')}），已阻止启动会话")
+    return {"error_code": code, "reason": reason}
+
+
 def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                        event_type: str = "", backend_name: str = "",
                        account: str = "", user_id: int = 0,
@@ -3517,6 +3779,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     _task_env_items: dict = {}
     if _file_channel:
         env_extra, _task_env_items = split_task_env(env_extra)
+    _require_token = session_token_preflight_required(env_extra, event_seq)
+    _strip_ambient_auth_env(env, env_extra, _require_token)
     if env_extra:
         env.update(env_extra)
     if _file_channel:
@@ -3585,8 +3849,16 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
-    _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
-                             backend_name=(getattr(backend, "name", "") or ""))
+    # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
+    _auth_contract = _check_auth_env_contract(
+        env, file_channel=_auth_file_channel, label=label,
+        backend_name=(getattr(backend, "name", "") or ""), required=_require_token)
+    _gate = _session_preflight_gate(env, _require_token, _auth_contract)
+    if _gate is not None:
+        log.error(f"{label}{getattr(backend, 'name', '') or 'agent'} {_gate['reason']}")
+        yield ("done", _session_preflight_failed_done(
+            session_id, _gate["error_code"], _gate["reason"]))
+        return
 
     _guard_path = _attach_session_tmpdir_guard(env, cwd, label)
     if _guard_path and _auth_state is not None:
@@ -3882,34 +4154,60 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
     _invalid_done = _is_invalid_completion(done)
 
-    def _record_invalid_retry(target, first, *, retry_outcome, side_effects):
-        record = engine_anomaly_record(
-            message=(f"{backend.name} invalid completion (exit=0, empty text) - "
-                     f"auto-retry {retry_outcome}"
-                     + (f", side_effects={side_effects}" if side_effects else "")),
-            backend_name=backend.name, exit_code=first.get("exit_code"),
-            parsed_count=first.get("parsed_count"),
-            text_count=first.get("text_count"),
-            tool_count=first.get("tool_count"),
-            diagnostics=_engine_diag_fields(
-                first,
-                stdout_tail=(first.get("stdout_tail") or first.get("text") or ""),
-                engine_failure_category=ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
-                engine_failure_action=ENGINE_FAILURE_ACTION_RETRY_ONCE),
-            retry_attempt=1, retry_outcome=retry_outcome,
-            side_effects=side_effects)
-        target.setdefault("diagnostics", [])
-        target["diagnostics"] = list(target["diagnostics"]) + [record]
-
     if _invalid_done and not session_missing:
-        if backend.name == "atomcode":
-            done["exit_code"] = 1
-            done.setdefault("errors", []).append("AtomCode completed without a text response; session preserved")
-            _record_engine_exit_for(done)
-            yield ("done", done)
-            return
         _tc = done.get("text_count") or 0
         _kc = done.get("tool_count") or 0
+        if backend.name == "atomcode":
+            _first_invalid = done
+            _retry_outcome = "no-retry"
+            _retry_done = None
+            _text_total = _tc
+            _tool_total = _kc
+            _side_effects = _side_effects_from_counts(_text_total, _tool_total)
+            _recovered = False
+            if _tc == 0 and _kc == 0:
+                log_engine_anomaly(
+                    f"{label}{backend.name} invalid completion: exit=0 with 0 text/0 tool, "
+                    f"retrying once with session preserved",
+                    backend_name=backend.name, exit_code=0,
+                    kind="atomcode_invalid_completion_retry")
+                _retry_session = done.get("oc_session_id") or session_id
+                _retry_outcome = "error"
+                _side_effects = "unknown"
+                _retry_done = yield from _run_once_passthrough(
+                    _run_once, _retry_session)
+                if _retry_done is not None:
+                    _still_invalid = _is_invalid_completion(_retry_done)
+                    _retry_failed = _retry_done.get("exit_code", 0) != 0
+                    _recovered = (not _still_invalid) and not _retry_failed
+                    _retry_outcome = ("recovered" if _recovered
+                                      else ("still_invalid" if _still_invalid
+                                            else "still_failed"))
+                    _text_total, _tool_total = _merge_completion_counts(
+                        _first_invalid, _retry_done)
+                    _side_effects = _side_effects_from_counts(
+                        _text_total, _tool_total)
+                    done = _retry_done
+            if _recovered:
+                _record_invalid_retry(
+                    done, _first_invalid, backend_name=backend.name,
+                    retry_outcome=_retry_outcome,
+                    side_effects=_side_effects,
+                    retry=_retry_done,
+                    text_count=_text_total, tool_count=_tool_total)
+                done.setdefault("errors", [])
+                done["errors"] = list(done["errors"]) + [
+                    "recovered after AtomCode empty completion auto-retry "
+                    "(session preserved)"]
+                yield ("done", done)
+                return
+            _finalize_atomcode_empty_completion(
+                done, _first_invalid, backend_name=backend.name, label=label,
+                retry_done=_retry_done, retry_outcome=_retry_outcome,
+                side_effects=_side_effects, text_total=_text_total,
+                tool_total=_tool_total)
+            yield ("done", done)
+            return
         _first_invalid = done
         if _tc == 0:
             _side_effects = "unknown" if _kc > 0 else "none"
@@ -3928,6 +4226,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 _still_invalid = _is_invalid_completion(done3)
                 _outcome = "still_invalid" if _still_invalid else "recovered"
                 _record_invalid_retry(done3, _first_invalid,
+                                      backend_name=backend.name,
                                       retry_outcome=_outcome,
                                       side_effects=_side_effects)
                 if _still_invalid:
@@ -4213,8 +4512,10 @@ def _run_once_stream(ctx):
         if isinstance(entry, dict):
             text = _redact(str(entry.get("message") or ""), ctx._tokens)
             ctx.frame: dict = {"message": text}
-            if entry.get("error_kind"):
-                ctx.frame["error_kind"] = str(entry["error_kind"])
+            for _key in _FRAME_STRUCTURED_KEYS:
+                _val = entry.get(_key)
+                if _val is not None and str(_val).strip():
+                    ctx.frame[_key] = _val
             if entry.get("retriable"):
                 ctx.frame["retriable"] = True
         else:

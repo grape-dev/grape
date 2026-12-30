@@ -47,6 +47,15 @@ _WORKSPACE_MISSING_DEGRADE_HINT = (
     "workspace git dir is missing (the worktree was never created). This is not a "
     "read-only session: provision a preset worktree with a valid .git, or rebuild the "
     "workspace before running git/build commands (Issue #3482).")
+# Issue #7600：pnpm store 不可写只告警不阻断（fail-open）——仅影响 Node 依赖安装，
+# 且业务侧可用 --config.store-dir 指到可写路径；阻断会误伤同一机器上的非 Node 任务。
+# 探活在任务 env 装配阶段（executor）触发并引用这条降级提示，故公开导出。
+PNPM_STORE_READONLY_DEGRADE_HINT = (
+    "pnpm store is not writable, so `pnpm install` / `pnpm -r typecheck|test` would fail "
+    "with `ENOENT mkdir .../pnpm/store` or `Read-only file system`. Degradation: pass "
+    "`--config.store-dir=<writable path>` (or export pnpm_config_store_dir=<writable path>, "
+    "npm_config_store_dir=<writable path> for older toolchains); the task env normally "
+    "points it at <TASK_TMPDIR>/pnpm-store (Issue #7600).")
 
 ENV_NATIVE_BINARY_TARGETS = "GRAPE_NATIVE_BINARY_TARGETS"
 ENV_NATIVE_ARCH_CHECK_HOME = "GRAPE_NATIVE_ARCH_CHECK_HOME"
