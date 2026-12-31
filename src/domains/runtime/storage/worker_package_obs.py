@@ -335,6 +335,16 @@ def _op_timer(op: str):
             pass
 
 
+@contextmanager
+def _obs_timer(op: str, target: str, attrs: dict | None = None):
+    from src.kernel.otel import external_call_span
+    payload = {"obs.op": op, "obs.key": target}
+    payload.update(attrs or {})
+    with external_call_span("obs", f"{op} {target}", payload):
+        with _op_timer(op):
+            yield
+
+
 def _observe_success(op: str, key: str, *, status: int, request_id: str,
                      elapsed: float, extra: str = "") -> None:
     suffix = f" {extra}" if extra else ""
@@ -362,7 +372,7 @@ def get_object_bytes(cfg: WorkerPackageObsConfig, client, key: str):
     full = _full_key(cfg, key)
     op = "get"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, full):
         try:
             resp = client.getObject(cfg.bucket, full, loadStreamInMemory=True)
         except Exception as exc:
@@ -405,7 +415,7 @@ def head_object(cfg: WorkerPackageObsConfig, client, key: str) -> bool:
     full = _full_key(cfg, key)
     op = "get"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, full):
         try:
             resp = client.headObject(cfg.bucket, full)
         except Exception as exc:
@@ -444,7 +454,7 @@ def put_bytes(cfg: WorkerPackageObsConfig, client, key: str, data: bytes) -> str
     full = _full_key(cfg, key)
     op = "put"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, full, {"obs.size": len(data)}):
         try:
             resp = client.putObject(cfg.bucket, full, data)
         except Exception as exc:
@@ -472,7 +482,7 @@ def put_file(cfg: WorkerPackageObsConfig, client, key: str, path: str) -> str:
     full = _full_key(cfg, key)
     op = "put_file"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, full):
         try:
             resp = client.putFile(cfg.bucket, full, path)
         except Exception as exc:
@@ -500,7 +510,7 @@ def download_to_file(cfg: WorkerPackageObsConfig, client, key: str, path: str) -
     full = _full_key(cfg, key)
     op = "get_file"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, full):
         try:
             resp = client.getObject(cfg.bucket, full, downloadPath=path)
         except Exception as exc:
@@ -539,7 +549,7 @@ def list_objects(cfg: WorkerPackageObsConfig, client, prefix: str) -> list[dict]
     full_prefix = _full_key(cfg, prefix)
     op = "list"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, full_prefix):
         while True:
             kwargs = {"prefix": full_prefix}
             if marker:
@@ -596,7 +606,7 @@ def delete_object(cfg: WorkerPackageObsConfig, client, key: str) -> bool:
     full = _full_key(cfg, key)
     op = "delete"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, full):
         try:
             resp = client.deleteObject(cfg.bucket, full)
         except Exception as exc:
@@ -639,7 +649,7 @@ def signed_get_url(cfg: WorkerPackageObsConfig, client, key: str,
     full = _full_key(cfg, key)
     op = "sign"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, full):
         try:
             resp = client.createSignedUrl("GET", cfg.bucket, full, expires=exp)
         except WorkerPackageUnavailable:
@@ -671,7 +681,7 @@ def open_object_stream(url: str, timeout: float = 60.0):
     import urllib.request
     op = "get_file"
     started = time.monotonic()
-    with _op_timer(op):
+    with _obs_timer(op, "proxy-url", {"obs.mode": "proxy"}):
         try:
             resp = urllib.request.urlopen(url, timeout=timeout)
         except Exception as exc:

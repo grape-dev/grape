@@ -4394,6 +4394,14 @@ def _obs_package_source_enabled() -> bool:
         return False
 
 
+def _obs_unavailable_503(message: str, reason: str) -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={"code": 503, "message": message, "reason": reason},
+        headers={"Retry-After": "60"},
+    )
+
+
 def _serve_obs_worker_package(route: str):
     from src.domains.runtime.storage import worker_package_obs as wpo
     try:
@@ -4403,29 +4411,16 @@ def _serve_obs_worker_package(route: str):
         url = wpo.signed_get_url(cfg, client, entry["key"])
     except wpo.WorkerPackageUnavailable as err:
         wpo.record_download(503, route=route, reason=err.reason)
-        raise HTTPException(
-            status_code=503,
-            detail={"code": 503, "message": err.message, "reason": err.reason},
-            headers={"Retry-After": "60"},
-        )
+        raise _obs_unavailable_503(err.message, err.reason)
     except wpo.WorkerPackageConfigError as err:
         wpo.record_download(503, route=route, reason=wpo.REASON_OBS_UNAVAILABLE)
-        raise HTTPException(
-            status_code=503,
-            detail={"code": 503, "message": str(err),
-                    "reason": wpo.REASON_OBS_UNAVAILABLE},
-            headers={"Retry-After": "60"},
-        )
+        raise _obs_unavailable_503(str(err), wpo.REASON_OBS_UNAVAILABLE)
     if wpo.proxy_fallback_enabled():
         try:
             stream = wpo.open_object_stream(url)
         except wpo.WorkerPackageUnavailable as err:
             wpo.record_download(503, route=route, reason=err.reason)
-            raise HTTPException(
-                status_code=503,
-                detail={"code": 503, "message": err.message, "reason": err.reason},
-                headers={"Retry-After": "60"},
-            )
+            raise _obs_unavailable_503(err.message, err.reason)
         wpo.record_proxy_download(
             route=route, version=entry["version"], sha256=entry["sha256"],
             size=entry["size"], source=entry["source"])
