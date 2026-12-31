@@ -36,12 +36,16 @@ def test_all_time_cohort_counts_issues_older_than_thirty_days():
         window=_window(now),
         open_age_ge2_days=2,
         open_age_ge7_days=7,
+        monthly_window_days=30,
+        monthly_future_skew_days=1,
     )
     flags = rp._IssueFlags()
     rp._issue_flags_for_pool({old, new}, ctx, flags, record_pr=True, record_monthly=True)
     metrics = rp._flags_to_metrics(flags)
-    assert flags.cohort == {old, new}
-    assert metrics["monthly_total"] == 2
+    assert flags.cohort == {new}
+    assert flags.all_time_cohort == {old, new}
+    assert metrics["monthly_total"] == 1
+    assert metrics["all_time_total"] == 2
     assert metrics["open_ge7d"] == 1
 
 

@@ -5,7 +5,7 @@
 - VCS_MAX_PAGES=200、VCS_TIMEOUT=30、VCS_ERROR_MAX_LEN=500
 - EVENT_PAGE_SIZE=500、EVENT_MAX_ROWS=5000、EVENT_LOOKBACK_DAYS=2
 - OPEN_AGE_GE2_DAYS=2、OPEN_AGE_GE7_DAYS=7
-- 总需求数/闭环率/垃圾率为「全部时间」口径（池内全部在 VCS 可见的 issue，不设时间窗）
+- 全部时间口径通过 `all_time_*` 字段输出；原 `monthly_*` / `close_rate` / `garbage_rate` 兼容期内保持 30 天创建窗口口径
 - BATCH_PR_THRESHOLD=10
 - REFRESH_LOCK_TTL=600，刷新期间心跳续约，锁丢失时停止写入
 
@@ -13,7 +13,11 @@
 - ACCESS_TRIGGER_SEC 默认 1800s：来源=显式业务需求（访问触发刷新默认 30 分钟）；上下界 30..86400 沿用既有 ACCESS_TRIGGER_SEC 约束；env OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC 可覆盖。
 - FORCE_MIN_INTERVAL_SEC 默认 600s：来源=显式业务需求（手动刷新 10 分钟冷却）；上下界 30..86400 对齐 ACCESS_TRIGGER_SEC；env OBS_REPO_PIPELINE_FORCE_MIN_INTERVAL_SEC 可覆盖。
 
-公开 API 兼容：`thresholds.monthly_window_days` 仅作为已废弃兼容键保留，值固定为 null（全周期口径不再使用月度窗口阈值）。
+公开 API 兼容（并行口径）：
+- `monthly_total` / `monthly_closed` / `monthly_garbage` / `close_rate` / `garbage_rate` 沿用 30 天创建窗口口径，
+  `thresholds.monthly_window_days` 继续返回整数（默认 30），兼容期内取值与类型不变。
+- 全部时间口径以新字段 `all_time_total` / `all_time_closed` / `all_time_garbage` / `all_time_close_rate` /
+  `all_time_garbage_rate` 并行输出，前端读取新字段；旧字段在兼容期结束后按版本化迁移下线。
 """
 from __future__ import annotations
 
@@ -242,6 +246,14 @@ def _open_age_ge7_days() -> int:
     return _env_int("OBS_REPO_PIPELINE_OPEN_AGE_GE7_DAYS", 7, 0, 365)
 
 
+def _monthly_window_days() -> int:
+    return _env_int("OBS_REPO_PIPELINE_MONTHLY_WINDOW_DAYS", 30, 1, 365)
+
+
+def _monthly_future_skew_days() -> int:
+    return _env_int("OBS_REPO_PIPELINE_MONTHLY_FUTURE_SKEW_DAYS", 1, 0, 30)
+
+
 def _vcs_error_max_len() -> int:
     return _env_int("OBS_REPO_PIPELINE_VCS_ERROR_MAX_LEN", 500, 50, 4000)
 
@@ -279,6 +291,8 @@ class _IssuePoolInputs:
     window: _Window
     open_age_ge2_days: int
     open_age_ge7_days: int
+    monthly_window_days: int
+    monthly_future_skew_days: int
 
 
 @dataclass
@@ -743,6 +757,9 @@ class _IssueFlags:
         self.cohort: Set[int] = set()
         self.monthly_closed: Set[int] = set()
         self.garbage: Set[int] = set()
+        self.all_time_cohort: Set[int] = set()
+        self.all_time_closed: Set[int] = set()
+        self.all_time_garbage: Set[int] = set()
 
 
 def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
@@ -772,19 +789,33 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
             if any(p.get("open") for p in linked):
                 flags.in_flight.add(num)
         if record_monthly:
-            flags.cohort.add(num)
             linked = ctx.prs_by_issue.get(num) or []
             merged_any = any(p.get("merged") for p in linked)
             effective = [p for p in linked
                          if not (p.get("closed_unmerged") and p.get("key") in ctx.batch_keys)]
-            if merged_any and vi.get("state") == "closed":
-                flags.monthly_closed.add(num)
-            elif effective and all(p.get("closed_unmerged") for p in effective):
-                flags.garbage.add(num)
+            closed_ok = merged_any and vi.get("state") == "closed"
+            garbage_ok = bool(effective) and all(p.get("closed_unmerged") for p in effective)
+            flags.all_time_cohort.add(num)
+            if closed_ok:
+                flags.all_time_closed.add(num)
+            elif garbage_ok:
+                flags.all_time_garbage.add(num)
+            if created is not None:
+                cdt = created.astimezone(timezone.utc)
+                mdays = ctx.monthly_window_days
+                skew = ctx.monthly_future_skew_days
+                if (window.now - timedelta(days=mdays) <= cdt
+                        <= window.now + timedelta(days=skew)):
+                    flags.cohort.add(num)
+                    if closed_ok:
+                        flags.monthly_closed.add(num)
+                    elif garbage_ok:
+                        flags.garbage.add(num)
 
 
 def _flags_to_metrics(flags: _IssueFlags) -> Dict[str, Any]:
     denom = len(flags.cohort) - len(flags.garbage)
+    all_time_denom = len(flags.all_time_cohort) - len(flags.all_time_garbage)
     return {
         "today_assigned": 0,
         "open_issues": len(flags.open),
@@ -798,6 +829,13 @@ def _flags_to_metrics(flags: _IssueFlags) -> Dict[str, Any]:
         "close_rate": (len(flags.monthly_closed) / denom) if denom > 0 else None,
         "garbage_rate": (len(flags.garbage) / len(flags.cohort))
         if flags.cohort else None,
+        "all_time_total": len(flags.all_time_cohort),
+        "all_time_closed": len(flags.all_time_closed),
+        "all_time_garbage": len(flags.all_time_garbage),
+        "all_time_close_rate": (len(flags.all_time_closed) / all_time_denom)
+        if all_time_denom > 0 else None,
+        "all_time_garbage_rate": (len(flags.all_time_garbage) / len(flags.all_time_cohort))
+        if flags.all_time_cohort else None,
     }
 
 
@@ -812,6 +850,8 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
     batch_keys = _batch_pr_keys(inputs.vcs_prs)
     ge2 = _open_age_ge2_days()
     ge7 = _open_age_ge7_days()
+    mdays = _monthly_window_days()
+    skew = _monthly_future_skew_days()
     pool_inputs = _IssuePoolInputs(
         platform_map=inputs.platform_map,
         vcs_issue_map=vcs_issue_map,
@@ -820,6 +860,8 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
         window=window,
         open_age_ge2_days=ge2,
         open_age_ge7_days=ge7,
+        monthly_window_days=mdays,
+        monthly_future_skew_days=skew,
     )
     record_pr = kind == "delivery"
     record_monthly = kind == "delivery"
@@ -848,6 +890,9 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
         total_flags.cohort |= flags.cohort
         total_flags.monthly_closed |= flags.monthly_closed
         total_flags.garbage |= flags.garbage
+        total_flags.all_time_cohort |= flags.all_time_cohort
+        total_flags.all_time_closed |= flags.all_time_closed
+        total_flags.all_time_garbage |= flags.all_time_garbage
         metrics = _flags_to_metrics(flags)
         metrics["today_assigned"] = len(today_assigned)
         row = {"scene_id": sid, "name": _scene_name(s), "pool_empty": len(pool_nums) == 0}
@@ -937,7 +982,7 @@ def _thresholds() -> Dict[str, Any]:
     return {
         "open_ge2d_days": _open_age_ge2_days(),
         "open_ge7d_days": _open_age_ge7_days(),
-        "monthly_window_days": None,
+        "monthly_window_days": _monthly_window_days(),
     }
 
 

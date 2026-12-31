@@ -50,10 +50,10 @@
                     <td v-if="hasGe7" :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ num(r.open_ge7d) }}</td>
                     <td>{{ r.in_flight_pr }}</td>
                     <td>{{ r.today_closed }}</td>
-                    <td>{{ r.monthly_total }}</td>
+                    <td>{{ r.all_time_total }}</td>
                     <td>
-                      <span>{{ pct(r.close_rate) }}</span>
-                      <span :class="garbageClass(r.garbage_rate)"> / {{ pct(r.garbage_rate) }}</span>
+                      <span>{{ pct(r.all_time_close_rate) }}</span>
+                      <span :class="garbageClass(r.all_time_garbage_rate)"> / {{ pct(r.all_time_garbage_rate) }}</span>
                     </td>
                   </tr>
                   <tr v-if="!deliveryMain.length" class="rp-emptyrow">
@@ -67,10 +67,10 @@
                     <td v-if="hasGe7">{{ num(deliveryTotal.open_ge7d) }}</td>
                     <td>{{ deliveryTotal.in_flight_pr }}</td>
                     <td>{{ deliveryTotal.today_closed }}</td>
-                    <td>{{ deliveryTotal.monthly_total }}</td>
+                    <td>{{ deliveryTotal.all_time_total }}</td>
                     <td>
-                      <span>{{ pct(deliveryTotal.close_rate) }}</span>
-                      <span :class="garbageClass(deliveryTotal.garbage_rate)"> / {{ pct(deliveryTotal.garbage_rate) }}</span>
+                      <span>{{ pct(deliveryTotal.all_time_close_rate) }}</span>
+                      <span :class="garbageClass(deliveryTotal.all_time_garbage_rate)"> / {{ pct(deliveryTotal.all_time_garbage_rate) }}</span>
                     </td>
                   </tr>
                   <template v-if="deliveryEmpty.length && deliveryEmptyOpen">
@@ -82,10 +82,10 @@
                       <td v-if="hasGe7">{{ num(r.open_ge7d) }}</td>
                       <td>{{ r.in_flight_pr }}</td>
                       <td>{{ r.today_closed }}</td>
-                      <td>{{ r.monthly_total }}</td>
+                      <td>{{ r.all_time_total }}</td>
                       <td>
-                        <span>{{ pct(r.close_rate) }}</span>
-                        <span :class="garbageClass(r.garbage_rate)"> / {{ pct(r.garbage_rate) }}</span>
+                        <span>{{ pct(r.all_time_close_rate) }}</span>
+                        <span :class="garbageClass(r.all_time_garbage_rate)"> / {{ pct(r.all_time_garbage_rate) }}</span>
                       </td>
                     </tr>
                   </template>
