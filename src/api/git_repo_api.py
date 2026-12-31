@@ -3953,6 +3953,51 @@ def _milestone_by_id(milestones, milestone_id):
     return None
 
 
+def _backfill_milestone_payload(number: int, payload: dict, current, *,
+                                needs_full: bool, preserve_state: bool):
+    """Backfill GitCode PATCH required fields / preserved state from the read-back milestone."""
+    if current is None:
+        missing = []
+        if needs_full and "title" not in payload:
+            missing.append("title")
+        if needs_full and "due_on" not in payload:
+            missing.append("due_on")
+        if preserve_state:
+            missing.append("state")
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": (f"更新里程碑 #{number} 需回填 {'/'.join(missing)}，"
+                        f"但读回未找到该里程碑（已删除或当前身份不可见）；"
+                        f"无法补齐上游 PATCH 字段。")})
+    if needs_full and "title" not in payload:
+        title = str(current.get("title") or "").strip()
+        if not title:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": (f"更新里程碑 #{number} 需回填 title，但读回 title 为空"
+                            f"（上游数据异常）；无法补齐上游 PATCH 必填字段。")})
+        payload["title"] = title
+    if needs_full and "due_on" not in payload:
+        current_due = str(current.get("due_on") or "").strip()
+        if not current_due:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": (f"更新里程碑 #{number} 需回填 due_on，但读回 due_on 为空"
+                            f"（该里程碑从未设置截止日）；请显式传 due_on。")})
+        payload["due_on"] = current_due
+    if not preserve_state:
+        return None
+    state = _milestone_state_value(current)
+    if not state:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": (f"更新里程碑 #{number} 需回填 state 以保留既有状态，"
+                        f"但读回 state={current.get('state')!r} 缺失或非法；"
+                        f"无法保证省略 state 不改动状态，请检查该里程碑或显式传 state。")})
+    payload["state"] = state
+    return state
+
+
 def _verify_milestone_writeback(owner: str, repo: str, user: dict, p: str,
                                 resp, target_due: str, *, number=None,
                                 expected_state=None):
@@ -4190,48 +4235,10 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
     preserved_state = None
     if needs_full or preserve_state:
         items = _milestone_readback(owner, repo, user, p, number,
-                                    purpose=f"{p} PATCH 必填字段回填失败（update_milestone）")
+                                    purpose=f"{p} PATCH 里程碑读回失败（update_milestone）")
         current = _locate_milestone(items, number) if items else None
-        if current is None:
-            _missing = []
-            if needs_full and "title" not in payload:
-                _missing.append("title")
-            if needs_full and "due_on" not in payload:
-                _missing.append("due_on")
-            if preserve_state:
-                _missing.append("state")
-            raise HTTPException(status_code=400, detail={
-                "code": 400,
-                "message": (f"更新里程碑 #{number} 需回填 {'/'.join(_missing)}，"
-                            f"但读回未找到该里程碑（已删除或当前身份不可见）；"
-                            f"无法补齐上游 PATCH 字段。")})
-        if needs_full and "title" not in payload:
-            _title = str(current.get("title") or "").strip()
-            if not _title:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "message": (f"更新里程碑 #{number} 需回填 title，但读回 title 为空"
-                                f"（上游数据异常）；无法补齐上游 PATCH 必填字段。")})
-            payload["title"] = _title
-        if needs_full and "due_on" not in payload:
-            _cur_due = str(current.get("due_on") or "").strip()
-            if _cur_due:
-                payload["due_on"] = _cur_due
-            else:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "message": (f"更新里程碑 #{number} 需回填 due_on，但读回 due_on 为空"
-                                f"（该里程碑从未设置截止日）；请显式传 due_on。")})
-        if preserve_state:
-            _state = _milestone_state_value(current)
-            if not _state:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "message": (f"更新里程碑 #{number} 需回填 state 以保留既有状态，"
-                                f"但读回 state={current.get('state')!r} 缺失或非法；"
-                                f"无法保证省略 state 不改动状态，请检查该里程碑或显式传 state。")})
-            preserved_state = _state
-            payload["state"] = _state
+        preserved_state = _backfill_milestone_payload(
+            number, payload, current, needs_full=needs_full, preserve_state=preserve_state)
     try:
         data = _vcs_req(p, "PATCH", _vcs_url(owner, repo, f"/milestones/{number}", None, p),
                         _repo_token(owner, repo, user, p), payload)
