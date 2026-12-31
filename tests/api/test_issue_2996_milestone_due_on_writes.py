@@ -243,7 +243,11 @@ def test_docs_scope_matches_provider_flags():
         text = path.read_text(encoding="utf-8")
         assert "GitCode/Gitee 上游 PATCH 必填" not in text, \
             f"{path.name}: Gitee 未实证 PATCH 必填约束，不得纳入声明"
-        paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+        sections = re.findall(
+            r"### PATCH /api/git-repo/\{owner\}/\{repo\}/milestones/\{number\}\n"
+            r"(.*?)(?=\n---|\n## |\n### |\Z)", text, re.S)
+        assert sections, f"{path.name}: 缺 milestones PATCH 章节"
+        paras = [p for p in re.split(r"\n\s*\n", "\n\n".join(sections)) if p.strip()]
         backfill_paras = [p for p in paras if "回填" in p]
         assert backfill_paras, f"{path.name}: 缺回填范围说明"
         for p in backfill_paras:
