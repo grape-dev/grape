@@ -20,7 +20,7 @@ def _redact_url(url: str) -> str:
     return _re.sub(r"([?&]access_token=)[^&]+", r"\1***", url)
 
 
-def request(method, url, token, body=None):
+def request(method, url, token, body=None, timeout=None):
     if token:
         sep = "&" if "?" in url else "?"
         url = f"{url}{sep}access_token={_up.quote(token, safe='')}"
@@ -28,7 +28,7 @@ def request(method, url, token, body=None):
     data = _json.dumps(body).encode() if body else None
     req = _ur.Request(url, data=data, headers=headers, method=method)
     try:
-        with _ur.urlopen(req, timeout=30) as resp:
+        with _ur.urlopen(req, timeout=30 if timeout is None else timeout) as resp:
             raw = resp.read().decode()
             return _json.loads(raw) if raw.strip() else {}
     except _ue.HTTPError as e:

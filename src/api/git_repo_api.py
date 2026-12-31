@@ -2471,8 +2471,8 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             try:
                 from src.kernel.repo_key import parse_repo_key
                 _pr, _o, _r = parse_repo_key(_ident)
-            except Exception:  # noqa: BLE001 - 身份解析失败不阻断结构化错误
-                pass
+            except (TypeError, ValueError) as _e:
+                log.debug(f"repo_key parse skipped in archived error path: {_e}")
             _arch_payload = build_error_payload(
                 status_code=e.status_code, text=e.message or str(e), headers=e.headers,
                 repo=f"{_o}/{_r}" if _o and _r else _ident,
@@ -4512,6 +4512,11 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
             record_outbound(p, _rk, "issue_meta", str(number), issue_number=str(number))
     except Exception as _e:
         log.warning(f"outbound_ledger record (update_issue) failed: {_e}")
+    try:
+        from src.domains.runtime.vcs.api_client import invalidate_issue_readback
+        invalidate_issue_readback(_repo_key_for(p, owner, repo), number)
+    except Exception as _e:
+        log.debug(f"issue readback cache invalidate (update_issue #{number}) skipped: {_e}")
     _upstream_err = resp.get("error") if isinstance(resp, dict) else None
     if _want_milestone and _pflag(p, "MILESTONE_VERIFY_READBACK"):
         try:

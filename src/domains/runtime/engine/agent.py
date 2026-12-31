@@ -6340,12 +6340,21 @@ async def _presence_heartbeat_loop(client, runtime_ids, interval: float,
             _metrics = None
             if busy_slots_fn is not None:
                 _metrics = {"busy_slots": int(busy_slots_fn())}
-            _resp = await client.heartbeat(runtime_ids, metrics=_metrics)
+            _resp = await client.heartbeat(runtime_ids, metrics=_metrics, upgrading=_worker_upgrading())
             if on_heartbeat is not None:
                 on_heartbeat(_resp)
         except Exception as _e:
             log.debug(f"presence heartbeat failed (will retry): {_e}")
         await asyncio.sleep(interval)
+
+
+def _worker_upgrading() -> bool:
+    try:
+        from src.domains.runtime.agents.termination_attribution import upgrade_window_active
+        return bool(upgrade_window_active())
+    except Exception as _e:
+        log.debug(f"upgrade window state unavailable: {type(_e).__name__}: {_e}")
+        return False
 
 
 CLAIM_IDLE_BACKOFF_MAX_SECONDS = 30.0
@@ -7140,7 +7149,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             _metrics["busy_slots"] = min(len(active_sessions), int(max_concurrent))
             _metrics["max_concurrent"] = _effective_engine_cap()
             _probe_results = _collect_worker_probe_results()
-            ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
+            ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results,
+                                        upgrading=_worker_upgrading())
             _absorb_wake_claims(ok)
             if ok is not None and ok.get("status") == "ok":
                 if _recent_logs and _heartbeat_logs_accepted(ok):

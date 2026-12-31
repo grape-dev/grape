@@ -187,6 +187,47 @@ def _pick_platform_token(user: dict) -> tuple[str, str]:
         log.warning(f"pick_platform_token fallback failed: {type(_e).__name__}: {_e}")
         return "", ""
 
+def _template_persisted_host_step(full_name: str, provider: str) -> str:
+    import sqlite3
+    try:
+        from src.kernel.repo_key import to_repo_key as _tk_rk
+        from src.domains.mgmt.user.db import get_host_detail as _gd
+        from src.domains.mgmt.user.db import get_host_failure as _ghf
+        _rk = _tk_rk(full_name, provider=provider) if provider else ""
+        if not _rk:
+            return ""
+        _step = str((_gd(_rk) or {}).get("step") or "").strip()
+        if not _step:
+            _step = str((_ghf(_rk) or {}).get("step") or "").strip()
+        return _step
+    except (ImportError, AttributeError, TypeError, ValueError, sqlite3.Error) as _e:
+        log.debug(f"template persisted host step unavailable ({full_name}): {_e}")
+        return ""
+
+
+_TEMPLATE_HOST_ERROR_CODE_MAP = {
+    400: "HOST_REQUEST_INVALID",
+    401: "AUTH_REQUIRED",
+    403: "PERMISSION_DENIED",
+    404: "REPO_NOT_FOUND",
+    409: "WEBHOOK_MISMATCH",
+    429: "RATE_LIMITED",
+    502: "UPSTREAM_UNAVAILABLE",
+    503: "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
+    504: "UPSTREAM_TIMEOUT",
+}
+
+
+def _template_host_error_code(status_code: int, detail) -> str:
+    _status = status_code
+    if isinstance(detail, dict):
+        try:
+            _status = int(detail.get("code") or status_code)
+        except (TypeError, ValueError):
+            _status = status_code
+    return _TEMPLATE_HOST_ERROR_CODE_MAP.get(_status, "HOST_FAILED")
+
+
 @router.post("/create", operation_id="project_template_create", summary="Create project from template", description="One-shot create: create repo -> write template code -> auto-host -> apply dev scene.")
 @audited
 async def create_from_template(body: CreateTemplateRequest,
@@ -201,7 +242,10 @@ async def create_from_template(body: CreateTemplateRequest,
         provider = body.provider
         api_token = get_user_token_for(user["username"], user_id=str(user.get("id") or ""), provider=provider)
         if not api_token:
-            raise HTTPException(status_code=400, detail={"code": 400, "message": f"{provider} API Token 未配置，请先绑定 {provider} 平台"})
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "TOKEN_NOT_BOUND",
+                "message": f"{provider} API Token 未配置，请先绑定 {provider} 平台",
+                "missing": ["token"], "step": "resolve_token"})
     else:
         provider, api_token = _pick_platform_token(user)
         if not provider:
@@ -210,7 +254,10 @@ async def create_from_template(body: CreateTemplateRequest,
                 "message": "当前账号没有可用的仓库平台：请先在「设置 → 凭据」绑定平台（GitCode/GitHub/Gitee/GitLab 等）并配置访问令牌",
             })
     if not api_token:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "API Token 未配置，请先通过 OAuth 登录或配置个人 Token"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "TOKEN_NOT_BOUND",
+            "message": "API Token 未配置，请先通过 OAuth 登录或配置个人 Token",
+            "missing": ["token"], "step": "resolve_token"})
 
     repo_name = (body.repo_name or tpl.get("default_repo_name", tpl.get("id", ""))).strip()
     if not _REPO_NAME_RE.match(repo_name):
@@ -301,17 +348,31 @@ async def create_from_template(body: CreateTemplateRequest,
 
     webhook_id = 0
     host_warning = ""
+    host_error_code = ""
+    host_step = ""
     bot_username = ""
     try:
         from src.domains.mgmt.routes.repos import RepoAction, host_repo
         host_result = await asyncio.to_thread(host_repo, RepoAction(full_name=full_name), user, provider=provider)
         webhook_id = host_result.get("webhook_id", 0) or 0
     except HTTPException as e:
-        detail = e.detail if isinstance(e.detail, str) else (e.detail.get("message", "") if isinstance(e.detail, dict) else str(e.detail))
-        log.warning(f"template host failed (non-fatal): {detail}")
-        host_warning = detail or "托管配置失败"
+        _detail_raw = getattr(e, "detail", None)
+        if isinstance(_detail_raw, dict):
+            host_error_code = str(_detail_raw.get("error_code") or "").strip()
+            host_step = str(_detail_raw.get("step") or "").strip()
+            detail = str(_detail_raw.get("message") or _detail_raw.get("error") or "").strip()
+        else:
+            detail = str(_detail_raw or "").strip()
+        if not host_error_code:
+            host_error_code = _template_host_error_code(e.status_code, _detail_raw)
+        if not host_step:
+            host_step = _template_persisted_host_step(full_name, provider) or "host_repo"
+        log.warning(f"template host failed (non-fatal): {detail or host_error_code}")
+        host_warning = detail
     except Exception as e:
         log.warning(f"template host failed (non-fatal): {e}")
+        host_error_code = "HOST_FAILED"
+        host_step = _template_persisted_host_step(full_name, provider) or "host_repo"
         host_warning = str(e)
 
     if webhook_id and host_warning:
@@ -326,8 +387,12 @@ async def create_from_template(body: CreateTemplateRequest,
         if host_warning:
             log.info(f"template host: webhook_id={webhook_id} exists, suppressing host_warning: {host_warning}")
         host_warning = ""
+        host_error_code = ""
+        host_step = ""
         msg = f"项目 {full_name} 创建并托管成功"
     else:
+        host_error_code = host_error_code or "HOST_FAILED"
+        host_step = host_step or "host_repo"
         msg = f"项目 {full_name} 创建成功"
         if host_warning:
             host_warning = f"托管配置失败：{host_warning}"
@@ -380,6 +445,9 @@ async def create_from_template(body: CreateTemplateRequest,
 
     from src.kernel.repo_key import to_repo_key as _to_rk
     return {"full_name": full_name, "webhook_id": webhook_id,
+            "hosted": bool(webhook_id),
+            "error_code": host_error_code,
+            "step": host_step,
             "host_warning": host_warning,
             "onboarding": _onb_result,
             "pushed_to": pushed_to,

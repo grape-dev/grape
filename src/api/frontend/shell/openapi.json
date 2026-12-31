@@ -10790,6 +10790,170 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/chat/analyze-image": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Analyze image",
+        "description": "Downloads and describes an allow-listed remote image for chat input.",
+        "operationId": "chat_analyze_image",
+        "parameters": [
+          {
+            "name": "url",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Remote image URL to analyze",
+              "title": "Url"
+            },
+            "description": "Remote image URL to analyze"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Image analyzed successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "url",
+                    "description"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid url parameter"
+          },
+          "403": {
+            "description": "Domain not allowed"
+          },
+          "413": {
+            "description": "Image too large"
+          },
+          "422": {
+            "description": "Missing or invalid url parameter"
+          },
+          "429": {
+            "description": "Rate limit exceeded"
+          },
+          "502": {
+            "description": "Download failed"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/chat/image/{conv_id}/{filename}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Serve chat image",
+        "description": "Serves a chat image belonging to a live conversation owned by the current user.",
+        "operationId": "chat_image_get",
+        "parameters": [
+          {
+            "name": "conv_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conv Id"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          },
+          {
+            "name": "thumb",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Thumb"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Chat image binary",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path"
+          },
+          "404": {
+            "description": "Image not found"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/chat/conversations": {
       "get": {
         "tags": [
@@ -13097,12 +13261,33 @@
         "summary": "Refresh agent runtimes",
         "description": "Manually refreshes executors: discovers local engines, child-process probe, and persists to DB.",
         "operationId": "settings_agent_runtimes_refresh",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -13129,12 +13314,33 @@
         "summary": "Refresh backend agents (legacy alias)",
         "description": "Legacy alias for refreshing agent runtimes.",
         "operationId": "settings_backend_agents_refresh",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -45613,7 +45819,7 @@
           "host_after_create": {
             "type": "boolean",
             "title": "Host After Create",
-            "default": false
+            "default": true
           },
           "provider": {
             "type": "string",
@@ -46714,6 +46920,17 @@
             "title": "Runtime Ids",
             "default": []
           },
+          "upgrading": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upgrading"
+          },
           "cpu_percent": {
             "anyOf": [
               {
@@ -47263,6 +47480,17 @@
             "type": "array",
             "title": "Runtime Ids",
             "default": []
+          },
+          "upgrading": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upgrading"
           },
           "cpu_percent": {
             "anyOf": [
@@ -51976,7 +52204,21 @@
           },
           "next_step": {
             "type": "string",
+            "enum": [
+              "",
+              "a2a_coding",
+              "cross_scene_handoff",
+              "reply_comment",
+              "a2a_need_clarify",
+              "done",
+              "wait_for_dispatch",
+              "a2a_vod",
+              "a2a_issue",
+              "a2a_qa",
+              "a2a_sre"
+            ],
             "title": "Next Step",
+            "description": "Next routing/action label; empty means undeclared",
             "default": ""
           },
           "next_hop": {
@@ -52008,7 +52250,28 @@
           },
           "verdict": {
             "type": "string",
+            "enum": [
+              "",
+              "pass",
+              "pass_with_mustfix",
+              "blocked",
+              "fail",
+              "skipped",
+              "infra_error",
+              "policy_blocked"
+            ],
             "title": "Verdict",
+            "description": "Machine-readable completion verdict",
+            "default": ""
+          },
+          "blocked_reason": {
+            "type": "string",
+            "title": "Blocked Reason",
+            "default": ""
+          },
+          "resume_entry": {
+            "type": "string",
+            "title": "Resume Entry",
             "default": ""
           },
           "issue_number": {
@@ -54031,7 +54294,9 @@
       "/api/autopilot/tasks/{task_id}/subscribe",
       "/api/autopilot/tasks/{task_id}/subscription",
       "/api/autopilot/tasks/{task_id}/trigger",
+      "/api/chat/analyze-image",
       "/api/chat/file/{conv_id}/{filename}",
+      "/api/chat/image/{conv_id}/{filename}",
       "/api/chat/tasks/{task_id}/cancel",
       "/api/context/access",
       "/api/context/approvals/approve",
@@ -54489,7 +54754,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 563,
+  "x-endpoint-count": 565,
   "x-groups": [
     "a2a",
     "agents",
@@ -54536,6 +54801,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "55a66a4764",
-  "x-generated-at": "2026-12-31T04:02:55.602366+00:00"
+  "x-source-commit": "22339c9d67",
+  "x-generated-at": "2026-12-31T06:21:48.782526+00:00"
 }

@@ -251,9 +251,9 @@ def _patch_repair(monkeypatch, bot_err=None, find_err=None, setup_err=None):
 def test_repair_host_429_is_rate_limited(monkeypatch):
     from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as R
-    from src.domains.mgmt.user.repo_manager import _RateLimitedError
+    from src.domains.mgmt.user.repo_manager import _PermissionProbeError
 
-    _patch_repair(monkeypatch, _RateLimitedError(
+    _patch_repair(monkeypatch, _PermissionProbeError(
         f"GitCode API rate limited: GET {UPSTREAM_URL} failed (429): login={UPSTREAM_ACCOUNT}"))
     with pytest.raises(HTTPException) as ei:
         R.repair_host("owner", "repo", provider="gitcode", user={
@@ -275,9 +275,9 @@ def test_repair_host_429_is_rate_limited(monkeypatch):
 def test_repair_host_rate_limited_uses_upstream_retry_after_header(monkeypatch):
     from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as R
-    from src.domains.mgmt.user.repo_manager import _RateLimitedError
+    from src.domains.mgmt.user.repo_manager import _PermissionProbeError
 
-    _patch_repair(monkeypatch, _RateLimitedError("GitCode API rate limited: too many",
+    _patch_repair(monkeypatch, _PermissionProbeError("GitCode API rate limited: too many",
                                                  headers={"Retry-After": "120"}))
     with pytest.raises(HTTPException) as ei:
         R.repair_host("owner", "repo", provider="gitcode", user={
@@ -294,7 +294,7 @@ def test_rate_limited_error_carries_headers_from_upstream(monkeypatch):
     from src.domains.mgmt.user import repo_manager as RM
 
     monkeypatch.setattr(RM, "_req", _raiser(_err(429, {"Retry-After": "120"})))
-    with pytest.raises(RM._RateLimitedError) as ei:
+    with pytest.raises(RM._PermissionProbeError) as ei:
         RM.get_member_permission_status("tok", "o", "r", "u", _retries=1)
     assert upstream_retry_after(ei.value) == 120
 

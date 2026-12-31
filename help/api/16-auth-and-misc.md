@@ -211,8 +211,8 @@ Body `{"request", "repo_key"?}`：本地 LLM（hermes CLI）把自然语言请�
 
 > 流程：建仓库 → 写模板文件 → 自动托管 → 应用开发场景。
 
-| 出参 | 创建结果（仓库 full_name / scene 应用结果） |
-| 返回 | 200/201；400 未配平台 token；404 模板不存在 |
+| 出参 | `{full_name, repo_key, provider, webhook_id, hosted, error_code, step, host_warning, onboarding, pushed_to, scene_id, message}`（Issue #8357 起含自动托管结构化结果：`hosted`/`error_code`/`step`/`host_warning`） |
+| 返回 | 200/201；400 未配平台 token（`TOKEN_NOT_BOUND`）；404 模板不存在。`host_repo` 自动托管失败不在本接口抛错：仓库已创建时仍返回 200，`hosted=false` 且 `error_code`/`step`/`host_warning` 给出失败步骤与原因（如 `PERMISSION_DENIED` / `RATE_LIMITED` / `REPO_CREDENTIAL_REJECTED` / `WEBHOOK_URL_NOT_CONFIGURED` / `REPO_CLAIM_PROBE_UNAVAILABLE`） |
 
 ---
 

@@ -129,6 +129,8 @@ class TestDerivedHealthMatrix:
         assert derive_runtime_health("online", fresh, now) == "online"
         assert derive_runtime_health("online", stale, now) == "recently_lost"
         assert derive_runtime_health("online", None, now) == "recently_lost"
+        assert derive_runtime_health("upgrading", fresh, now) == "online"
+        assert derive_runtime_health("upgrading", stale, now) == "recently_lost"
         assert derive_runtime_health("offline", fresh, now) == "recently_lost"
         assert derive_runtime_health("offline", _iso(_NOW - timedelta(days=1)), now) == "offline"
         assert derive_runtime_health("offline", old, now) == "about_to_gc"

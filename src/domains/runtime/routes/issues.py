@@ -13,6 +13,7 @@ import socket
 import copy as _copy_cache
 import functools as _ft_cache
 
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 import threading as _th_cache
 import time as _time_cache
 
@@ -4225,7 +4226,8 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
 
     from src.domains.runtime.pipeline_status import (derive_review_status, load_segment_task_refs,
                                          _UNAVAILABLE_TASK_REF, _UNAVAILABLE_RESULT_REF)
-    _task_refs = load_segment_task_refs([repo_key], [e.get("seq") for e in events])
+    _ev_seqs = [e.get("seq") for e in events if isinstance(e, dict) and e.get("seq")]
+    _task_refs = load_segment_task_refs([repo_key], _ev_seqs) if _ev_seqs else {}
     _sre_pair = None
     for _e in reversed(events):
         if (_e.get("agent_type") or "") == "sre":
@@ -7170,6 +7172,158 @@ def _state_labels_from_issue(issue: dict) -> tuple[str, list]:
     return _st, _lbs
 
 
+_VCS_ISSUE_READBACK_TIMEOUT_ENV = "GRAPE_VCS_ISSUE_READBACK_TIMEOUT_SECONDS"
+_VCS_ISSUE_READBACK_TIMEOUT_DEFAULT = 2.0
+
+
+def _vcs_issue_readback_timeout_seconds() -> float:
+    import math
+    raw = os.environ.get(_VCS_ISSUE_READBACK_TIMEOUT_ENV, "")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _VCS_ISSUE_READBACK_TIMEOUT_DEFAULT
+    if not math.isfinite(value) or value <= 0:
+        return _VCS_ISSUE_READBACK_TIMEOUT_DEFAULT
+    return value
+
+
+def _bound_vcs_provider(owner: str, repo: str) -> str:
+    _prefix = _owner_provider_prefix(owner)
+    if _prefix:
+        return _prefix
+    try:
+        from src.kernel.repo_key import provider_for_repo
+        _provider = provider_for_repo(f"{owner}/{repo}") or ""
+    except Exception as exc:
+        log.debug(f"issues: bound vcs provider resolve degraded: {exc}")
+        _provider = ""
+    if _provider:
+        return _provider
+    try:
+        from src.kernel.repo_key import to_repo_key
+        _rk = to_repo_key(f"{owner}/{repo}") or ""
+        if ":" in _rk:
+            return _rk.split(":", 1)[0]
+    except Exception as exc:
+        log.debug(f"issues: bound vcs provider resolve fallback degraded: {exc}")
+    return "gitcode"
+
+
+def _vcs_readback_cache_probe(owner: str, repo: str, number) -> "tuple[bool, dict | None]":
+    from src.kernel.repo_key import to_repo_key
+    from src.domains.runtime.vcs.api_client import (
+        get_cached_issue_readback, get_cached_ref_404)
+    _p = _bound_vcs_provider(owner, repo)
+    _rk = to_repo_key(f"{owner}/{repo}", provider=_p)
+    _num = str(number)
+    _cached = get_cached_issue_readback(_rk, _num)
+    if _cached is not None:
+        return True, _cached
+    if get_cached_ref_404(_rk, _num) is not None:
+        return True, None
+    return False, None
+
+
+_VCS_LOOKUP_POOL: _ThreadPoolExecutor | None = None
+_VCS_LOOKUP_POOL_LOCK = _th_cache.Lock()
+_VCS_LOOKUP_POOL_SIZE_ENV = "GRAPE_VCS_LOOKUP_POOL_SIZE"
+_VCS_LOOKUP_POOL_SIZE_MAX = 32
+
+
+def _vcs_lookup_pool_size() -> "int | None":
+    raw = os.environ.get(_VCS_LOOKUP_POOL_SIZE_ENV, "")
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return min(value, _VCS_LOOKUP_POOL_SIZE_MAX)
+
+
+def _vcs_lookup_pool() -> _ThreadPoolExecutor:
+    global _VCS_LOOKUP_POOL
+    if _VCS_LOOKUP_POOL is not None:
+        return _VCS_LOOKUP_POOL
+    with _VCS_LOOKUP_POOL_LOCK:
+        if _VCS_LOOKUP_POOL is None:
+            _kw = {"thread_name_prefix": "vcs-readback"}
+            _ps = _vcs_lookup_pool_size()
+            if _ps is not None:
+                _kw["max_workers"] = _ps
+            _VCS_LOOKUP_POOL = _ThreadPoolExecutor(**_kw)
+    return _VCS_LOOKUP_POOL
+
+
+def _vcs_lookup_with_deadline(owner: str, repo: str, number: str, user: dict,
+                              timeout: float) -> dict | None:
+    _hit, _cached = _vcs_readback_cache_probe(owner, repo, number)
+    if _hit:
+        try:
+            from src.kernel.runtime_obs_metrics import (
+                record_vcs_cache, record_vcs_deadline)
+            record_vcs_cache("issue_readback", "hit")
+            record_vcs_deadline("ok")
+        except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+            log.debug(f"vcs readback observability skipped: {_oe}")
+        return _cached
+    _pool = _vcs_lookup_pool()
+    _t0 = _time_cache.monotonic()
+    try:
+        from src.kernel.otel import feature_span as _fs
+        from src.kernel.profiling import feature_profile as _fp
+    except Exception:
+        from contextlib import nullcontext as _nc
+        _fs = lambda *a, **k: _nc()
+        _fp = lambda *a, **k: _nc()
+    try:
+        with _fs("vcs.readback_lookup",
+                 {"owner": str(owner), "repo": str(repo), "number": str(number)}):
+            with _fp({"feature": "vcs_readback", "operation": "lookup"}):
+                _future = _pool.submit(_vcs_issue_lookup, owner, repo, number,
+                                       user, timeout)
+                try:
+                    _result = _future.result(timeout=timeout)
+                except TimeoutError:
+                    _future.cancel()
+                    try:
+                        from src.kernel.runtime_obs_metrics import (
+                            record_vcs_deadline, observe_vcs_readback_duration)
+                        record_vcs_deadline("timeout")
+                        observe_vcs_readback_duration(
+                            _time_cache.monotonic() - _t0)
+                    except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+                        log.debug(f"vcs deadline observability skipped: {_oe}")
+                    raise TimeoutError(
+                        f"vcs issue readback timed out after {timeout}s")
+                try:
+                    from src.kernel.runtime_obs_metrics import (
+                        record_vcs_deadline, observe_vcs_readback_duration)
+                    record_vcs_deadline("ok")
+                    observe_vcs_readback_duration(_time_cache.monotonic() - _t0)
+                except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+                    log.debug(f"vcs deadline observability skipped: {_oe}")
+                log.info(f"vcs readback ok owner={owner} repo={repo} "
+                         f"number={number} elapsed={_time_cache.monotonic() - _t0:.3f}s")
+                return _result
+    except TimeoutError:
+        raise
+    except Exception as e:
+        try:
+            from src.kernel.runtime_obs_metrics import (
+                record_vcs_deadline, observe_vcs_readback_duration)
+            record_vcs_deadline("error")
+            observe_vcs_readback_duration(_time_cache.monotonic() - _t0)
+        except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+            log.debug(f"vcs deadline observability skipped: {_oe}")
+        log.warning(f"vcs readback error owner={owner} repo={repo} "
+                    f"number={number}: {e}")
+        raise
+
+
 def _issue_vcs_readback(owner: str, repo: str, number: str, user: dict) -> dict:
     """Issue #4092/#7088：issues detail 顶层 state/labels/priority/issue_type 的 VCS 同源取值。
 
@@ -7179,7 +7333,8 @@ def _issue_vcs_readback(owner: str, repo: str, number: str, user: dict) -> dict:
     收窄到 VCS/网络层（降级空值语义保留，但不再掩盖编码错误）。
     """
     try:
-        _vcs = _vcs_issue_lookup(owner, repo, number, user)
+        _vcs = _vcs_lookup_with_deadline(owner, repo, number, user,
+                                         _vcs_issue_readback_timeout_seconds())
         _vi = (_vcs or {}).get("issue") or {}
         if _vi:
             _st, _lbs = _state_labels_from_issue(_vi)
@@ -7427,9 +7582,10 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # Issue #5361：提前取值，把 Issue 原生终态（closed/cancelled）喂给停滞/诊断判定。
     _vcs_readback = _issue_vcs_readback(owner, repo, num, user)
     _state, _labels = _vcs_readback["state"], _vcs_readback["labels"]
+    _seg_seqs = _pipeline_segment_seqs(pipeline)
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
-        load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)),
+        load_segment_task_refs(repo_keys, _seg_seqs) if _seg_seqs else {},
         issue_state=_state)
     for _ev in events:
         if isinstance(_ev, dict):
@@ -7538,9 +7694,10 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                 _biz_stage = _by_id_stage or _biz_stage
                 _biz_status = _by_id_status
     _issue_state = _issue_native_state(repo_keys[0], num)
+    _seg_seqs = _pipeline_segment_seqs(pipeline)
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
-        load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)),
+        load_segment_task_refs(repo_keys, _seg_seqs) if _seg_seqs else {},
         issue_state=_issue_state)
     if _group_read_failed(group_map):
         pipeline["events_read_error"] = True
@@ -7602,12 +7759,19 @@ def _requirement_card_absence(number, source: str) -> dict:
     }
 
 
-def _sync_missing_issue_row(repo_keys: list[str], number, backfill: bool = True) -> str:
+def _sync_missing_issue_row(repo_keys: list[str], number, backfill: bool = True,
+                           *, timeout: float | None = None) -> str:
+    if timeout is None:
+        timeout = _vcs_issue_readback_timeout_seconds()
     num = str(number)
     from src.domains.runtime.pipeline.event_pipeline import fetch_issue_via_vcs
+    _deadline = _time_cache.monotonic() + timeout
     for rk in repo_keys:
+        _remaining = _deadline - _time_cache.monotonic()
+        if _remaining <= 0:
+            return "unknown"
         try:
-            state, data = fetch_issue_via_vcs(rk, num)
+            state, data = fetch_issue_via_vcs(rk, num, timeout=_remaining)
         except Exception:
             state, data = "unknown", {}
         if state == "exists":
@@ -7639,12 +7803,24 @@ def _resolve_issue_presence(owner: str, repo: str, repo_keys: list[str], number,
         return {"num": num, "state": "exists", "source": "ledger",
                 "vcs": None, "vcs_provider": "", "synced": False}
     if num:
-        _vcs = _vcs_issue_lookup(owner, repo, num, user)
+        _budget = _vcs_issue_readback_timeout_seconds()
+        _deadline = _time_cache.monotonic() + _budget
+        try:
+            _vcs = _vcs_lookup_with_deadline(owner, repo, num, user, _budget)
+        except TimeoutError:
+            _vcs = None
         if _vcs:
             return {"num": num, "state": "exists", "source": "vcs",
                     "vcs": _vcs.get("issue") or {}, "vcs_provider": _vcs.get("provider") or "",
                     "synced": False}
-    _state = _sync_missing_issue_row(repo_keys, num, backfill=backfill) if num else "unknown"
+        _remaining = _deadline - _time_cache.monotonic()
+        if _remaining > 0:
+            _state = _sync_missing_issue_row(
+                repo_keys, num, backfill=backfill, timeout=_remaining)
+        else:
+            _state = "unknown"
+    else:
+        _state = "unknown"
     return {"num": num, "state": _state,
             "source": "vcs" if _state == "exists" else "",
             "vcs": None, "vcs_provider": "",
@@ -7752,24 +7928,28 @@ def _scene_agent_allowlist(repo_key: str, scene_id: str) -> set:
         log.warning(f"[issue-655] scene agent allowlist resolve failed scene={sid}: {e}")
         return set()
 
-def _vcs_issue_lookup(owner: str, repo: str, number: "int | str", user: dict) -> dict | None:
+def _vcs_issue_lookup(owner: str, repo: str, number: "int | str", user: dict,
+                      timeout: float | None = None) -> dict | None:
     from src.domains.runtime.vcs.git_repo_support import _vcs_req
     from src.domains.runtime.vcs.git_repo_support import _PROVIDER_MODULES, _vcs_url
     from src.kernel.repo_key import to_repo_key
-    from src.domains.runtime.vcs.api_client import get_cached_ref_404, remember_ref_404
+    from src.domains.runtime.vcs.api_client import (
+        get_cached_issue_readback, remember_issue_readback,
+        get_cached_ref_404, remember_ref_404,
+    )
     number = str(number)
-    _prefix = _owner_provider_prefix(owner)
-    _providers = [_prefix] if _prefix else list(_PROVIDER_MODULES)
+    _p = _bound_vcs_provider(owner, repo)
+    _rk = to_repo_key(f"{owner}/{repo}", provider=_p)
+    _cached = get_cached_issue_readback(_rk, number)
+    if _cached is not None:
+        return _cached
+    if get_cached_ref_404(_rk, number) is not None:
+        return None
     _missed: list[str] = []
     _failed: list[str] = []
-    for _p in _providers:
-        _rk = to_repo_key(f"{owner}/{repo}", provider=_p)
-        if get_cached_ref_404(_rk, number) is not None:
-            continue
-        try:
-            _mod = _PROVIDER_MODULES.get(_p)
-            if _mod is None:
-                continue
+    try:
+        _mod = _PROVIDER_MODULES.get(_p)
+        if _mod is not None:
             _tok = ""
             try:
                 _tok = _mod.bot_token(_rk) or ""
@@ -7780,23 +7960,26 @@ def _vcs_issue_lookup(owner: str, repo: str, number: "int | str", user: dict) ->
                     _tok = _mod.user_token(user.get("username") or "", user.get("id") or 0) or ""
                 except Exception:
                     _tok = ""
-            if not _tok:
-                continue
-            resp = _vcs_req(_p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, _p), _tok)
-            if isinstance(resp, dict) and (resp.get("number") is not None or resp.get("id")):
-                return {"provider": _p, "issue": resp}
-        except HTTPException as e:
-            if getattr(e, "status_code", 0) == 404:
-                remember_ref_404(_rk, number, warn=False)
-                _missed.append(f"{_p}=404")
-                continue
+            if _tok:
+                resp = _vcs_req(
+                    _p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, _p), _tok,
+                    timeout=timeout if timeout is not None else _vcs_issue_readback_timeout_seconds())
+                if isinstance(resp, dict) and (resp.get("number") is not None or resp.get("id")):
+                    return remember_issue_readback(
+                        _rk, number, {"provider": _p, "issue": resp})
+                _failed.append(f"{_p}=unexpected")
+    except HTTPException as e:
+        if getattr(e, "status_code", 0) == 404:
+            remember_ref_404(_rk, number, warn=False)
+            _missed.append(f"{_p}=404")
+        else:
             _failed.append(f"{_p}={getattr(e, 'status_code', '?')}")
-        except Exception as e:
-            _failed.append(f"{_p}=error")
+    except Exception as e:
+        _failed.append(f"{_p}=error")
     if _missed or _failed:
         _codes = ", ".join(_failed + _missed)
         log.warning(f"Issue #672 VCS fallback: {owner}/{repo}#{number} "
-                    f"{len(_failed) + len(_missed)}/{len(_providers)} candidates "
+                    f"{len(_failed) + len(_missed)}/1 candidates "
                     f"exhausted: {_codes}")
     return None
 

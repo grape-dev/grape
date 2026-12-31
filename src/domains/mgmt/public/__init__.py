@@ -7400,10 +7400,13 @@ def get_browser_callback_url() -> str:
     return _impl()
 
 
-def github_req(method: str, url: str, token: str = "", body: dict | None = None):
+def github_req(method: str, url: str, token: str = "", body: dict | None = None,
+               timeout: "float | None" = None):
     from src.domains.mgmt.user.repo_manager import _github_req as _impl
 
-    return _impl(method, url, token, body)
+    if timeout is None:
+        return _impl(method, url, token, body)
+    return _impl(method, url, token, body, timeout=timeout)
 
 
 
@@ -7909,10 +7912,13 @@ def node_waits_for_dispatch(node: dict, next_node: dict) -> bool:
 
 
 
-def gitcode_req(method: str, url: str, token: str = "", body: dict | None = None):
+def gitcode_req(method: str, url: str, token: str = "", body: dict | None = None,
+                timeout: "float | None" = None):
     from src.domains.mgmt.user.repo_manager import _req as _impl
 
-    return _impl(method, url, token, body)
+    if timeout is None:
+        return _impl(method, url, token, body)
+    return _impl(method, url, token, body, timeout=timeout)
 
 
 def gitcode_req_form(method: str, url: str, token: str, data):

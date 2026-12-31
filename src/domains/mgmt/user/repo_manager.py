@@ -522,30 +522,31 @@ def _record_fallback_metric(ok: bool, token=None) -> None:
 
 
 def _req(method: str, url: str, token: str = "", body: dict | None = None,
-         with_headers: bool = False):
+         with_headers: bool = False, timeout: "float | None" = None):
     import time as _time
     _t0 = _time.monotonic()
     _log_path = urllib.parse.urlparse(url).path or "/"
+    _timeout = upstream_timeout_seconds() if timeout is None else timeout
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     from src.kernel.ca_bundle import verify_option
     try:
         if method == "GET":
-            resp = _requests.get(url, headers=headers, timeout=upstream_timeout_seconds(),
+            resp = _requests.get(url, headers=headers, timeout=_timeout,
                                  verify=verify_option())
         elif method == "POST":
             resp = _requests.post(url, json=body, headers=headers,
-                                  timeout=upstream_timeout_seconds(), verify=verify_option())
+                                  timeout=_timeout, verify=verify_option())
         elif method == "DELETE":
             resp = _requests.delete(url, headers=headers,
-                                    timeout=upstream_timeout_seconds(), verify=verify_option())
+                                    timeout=_timeout, verify=verify_option())
         elif method == "PUT":
             resp = _requests.put(url, json=body, headers=headers,
-                                 timeout=upstream_timeout_seconds(), verify=verify_option())
+                                 timeout=_timeout, verify=verify_option())
         elif method == "PATCH":
             resp = _requests.patch(url, json=body, headers=headers,
-                                   timeout=upstream_timeout_seconds(), verify=verify_option())
+                                   timeout=_timeout, verify=verify_option())
         else:
             raise ValueError(f"Unsupported method: {method}")
         if resp.status_code >= 400:
@@ -554,7 +555,8 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None,
             
             _retried = retry_pat_scope_403(
                 method, url, token, resp,
-                lambda _t: _req(method, url, _t, body, with_headers=with_headers))
+                lambda _t: _req(method, url, _t, body, with_headers=with_headers,
+                                timeout=timeout))
             if _retried is not None:
                 
                 
@@ -742,11 +744,13 @@ def get_member_permission_status(token: str, owner: str, repo: str, username: st
     import time
     url = f"{API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}/permission"
     last = None
+    last_code = 0
     for i in range(_retries):
         try:
             return {"status": 200, "data": _req("GET", url, token)}
         except RuntimeError as e:
             code = _extract_http_code(e) or 0
+            last_code = code
             if code in _RETRYABLE_CODES or "too large" in str(e) or "429" in str(e):
                 log.warning(f"get_member_permission rate-limited (code={code}), retry {i + 1}/{_retries}: {e}")
                 last = e
@@ -754,8 +758,11 @@ def get_member_permission_status(token: str, owner: str, repo: str, username: st
                 continue
             log.warning(f"get_member_permission failed: {e}")
             return {"status": code, "data": None}
-    raise _RateLimitedError(f"GitCode API rate limited: {last}",
-                            headers=getattr(last, "headers", None))
+    _reason = ("rate_limited"
+               if (last_code == 429 or (last is not None and "429" in str(last)))
+               else "upstream_unavailable")
+    raise _PermissionProbeError(f"GitCode API permission probe failed: {last}",
+                                headers=getattr(last, "headers", None), reason=_reason)
 
 
 def get_member_permission(token: str, owner: str, repo: str, username: str,
@@ -763,11 +770,14 @@ def get_member_permission(token: str, owner: str, repo: str, username: str,
     res = get_member_permission_status(token, owner, repo, username, _retries=_retries)
     return res["data"] if res["status"] == 200 else None
 
-class _RateLimitedError(RuntimeError):
 
-    def __init__(self, message, headers=None):
+class _PermissionProbeError(RuntimeError):
+    """上游权限探测未完成（429 限流或 5xx/超时不可用），由 ``reason`` 区分。"""
+
+    def __init__(self, message, headers=None, reason="rate_limited"):
         super().__init__(message)
         self.headers = headers
+        self.reason = reason or "rate_limited"
 
 
 
@@ -2547,7 +2557,8 @@ def _is_transient_transport_error(exc: Exception) -> bool:
 
 def _github_req_with_headers(method: str, url: str, token: str = "",
                              body: dict | None = None,
-                             _resolve_rename: bool = True) -> tuple[dict, dict]:
+                             _resolve_rename: bool = True,
+                             timeout: "float | None" = None) -> tuple[dict, dict]:
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/vnd.github+json",
@@ -2580,7 +2591,8 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
             _attempt = 1
             while True:
                 try:
-                    with _open_policy(req, timeout=upstream_timeout_seconds()) as resp:
+                    _timeout = upstream_timeout_seconds() if timeout is None else timeout
+                    with _open_policy(req, timeout=_timeout) as resp:
                         raw = _read_github_body(resp)
                         resp_headers = {str(k).lower(): str(v)
                                         for k, v in (resp.headers.items() if resp.headers else [])}
@@ -2628,9 +2640,10 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
 
 
 def _github_req(method: str, url: str, token: str = "", body: dict | None = None,
-                _resolve_rename: bool = True) -> dict:
+                _resolve_rename: bool = True, timeout: "float | None" = None) -> dict:
     data, _headers = _github_req_with_headers(method, url, token=token, body=body,
-                                              _resolve_rename=_resolve_rename)
+                                              _resolve_rename=_resolve_rename,
+                                              timeout=timeout)
     return data
 
 
@@ -3853,7 +3866,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
            f"/collaborators/{_up.quote(username, safe='')}/permission")
     try:
         data = _req("GET", url, token) or {}
-    except _RateLimitedError:
+    except _PermissionProbeError:
         return _bot_cred_result("unknown", "rate_limited", 429)
     except Exception as e:  
         code = _extract_http_code(e)
@@ -3982,14 +3995,25 @@ def invalidate_stale_bot_credential(repo_key: str, provider: str = "",
 
 
 def _perm_github_web(provider, token, owner, repo, login):
-    role = (get_github_collaborator_permission(token, owner, repo, login) or "").lower()
-    return {"is_maintainer": role in _BOT_MAINTAINER_ROLES, "role": role, "access_level": 0}
+    res = get_github_collaborator_permission_status(token, owner, repo, login) or {}
+    status = int(res.get("status") or 0)
+    if status == 200:
+        role = str(res.get("role") or "").strip().lower()
+        return {"is_maintainer": role in _BOT_MAINTAINER_ROLES, "role": role, "access_level": 0}
+    if status == 429:
+        raise _PermissionProbeError("GitHub permission probe rate limited (429)",
+                                reason="rate_limited")
+    if status in (401, 403, 404):
+        return {"is_maintainer": False, "role": "", "access_level": 0}
+    raise RuntimeError(f"github permission probe unavailable (status={status or 'timeout'})")
 
 
 def _perm_adapter(provider, token, owner, repo, login):
     try:
         from src.domains.mgmt.vcs import create_provider
         res = create_provider(provider).get_collaborator_permission(token, owner, repo, login)
+    except _PermissionProbeError:
+        raise
     except Exception:
         res = None
     if isinstance(res, dict):

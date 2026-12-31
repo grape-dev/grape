@@ -24,6 +24,7 @@ CODE_DELIVERY_AGENT_TYPES = ("coding", "qa")
 
 KNOWN_OUTPUT_FIELDS = (
     "actions", "conclusion", "artifacts", "next_step", "issue_summary", "test_evidence",
+    "verdict", "blocked_reason", "resume_entry",
 )
 
 _FIELD_TYPES = {
@@ -32,6 +33,9 @@ _FIELD_TYPES = {
     "artifacts": list,
     "next_step": str,
     "issue_summary": str,
+    "verdict": str,
+    "blocked_reason": str,
+    "resume_entry": str,
 }
 
 ZERO_DELIVERY_CATEGORIES = ("empty_delivery", "result_invalid", "result_blocked")

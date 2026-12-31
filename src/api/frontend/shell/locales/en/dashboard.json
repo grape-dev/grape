@@ -272,6 +272,8 @@
   "selector_reason_stale": "Offline/lost",
   "selector_reason_scope": "Scope mismatch",
   "selector_reason_capability": "Capability mismatch",
+  "selector_reason_broadcast_disabled": "Broadcast disabled — cannot join engine pool",
+  "selector_broadcast_disabled": "Broadcast disabled — cannot join engine pool",
   "selector_preview_hit_group": "Matched (can take tasks)",
   "selector_preview_offline_group": "Matched but offline (available once back)",
   "selector_preview_miss_group": "Not matched (will not take this Loop's tasks)",

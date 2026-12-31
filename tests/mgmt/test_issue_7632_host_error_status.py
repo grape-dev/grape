@@ -157,10 +157,10 @@ def test_repair_webhook_mismatch_is_409(monkeypatch):
 
 
 def test_repair_rate_limited_is_429(monkeypatch):
-    from src.domains.mgmt.user.repo_manager import _RateLimitedError
+    from src.domains.mgmt.user.repo_manager import _PermissionProbeError
 
     def _find(*a, **kw):
-        raise _RateLimitedError("GitCode API rate limited: HTTP 429 Too Many Requests")
+        raise _PermissionProbeError("GitCode API rate limited: HTTP 429 Too Many Requests")
 
     R = _patch_repair(monkeypatch, find=_find)
     with pytest.raises(HTTPException) as ei:

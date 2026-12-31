@@ -94,7 +94,7 @@ def _token_fingerprint(user: dict) -> str:
 
 
 def _probe_upstream_repo_admin_uncached(user: dict, provider: str, owner: str, repo: str) -> dict:
-    from src.domains.mgmt.user.repo_manager import _RateLimitedError, vcs_user_login
+    from src.domains.mgmt.user.repo_manager import _PermissionProbeError, vcs_user_login
     from src.domains.mgmt.vcs import create_provider
 
     uid = str((user or {}).get("id") or "")
@@ -105,8 +105,8 @@ def _probe_upstream_repo_admin_uncached(user: dict, provider: str, owner: str, r
                "reason": "", "exc": None}
         try:
             login = vcs_user_login(provider, token)
-        except _RateLimitedError:
-            res["reason"] = "rate_limited"
+        except _PermissionProbeError as _exc:
+            res["reason"] = str(getattr(_exc, "reason", "rate_limited") or "rate_limited")
             return res
         except HTTPException as exc:
             code = int(getattr(exc, "status_code", 0) or 0)
@@ -168,8 +168,8 @@ def _probe_upstream_repo_admin_uncached(user: dict, provider: str, owner: str, r
            "reason": "no_credential", "exc": None}
     try:
         _r = with_oauth_token(user, provider, _attempt)
-    except _RateLimitedError:
-        out["reason"] = "rate_limited"
+    except _PermissionProbeError as _exc:
+        out["reason"] = str(getattr(_exc, "reason", "rate_limited") or "rate_limited")
         _r = None
     except HTTPException as exc:
         out["exc"] = exc
@@ -194,7 +194,7 @@ def _probe_upstream_repo_admin_uncached(user: dict, provider: str, owner: str, r
     except Exception as exc:
         log.debug(f"upstream repo admin probe: pat unavailable ({provider}): {exc}")
         pat = ""
-    if not pat and out["reason"] in ("rate_limited",):
+    if not pat and out["reason"] in ("rate_limited", "upstream_unavailable"):
         return out
     if pat:
         try:
@@ -262,9 +262,9 @@ def _probe_upstream_repo_admin(user: dict, provider: str, owner: str, repo: str)
 
 
 def _is_rate_limited(exc) -> bool:
-    from src.domains.mgmt.user.repo_manager import _RateLimitedError
-    if isinstance(exc, _RateLimitedError):
-        return True
+    from src.domains.mgmt.user.repo_manager import _PermissionProbeError
+    if isinstance(exc, _PermissionProbeError):
+        return str(getattr(exc, "reason", "rate_limited") or "rate_limited") == "rate_limited"
     from src.domains.mgmt.vcs.base import structured_http_status
     return structured_http_status(exc) == 429
 
@@ -399,7 +399,9 @@ def can_repair_hosting(user: dict, repo_key: str, *, api_token: str | None = Non
                                       required_action="", host_user_id=_host_uid)
         return _can_repair_result(False, [], "REPO_CLAIM_FORBIDDEN")
     _orphan = not ctx["org_ids"] and not _host_uid and not ctx["cands"]
-    if _orphan and probe.get("reason") != "rate_limited":
+    _probe_reason = str(probe.get("reason") or "")
+    if _orphan and _probe_reason not in ("rate_limited", "upstream_unavailable",
+                                         "upstream_error"):
         return _can_repair_result(False, [], "REPO_CLAIM_FORBIDDEN")
     if probe.get("exc") is not None:
         code = int(getattr(probe["exc"], "status_code", 0) or 0)

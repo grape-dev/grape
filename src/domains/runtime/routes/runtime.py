@@ -812,6 +812,7 @@ class LogLineBody(BaseModel):
 class _HeartbeatBodyBase(BaseModel):
 
     runtime_ids: list[int] = []
+    upgrading: bool | None = None
     cpu_percent: float | None = None
     memory_percent: float | None = None
     disk_percent: float | None = None
@@ -1730,10 +1731,11 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             f"credential={credential_id}: {_wi_hb_e}")
         if body.runtime_ids:
             ph = ",".join("?" for _ in body.runtime_ids)
-            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=?, "
+            _hb_status = "upgrading" if body.upgrading else "online"
+            c.execute(f"UPDATE agent_runtimes SET status=?, last_seen_at=?, "
                       f"detached_from_scenes_at='' WHERE id IN ({ph}) AND credential_id=? "
                       f"AND COALESCE(installed,1)!=0",
-                      [now] + body.runtime_ids + [credential_id])
+                      [_hb_status, now] + body.runtime_ids + [credential_id])
             # worker 上报的引擎探测结果写入 DB（probe_* 列已由 db_setup.py 自动迁移添加）
             # Issue #490：按 last_probe 幂等去重——同一观测（相同 last_probe）重放只刷新状态，
             # 失败重放不递增 probe_fail_count，避免心跳重放导致计数虚增与 Runtime 误摘除。
@@ -2055,11 +2057,12 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     _latest_ver = worker_code_version()
 
     _wake_claims: list[dict] = []
-    try:
-        from src.domains.runtime.engine.local_claimer import take_directed_wake
-        _wake_claims = take_directed_wake(body.runtime_ids)
-    except Exception as _wce:
-        log.debug(f"heartbeat: directed claim wake skipped: {_wce}")
+    if not body.upgrading:
+        try:
+            from src.domains.runtime.engine.local_claimer import take_directed_wake
+            _wake_claims = take_directed_wake(body.runtime_ids)
+        except Exception as _wce:
+            log.debug(f"heartbeat: directed claim wake skipped: {_wce}")
     _wake_claim_runtimes = [int(_c.get("runtime_id") or 0) for _c in _wake_claims
                             if _c.get("task_id")]
 

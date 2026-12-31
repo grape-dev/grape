@@ -169,7 +169,7 @@ class TestAggregateDegrade:
         def _boom(*a, **k):
             raise RuntimeError("reachability derive failed")
 
-        with patch("src.domains.runtime.public.engine_health_ok", side_effect=_boom), \
+        with patch("src.domains.runtime.public.engine_claimable_ok", side_effect=_boom), \
              patch("src.domains.runtime.public.get_health_score", side_effect=_health_ok):
             status = self._status([rid])
         assert status["degraded_nodes"] == ["qa"]

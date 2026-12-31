@@ -113,6 +113,39 @@ def test_external_report_writes_node_event():
     assert "Spec 已确认" in (result or "")
 
 
+def test_external_blocked_verdict_marks_event_failed_and_issue_awaiting_input():
+    ctx = _user_with_repo()
+    r = _post(ctx["jwt"], _external_body(
+        node="qa", verdict="blocked", conclusion="QA 未通过",
+        blocked_reason="2 项 Required 未修复", resume_entry="issue_reply"))
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["status"] == "blocked"
+    assert data["verdict"] == "blocked"
+    assert data["blocked_reason"] == "2 项 Required 未修复"
+    assert data["resume_entry"] == "issue_reply"
+    rows = [row for row in _events() if row[1] == "a2a_event"]
+    assert len(rows) == 1, rows
+    assert rows[0][4] == "failed"
+    with db_lock:
+        c = db.cursor()
+        ev = c.execute(
+            "SELECT structured_output, failure_info, exit_code FROM events WHERE seq=?",
+            (data["seq"],)).fetchone()
+        issue = c.execute(
+            "SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
+            (REPO_KEY, ISSUE_NUM)).fetchone()
+    out = json.loads(ev[0])
+    assert out["verdict"] == "blocked"
+    assert out["blocked_reason"] == "2 项 Required 未修复"
+    assert out["resume_entry"] == "issue_reply"
+    fi = json.loads(ev[1])
+    assert fi["verdict"] == "blocked"
+    assert fi["resume_entry"] == "issue_reply"
+    assert ev[2] == 1
+    assert issue[0] == "awaiting_input"
+
+
 def test_repeat_report_is_idempotent_and_keeps_first_conclusion():
     ctx = _user_with_repo()
     assert _post(ctx["jwt"], _external_body()).status_code == 200

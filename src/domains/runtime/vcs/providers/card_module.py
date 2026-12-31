@@ -17,7 +17,7 @@ def _redact_query_token(url: str) -> str:
 def _make_request(card):
     auth = card.api_auth
 
-    def request(method, url, token, body=None):
+    def request(method, url, token, body=None, timeout=None):
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if token:
             if auth == "query_token":
@@ -30,7 +30,7 @@ def _make_request(card):
         data = _json.dumps(body).encode() if body else None
         req = _ur.Request(url, data=data, headers=headers, method=method)
         try:
-            with _ur.urlopen(req, timeout=30) as resp:
+            with _ur.urlopen(req, timeout=30 if timeout is None else timeout) as resp:
                 raw = resp.read().decode()
                 return _json.loads(raw) if raw.strip() else {}
         except _ue.HTTPError as e:

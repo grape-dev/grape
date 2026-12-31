@@ -5267,9 +5267,15 @@ def segment_task_rows_any(repo_keys, seqs=None) -> list[tuple]:
     keys = list(repo_keys or [])
     if not keys:
         return []
-    want = [s for s in (seqs or []) if s]
-    name = "pipeline_segment_task_rows_by_seq" if want else "pipeline_segment_task_rows"
-    rows = _pipeline_status_rows(name, keys, (), want or None)
+    if seqs is None:
+        want = None
+        name = "pipeline_segment_task_rows"
+    else:
+        want = [s for s in seqs if s]
+        if not want:
+            return []
+        name = "pipeline_segment_task_rows_by_seq"
+    rows = _pipeline_status_rows(name, keys, (), want)
     rows.sort(key=lambda r: (_created_at_asc_key(r[6]), _id_asc_key(r[0])))
     return [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in rows]
 
@@ -5278,10 +5284,15 @@ def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
     keys = list(repo_keys or [])
     if not keys:
         return []
-    want = [s for s in (seqs or []) if s]
-    name = "pipeline_latest_task_progress_by_seq" if want \
-        else "pipeline_latest_task_progress"
-    rows = _pipeline_status_rows(name, keys, (), want or None)
+    if seqs is None:
+        want = None
+        name = "pipeline_latest_task_progress"
+    else:
+        want = [s for s in seqs if s]
+        if not want:
+            return []
+        name = "pipeline_latest_task_progress_by_seq"
+    rows = _pipeline_status_rows(name, keys, (), want)
     rows.sort(key=lambda r: (_created_at_asc_key(r[7]), _id_asc_key(r[0])))
     return [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows]
 
@@ -9157,12 +9168,76 @@ def _serial_pr_released_pairs_snapshot() -> set:
 
 
 def runtime_with_credential(runtime_id) -> tuple | None:
+    from src.domains.runtime.engine.broadcast_policy import is_missing_broadcast_column_error
     with _any_cursor() as c:
-        c.execute(
-            "SELECT r.credential_id, rc.scope, rc.owner_id FROM agent_runtimes r "
-            "LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id WHERE r.id=?",
-            (runtime_id,))
-        return c.fetchone()
+        try:
+            c.execute(
+                "SELECT r.credential_id, rc.scope, rc.owner_id, "
+                "r.broadcast_enabled, r.name FROM agent_runtimes r "
+                "LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id WHERE r.id=?",
+                (runtime_id,))
+            return c.fetchone()
+        except Exception as e:
+            if not is_missing_broadcast_column_error(e):
+                log.warning(f"runtime_with_credential: broadcast lookup failed "
+                            f"runtime={runtime_id}: {e}")
+                raise
+            log.warning("runtime_with_credential: broadcast_enabled column unavailable, "
+                        "fallback to legacy schema")
+            c.execute(
+                "SELECT r.credential_id, rc.scope, rc.owner_id FROM agent_runtimes r "
+                "LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id WHERE r.id=?",
+                (runtime_id,))
+            row = c.fetchone()
+            return (row[0], row[1], row[2], True, "") if row else None
+
+
+def broadcast_enabled_value(raw) -> bool:
+    from src.domains.runtime.engine.broadcast_policy import broadcast_enabled_value as _impl
+    return _impl(raw)
+
+
+def broadcast_member_admissible(runtime_row=None, *, runtime_id=None, name="",
+                                broadcast_enabled=None) -> tuple[bool, str]:
+    from src.domains.runtime.engine.broadcast_policy import broadcast_member_admissible as _impl
+    return _impl(runtime_row, runtime_id=runtime_id, name=name,
+                 broadcast_enabled=broadcast_enabled)
+
+
+def runtime_broadcast_member_marks(runtime_ids) -> list[dict]:
+    ids = sorted({int(rid) for rid in (runtime_ids or []) if rid})
+    if not ids:
+        return []
+    from src.domains.runtime.engine.broadcast_policy import (
+        broadcast_member_admissible, is_missing_broadcast_column_error,
+    )
+    ph = ",".join("?" for _ in ids)
+    rows = []
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                f"SELECT id, COALESCE(name, ''), broadcast_enabled FROM agent_runtimes "
+                f"WHERE id IN ({ph})", tuple(ids))
+            rows = c.fetchall() or []
+    except Exception as e:
+        if not is_missing_broadcast_column_error(e):
+            log.warning(f"runtime_broadcast_member_marks: query failed ids={ids}: {e}")
+            raise
+        log.warning("runtime_broadcast_member_marks: broadcast_enabled column unavailable, "
+                    "fallback to legacy schema")
+        with _any_cursor() as c:
+            c.execute(
+                f"SELECT id, COALESCE(name, '') FROM agent_runtimes "
+                f"WHERE id IN ({ph})", tuple(ids))
+            rows = [(r[0], r[1], True) for r in (c.fetchall() or [])]
+    out = []
+    for r in rows:
+        ok, reason = broadcast_member_admissible(
+            runtime_id=r[0], name=r[1] or "", broadcast_enabled=r[2])
+        if not ok:
+            out.append({"runtime_id": int(r[0]), "name": r[1] or "",
+                        "reason": "broadcast_disabled", "message": reason})
+    return out
 
 
 def runtime_org_id(runtime_id) -> str:
@@ -10584,6 +10659,20 @@ def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
     from src.domains.runtime.engine.health import engine_health_ok as _impl
 
     return _impl(credential_id, status, healthy, installed, last_seen_at, stale_seconds)
+
+
+def engine_claimable_ok(credential_id, status, healthy, installed, last_seen_at,
+                        stale_seconds: int | None = None) -> bool:
+    from src.domains.runtime.engine.health import engine_claimable_ok as _impl
+
+    return _impl(credential_id, status, healthy, installed, last_seen_at, stale_seconds)
+
+
+def upgrading_claim_block_reason(status: str, last_seen_at: str | None,
+                                 stale_seconds: int | None = None) -> str:
+    from src.domains.runtime.engine.health import (
+        upgrading_claim_block_reason as _impl)
+    return _impl(status, last_seen_at, stale_seconds)
 
 
 def heartbeat_live(status: str, last_seen_at: str | None,

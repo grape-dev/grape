@@ -16,7 +16,7 @@ from src.kernel.session_manager import db, db_lock
 
 init_database()
 
-from src.domains.runtime.event_store import append_event
+from src.domains.runtime.event_store import append_event, append_skipped_event
 
 REPO = "gitcode:he/repo"
 TASK = "t_handoff_endpoint"
@@ -37,6 +37,7 @@ def _wipe():
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (REPO, str(ISSUE_NUM)))
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id='scene-handoff-e2e'")
         c.execute("DELETE FROM events WHERE repo_key=? AND issue_id=?", (REPO, f"#{ISSUE_NUM}"))
+        c.execute("DELETE FROM event_skipped WHERE repo_key=? AND issue_id=?", (REPO, f"#{ISSUE_NUM}"))
         db.commit()
 
 
@@ -122,7 +123,7 @@ def test_nudge_clears_after_a2a_is_done():
 
 def test_terminal_node_is_not_nudged():
     _seed(agent_type="qa")
-    body = _complete(_token("qa")).json()
+    body = _complete(_token("qa"), {"verdict": "pass"}).json()
     assert "handoff" not in body
 
 
@@ -136,6 +137,41 @@ def test_pending_review_exit_is_not_nudged():
     _seed(issue_status="pending_review")
     body = _complete(_token()).json()
     assert "handoff" not in body
+
+
+def _backdate_event(seq: int, created_at: str = "2020-01-01 00:00:00"):
+    with db_lock:
+        db.cursor().execute("UPDATE events SET created_at=? WHERE seq=?", (created_at, seq))
+        db.commit()
+
+
+def test_dedup_reused_handoff_passes_complete_and_returns_seq():
+    _seed()
+    seq = append_event(repo_key=REPO, event_type="a2a_event", agent_type="qa",
+                       payload={"issue_number": ISSUE_NUM}, status="running")
+    _backdate_event(seq)
+    append_skipped_event(REPO, "a2a_event", f"duplicate_a2a:{seq}",
+                         detail=f"target=qa existing_seq={seq} status=running",
+                         issue_id=f"#{ISSUE_NUM}")
+    body = _complete(_token()).json()
+    assert body["ok"] is True
+    assert body["self_reported"] is True
+    assert body["handoff"]["status"] == "ok"
+    assert body["handoff"]["reason"] == "a2a_event_reused"
+    assert body["handoff"]["reused_seq"] == seq
+
+
+def test_active_dispatch_conflict_still_blocks_complete():
+    _seed()
+    seq = append_event(repo_key=REPO, event_type="a2a_event", agent_type="qa",
+                       payload={"issue_number": ISSUE_NUM}, status="running")
+    _backdate_event(seq)
+    append_skipped_event(REPO, "a2a_event", f"active_dispatch:{seq}",
+                         detail=f"target=qa active_seq={seq} status=running",
+                         issue_id=f"#{ISSUE_NUM}")
+    body = _complete(_token()).json()
+    assert body["handoff"]["status"] == "missing"
+    assert "reused_seq" not in body["handoff"]
 
 
 def test_existing_response_fields_are_preserved():

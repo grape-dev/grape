@@ -5,6 +5,7 @@ import threading
 import time
 import urllib.request
 import urllib.error
+from collections import OrderedDict
 from src.kernel.config import log
 from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.runtime.vcs.redact import redact_text, redact_url
@@ -67,8 +68,52 @@ def _ref_404_max_entries() -> int:
     except (TypeError, ValueError):
         raw = _REF_404_MAX_ENTRIES_DEFAULT
     return max(100, raw)
-_ref_404_cache: dict[str, tuple[float, dict]] = {}
-_ref_404_lock = threading.Lock()
+class _BoundedTTLCache:
+    def __init__(self, max_entries):
+        self._entries: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+
+    def get(self, key: str, *, copy_fn=None):
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            if entry[0] <= now:
+                self._entries.pop(key, None)
+                return None
+            self._entries.move_to_end(key)
+            value = entry[1]
+        return copy_fn(value) if copy_fn else value
+
+    def put(self, key: str, payload: dict, expires_at: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._entries.pop(key, None)
+            if len(self._entries) >= self._max_entries():
+                for k in [k for k, v in self._entries.items() if v[0] <= now]:
+                    self._entries.pop(k, None)
+                while len(self._entries) >= self._max_entries():
+                    self._entries.popitem(last=False)
+            self._entries[key] = (expires_at, payload)
+            self._entries.move_to_end(key)
+
+    def pop(self, key: str) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def delete_matching(self, predicate) -> None:
+        with self._lock:
+            for k in [k for k in list(self._entries) if predicate(k)]:
+                self._entries.pop(k, None)
+
+
+_ref_404_cache = _BoundedTTLCache(_ref_404_max_entries)
 
 
 def ref_404_neg_cache_ttl() -> int:
@@ -89,15 +134,14 @@ def _ref_404_key(repo_key: str, ident) -> str:
 
 
 def get_cached_ref_404(repo_key: str, ident) -> "dict | None":
-    key = _ref_404_key(repo_key, ident)
-    now = time.monotonic()
-    with _ref_404_lock:
-        entry = _ref_404_cache.get(key)
-        if entry and entry[0] > now:
-            return dict(entry[1])
-        if entry:
-            _ref_404_cache.pop(key, None)
-    return None
+    result = _ref_404_cache.get(_ref_404_key(repo_key, ident), copy_fn=dict)
+    if result is not None:
+        try:
+            from src.kernel.runtime_obs_metrics import record_vcs_cache
+            record_vcs_cache("ref_404", "negative")
+        except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+            log.debug(f"vcs cache observability skipped: {_oe}")
+    return result
 
 
 def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True,
@@ -105,17 +149,12 @@ def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = Tru
     ttl = ref_404_neg_cache_ttl() if ttl is None else max(_REF_404_TTL_MIN, int(ttl))
     payload = {"error": "HTTP 404", "status_code": 404, "error_code": "ref_not_found",
                "detail": str(detail or "")[:_LOG_BODY_MAX], "neg_cached": True}
-    now = time.monotonic()
-    with _ref_404_lock:
-        if len(_ref_404_cache) >= _ref_404_max_entries():
-            for k in [k for k, v in _ref_404_cache.items() if v[0] <= now]:
-                _ref_404_cache.pop(k, None)
-            if len(_ref_404_cache) >= _ref_404_max_entries():
-                _overflow = len(_ref_404_cache) - _ref_404_max_entries() + 1
-                for k, _entry in sorted(_ref_404_cache.items(),
-                                        key=lambda kv: kv[1][0])[:_overflow]:
-                    _ref_404_cache.pop(k, None)
-        _ref_404_cache[_ref_404_key(repo_key, ident)] = (now + ttl, payload)
+    _ref_404_cache.put(_ref_404_key(repo_key, ident), payload, time.monotonic() + ttl)
+    try:
+        from src.kernel.runtime_obs_metrics import record_vcs_cache
+        record_vcs_cache("ref_404", "negative")
+    except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+        log.debug(f"vcs cache observability skipped: {_oe}")
     if warn:
         log.warning(f"VcsApiClient: issue ref negative-cached repo_key={repo_key} "
                     f"ident={ident} ttl={ttl}s (upstream 404, retry suppressed until TTL)")
@@ -123,8 +162,106 @@ def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = Tru
 
 
 def clear_ref_404_neg_cache() -> None:
-    with _ref_404_lock:
-        _ref_404_cache.clear()
+    _ref_404_cache.clear()
+
+
+_ISSUE_READBACK_TTL_ENV = "GRAPE_VCS_ISSUE_READBACK_TTL_SECONDS"
+_ISSUE_READBACK_TTL_DEFAULT = 60.0
+_ISSUE_READBACK_MAX_ENTRIES_ENV = "GRAPE_VCS_ISSUE_READBACK_MAX_ENTRIES"
+_ISSUE_READBACK_MAX_ENTRIES_DEFAULT = 128
+def issue_readback_cache_ttl() -> float:
+    import math
+    raw = os.environ.get(_ISSUE_READBACK_TTL_ENV, "")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _ISSUE_READBACK_TTL_DEFAULT
+    if not math.isfinite(value) or value <= 0:
+        return _ISSUE_READBACK_TTL_DEFAULT
+    return value
+
+
+def _issue_readback_max_entries() -> int:
+    try:
+        raw = int(os.environ.get(_ISSUE_READBACK_MAX_ENTRIES_ENV,
+                                 str(_ISSUE_READBACK_MAX_ENTRIES_DEFAULT)))
+    except (TypeError, ValueError):
+        raw = _ISSUE_READBACK_MAX_ENTRIES_DEFAULT
+    return max(1, raw)
+
+
+_issue_readback_cache = _BoundedTTLCache(_issue_readback_max_entries)
+
+
+def _issue_readback_key(repo_key: str, ident) -> str:
+    return _ref_404_key(repo_key, ident)
+
+
+def _copy_issue_readback(value: dict) -> dict:
+    out = dict(value or {})
+    issue = out.get("issue")
+    if isinstance(issue, dict):
+        issue_copy = dict(issue)
+        labels = issue_copy.get("labels")
+        if isinstance(labels, list):
+            issue_copy["labels"] = [dict(l) if isinstance(l, dict) else l for l in labels]
+        out["issue"] = issue_copy
+    return out
+
+
+def get_cached_issue_readback(repo_key: str, ident) -> "dict | None":
+    result = _issue_readback_cache.get(_issue_readback_key(repo_key, ident),
+                                        copy_fn=_copy_issue_readback)
+    if result is not None:
+        try:
+            from src.kernel.runtime_obs_metrics import record_vcs_cache
+            record_vcs_cache("issue_readback", "hit")
+        except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+            log.debug(f"vcs cache observability skipped: {_oe}")
+    else:
+        try:
+            from src.kernel.runtime_obs_metrics import record_vcs_cache
+            record_vcs_cache("issue_readback", "miss")
+        except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+            log.debug(f"vcs cache observability skipped: {_oe}")
+    return result
+
+
+def remember_issue_readback(repo_key: str, ident, value: dict, *,
+                            ttl: "float | None" = None) -> dict:
+    ttl = issue_readback_cache_ttl() if ttl is None else float(ttl)
+    payload = _copy_issue_readback(value)
+    _issue_readback_cache.put(_issue_readback_key(repo_key, ident), payload,
+                              time.monotonic() + ttl)
+    try:
+        from src.kernel.runtime_obs_metrics import record_vcs_cache
+        record_vcs_cache("issue_readback", "store")
+    except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+        log.debug(f"vcs cache observability skipped: {_oe}")
+    return _copy_issue_readback(payload)
+
+
+def invalidate_issue_readback(repo_key: str, ident=None) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_vcs_cache
+        record_vcs_cache("issue_readback", "invalidated")
+    except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+        log.debug(f"vcs cache observability skipped: {_oe}")
+    if not repo_key:
+        if ident is None:
+            _issue_readback_cache.clear()
+            return
+        _issue_readback_cache.delete_matching(lambda k: k.endswith(f"#{ident}"))
+        return
+    if ident is None:
+        prefix = _ref_404_key(repo_key, "")
+        _issue_readback_cache.delete_matching(lambda k: k.startswith(prefix))
+        return
+    _issue_readback_cache.pop(_issue_readback_key(repo_key, ident))
+
+
+def clear_issue_readback_cache() -> None:
+    _issue_readback_cache.clear()
 
 
 def _status_to_error_code(code) -> str:
@@ -219,8 +356,8 @@ def _user_images_base_for(provider: str) -> str:
         card = get_platform_card(provider)
         if card is not None:
             return (card.user_images_base or "").rstrip("/") + "/"
-    except Exception:
-        pass
+    except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+        log.debug(f"platform card user_images_base skipped: {_oe}")
     return _USER_IMAGE_URL_PREFIX
 
 
@@ -565,6 +702,14 @@ class VcsApiClient:
         except Exception as e:
             log.warning(f"VcsApiClient ledger record failed (non-blocking): {e}")
 
+    def _invalidate_issue_readback(self, issue_number) -> None:
+        try:
+            from src.kernel.repo_key import to_repo_key
+            invalidate_issue_readback(
+                to_repo_key(f"{self.owner}/{self.repo}", self.provider), issue_number)
+        except Exception as exc:
+            log.debug(f"VcsApiClient: invalidate issue readback skipped: {exc}")
+
     def post_issue_comment(self, issue_number: int, body: str) -> dict:
         body = separate_bare_url_description(body)
         _resp = self._request("POST", self._generic_path(
@@ -735,6 +880,7 @@ class VcsApiClient:
                 timeout=timeout)
         if isinstance(_resp, dict) and "error" not in _resp:
             self._ledger("issue_meta", issue_number, issue_number)
+            self._invalidate_issue_readback(issue_number)
         return _resp
 
     def update_issue_body(self, issue_number: int, body: str, title: str = "",
@@ -782,6 +928,7 @@ class VcsApiClient:
                     f"/issues/{issue_number}"), {"body": body}, timeout=timeout)
         if isinstance(_resp, dict) and "error" not in _resp:
             self._ledger("issue_edit", issue_number, issue_number, body)
+            self._invalidate_issue_readback(issue_number)
         return _resp
 
 
@@ -816,6 +963,7 @@ class VcsApiClient:
                 f"/issues/{issue_number}"), {"state": "closed"})
         if isinstance(_resp, dict) and "error" not in _resp:
             self._ledger("issue_close", issue_number, issue_number)
+            self._invalidate_issue_readback(issue_number)
         return _resp
 
 

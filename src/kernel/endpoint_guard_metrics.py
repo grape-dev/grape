@@ -21,9 +21,14 @@ log = logging.getLogger(__name__)
 
 METRIC_EVENTS = "grape_outbound_guard_events_total"
 
-_FEATURES = ("attachment_materialize", "deploy_evidence", "plugin_runner")
+_FEATURES = (
+    "attachment_materialize",
+    "deploy_evidence",
+    "plugin_runner",
+    "chat_analyze_image",
+)
 _OPERATIONS = ("download", "health_check", "call_http", "call_mcp_remote")
-_OUTCOMES = ("allowed", "blocked", "degraded", "failed")
+_OUTCOMES = ("allowed", "blocked", "degraded", "failed", "unknown")
 _REASONS = (
     "ok",
     "redirect_blocked",
@@ -32,6 +37,9 @@ _REASONS = (
     "network_error",
     "timeout",
     "too_large",
+    "host_not_allowed",
+    "invalid_image",
+    "unknown",
     CODE_REQUIRED,
     CODE_INVALID,
     CODE_SCHEME,
@@ -85,10 +93,10 @@ def _snapshot() -> list[dict]:
 
 
 def record(feature: Any, operation: Any, outcome: Any, reason: Any = "ok") -> None:
-    feat = _norm(feature, _FEATURES, "attachment_materialize")
+    feat = _norm(feature, _FEATURES, "unknown")
     op = _norm(operation, _OPERATIONS, "download")
-    out = _norm(outcome, _OUTCOMES, "failed")
-    why = _norm(reason, _REASONS, "network_error")
+    out = _norm(outcome, _OUTCOMES, "unknown")
+    why = _norm(reason, _REASONS, "unknown")
     for inst in _snapshot():
         try:
             inst["events"].labels(

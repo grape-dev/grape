@@ -187,6 +187,9 @@ def interpreter_candidates(hook_root: str) -> list:
         candidates.append((os.path.join(venv, "bin", "python3"), ()))
     candidates.append((os.path.join(hook_root, ".venv", "bin", "python3"), ()))
     if is_windows_runtime():
+        if venv:
+            candidates.append((os.path.join(venv, "Scripts", "python.exe"), ()))
+        candidates.append((os.path.join(hook_root, ".venv", "Scripts", "python.exe"), ()))
         py = shutil.which("py")
         if py:
             candidates.append((py, ("-3",)))

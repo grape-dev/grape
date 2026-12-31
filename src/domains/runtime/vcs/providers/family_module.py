@@ -12,8 +12,11 @@ class FamilyProviderModule:
     def __getattr__(self, name: str):
         return getattr(self._family, name)
 
-    def request(self, method: str, url: str, token: str, body: dict | None = None):
-        return self._family.request(method, url, token, body)
+    def request(self, method: str, url: str, token: str, body: dict | None = None,
+                timeout: "float | None" = None):
+        if timeout is None:
+            return self._family.request(method, url, token, body)
+        return self._family.request(method, url, token, body, timeout=timeout)
 
     def __repr__(self) -> str:
         return f"<FamilyProviderModule {self.provider or '?'} api_base={self.API_BASE}>"

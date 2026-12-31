@@ -62,6 +62,7 @@ def _update_scene_engine_ids(repo_key: str, agent_type: str, engine_ids: list[in
         _uids = []
     _all_resolved = bool(engine_ids) and all(_uids)
     nodes = scene_info.get("nodes", [])
+    existing_snapshot = [dict(n) for n in nodes if isinstance(n, dict)]
     updated = False
     had_selector = False
     for node in nodes:
@@ -78,6 +79,9 @@ def _update_scene_engine_ids(repo_key: str, agent_type: str, engine_ids: list[in
             updated = True
             break
     if updated:
+        from src.domains.mgmt.routes.scenes import _validate_scene_engine_ids
+        _validate_scene_engine_ids(
+            [node], repo_key, existing_nodes=existing_snapshot)
         update_custom_scene(
             scene_id=scene_id, repo_key=repo_key, nodes=nodes)
     return scene_id, had_selector
@@ -742,6 +746,8 @@ async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfi
         try:
             _, _had_sel = _update_scene_engine_ids(repo_key, name, rids, user.get("id", 0))
             _cleared_selector = bool(_had_sel)
+        except HTTPException:
+            raise
         except Exception as e:
             log.warning(f"Agent engine config: update scene node failed: {e}")
         try:

@@ -2574,6 +2574,28 @@ def _sweep_pending_self_report_timeouts() -> int:
                 log.warning(f"sweeper: converge ended task {_etid} failed: {_ee}")
         for _rtid in _self_reported_only:
             try:
+                with db_lock:
+                    _sr = db.cursor().execute(
+                        "SELECT repo_key, issue_id, event_seq, agent_type, result_text "
+                        "FROM agent_tasks WHERE id=?", (_rtid,)).fetchone()
+                from src.domains.runtime.task_verdict import (
+                    blocking_verdict_of, structured_of_result_text)
+                _blocking = blocking_verdict_of(
+                    structured_of_result_text(_sr[4] if _sr else ""))
+                if _sr and _blocking:
+                    from src.domains.runtime.engine.service import (
+                        mark_task_blocked_by_verdict)
+                    mark_task_blocked_by_verdict(
+                        _rtid,
+                        {"id": _rtid, "repo_key": _sr[0] or "",
+                         "issue_id": _sr[1] or "",
+                         "event_seq": int(_sr[2] or 0),
+                         "agent_type": _sr[3] or ""},
+                        _sr[4] or "", _blocking)
+                    marked += 1
+                    log.info(f"sweeper: task {_rtid} self-reported blocked verdict "
+                             f"-> blocked")
+                    continue
                 update_task_status(_rtid, "completed", exit_code=0,
                                    errors=json.dumps([_reason_self_reported], ensure_ascii=False),
                                    completed_at=_now, cascade_trigger="sweeper")

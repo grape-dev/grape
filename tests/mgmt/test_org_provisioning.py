@@ -889,7 +889,7 @@ def test_org_host_parallel_writes_same_binding_fields(monkeypatch):
     monkeypatch.setattr(repo_manager, "accept_invite_for_repo", lambda *a, **k: True)
     monkeypatch.setattr(repo_manager, "get_member_permission",
                         lambda *a, **k: {"access_level": 40})
-    monkeypatch.setattr(repo_manager, "_RateLimitedError", RuntimeError)
+    monkeypatch.setattr(repo_manager, "_PermissionProbeError", RuntimeError)
 
     import src.domains.runtime.onboarding as onboarding
     import src.api.session_store as session_store
@@ -962,7 +962,7 @@ def _run_parallel_host(monkeypatch, *, dialect="gitee_v5", bot="bot-token", find
     monkeypatch.setattr(repo_manager, "add_collaborator", lambda *a, **k: invite)
     monkeypatch.setattr(repo_manager, "accept_invite_for_repo", lambda *a, **k: True)
     monkeypatch.setattr(repo_manager, "get_member_permission", lambda *a, **k: {"access_level": perm})
-    monkeypatch.setattr(repo_manager, "_RateLimitedError", RuntimeError)
+    monkeypatch.setattr(repo_manager, "_PermissionProbeError", RuntimeError)
 
     class _Card:
         webhook_dialect = dialect

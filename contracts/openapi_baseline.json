@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 563,
-  "min_endpoint_count": 506,
+  "endpoint_count": 565,
+  "min_endpoint_count": 508,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync /api/obs/repo-pipeline route (issue #8323) present in baseline code into contract baseline and regenerate artifacts",
-  "source_commit": "55a66a4764"
+  "change_reason": "同步 gitcode/dev ef90184e93 并集：纳入七日周合并新增端点与 /api/obs/repo-pipeline，重基线 endpoint_count 565",
+  "source_commit": "22339c9d67"
 }

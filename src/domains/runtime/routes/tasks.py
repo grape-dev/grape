@@ -5,9 +5,12 @@ import json
 import os
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, get_user_token
 from src.api.auth_caps import is_worker_session
+from src.kernel.pipeline_constants import (
+    TASK_NEXT_STEP_ALLOWED_VALUES, TASK_VERDICT_VALUES,
+)
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.time_utils import normalize_event_time
 from src.kernel.session_manager import (
@@ -281,13 +284,23 @@ class TaskCreateBody(BaseModel):
 class TaskSelfCompleteBody(BaseModel):
     task_id: str = ""
     result_text: str = ""
-    next_step: str = ""
+    next_step: str = Field(
+        default="",
+        description="Next routing/action label; empty means undeclared",
+        json_schema_extra={"enum": [""] + list(TASK_NEXT_STEP_ALLOWED_VALUES)},
+    )
     next_hop: str = ""
     actions: list = []
     conclusion: str = ""
     artifacts: list = []
     issue_summary: str = ""
-    verdict: str = ""
+    verdict: str = Field(
+        default="",
+        description="Machine-readable completion verdict",
+        json_schema_extra={"enum": [""] + list(TASK_VERDICT_VALUES)},
+    )
+    blocked_reason: str = ""
+    resume_entry: str = ""
     issue_number: int = 0
     node: str = ""
     repository: str = ""
@@ -395,8 +408,61 @@ def _evaluate_finish_artifacts(task: dict, body: TaskSelfCompleteBody) -> dict:
                                 readback=_lazy_readback)
 
 
+def _validate_task_completion_contract(body: TaskSelfCompleteBody, *,
+                                        agent_type: str = "",
+                                        node: str = "") -> None:
+    from src.domains.runtime.task_verdict import (
+        allowed_next_step_values,
+        allowed_verdict_values,
+        legacy_next_step_map,
+        next_step_is_status_like,
+        next_step_is_valid,
+        normalize_next_step,
+        normalize_verdict,
+        verdict_is_valid,
+    )
+    next_step = normalize_next_step(body.next_step)
+    if not next_step_is_valid(next_step):
+        _mapped = legacy_next_step_map(next_step)
+        if _mapped is not None:
+            next_step = _mapped
+            body.next_step = next_step
+    if not next_step_is_valid(next_step):
+        if next_step_is_status_like(next_step):
+            raise HTTPException(status_code=422, detail={
+                "code": 422,
+                "error_code": "next_step_is_status",
+                "field": "next_step",
+                "value": next_step,
+                "allowed_values": allowed_next_step_values(),
+                "message": "next_step 只表达路由/后续动作，不得承载执行状态；"
+                           "阻塞或未通过请改用 verdict 字段",
+            })
+        raise HTTPException(status_code=422, detail={
+            "code": 422,
+            "error_code": "invalid_next_step",
+            "field": "next_step",
+            "value": next_step,
+            "allowed_values": allowed_next_step_values(),
+            "message": "next_step 取值非法，请使用 allowed_values 中的合法值",
+        })
+    body.next_step = next_step
+    verdict = normalize_verdict(body.verdict)
+    body.verdict = verdict
+    if not verdict_is_valid(verdict):
+        raise HTTPException(status_code=422, detail={
+            "code": 422,
+            "error_code": "invalid_verdict",
+            "field": "verdict",
+            "value": verdict,
+            "allowed_values": allowed_verdict_values(),
+            "message": "verdict 取值非法，请使用 allowed_values 中的合法值",
+        })
+
+
 def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str:
     import json as _json
+    from src.domains.runtime.task_verdict import blocking_verdict_of
     result_text = (body.result_text or "").strip() or fallback
     _structured = {
         "actions": body.actions or [],
@@ -408,6 +474,24 @@ def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str
     _verdict = str(getattr(body, "verdict", "") or "").strip()
     if _verdict:
         _structured["verdict"] = _verdict
+    _blocking = blocking_verdict_of({
+        "verdict": _verdict,
+        "blocked_reason": getattr(body, "blocked_reason", ""),
+        "conclusion": body.conclusion,
+        "result_text": result_text,
+        "issue_summary": body.issue_summary,
+        "resume_entry": getattr(body, "resume_entry", ""),
+    })
+    if _blocking:
+        _structured["blocked_reason"] = _blocking["blocked_reason"]
+        _structured["resume_entry"] = _blocking["resume_entry"]
+    else:
+        _blocked_reason = str(getattr(body, "blocked_reason", "") or "").strip()
+        _resume_entry = str(getattr(body, "resume_entry", "") or "").strip()
+        if _blocked_reason:
+            _structured["blocked_reason"] = _blocked_reason
+        if _resume_entry:
+            _structured["resume_entry"] = _resume_entry
     return _json.dumps(_structured, ensure_ascii=False)
 
 
@@ -440,16 +524,52 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     node = str(body.node or "").strip()
     if not node:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 node（节点标识）"})
+    _validate_task_completion_contract(body, node=node)
 
     session = str(body.session_id or "").strip() or f"u{user.get('id') or 0}"
     result_text = _compose_structured_result(
         body, f"外部执行结论上报：{node}")
     task_id = _resolve_issue_task_id(repo_key, int(body.issue_number))
 
+    from src.domains.runtime.task_verdict import (
+        blocking_failure_info, blocking_verdict_of,
+        declare_issue_blocked, structured_of_result_text,
+    )
+    _structured_result = structured_of_result_text(result_text) or {}
+    _blocking_info = blocking_verdict_of(_structured_result)
     fields = build_external_node_event(
         body.issue_number, node, result_text,
         task_id=task_id, session=session,
         actor=str(user.get("username") or ""))
+    _on_insert = None
+    if _blocking_info:
+        fields["status"] = "failed"
+        fields["payload"]["verdict"] = _blocking_info["verdict"]
+        fields["payload"]["blocked_reason"] = _blocking_info["blocked_reason"]
+        fields["payload"]["resume_entry"] = _blocking_info["resume_entry"]
+        _structured_out = json.dumps(_structured_result, ensure_ascii=False)
+        _failure_info = json.dumps(
+            blocking_failure_info(_blocking_info), ensure_ascii=False)
+
+        def _write_blocking_event_fields(c, _seq):
+            from src.domains.runtime.event_store import _events_columns
+            _cols = _events_columns(c)
+            _sets, _vals = [], []
+            if "structured_output" in _cols:
+                _sets.append("structured_output=?")
+                _vals.append(_structured_out)
+            if "failure_info" in _cols:
+                _sets.append("failure_info=?")
+                _vals.append(_failure_info)
+            if "exit_code" in _cols:
+                _sets.append("exit_code=?")
+                _vals.append(1)
+            if _sets:
+                c.execute(
+                    f"UPDATE events SET {', '.join(_sets)} WHERE seq=?",
+                    tuple(_vals) + (_seq,))
+
+        _on_insert = _write_blocking_event_fields
     try:
         _scene_cfg = _issue_scene_cfg_for_task(repo_key, f"#{int(body.issue_number)}")
         from src.domains.runtime.engine.node_artifacts import evaluate_finish_gate
@@ -465,7 +585,7 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
                      f"missing={_outcome['missing']}")
     except Exception as _ge:
         log.warning(f"external complete #4362: artifacts hint failed (ignored): {_ge}")
-    seq = append_event(repo_key=repo_key, **fields)
+    seq = append_event(repo_key=repo_key, on_insert=_on_insert, **fields)
     created = seq > 0
     if seq < 0:
         seq = -seq
@@ -474,15 +594,50 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     if not seq:
         raise HTTPException(status_code=500, detail={
             "code": 500, "message": "外部执行结论落库失败（事件存储不可用，可重试）"})
+    _blocked = None
+    _applied_blocking = None
+    if _blocking_info:
+        if created:
+            _applied_blocking = _blocking_info
+        else:
+            from src.domains.runtime.event_store import read_event_failure
+            _existing_failure = (read_event_failure(repo_key, seq) or {}).get(
+                "failure_info") or {}
+            _applied_blocking = blocking_verdict_of(_existing_failure)
+    if _applied_blocking:
+        _decl = declare_issue_blocked({
+            "repo_key": repo_key,
+            "issue_id": f"#{int(body.issue_number)}",
+            "agent_type": "",
+        }, _applied_blocking) or {}
+        _blocked = {
+            "declared": bool(_decl.get("declared")),
+            "reason": str(_decl.get("reason") or ""),
+            "issue_status": str(_decl.get("status") or ""),
+        }
+        log.info(f"external complete #2792: blocked verdict repo={repo_key} "
+                 f"issue=#{body.issue_number} node={node} "
+                 f"verdict={_applied_blocking['verdict']} seq={seq} "
+                 f"declared={_blocked['declared']} "
+                 f"reason={_blocked['reason'] or 'ok'}")
     log.info(f"external complete #2792: node event written repo={repo_key} "
              f"issue=#{body.issue_number} node={node} session={session} "
              f"seq={seq} created={created}")
-    return {
+    _resp = {
         "ok": True, "external": True, "already": not created,
         "seq": seq, "issue_number": int(body.issue_number), "node": node,
-        "session": session, "task_id": task_id, "status": "completed",
+        "session": session, "task_id": task_id,
+        "status": "blocked" if _applied_blocking else "completed",
         "source": "external",
     }
+    if _applied_blocking:
+        _resp.update(
+            verdict=_applied_blocking["verdict"],
+            blocked_reason=_applied_blocking["blocked_reason"],
+            resume_entry=_applied_blocking["resume_entry"],
+            blocked=_blocked,
+        )
+    return _resp
 
 
 _VALID_NEXT_HOPS = ("vod", "issue", "coding", "qa", "sre")
@@ -561,7 +716,8 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
 
 def _handoff_alert(task: dict) -> dict | None:
     try:
-        from src.domains.runtime.handoff_guard import STATUS_MISSING, check_task_handoff
+        from src.domains.runtime.handoff_guard import (
+            STATUS_MISSING, STATUS_OK, check_task_handoff)
         from src.kernel.handoff_metrics import observe_check
 
         rep = check_task_handoff(task)
@@ -571,6 +727,8 @@ def _handoff_alert(task: dict) -> dict | None:
                 f"handoff missing: task={task.get('id')} repo={task.get('repo_key')} "
                 f"issue={task.get('issue_id')} node={rep.get('node')} "
                 f"target={rep.get('target_agent')}")
+            return rep
+        if rep.get("status") == STATUS_OK and rep.get("reused_seq"):
             return rep
         return None
     except Exception as e:
@@ -658,6 +816,7 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
         managed = {r.get("repo_key") for r in _user_db.get_managed_repos(user.get("id") or 0)}
         if _repo not in managed:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权完成该任务（非本人托管仓库）"})
+    _validate_task_completion_contract(body, agent_type=row[4] or "")
 
     if _status == "cancelled" and not body.overwrite:
         _resumed = {}
@@ -750,6 +909,22 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
         return {"ok": True, "task_id": task_id, "status": _status, "overwritten": True,
                 "artifacts_warnings": _gate_warnings}
 
+    from src.domains.runtime.task_verdict import (
+        blocking_verdict_of, structured_of_result_text,
+    )
+    _blocking_info = blocking_verdict_of(structured_of_result_text(result_text))
+    if (_blocking_info and not str(body.next_hop or "").strip()
+            and _status not in _svc.TASK_TERMINAL_STATUSES):
+        _svc.set_task_signal(task_id, "self_reported", result_text)
+        _blocked = _svc.mark_task_blocked_by_verdict(
+            task_id, _gate_task, result_text, _blocking_info)
+        return {"ok": True, "task_id": task_id, "status": "blocked",
+                "self_reported": True, "verdict": _blocking_info["verdict"],
+                "blocked_reason": _blocking_info["blocked_reason"],
+                "resume_entry": _blocking_info["resume_entry"],
+                "blocked": _blocked,
+                "artifacts_warnings": _gate_warnings}
+
     if _handoff and _handoff.get("status") == "missing" \
             and _status not in _svc.TASK_TERMINAL_STATUSES:
         _miss = {"attempt": 0, "should_alert": False, "alerted": False, "notified": False}
@@ -786,8 +961,15 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
 
     _first = _svc.set_task_signal(task_id, "self_reported", result_text)
     _enriched = _svc.enrich_task_on_late_report(task_id, result_text)
+    _has_next_hop = bool(str(body.next_hop or "").strip())
+    _converged = {}
+    if (_svc.tasks_complete_terminal_converge_enabled()
+            and _enriched not in ("attached", "promoted")):
+        _converged = _svc.confirm_task_self_complete_terminal(
+            task_id, result_text=result_text,
+            suppress_auto_advance=_has_next_hop)
     _hop_kv = {}
-    if str(body.next_hop or "").strip() and (_first or _enriched in ("attached", "promoted")):
+    if _has_next_hop and (_first or _enriched in ("attached", "promoted")):
         _hop_kv = {"next_hop": _dispatch_next_hop(
             _gate_task, body.next_hop, source="tasks_complete")}
     if _enriched in ("attached", "promoted"):
@@ -796,6 +978,10 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
     _cur = _svc.get_task(task_id) or {}
     _cur_status = _cur.get("status") or "queued"
     if _cur_status in _svc.TASK_TERMINAL_STATUSES:
+        if _converged.get("converged"):
+            return {"ok": True, "task_id": task_id, "status": _cur_status,
+                    "self_reported": True, "pending_finalize": False,
+                    "artifacts_warnings": _gate_warnings, **_handoff_kv, **_hop_kv}
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
                 "self_reported": True, "artifacts_warnings": _gate_warnings, **_handoff_kv}
     if not _first:

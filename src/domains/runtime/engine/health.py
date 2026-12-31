@@ -96,7 +96,7 @@ def parse_dt(s: str) -> float | None:
 def derive_runtime_health(status: str, last_seen_at: str | None, now: float | None = None) -> str:
     _now = now if now is not None else datetime.now(timezone.utc).timestamp()
     ts = parse_dt(last_seen_at)
-    if status in ("online", "active"):
+    if status in ("online", "active", "upgrading"):
         if ts is None:
             return "recently_lost"
         if _now - ts < _STALE_SECONDS:
@@ -145,6 +145,11 @@ def heartbeat_stale_threshold() -> int:
 
 HEARTBEAT_REASON_LOST = "heartbeat_lost"
 HEARTBEAT_REASON_EXPIRED = "heartbeat_expired"
+RUNTIME_STATUS_UPGRADING = "upgrading"
+
+
+def is_upgrading_status(status) -> bool:
+    return (status or "") == RUNTIME_STATUS_UPGRADING
 
 
 def heartbeat_failure_reason(status, last_seen_at,
@@ -152,13 +157,17 @@ def heartbeat_failure_reason(status, last_seen_at,
     """远端引擎心跳判定的单一判据与原因码真源。
 
     返回空串 = 心跳存活；否则返回单一词表原因码：
-    - ``heartbeat_lost``：status 非 online/active 或无心跳记录（与 derive_runtime_health 一致）；
+    - ``heartbeat_lost``：status 不在存活状态集合或无心跳记录；
     - ``heartbeat_expired``：心跳记录超过阈值（heartbeat_stale_threshold）。
+
+    upgrading 是存活中间态：仍按 last_seen_at 判活，超时同样降级为
+    heartbeat_expired（Issue #7819 / REQ-D14）。
 
     Issue #6556 REQ-D14：health_scorer._heartbeat_state（健康分/落库面）与
     mgmt scenes engine-status 均复用本函数，禁止各自维护 status/last_seen 判据。
     """
-    if (status or "") not in ("online", "active"):
+    _status = status or ""
+    if _status not in ("online", "active") and not is_upgrading_status(_status):
         return HEARTBEAT_REASON_LOST
     _ts = parse_dt(last_seen_at or "")
     if _ts is None:
@@ -167,6 +176,15 @@ def heartbeat_failure_reason(status, last_seen_at,
     if datetime.now(timezone.utc).timestamp() - _ts > _stale:
         return HEARTBEAT_REASON_EXPIRED
     return ""
+
+
+def upgrading_claim_block_reason(status, last_seen_at,
+                                 stale_seconds: int | None = None) -> str:
+    """upgrading 行在认领面的统一阻断原因（单一判据：心跳存活优先）。"""
+    if not is_upgrading_status(status):
+        return ""
+    return heartbeat_failure_reason(status, last_seen_at,
+                                    stale_seconds=stale_seconds) or RUNTIME_STATUS_UPGRADING
 
 
 def heartbeat_live(status, last_seen_at, stale_seconds: int | None = None) -> bool:
@@ -197,15 +215,26 @@ def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
     if installed is not None and not int(installed or 0):
         _record_install_denied()
         return False
-    if (status or "") not in ("online", "active"):
+    if heartbeat_failure_reason(status, last_seen_at,
+                                stale_seconds=_stale):
         return False
     if (healthy if healthy is not None else 0) != 1:
         return False
-    _now = datetime.now(timezone.utc).timestamp()
-    _ts = parse_dt(last_seen_at or "")
-    if _ts is None:
+    return True
+
+
+def engine_claimable_ok(credential_id, status, healthy, installed, last_seen_at,
+                        stale_seconds: int | None = None) -> bool:
+    """引擎在认领/派发/观察面的统一可认领判据。
+
+    与认领链共用 upgrading_claim_block_reason 与 engine_health_ok：
+    fresh upgrading 在认领链拒收，候选/派发/观察面必须给出同一不可认领结论。
+    """
+    if upgrading_claim_block_reason(status, last_seen_at,
+                                    stale_seconds=stale_seconds):
         return False
-    return _now - _ts <= _stale
+    return engine_health_ok(credential_id, status, healthy, installed,
+                            last_seen_at, stale_seconds=stale_seconds)
 
 
 def is_engine_reachable(credential_id, status, healthy, installed, last_seen_at,

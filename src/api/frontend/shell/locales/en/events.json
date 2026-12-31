@@ -164,6 +164,7 @@
   "fail_detail_load_failed": "Failed to load failure details, so the failure reason cannot be parsed; check the processing record and logs below.",
   "fail_actions": "Suggested actions",
   "btn_contact_human": "One-click feedback",
+  "feedback_open_failed": "Failed to load feedback dialog. Please refresh the page and try again.",
   "back_to_requirement": "Back to Requirement",
   "trace_no_engine": "No engine (system trace)",
   "fail_retryable_hint": "This failure is a transient upstream hiccup (retryable). Use Redispatch on the status row to run it again; no code or credential changes are needed.",

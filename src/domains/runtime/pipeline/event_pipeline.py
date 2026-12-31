@@ -8537,7 +8537,7 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
     return _out
 
 
-def fetch_issue_via_vcs(repo_key: str, issue_number) -> tuple:
+def fetch_issue_via_vcs(repo_key: str, issue_number, *, timeout: float = 30.0) -> tuple:
     """Issue #667：按 repo_key + issue_number 调 VCS API 核实 Issue 存在性并取详情。
 
     返回 (state, data)：
@@ -8549,7 +8549,8 @@ def fetch_issue_via_vcs(repo_key: str, issue_number) -> tuple:
     此前的 "github 否则 gitcode v5" 二分会让 gitee/gitlab/gitee-类原生标识
     （如 IKUG2T）仓的核实恒为 unknown。
     """
-    return _vcs_get_issue(repo_key, _issue_num_from(str(issue_number or "")))
+    return _vcs_get_issue(repo_key, _issue_num_from(str(issue_number or "")),
+                          timeout=timeout)
 
 
 def _parse_parent_issue_from_payload(payload: dict) -> str:

@@ -1,5 +1,6 @@
 import sqlite3
 import threading
+from datetime import datetime, timezone
 
 import pytest
 
@@ -39,7 +40,8 @@ def env(tmp_path, monkeypatch):
         CREATE TABLE agent_runtimes (
             id INTEGER PRIMARY KEY, max_concurrent INTEGER, credential_id INTEGER,
             installed INTEGER, healthy INTEGER, probe_status TEXT, backend_status TEXT,
-            worker_version TEXT, status TEXT, busy_slots INTEGER, name TEXT);
+            worker_version TEXT, status TEXT, busy_slots INTEGER, name TEXT,
+            last_seen_at TEXT);
         CREATE TABLE agent_tasks (
             id TEXT PRIMARY KEY, status TEXT, runtime_id INTEGER, started_at TEXT,
             event_seq INTEGER, pool_engine_ids TEXT, pool_tag TEXT, repo_key TEXT,
@@ -48,7 +50,8 @@ def env(tmp_path, monkeypatch):
             event_type TEXT DEFAULT '', engine_priorities TEXT);
         CREATE TABLE events (seq INTEGER PRIMARY KEY, status TEXT, completed_at TEXT, runtime TEXT);
     """)
-    conn.execute("INSERT INTO agent_runtimes VALUES (246, 4, 1, 1, 1, 'ok', 'ok', 'test', 'online', 0, 'test-246')")
+    conn.execute("INSERT INTO agent_runtimes VALUES (246, 4, 1, 1, 1, 'ok', 'ok', 'test', 'online', 0, 'test-246', ?)",
+                 (datetime.now(timezone.utc).isoformat(),))
     conn.commit()
 
     lock = _CountingLock()

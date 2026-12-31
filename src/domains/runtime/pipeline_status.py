@@ -573,6 +573,8 @@ def load_segment_task_refs(repo_keys, seqs=None):
     out = {}
     if not repo_keys:
         return out
+    if seqs is not None and not any(seqs):
+        return out
     from src.domains.runtime import public as _rt_public
     try:
         rows = _rt_public.segment_task_rows_any(repo_keys, seqs)
@@ -594,7 +596,7 @@ def load_segment_task_refs(repo_keys, seqs=None):
 def _pipeline_segment_seqs(pipeline):
     seqs = []
     for seg in (pipeline.get("segments") or []) if isinstance(pipeline, dict) else []:
-        if isinstance(seg, dict):
+        if isinstance(seg, dict) and seg.get("seq"):
             seqs.append(seg.get("seq"))
     return seqs
 

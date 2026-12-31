@@ -178,6 +178,15 @@ def _card_has_pr_anchor(payload) -> bool:
 
 
 def is_applicable_card(agent_name: str, payload) -> bool:
+    if isinstance(payload, dict):
+        if payload.get(SNAPSHOT_NOT_APPLICABLE_FIELD) is True:
+            return False
+        from src.kernel.delivery_mode import (
+            DELIVERY_MODE_CODE_PR, delivery_mode_from_payload,
+        )
+        mode = delivery_mode_from_payload(payload)
+        if mode and mode != DELIVERY_MODE_CODE_PR:
+            return False
     if _card_has_pr_anchor(payload):
         return True
     return str(agent_name or "").strip().lower() == "coding"
