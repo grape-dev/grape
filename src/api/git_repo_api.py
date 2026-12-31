@@ -3943,33 +3943,51 @@ def _milestone_by_id(milestones, milestone_id):
 
 
 def _verify_milestone_due_on(owner: str, repo: str, user: dict, p: str,
-                             resp, target_due: str, *, number=None):
-    if (not target_due or not isinstance(resp, dict) or "error" in resp
+                             resp, target_due: str, *, number=None,
+                             expected_state=None):
+    if (not isinstance(resp, dict) or "error" in resp
             or not _pflag(p, "MILESTONE_VERIFY_READBACK")):
         return resp
-    if not _pflag(p, "MILESTONE_DUE_ON_REQUIRED"):
-        if not resp.get("due_on"):
-            log.warning(f"milestone due_on 回显缺失（{p}）且非回读校验平台：保留写入响应")
+    check_due = bool(target_due and _pflag(p, "MILESTONE_DUE_ON_REQUIRED"))
+    if target_due and not _pflag(p, "MILESTONE_DUE_ON_REQUIRED") and not resp.get("due_on"):
+        log.warning(f"milestone due_on 回显缺失（{p}）且非回读校验平台：保留写入响应")
+    if not check_due and not expected_state:
         return resp
-    if resp.get("due_on") and _milestone_due_day(resp.get("due_on")) == _milestone_due_day(target_due):
+    resp_state = str(_normalize_milestone_states(resp).get("state") or "").strip().lower()
+    state_ok = not expected_state or resp_state == expected_state
+    due_ok = (not check_due or bool(
+        resp.get("due_on")
+        and _milestone_due_day(resp.get("due_on")) == _milestone_due_day(target_due)))
+    if state_ok and due_ok:
         return resp
     num = number if number is not None else resp.get("number")
     if num is None:
         return resp
     items = _milestone_readback(owner, repo, user, p, num,
-                               purpose="milestone due_on 回读校验失败")
+                               purpose="milestone 写后回读校验失败")
     found = _locate_milestone(items, num)
     if found is None:
-        log.warning(f"milestone due_on 回读未命中 #{num}（{p} {owner}/{repo}，"
-                    f"请求 due_on={target_due!r}）：保留写入响应")
+        log.warning(f"milestone 写后回读未命中 #{num}（{p} {owner}/{repo}，"
+                    f"请求 due_on={target_due!r} state={expected_state!r}）：保留写入响应")
         return resp
-    got = found.get("due_on")
-    if _milestone_due_day(got) != _milestone_due_day(target_due):
-        raise HTTPException(status_code=422, detail={
-            "code": 422,
-            "message": (f"里程碑 #{num} 的 due_on 未落库：请求 {target_due!r}，"
-                        f"回读 {got!r}。上游返回成功但回读 due_on 与请求不一致"
-                        f"（可能静默忽略或读回滞后；已显式报错，避免误以为排期已生效）。")})
+    found_norm = _normalize_milestone_states(found)
+    if expected_state:
+        got_state = str(found_norm.get("state") or "").strip().lower()
+        if got_state != expected_state:
+            raise HTTPException(status_code=422, detail={
+                "code": 422,
+                "message": (f"里程碑 #{num} 的 state 未保持：请求省略 state 时应保留 "
+                            f"{expected_state!r}，回读 {got_state!r}。上游返回成功但回读 state "
+                            f"与写入前不一致（上游可能将省略的 state 重置为 open）；"
+                            f"已显式报错，避免静默改变里程碑状态。")})
+    if check_due:
+        got = found.get("due_on")
+        if _milestone_due_day(got) != _milestone_due_day(target_due):
+            raise HTTPException(status_code=422, detail={
+                "code": 422,
+                "message": (f"里程碑 #{num} 的 due_on 未落库：请求 {target_due!r}，"
+                            f"回读 {got!r}。上游返回成功但回读 due_on 与请求不一致"
+                            f"（可能静默忽略或读回滞后；已显式报错，避免误以为排期已生效）。")})
     merged = dict(resp)
     merged.update(found)
     return merged
@@ -4146,7 +4164,7 @@ def create_milestone(owner: str, repo: str, body: MilestoneCreateBody,
     return _normalize_milestone_states(data)
 
 
-@router.patch("/{owner}/{repo}/milestones/{number}", operation_id="gitrepo_milestones_update", summary="Update milestone", description="Updates a repository milestone by number (title/description/due_on/state; empty fields are not passed through). Partial updates are supported: on upstreams whose PATCH requires non-empty title AND due_on (GitCode only — live-fire evidence; Gitee/GitHub do not declare that constraint), missing fields are automatically backfilled from a read-back of the current milestone, so passing only due_on (or any subset of fields) no longer triggers upstream 400 'title must not be empty' / 'due_on must not be empty'. due_on accepts 'YYYY-MM-DD' or an ISO8601 datetime (GitCode normalizes to the date part as supplied, no timezone conversion; GitHub keeps the datetime); non-ISO input and invalid calendar dates are rejected locally with a readable 400. After writing, on providers with read-back verification declared from live evidence (GitCode/GitHub) the milestone is read back to confirm due_on was persisted (upstream silent-ignore → 422; read-back upstream failure → 502, the write may have succeeded) and the response returns the persisted due_on; `state` is normalized to open/closed (active→open).", openapi_extra=_write_idempotency_contract())
+@router.patch("/{owner}/{repo}/milestones/{number}", operation_id="gitrepo_milestones_update", summary="Update milestone", description="Updates a repository milestone by number (title/description/due_on/state; empty fields are not passed through). Partial updates are supported: on upstreams whose PATCH requires non-empty title AND due_on (GitCode only — live-fire evidence; Gitee/GitHub do not declare that constraint), missing fields are automatically backfilled from a read-back of the current milestone, so passing only due_on (or any subset of fields) no longer triggers upstream 400 'title must not be empty' / 'due_on must not be empty'. On providers that declare state preservation (GitCode), a non-empty update omitting `state` reads the current state back (same read-back as field backfill), normalizes it to open/closed (active/opened→open) and sends it explicitly so upstream does not reset a closed milestone to open; missing/invalid read-back state fails closed with 400, while empty payloads and explicit `state` keep their previous behavior. due_on accepts 'YYYY-MM-DD' or an ISO8601 datetime (GitCode normalizes to the date part as supplied, no timezone conversion; GitHub keeps the datetime); non-ISO input and invalid calendar dates are rejected locally with a readable 400. After writing, on providers with read-back verification declared from live evidence (GitCode/GitHub) the milestone is read back to confirm due_on was persisted (upstream silent-ignore → 422; read-back upstream failure → 502, the write may have succeeded) and the response returns the persisted due_on; when `state` was omitted the persisted state is verified on the same read-back and a mismatch returns 422; `state` is normalized to open/closed (active→open).", openapi_extra=_write_idempotency_contract())
 @audited
 def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBody,
                      user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
@@ -4155,17 +4173,29 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
     payload = {k: v for k, v in
                {"title": body.title, "description": body.description,
                 "due_on": due_on, "state": body.state}.items() if v != ""}
-    if payload and _pflag(p, "MILESTONE_UPDATE_FULL_REQUIRED") and (
-            "title" not in payload or "due_on" not in payload):
+    preserve_state = (bool(payload) and "state" not in payload
+                      and _pflag(p, "MILESTONE_UPDATE_PRESERVE_STATE"))
+    needs_full = bool(payload) and _pflag(p, "MILESTONE_UPDATE_FULL_REQUIRED") and (
+        "title" not in payload or "due_on" not in payload)
+    preserved_state = None
+    if needs_full or preserve_state:
         items = _milestone_readback(owner, repo, user, p, number,
                                     purpose=f"{p} PATCH 必填字段回填失败（update_milestone）")
         current = _locate_milestone(items, number) if items else None
         if current is None:
+            _missing = []
+            if needs_full and "title" not in payload:
+                _missing.append("title")
+            if needs_full and "due_on" not in payload:
+                _missing.append("due_on")
+            if preserve_state:
+                _missing.append("state")
             raise HTTPException(status_code=400, detail={
                 "code": 400,
-                "message": (f"更新里程碑 #{number} 需回填 title/due_on，但读回未找到该里程碑"
-                            f"（已删除或当前身份不可见）；无法补齐上游 PATCH 必填字段。")})
-        if "title" not in payload:
+                "message": (f"更新里程碑 #{number} 需回填 {'/'.join(_missing)}，"
+                            f"但读回未找到该里程碑（已删除或当前身份不可见）；"
+                            f"无法补齐上游 PATCH 字段。")})
+        if needs_full and "title" not in payload:
             _title = str(current.get("title") or "").strip()
             if not _title:
                 raise HTTPException(status_code=400, detail={
@@ -4173,7 +4203,7 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
                     "message": (f"更新里程碑 #{number} 需回填 title，但读回 title 为空"
                                 f"（上游数据异常）；无法补齐上游 PATCH 必填字段。")})
             payload["title"] = _title
-        if "due_on" not in payload:
+        if needs_full and "due_on" not in payload:
             _cur_due = str(current.get("due_on") or "").strip()
             if _cur_due:
                 payload["due_on"] = _cur_due
@@ -4182,13 +4212,26 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
                     "code": 400,
                     "message": (f"更新里程碑 #{number} 需回填 due_on，但读回 due_on 为空"
                                 f"（该里程碑从未设置截止日）；请显式传 due_on。")})
+        if preserve_state:
+            _raw_state = str(current.get("state") or "").strip()
+            _norm_state = _normalize_milestone_states({"state": _raw_state})
+            _state = str(_norm_state.get("state") or "").strip().lower()
+            if _state not in ("open", "closed"):
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "message": (f"更新里程碑 #{number} 需回填 state 以保留既有状态，"
+                                f"但读回 state={current.get('state')!r} 缺失或非法；"
+                                f"无法保证省略 state 不改动状态，请检查该里程碑或显式传 state。")})
+            preserved_state = _state
+            payload["state"] = _state
     try:
         data = _vcs_req(p, "PATCH", _vcs_url(owner, repo, f"/milestones/{number}", None, p),
                         _repo_token(owner, repo, user, p), payload)
     except HTTPException as e:
         raise _structured_write_403(e, CAP_MILESTONES_WRITE, auth_type_of(user),
                                     _MILESTONE_WRITE_ACTION_HINT)
-    data = _verify_milestone_due_on(owner, repo, user, p, data, due_on, number=number)
+    data = _verify_milestone_due_on(owner, repo, user, p, data, due_on, number=number,
+                                    expected_state=preserved_state)
     return _normalize_milestone_states(data)
 
 
