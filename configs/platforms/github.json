@@ -14,7 +14,9 @@
     "git_tree_family": "文件树/内容 API 族：github_api=git/trees 风格",
     "owner_identity_token_fallback": "owner 身份 token 回落开关（用 owner 身份补抓 token）",
     "pat_create_url": "PAT 创建页直达链接（前端「前往创建令牌」）",
-    "bot_username": "该平台 bot 账号登录名（self-loop 判定 / 协作者邀请用；留空=该平台无 bot 身份）"
+    "bot_username": "该平台 bot 账号登录名（self-loop 判定 / 协作者邀请用；留空=该平台无 bot 身份）",
+    "invite_permission": "协作者邀请默认 permission；平台差异由平台卡声明，调用方不写平台分支",
+    "invite_permission_by_owner_type": "按仓库所有者类型（User/Organization）选择邀请 permission；非空时调用方必须先解析 owner_type，缺失按可重试失败处理"
   },
   "name": "GitHub",
   "dialect": "github",
@@ -71,6 +73,17 @@
     "comment.id",
     "object_attributes.id"
   ],
-  "webhook_object_family_paths": ["issue.pull_request"],
-  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
+  "webhook_object_family_paths": [
+    "issue.pull_request"
+  ],
+  "webhook_redact_keys": [
+    "password",
+    "hook_password",
+    "webhook_password"
+  ],
+  "invite_permission": "maintain",
+  "invite_permission_by_owner_type": {
+    "User": "admin",
+    "Organization": "maintain"
+  }
 }

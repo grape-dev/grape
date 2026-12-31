@@ -81,6 +81,10 @@ class GitHubProvider(GenericVcsProvider):
         return self._repo_scoped(_repos.get_github_collaborator_permission, api_token,
                                  owner, repo, username, _owner=owner, _repo=repo)
 
+    def get_repo_owner_type_status(self, api_token, owner, repo):
+        from src.domains.mgmt.user import repo_manager as _rm
+        return _rm.get_github_repo_owner_type_status(api_token, owner, repo)
+
     host_roles = frozenset({"admin", "owner"})
     admin_roles = frozenset({"admin", "owner"})
 

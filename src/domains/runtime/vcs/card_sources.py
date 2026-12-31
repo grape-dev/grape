@@ -21,7 +21,8 @@ _WEBHOOK_DECLARATION_FIELDS = (
     "webhook_redact_keys",
     "webhook_object_family_paths",
 )
-_CARD_EXTENSION_FIELDS = ("pr_web_path", "scheme", "webhook_secret_mode", "webhook_path_b")
+_CARD_EXTENSION_FIELDS = ("pr_web_path", "scheme", "webhook_secret_mode", "webhook_path_b",
+                         "invite_permission", "invite_permission_by_owner_type")
 
 
 _ABSENT_SCALARS = (None, "")

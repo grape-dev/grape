@@ -142,6 +142,9 @@ def test_global_bot_token_swap_uses_old_bot_credential_for_github_owner_type(mon
     seen = {"owner_lookups": [], "adds": [], "removes": [], "setups": []}
 
     class _FakeProvider:
+        def get_repo_owner_type_status(self, token, owner, repo):
+            return rm.get_github_repo_owner_type_status(token, owner, repo)
+
         def verify_token(self, token):
             return {"login": "new_bot"}
 

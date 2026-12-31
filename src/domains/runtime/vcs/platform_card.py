@@ -57,6 +57,12 @@ class PlatformCard:
     # 轮换对账面）与 ping 自愈复用校验（github_web 家族，GitHub 不回显 secret）。
     webhook_password_echo: bool = False
     webhook_ping_selfheal: bool = False
+    # 协作者邀请权限能力位：平台差异由平台卡声明（provider 中立，调用方不写
+    # provider/dialect 分支）。invite_permission 为默认邀请 permission；
+    # invite_permission_by_owner_type 非空时按仓库所有者类型（User/Organization）
+    # 选择 permission，并要求调用方先解析 owner_type（缺失按可重试失败处理）。
+    invite_permission: str = "maintain"
+    invite_permission_by_owner_type: dict = field(default_factory=dict)
     # D105-19：平台默认 workflows 写权限（三态回退位，替代 provider=="github" 硬分派）。
     # github=False（App token 无 workflow scope，push 前删 .github/workflows）；其余平台 True。
     workflows_write: bool = True
@@ -685,6 +691,20 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         or (webhook_dialect == "gitee_v5")
     webhook_ping_selfheal = bool(raw.get("webhook_ping_selfheal", False)) \
         or (webhook_dialect == "github_web")
+    # 协作者邀请权限能力位：默认值按平台卡声明；按 owner_type 的映射键统一规范为
+    # User / Organization，避免平台卡写大小写变体造成静默取不到值。
+    invite_permission = str(raw.get("invite_permission") or "maintain").strip() or "maintain"
+    _raw_invite_by_type = raw.get("invite_permission_by_owner_type") or {}
+    if not isinstance(_raw_invite_by_type, dict):
+        raise PlatformCardError(f"{provider}: invite_permission_by_owner_type 必须是对象")
+    _invite_by_type: dict = {}
+    for _ot_key, _ot_perm in _raw_invite_by_type.items():
+        _ot_norm = {"user": "User", "organization": "Organization",
+                    "org": "Organization"}.get(str(_ot_key).strip().lower(),
+                                               str(_ot_key).strip())
+        _ot_val = str(_ot_perm or "").strip()
+        if _ot_norm and _ot_val:
+            _invite_by_type[_ot_norm] = _ot_val
     clone_auth = (raw.get("clone_auth") or _dialect_default(dialect, "clone_auth", host)
                   or "x_access_token")
     if clone_auth not in _VALID_CLONE_AUTH:
@@ -735,6 +755,8 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         webhook_secret_rotation=webhook_secret_rotation,
         webhook_password_echo=webhook_password_echo,
         webhook_ping_selfheal=webhook_ping_selfheal,
+        invite_permission=invite_permission,
+        invite_permission_by_owner_type=_invite_by_type,
         workflows_write=bool(raw.get("workflows_write", True)),
         create_repo_options=bool(raw.get("create_repo_options", False)),
         clone_auth=clone_auth,
@@ -831,6 +853,7 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "webhook_secret_mode": "random_secret",
         "user_images_base": "https://raw.gitcode.com/user-images",
         "download_base": "https://raw.gitcode.com",
+        "invite_permission": "admin",
     },
     "github": {
         "name": "GitHub", "dialect": "github", "host": "github.com",
@@ -844,6 +867,8 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "pat_create_url": "https://github.com/settings/tokens",
         "pr_comment_endpoint": "issues", "pr_labels_via_issues": True,
         "git_tree_family": "github_api",
+        "invite_permission": "maintain",
+        "invite_permission_by_owner_type": {"User": "admin", "Organization": "maintain"},
     },
     "gitlab": {
         "name": "GitLab", "dialect": "gitlab", "host": "gitlab.com",
@@ -854,6 +879,7 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "download_base": "https://gitlab.com",
         "token_storage_field": "", "webhook_token_field": "",
         "webhook_secret_mode": "random_secret",
+        "invite_permission": "maintainer",
     },
 }
 
@@ -929,6 +955,7 @@ _DEFAULT_CARDS_RAW.setdefault("gitee", {
     "brand_color": "#C71D23",
     "token_storage_field": "", "webhook_token_field": "",
     "webhook_secret_mode": "token_compare",
+    "invite_permission": "admin",
 })
 for _p, _raw in _DEFAULT_CARDS_RAW.items():
     _raw.setdefault("webhook_action_map",

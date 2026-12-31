@@ -3269,14 +3269,19 @@ def get_github_repo_permissions(api_token: str, owner: str, repo: str) -> dict |
         return None
 
 
-def normalize_github_owner_type(owner_type: str) -> str:
-    """把 GitHub owner.type 规范为 User / Organization；未知返回空串。"""
+def normalize_owner_type(owner_type: str) -> str:
+    """规范仓库所有者类型为 User / Organization；未知返回空串。"""
     _low = str(owner_type or "").strip().lower()
     if _low == "user":
         return "User"
     if _low in ("organization", "org"):
         return "Organization"
     return ""
+
+
+def normalize_github_owner_type(owner_type: str) -> str:
+    """兼容入口：GitHub owner.type 规范为 User / Organization；未知返回空串。"""
+    return normalize_owner_type(owner_type)
 
 
 def get_github_repo_owner_type_status(api_token: str, owner: str, repo: str) -> dict:
@@ -3651,7 +3656,7 @@ _BOT_MAINTAINER_NAMES = {
     "gitee_v5": "_gc_bot_is_maintainer",
     "gitlab_v4": "_gl_bot_is_maintainer",
 }
-_INVITE_PERMISSION = {"github_web": "maintain", "gitee_v5": "admin", "gitlab_v4": "maintainer"}
+
 
 
 _REPO_TOKEN_GETTERS = {
@@ -3764,17 +3769,25 @@ def bot_is_maintainer(provider: str, bot_token: str, owner: str, repo: str,
 
 
 def invite_permission_for(provider: str, owner_type: str = "") -> str:
-    """邀请协作者时的 permission 值：GitHub 个人仓 admin / 组织仓 maintain，Gitee admin，GitLab maintainer。
+    """按平台卡声明返回邀请协作者的 permission 值。
 
-    GitHub 的 owner_type 未知时拒绝默认按组织仓 maintain 邀请，由调用方按可重试错误处理。
+    平台差异（默认 permission 与按所有者类型的 permission）由平台卡声明，
+    调用方不按 provider/dialect 写分支；需要 owner_type 的平台若类型未知则拒绝
+    默认权限，由调用方按可重试错误处理。
     """
-    _wd = _dialect_of(provider)
-    if _wd == "github_web":
-        _ot = normalize_github_owner_type(owner_type)
+    from src.domains.runtime.public import get_platform_card
+    _card = get_platform_card(provider)
+    if _card is None:
+        raise ValueError(f"未知 VCS 平台 '{provider}'：未配置平台卡，无法确定邀请权限。")
+    _by_type = dict(getattr(_card, "invite_permission_by_owner_type", {}) or {})
+    if _by_type:
+        _ot = normalize_owner_type(owner_type)
         if not _ot:
-            raise ValueError("GitHub owner.type 未知，拒绝默认按组织仓 maintain 邀请")
-        return "admin" if _ot == "User" else "maintain"
-    return _INVITE_PERMISSION.get(_wd, "maintain")
+            raise ValueError(f"{_card.name} 仓库归属类型未知，拒绝默认邀请权限")
+        if _ot not in _by_type:
+            raise ValueError(f"{_card.name} 未声明归属类型 {_ot!r} 的邀请权限")
+        return str(_by_type[_ot])
+    return str(getattr(_card, "invite_permission", "") or "maintain")
 
 
 def vcs_user_login(provider: str, token: str) -> str:
@@ -4275,22 +4288,74 @@ def _owner_type_unavailable_failure(status: int) -> dict:
     return {"bot_status": "error", "reason": "owner_type_unavailable",
             "access_level": 0, "retryable": True,
             "upstream_status": int(status or 0),
-            "detail": "GitHub 仓库归属类型读取失败，无法确定邀请权限，请稍后重试"}
+            "detail": "仓库归属类型读取失败，无法确定邀请权限，请稍后重试"}
 
 
-def _resolve_github_owner_type(owner_type: str, owner_token: str,
-                               owner: str, repo: str,
-                               log_prefix: str = "owner_type_probe") -> tuple[str, dict | None]:
-    _normalized = normalize_github_owner_type(owner_type)
-    if _normalized:
-        return _normalized, None
-    _info = get_github_repo_owner_type_status(owner_token, owner, repo)
-    if _info.get("ok") and _info.get("owner_type"):
-        return str(_info["owner_type"]), None
-    log.warning(
-        f"{log_prefix}: GitHub owner_type unavailable "
-        f"status={_info.get('status') or 0} error={_info.get('error') or ''}")
-    return "", _owner_type_unavailable_failure(_info.get("status") or 0)
+def get_repo_owner_type_status(provider: str, api_token: str,
+                               owner: str, repo: str) -> dict:
+    """经平台适配器读取仓库所有者类型；未实现该能力的平台返回结构化不可用。"""
+    from src.domains.mgmt.vcs import create_provider
+    try:
+        _adapter = create_provider(provider)
+    except Exception as e:
+        log.warning(f"owner_type_probe: adapter unavailable provider={provider}: {type(e).__name__}")
+        return {"owner_type": "", "ok": False, "status": _invite_http_status(e),
+                "error": f"owner_type_probe_unavailable:{type(e).__name__}"}
+    _probe = getattr(_adapter, "get_repo_owner_type_status", None)
+    if not callable(_probe):
+        return {"owner_type": "", "ok": False, "status": 0,
+                "error": "owner_type_probe_unavailable"}
+    try:
+        return _probe(api_token, owner, repo)
+    except Exception as e:
+        log.warning(f"owner_type_probe: provider={provider} failed: {type(e).__name__}")
+        return {"owner_type": "", "ok": False, "status": _invite_http_status(e),
+                "error": f"owner_type_probe_failed:{type(e).__name__}"}
+
+
+def resolve_invite_owner_type(provider: str, owner_token: str,
+                              owner: str, repo: str, owner_type: str = "", *,
+                              fallback_owner_tokens=(),
+                              log_prefix: str = "invite_permission") -> tuple[str, dict | None]:
+    """解析平台卡要求的仓库所有者类型；需要类型但探测失败时返回可重试失败。"""
+    from src.domains.runtime.public import get_platform_card
+    _card = get_platform_card(provider)
+    _by_type = dict(getattr(_card, "invite_permission_by_owner_type", {}) or {}) if _card else {}
+    _normalized = normalize_owner_type(owner_type)
+    if _by_type and not _normalized:
+        _status = 0
+        for _probe_token in (owner_token, *fallback_owner_tokens):
+            if not _probe_token:
+                continue
+            _info = get_repo_owner_type_status(provider, _probe_token, owner, repo)
+            _status = int(_info.get("status") or 0)
+            if _info.get("ok") and _info.get("owner_type"):
+                _normalized = normalize_owner_type(str(_info.get("owner_type") or ""))
+                if _normalized:
+                    break
+        if not _normalized:
+            log.warning(
+                f"{log_prefix}: repo owner_type unavailable provider={provider} status={_status}")
+            return "", _owner_type_unavailable_failure(_status)
+    return _normalized, None
+
+
+def resolve_invite_permission(provider: str, owner_token: str,
+                              owner: str, repo: str, owner_type: str = "", *,
+                              fallback_owner_tokens=(),
+                              log_prefix: str = "invite_permission") -> tuple[str, dict | None]:
+    """按平台卡能力位解析邀请 permission，必要时用候选 owner 令牌探测归属类型。
+
+    需要 owner_type 的平台卡在类型未知且所有候选令牌探测失败时返回可重试失败，
+    不做静默默认；调用方无需识别具体平台或 dialect。
+    """
+    _normalized, _failure = resolve_invite_owner_type(
+        provider, owner_token, owner, repo, owner_type,
+        fallback_owner_tokens=fallback_owner_tokens, log_prefix=log_prefix)
+    if _failure:
+        return "", _failure
+    return (invite_permission_for(provider, _normalized)
+            if _normalized else invite_permission_for(provider)), None
 
 
 def _probe_bot_maintainer(provider: str, bot_token: str, owner: str,
@@ -4400,15 +4465,9 @@ def _accept_pending_bot_invitation(provider: str, bot_token: str,
 def _resolve_invite_permission(provider: str, owner_type: str,
                                owner_token: str, owner: str,
                                repo: str) -> tuple[str, dict | None]:
-    if _dialect_of(provider) == "github_web":
-        owner_type, _ot_failure = _resolve_github_owner_type(
-            owner_type, owner_token, owner, repo,
-            log_prefix="ensure_bot_maintainer")
-        if _ot_failure:
-            return "", _ot_failure
-    _perm = (invite_permission_for(provider, owner_type)
-             if owner_type else invite_permission_for(provider))
-    return _perm, None
+    return resolve_invite_permission(
+        provider, owner_token, owner, repo, owner_type,
+        log_prefix="ensure_bot_maintainer")
 
 
 def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
@@ -4489,13 +4548,12 @@ def repair_path_b_repo_identity(provider: str, repo_row: dict, bot_token: str,
         return {"ok": False, "reason": "host_token_missing"}
     owner = str(repo_row.get("repo_owner") or "")
     repo = str(repo_row.get("repo_name") or "")
-    owner_type = normalize_github_owner_type(str(repo_row.get("owner_type") or ""))
-    if not owner_type and _dialect_of(provider) == "github_web":
-        owner_type, _ot_failure = _resolve_github_owner_type(
-            "", host_token, owner, repo,
-            log_prefix="repair_path_b_repo_identity")
-        if _ot_failure:
-            return {"ok": False, **_ot_failure}
+    owner_type = normalize_owner_type(str(repo_row.get("owner_type") or ""))
+    owner_type, _ot_failure = resolve_invite_owner_type(
+        provider, host_token, owner, repo, owner_type,
+        log_prefix="repair_path_b_repo_identity")
+    if _ot_failure:
+        return {"ok": False, **_ot_failure}
     out = ensure_bot_maintainer(provider, owner, repo, bot_token,
                                 bot_username, host_token, owner_type=owner_type)
     if not out.get("ok"):
@@ -4743,22 +4801,15 @@ def accept_bot_invite(provider: str, bot_token: str, owner: str, repo: str) -> b
 def invite_bot_collaborator(provider: str, api_token: str, bot_token: str,
                             owner: str, repo: str, bot_username: str,
                             owner_type: str = "") -> bool:
-    _wd = _dialect_of(provider)
     _add, _ = get_collaborator_funcs(provider)
-    if _wd == "github_web":
-        owner_type = normalize_github_owner_type(owner_type)
-        if not owner_type:
-            _ot = get_github_repo_owner_type_status(api_token, owner, repo)
-            if not _ot.get("ok"):
-                log.warning(
-                    "invite_bot_collaborator: GitHub owner_type unavailable "
-                    f"status={_ot.get('status') or 0}")
-                return False
-            owner_type = str(_ot["owner_type"])
-    if _wd == "github_web" or _wd in _INVITE_PERMISSION:
-        _perm = invite_permission_for(provider, owner_type) if owner_type else invite_permission_for(provider)
-    else:
-        _perm = "push"
+    _perm, _invite_failure = resolve_invite_permission(
+        provider, api_token, owner, repo, owner_type,
+        log_prefix="invite_bot_collaborator")
+    if _invite_failure:
+        log.warning(
+            "invite_bot_collaborator: repo owner_type unavailable "
+            f"provider={provider} status={_invite_failure.get('upstream_status') or 0}")
+        return False
     try:
         _res = _add(api_token, owner, repo, bot_username, _perm)
     except TypeError:
