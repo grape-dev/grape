@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_track_event (
     app_id       VARCHAR(32) NOT NULL DEFAULT '' COMMENT '应用标识，来自上报头 x-grape-app',
     app_version  VARCHAR(32) DEFAULT '' COMMENT '客户端版本号',
     contract_version VARCHAR(64) DEFAULT '' COMMENT '客户端面向平台契约版本，来自上报头 X-Grape-Contract-Version，空=unknown',
+    agent_type   VARCHAR(32) DEFAULT '' COMMENT '事件发生时所处的 agent 类型，取自事件 props 的 agent_type，缺省空串',
+    agent_node   VARCHAR(64) DEFAULT '' COMMENT '事件发生时所处的 agent 节点，取自事件 props 的 agent_node，缺省空串',
     channel      VARCHAR(16) DEFAULT '' COMMENT '来源渠道：web / desktop / cli',
     user_id      VARCHAR(32) DEFAULT '' COMMENT '宿主用户ID的PBKDF2伪名（32hex，不可反推，口径见 docs/track-ingest-budget.md「隐私字段」），匿名通道为空',
     org_id       VARCHAR(32) DEFAULT '' COMMENT '组织ID的PBKDF2伪名（32hex），匿名通道上报时为空',

@@ -12984,3 +12984,13 @@ register_migration(
     domains=("mgmt",),
     fn=_fn_autopilot_orphan_task_owner,
 )
+
+from src.domains.mgmt.migrations.feedback_origin_kind_column import (
+    MIGRATION as _M_FEEDBACK_ORIGIN_KIND_COLUMN,
+)
+register_migration(**_M_FEEDBACK_ORIGIN_KIND_COLUMN)
+
+from src.domains.insight.migrations.track_event_agent_columns import (
+    MIGRATION as _M_TRACK_EVENT_AGENT_COLUMNS,
+)
+register_migration(**_M_TRACK_EVENT_AGENT_COLUMNS)
