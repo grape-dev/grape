@@ -54,17 +54,20 @@ class GitLabProvider(GenericVcsProvider):
         return str(self.verify_token(token).get("username", ""))
 
     def add_collaborator(self, api_token, owner, repo, username, permission="maintainer"):
+        self.last_add_error = ""
         try:
             users = self._http("GET", f"/users?username={username}", api_token)
             uid = 0
             if isinstance(users, list) and users and isinstance(users[0], dict):
                 uid = int(users[0].get("id", 0) or 0)
             if not uid:
+                self.last_add_error = f"user not found: {username}"
                 return False
             self._http("POST", f"{self._pid(owner, repo)}/members", api_token,
                        {"user_id": uid, "access_level": self._GL_MAINTAINER})
             return True
-        except Exception:
+        except Exception as exc:
+            self.last_add_error = str(exc)
             return False
 
     def remove_collaborator(self, api_token, owner, repo, username):

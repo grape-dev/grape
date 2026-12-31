@@ -787,6 +787,8 @@ def _classify_invite_failure(status: int, detail: str, exc=None):
         return "invite_not_found", False
     if status == 422:
         return "invite_invalid", False
+    if status == 409:
+        return "invite_member_conflict", False
     if (status == 429 or "频繁" in text or "rate limit" in low
             or "too many" in low or "rate_limited" in low):
         return "invite_rate_limited", True
@@ -3231,6 +3233,20 @@ def get_github_repo_permissions(api_token: str, owner: str, repo: str) -> dict |
         log.warning(f"get_github_repo_permissions failed: {e}")
         return None
 
+
+def get_github_repo_owner_type(api_token: str, owner: str, repo: str) -> str:
+    if not api_token:
+        return ""
+    url = f"{_GITHUB_API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}"
+    try:
+        data = _github_req("GET", url, api_token)
+    except Exception as e:
+        log.warning(f"get_github_repo_owner_type failed: {e}")
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str((data.get("owner") or {}).get("type") or "")
+
 def add_github_collaborator(api_token: str, owner: str, repo: str, username: str, permission: str = "maintain") -> bool:
     """将用户添加为 GitHub 仓库协作者；Agent 身份要求 maintain 及以上。"""
 
@@ -3569,7 +3585,7 @@ _BOT_MAINTAINER_NAMES = {
     "gitee_v5": "_gc_bot_is_maintainer",
     "gitlab_v4": "_gl_bot_is_maintainer",
 }
-_INVITE_PERMISSION = {"github_web": "maintain", "gitee_v5": "maintainer", "gitlab_v4": "maintainer"}
+_INVITE_PERMISSION = {"github_web": "maintain", "gitee_v5": "admin", "gitlab_v4": "maintainer"}
 
 
 _REPO_TOKEN_GETTERS = {
@@ -3616,8 +3632,12 @@ def accept_gitee_invite(bot_token, owner, repo):
 
 def add_gitlab_collaborator(api_token, owner, repo, username, permission="maintainer"):
     from src.domains.mgmt.vcs import create_provider
-    return create_provider("gitlab").add_collaborator(
+    _prov = create_provider("gitlab")
+    ok = _prov.add_collaborator(
         api_token, owner, repo, username, permission)
+    if ok:
+        return True
+    return False, str(getattr(_prov, "last_add_error", "") or "")
 
 
 def remove_gitlab_collaborator(api_token, owner, repo, username):
@@ -3665,9 +3685,12 @@ def bot_is_maintainer(provider: str, bot_token: str, owner: str, repo: str,
     return globals()[_name](bot_token, owner, repo, bot_username)
 
 
-def invite_permission_for(provider: str) -> str:
-    """邀请协作者时的 permission 值（方言派生：GitHub=maintain / 其余=maintainer）。"""
-    return _INVITE_PERMISSION.get(_dialect_of(provider), "maintain")
+def invite_permission_for(provider: str, owner_type: str = "") -> str:
+    """邀请协作者时的 permission 值：GitHub 个人仓 admin / 组织仓 maintain，Gitee admin，GitLab maintainer。"""
+    _wd = _dialect_of(provider)
+    if _wd == "github_web":
+        return "admin" if str(owner_type or "").strip().lower() == "user" else "maintain"
+    return _INVITE_PERMISSION.get(_wd, "maintain")
 
 
 def vcs_user_login(provider: str, token: str) -> str:
@@ -4129,7 +4152,7 @@ def vcs_user_permission(provider: str, token: str, owner: str, repo: str, login:
 
 def ensure_bot_maintainer(provider: str, owner: str, repo: str,
                           bot_token: str, bot_username: str, owner_token: str,
-                          accept_fn=None) -> dict:
+                          accept_fn=None, owner_type: str = "") -> dict:
     from src.kernel.otel import feature_span
     from src.kernel.profiling import feature_profile
     from src.kernel.agent_identity_metrics import observe
@@ -4143,7 +4166,7 @@ def ensure_bot_maintainer(provider: str, owner: str, repo: str,
                                  "provider": provider}):
             out = _ensure_bot_maintainer_impl(
                 provider, owner, repo, bot_token, bot_username, owner_token,
-                accept_fn=accept_fn)
+                accept_fn=accept_fn, owner_type=owner_type)
             _outcome = str(out.get("bot_status") or "ok")
             return out
     finally:
@@ -4153,7 +4176,8 @@ def ensure_bot_maintainer(provider: str, owner: str, repo: str,
 
 def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
                                 bot_token: str, bot_username: str,
-                                owner_token: str, accept_fn=None) -> dict:
+                                owner_token: str, accept_fn=None,
+                                owner_type: str = "") -> dict:
     """owner 令牌邀请 bot → 接受邀请 → 复核 Maintainer（>=40 或 GitHub maintain/admin）。"""
     out = {"ok": False, "bot_status": "not_configured",
            "access_level": 0, "reason": "", "upstream_status": 0,
@@ -4201,7 +4225,7 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
         _add, _ = get_collaborator_funcs(provider)
     except Exception:
         _add = None
-    _perm = invite_permission_for(provider)
+    _perm = invite_permission_for(provider, owner_type) if owner_type else invite_permission_for(provider)
     invite_exc = None
     invite_detail = ""
     invite_status = 0
@@ -4271,6 +4295,10 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
                 return out
         reason, retryable = _classify_invite_failure(
             invite_status, invite_detail, invite_exc)
+        from src.api.oauth_token import sanitize_upstream_error as _san
+        log.warning(f"ensure_bot_maintainer: invite failed ({provider}) "
+                    f"status={invite_status or 0} reason={reason} "
+                    f"detail={_san(invite_detail)[:200]}")
         out.update(bot_status="invite_failed", access_level=level,
                    reason=reason, retryable=retryable,
                    upstream_status=invite_status or 0, detail=invite_detail)
@@ -4286,6 +4314,10 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
     else:
         reason, retryable = _classify_invite_failure(
             invite_status, invite_detail, invite_exc)
+        from src.api.oauth_token import sanitize_upstream_error as _san
+        log.warning(f"ensure_bot_maintainer: invite failed ({provider}) "
+                    f"status={invite_status or 0} reason={reason} "
+                    f"detail={_san(invite_detail)[:200]}")
         out.update(bot_status="invite_failed", access_level=level,
                    reason=reason, retryable=retryable,
                    upstream_status=invite_status or 0, detail=invite_detail)
@@ -4313,8 +4345,14 @@ def repair_path_b_repo_identity(provider: str, repo_row: dict, bot_token: str,
         return {"ok": False, "reason": "host_token_missing"}
     owner = str(repo_row.get("repo_owner") or "")
     repo = str(repo_row.get("repo_name") or "")
+    owner_type = ""
+    try:
+        if _dialect_of(provider) == "github_web":
+            owner_type = get_github_repo_owner_type(host_token, owner, repo)
+    except Exception:
+        owner_type = ""
     out = ensure_bot_maintainer(provider, owner, repo, bot_token,
-                                bot_username, host_token)
+                                bot_username, host_token, owner_type=owner_type)
     if not out.get("ok"):
         reason = str(out.get("reason") or out.get("bot_status") or "bot_permission_required")
         if reason == "host_token_missing":
@@ -4558,10 +4596,14 @@ def accept_bot_invite(provider: str, bot_token: str, owner: str, repo: str) -> b
 
 
 def invite_bot_collaborator(provider: str, api_token: str, bot_token: str,
-                            owner: str, repo: str, bot_username: str) -> bool:
+                            owner: str, repo: str, bot_username: str,
+                            owner_type: str = "") -> bool:
     _wd = _dialect_of(provider)
     _add, _ = get_collaborator_funcs(provider)
-    _perm = _INVITE_PERMISSION.get(_wd, "push")
+    if _wd == "github_web" or _wd in _INVITE_PERMISSION:
+        _perm = invite_permission_for(provider, owner_type) if owner_type else invite_permission_for(provider)
+    else:
+        _perm = "push"
     try:
         _res = _add(api_token, owner, repo, bot_username, _perm)
     except TypeError:
