@@ -691,6 +691,8 @@ const PREV_VIEW_CRUMB_KEYS = {
 }
 function goTaskBoard() {
   G.window._eventFromTask = null
+  G.window._pendingTaskViewRestore = G.window._taskReturnView || null
+  G.window._taskReturnView = null
   if (G.app && typeof G.app.nav === 'function') G.app.nav('tasks')
 }
 const eventCrumbs = computed(function () {
