@@ -1806,7 +1806,7 @@ printf 'GRAPE_WORKER_SERVICE_UNIT_NAME=%s\n' "$SERVICE_NAME" >> "$ENV_FILE"
 if [ "$ROOT_MODE" != "1" ] && [ -n "${_PREV_ALLOW_ROOT:-}" ]; then
   printf 'GRAPE_ALLOW_ROOT_ENGINE=%s\n' "$_PREV_ALLOW_ROOT" >> "$ENV_FILE"
 fi
-# R1（第 10 轮）：sandbox + SANDBOX_KEEP_DISABLED_PLATFORMS=1 逃生门形态下沙箱块
+# R1：sandbox + SANDBOX_KEEP_DISABLED_PLATFORMS=1 逃生门形态下沙箱块
 # 不写该键（保留环境级下架语义），旧值同样必须补回——否则受管表剔除 + 沙箱块不写
 # + 补回块按 sandbox 跳过三路皆空，环境级下架清单静默消失、语义反转。
 if [ -n "${_PREV_DISABLED_PLATFORMS:-}" ] && \
