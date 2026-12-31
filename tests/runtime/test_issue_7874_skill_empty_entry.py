@@ -381,4 +381,5 @@ def test_consistency_gate_repulls_bound_skill_with_empty_entry(tmp_path):
     sm.reset_skill_repull_window()
 
     assert err is None
-    assert sm.skill_entry_readable(skill_dir, "vod-cli")
+    _bound_dir = sm.resolve_materialized_dir(skill_dir, "vod-cli", "repo")
+    assert sm.skill_md_readable(os.path.join(_bound_dir, "SKILL.md"))

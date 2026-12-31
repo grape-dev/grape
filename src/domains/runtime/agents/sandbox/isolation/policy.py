@@ -432,11 +432,46 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
         return None
 
     skill_md_path = ""
-    try:
-        from src.kernel.config import resolve_official_skill_path
-        skill_md_path = resolve_official_skill_path(skill_name)
-    except Exception:
-        pass
+    _cwd_skill_root = ""
+    if cwd:
+        _cwd_skill_root = os.path.join(cwd, ".skills")
+        try:
+            from src.domains.runtime.agents.materializer.skill_dir_guard import (
+                resolve_skill_dir)
+            _cwd_skill_root = resolve_skill_dir(
+                _cwd_skill_root, repo_dir=cwd, log_tag="policy")
+        except Exception as _ge:  # noqa: BLE001 - 裁决失败降级回原目录并留痕
+            log.warning(f"load_skill_egress: skill dir guard degraded: {_ge}")
+
+    _bound_scope = ""
+    _bound_owner = ""
+    if skill_id:
+        try:
+            from src.domains.runtime.engine.skill_materialize import resolve_skill_tier
+            _tier = resolve_skill_tier(skill_id)
+            _bound_scope, _bound_owner = _tier["scope"], _tier["owner_id"]
+        except Exception as _te:
+            log.warning(f"load_skill_egress: tier resolve failed: {_te}")
+
+    if _cwd_skill_root and _bound_scope and _bound_scope != "official":
+        try:
+            from src.domains.runtime.engine.skill_materialize import (
+                resolve_materialized_dir)
+            _bound_md = os.path.join(
+                resolve_materialized_dir(
+                    _cwd_skill_root, skill_name, _bound_scope, _bound_owner),
+                "SKILL.md")
+            if os.path.isfile(_bound_md):
+                skill_md_path = _bound_md
+        except Exception as _be:
+            log.warning(f"load_skill_egress: bound tier probe failed: {_be}")
+
+    if not skill_md_path:
+        try:
+            from src.kernel.config import resolve_official_skill_path
+            skill_md_path = resolve_official_skill_path(skill_name)
+        except Exception:
+            pass
 
     if not skill_md_path and skill_id:
         try:
@@ -445,18 +480,18 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
         except Exception:
             pass
 
-    if not skill_md_path and cwd:
-        # Issue #7035：物化目录可能已改道到运行时旁路目录，先经共用裁决解析。
-        _skill_root = os.path.join(cwd, ".skills")
+    if not skill_md_path and _cwd_skill_root:
         try:
-            from src.domains.runtime.agents.materializer.skill_dir_guard import (
-                resolve_skill_dir)
-            _skill_root = resolve_skill_dir(_skill_root, repo_dir=cwd, log_tag="policy")
-        except Exception as _ge:  # noqa: BLE001 - 裁决失败降级回原目录并留痕
-            log.warning(f"load_skill_egress: skill dir guard degraded: {_ge}")
-        _candidate = os.path.join(_skill_root, skill_name, "SKILL.md")
-        if os.path.isfile(_candidate):
-            skill_md_path = _candidate
+            from src.domains.runtime.engine.skill_materialize import (
+                resolve_materialized_dir)
+            _candidate = os.path.join(
+                resolve_materialized_dir(
+                    _cwd_skill_root, skill_name, _bound_scope, _bound_owner),
+                "SKILL.md")
+            if os.path.isfile(_candidate):
+                skill_md_path = _candidate
+        except Exception as _ce:
+            log.warning(f"load_skill_egress: tier materialized probe failed: {_ce}")
 
     if not skill_md_path:
         log.warning(f"load_skill_egress: SKILL.md not found for '{skill_name}' (id={skill_id})")

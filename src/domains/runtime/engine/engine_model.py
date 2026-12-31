@@ -1197,16 +1197,24 @@ def _profile_patch_model(paths) -> str:
 def _aishell_dsh_model() -> str:
     import glob
     home = os.environ.get("AISHELL_HOME", os.path.expanduser("~/.aishell"))
-    paths = sorted(glob.glob(os.path.join(home, "profiles", "acp", "*.patch.yml")),
-                   reverse=True)
+    paths = glob.glob(os.path.join(home, "profiles", "acp", "*.patch.yml"))
+    if len(paths) != 1:
+        return ""
     return _profile_patch_model(paths)
 
 
 def _dsh_model() -> str:
+    """dsh profile 的 agent-default-model 段 → 模型名。
+
+    路径：~/.dsh/profiles/*/cordis.patch.yml（DSH_HOME 可覆盖）。
+    仅唯一 profile 时返回其默认模型；并存多份时目录名无法确定本次会话实际使用
+    哪一份，返回空（未知）而不按目录名盲选。
+    """
     import glob
     home = os.environ.get("DSH_HOME", os.path.expanduser("~/.dsh"))
-    paths = sorted(glob.glob(os.path.join(home, "profiles", "*", "cordis.patch.yml")),
-                   reverse=True)
+    paths = glob.glob(os.path.join(home, "profiles", "*", "cordis.patch.yml"))
+    if len(paths) != 1:
+        return ""
     return _profile_patch_model(paths)
 
 
