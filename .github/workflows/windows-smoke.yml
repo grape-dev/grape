@@ -79,6 +79,11 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_5371_probe_budget.py -v
 
+      - name: "Worker CLI entry guard regression (issue #8116)"
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_8116_cli_entry_guard.py -v
+
       - name: "Windows task tmpdir native path regression (issue #7691)"
         # Issue #7691 QA REQ-D15：归一逻辑此前只靠 Linux 下的 monkeypatch 模拟验证，
         # 真机 Windows 的临时根/盘符形态与 MSYS 声明值无人持续复算。本步在

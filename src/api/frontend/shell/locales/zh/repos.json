@@ -124,7 +124,27 @@
     "permission_denied": "无权限托管该仓库：请使用该仓库所有者的凭据，或授予机器人管理员权限后再试",
     "repo_not_found": "仓库 {{repo}} 不存在于对应代码托管平台或无权访问，请确认仓库归属与授权",
     "rate_limited": "操作过于频繁，请 {{minutes}} 分钟后重试",
-    "upstream_error": "托管服务暂时不可用（{{msg}}），请稍后重试；若 webhook 已创建但托管未完成，可使用「修复托管」自愈"
+    "upstream_error": "托管服务暂时不可用（{{msg}}），请稍后重试；若 webhook 已创建但托管未完成，可使用「修复托管」自愈",
+    "reason": {
+      "bot_default": "平台机器人",
+      "invite_permission_denied": "当前账号无仓库管理员权限，无法邀请机器人{{bot}}；请使用仓库管理员账号重新托管",
+      "invite_not_found": "仓库不存在或托管账号无权访问，请确认仓库归属与托管账号所属平台一致",
+      "invite_invalid": "机器人邀请未通过平台校验，请检查{{provider}}平台机器人配置后重试；GitHub 个人仓将机器人设为 Write/Push，组织仓设为 Maintainer/Admin",
+      "invite_member_conflict": "机器人已是仓库成员但权限不足，请提升其维护者权限后重试（GitHub 个人仓 Write/Push，组织仓 Maintainer/Admin）",
+      "invite_rate_limited": "{{provider}}平台调用过于频繁，请稍后重试",
+      "invite_upstream_error": "{{provider}}平台暂时不可用，请稍后重试；若已创建 webhook，可使用「修复托管」",
+      "invite_failed": "添加机器人{{bot}}为维护者失败，请检查仓库管理员权限与平台机器人配置",
+      "accept_failed": "已向机器人{{bot}}发出邀请但自动接受失败，请前往仓库成员或邀请页面确认并接受邀请，或手动提升权限后重试（GitHub 个人仓 Write/Push，组织仓 Maintainer/Admin）",
+      "insufficient_permission": "机器人{{bot}}已加入仓库但权限不足，请提升其权限后重试（GitHub 个人仓 Write/Push，组织仓 Maintainer/Admin）",
+      "permission_probe_failed": "{{provider}}平台权限校验暂时失败，请稍后重试",
+      "missing_credentials": "平台全局机器人未配置或凭据不可用，请联系管理员配置后重试",
+      "credentials_unavailable": "平台全局机器人未配置或凭据不可用，请联系管理员配置后重试",
+      "owner_token": "缺少仓库所有者托管凭据，请重新登录或绑定后重试",
+      "host_token_missing": "缺少仓库所有者托管凭据，请重新登录或绑定仓库所有者账号后重试",
+      "owner_type_unavailable": "仓库归属类型（个人/组织）暂时读取失败，无法确定机器人邀请权限；请稍后重试，若持续失败请确认仓库所有者账号仍可访问该仓库",
+      "default": "托管失败，请检查仓库管理员权限与平台机器人配置后重试",
+      "default_retryable": "托管服务暂时异常，请稍后重试；若已创建 webhook，可使用「修复托管」"
+    }
   },
   "create": {
     "title": "创建新项目",
@@ -166,12 +186,12 @@
   "no_hosted_project": "暂无已托管项目，请先加入并托管一个项目",
   "unhosted_title": "未托管仓库",
   "bot": {
-    "title": "需要添加 Bot 为维护者",
+    "title": "需要添加 Bot 为协作者",
     "not_configured": "GitHub Bot 未配置，请联系管理员在配置中心设置 GitHub Bot Token 和 Username。仓库已托管，但 Agent 自动操作可能受限。",
-    "invite_pending": "Bot {{bot}} 已被邀请加入仓库，但邀请尚未被接受。\n请前往 GitHub 仓库 Settings → Collaborators 接受邀请，或手动将 {{bot}} 添加为维护者。",
-    "add_failed": "自动添加 Bot {{bot}} 为仓库维护者失败。\n请前往 GitHub 仓库 Settings → Collaborators 手动添加 {{bot}} 为维护者（Maintainer）。",
-    "insufficient": "Bot {{bot}} 已加入仓库但权限不足。\n请在 GitHub 仓库 Settings → Collaborators 中将 {{bot}} 的权限设为 Maintainer 或 Admin。",
-    "default": "请前往 GitHub 仓库将 Bot {{bot}} 添加为维护者，确保 Agent 可以正常操作仓库。",
+    "invite_pending": "Bot {{bot}} 已被邀请加入仓库，但邀请尚未被接受。\n请前往 GitHub 仓库 Settings → Collaborators 接受邀请，或手动将 {{bot}} 添加为协作者（个人仓 Write/Push，组织仓 Maintainer/Admin）。",
+    "add_failed": "自动添加 Bot {{bot}} 为仓库协作者失败。\n请前往 GitHub 仓库 Settings → Collaborators 手动添加 {{bot}}（个人仓 Write/Push，组织仓 Maintainer/Admin）。",
+    "insufficient": "Bot {{bot}} 已加入仓库但权限不足。\n请在 GitHub 仓库 Settings → Collaborators 中将 {{bot}} 的权限设为个人仓 Write/Push、组织仓 Maintainer/Admin。",
+    "default": "请前往 GitHub 仓库将 Bot {{bot}} 添加为协作者（个人仓 Write/Push，组织仓 Maintainer/Admin），确保 Agent 可以正常操作仓库。",
     "go_github": "前往 GitHub 设置",
     "enter_repo": "先进入仓库",
     "come_back": "在 GitHub 设置完成后，回来重新托管或刷新页面"

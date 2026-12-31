@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import contextvars as _contextvars
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import HTTPException
@@ -1095,3 +1096,554 @@ def _iter_pull_file_dicts(resp):
         for item in resp:
             if isinstance(item, dict):
                 yield item
+
+
+_PULL_FILES_BINARY_EXTENSIONS = frozenset((
+    "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff", "psd", "ai",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+    "zip", "gz", "bz2", "xz", "tar", "tgz", "7z", "rar", "jar", "war", "ear",
+    "exe", "dll", "so", "dylib", "bin", "obj", "o", "a", "lib", "class", "pyc", "pyd",
+    "ttf", "otf", "woff", "woff2", "eot",
+    "mp3", "wav", "flac", "ogg", "mp4", "avi", "mov", "mkv", "webm", "wmv",
+    "sqlite", "db", "iso", "dmg",
+))
+
+
+def _any_flag_true(*objs, keys):
+    return any(obj.get(key) is True for obj in objs for key in keys)
+
+
+_PULL_FILES_REASON_PREFIX_MAP = (
+    ("too_large", ("too_large",)),
+    ("binary", ("binary",)),
+    ("empty_file", ("empty_file", "empty", "unchanged")),
+    ("upstream_missing", ("no_diff", "upstream_missing")),
+)
+
+
+def _pull_file_diff_unavailable_reason(item: dict, patch: dict) -> str:
+    reason = patch.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        low = reason.strip().lower()
+        for enum, prefixes in _PULL_FILES_REASON_PREFIX_MAP:
+            if low.startswith(prefixes):
+                return enum
+    if _any_flag_true(item, patch, keys=("too_large",)):
+        return "too_large"
+    if _any_flag_true(item, patch, keys=("binary", "binary_file")):
+        return "binary"
+    filename = str(item.get("filename") or "")
+    if filename and filename.rsplit(".", 1)[-1].lower() in _PULL_FILES_BINARY_EXTENSIONS:
+        return "binary"
+    additions = item.get("additions")
+    deletions = item.get("deletions")
+    if (str(item.get("status") or "") in ("added", "unchanged")
+            and additions is not None and deletions is not None
+            and not additions and not deletions):
+        return "empty_file"
+    return "upstream_missing"
+
+
+def _project_pull_files_diff(resp):
+    for item in _iter_pull_file_dicts(resp):
+        patch = item.get("patch")
+        diff = patch.get("diff") if isinstance(patch, dict) else ""
+        item["diff"] = diff if isinstance(diff, str) else ""
+        item.pop("diff_unavailable_reason", None)
+        if item["diff"]:
+            continue
+        item["diff_unavailable_reason"] = _pull_file_diff_unavailable_reason(
+            item, patch if isinstance(patch, dict) else {})
+    return resp
+
+
+# B2 数值五源：GitHub compare 文档不带分页返回 commits 上限 250；
+# https://docs.github.com/en/rest/commits/commits#compare-two-commits
+_COMPARE_COMMITS_UPSTREAM_CAP = 250
+# B2 数值五源：GitHub Get a commit / Compare 默认 JSON files 单页上限 300；
+# https://docs.github.com/en/rest/commits/commits#get-a-commit
+_DEFAULT_COMMIT_FILES_UPSTREAM_CAP = 300
+# B2 数值五源：仓库既有 I/O 并发默认 8 先例（docs/issue-7793/pending-values.md
+# 记录 rationale：repogit.py/repos.py/local_probe.py/issues.py 同值）；可用
+# GRAPE_COMPARE_DETAIL_MAX_WORKERS 覆盖。
+_COMPARE_DETAIL_MAX_WORKERS = 8
+
+
+def _compare_detail_max_workers() -> int:
+    raw = str(os.environ.get("GRAPE_COMPARE_DETAIL_MAX_WORKERS", "") or "").strip()
+    if not raw:
+        return _COMPARE_DETAIL_MAX_WORKERS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _COMPARE_DETAIL_MAX_WORKERS
+    return value if value > 0 else _COMPARE_DETAIL_MAX_WORKERS
+
+
+def _provider_module_fn(provider: str, name: str):
+    mod = _provider_module(provider)
+    fn = getattr(mod, name, None) if mod is not None else None
+    return fn if callable(fn) else None
+
+
+def _provider_module_attr(provider: str, name: str, default=None):
+    mod = _provider_module(provider)
+    if mod is None:
+        return default
+    value = getattr(mod, name, default)
+    return value if value is not None else default
+
+
+def _commit_detail_params(provider: str):
+    params = _provider_module_attr(provider, "COMMIT_DETAIL_PARAMS", None)
+    return dict(params) if isinstance(params, dict) and params else None
+
+
+def _commit_files_upstream_cap(provider: str) -> int:
+    cap = _provider_module_attr(provider, "COMMIT_FILES_UPSTREAM_CAP", None)
+    if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+        return cap
+    return _DEFAULT_COMMIT_FILES_UPSTREAM_CAP
+
+
+def _upstream_truncated_flag(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return False
+
+
+def _commit_detail_url(provider: str, owner: str, repo: str, sha: str) -> str:
+    mod = _provider_module(provider)
+    commit_path = getattr(mod, "commit_tree_path", None)
+    sub = commit_path(sha) if callable(commit_path) else f"/commits/{sha}"
+    return _vcs_url(owner, repo, sub, _commit_detail_params(provider), provider)
+
+
+def _compare_url(provider: str, owner: str, repo: str, base: str, head: str) -> str:
+    path_fn = _provider_module_fn(provider, "compare_path")
+    if path_fn is not None:
+        path, params = path_fn(base, head)
+        return _vcs_url(owner, repo, path, params, provider)
+    return _vcs_url(owner, repo, f"/compare/{base}...{head}", None, provider)
+
+
+def _provider_compare_payload(provider: str, cmp):
+    hook = _provider_module_fn(provider, "normalize_compare")
+    if hook is None:
+        return cmp
+    try:
+        return hook(cmp)
+    except Exception as e:
+        log.warning(f"gitrepo_compare: provider normalize_compare hook failed "
+                    f"({provider}): {type(e).__name__}: {e}", exc_info=True)
+        return cmp
+
+
+def _commit_files_have_diff(files) -> bool:
+    for item in files or []:
+        if not isinstance(item, dict):
+            continue
+        patch = item.get("patch")
+        if isinstance(patch, dict) and isinstance(patch.get("diff"), str) and patch["diff"]:
+            return True
+        if isinstance(patch, str) and patch:
+            return True
+        if isinstance(item.get("diff"), str) and item["diff"]:
+            return True
+    return False
+
+
+def _first_parent_sha(detail: dict) -> str:
+    for key in ("parents", "parent_ids"):
+        parents = detail.get(key) if isinstance(detail, dict) else None
+        if isinstance(parents, list) and parents:
+            first = parents[0]
+            if isinstance(first, dict):
+                return str(first.get("sha") or first.get("id") or "").strip()
+            text = str(first or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def _normalize_commit_files(raw_files, owner: str, repo: str, sha: str) -> list:
+    if not isinstance(raw_files, list):
+        if raw_files is not None:
+            log.warning(f"gitrepo_commits_files: upstream files not a list "
+                        f"({type(raw_files).__name__}) for {owner}/{repo}@{sha}")
+        raw_files = []
+    return _project_pull_files_diff(
+        _project_pull_files_status(_normalize_pull_files_diff(list(raw_files))))
+
+
+def _commit_files_from_detail(provider: str, owner: str, repo: str, sha: str,
+                              detail: dict, token: str) -> list:
+    raw_files = detail.get("files") if isinstance(detail, dict) else None
+    files = _normalize_commit_files(raw_files, owner, repo, sha)
+    diff_path_fn = _provider_module_fn(provider, "commit_diff_path")
+    if diff_path_fn is not None and (
+            not isinstance(raw_files, list)
+            or (files and not _commit_files_have_diff(files))):
+        resp = _vcs_req(provider, "GET",
+                        _vcs_url(owner, repo, diff_path_fn(sha), None, provider), token)
+        norm = _provider_module_fn(provider, "normalize_commit_diff")
+        if norm is not None:
+            try:
+                resp = norm(resp)
+            except Exception as e:
+                log.warning(f"gitrepo_commits_files: provider normalize_commit_diff hook "
+                            f"failed ({provider}): {type(e).__name__}: {e}",
+                            exc_info=True)
+        return _normalize_commit_files(resp, owner, repo, sha)
+    if (files and not _commit_files_have_diff(files)
+            and _provider_module_attr(provider, "COMMIT_DETAIL_FALLBACK_COMPARE", False)):
+        parent = _first_parent_sha(detail if isinstance(detail, dict) else {})
+        if parent:
+            cmp = _provider_compare_payload(
+                provider, _vcs_req(provider, "GET",
+                                   _compare_url(provider, owner, repo, parent, sha), token))
+            raw = cmp.get("files") if isinstance(cmp, dict) else None
+            fetched = _normalize_commit_files(raw, owner, repo, sha)
+            if fetched:
+                files = fetched
+    return files
+
+
+def _vcs_read_payload_error(message: str, provider: str = "") -> HTTPException:
+    from src.kernel.config import request_id_var
+    return HTTPException(status_code=502, detail={
+        "code": 502, "message": message, "reason": "proxy_error",
+        "provider": provider, "request_id": request_id_var.get()})
+
+
+def _normalize_commits_message(resp):
+    if not isinstance(resp, list):
+        return resp
+    for item in resp:
+        if not isinstance(item, dict):
+            continue
+        commit = item.get("commit")
+        nested = commit.get("message") if isinstance(commit, dict) else None
+        if nested is not None:
+            item["message"] = nested
+        elif "message" not in item:
+            item["message"] = None
+    return resp
+
+
+def _compare_envelope_schema() -> dict:
+    return {"responses": {"200": {"content": {"application/json": {"schema": {
+        "type": "object",
+        "properties": {
+            "owner": {"type": "string"},
+            "repo": {"type": "string"},
+            "base": {"type": "string"},
+            "head": {"type": "string"},
+            "base_sha": {"type": "string"},
+            "head_sha": {"type": "string"},
+            "merge_base_sha": {"type": "string"},
+            "status": {"type": "string"},
+            "ahead_by": {"type": ["integer", "null"]},
+            "behind_by": {"type": ["integer", "null"]},
+            "commits": {"type": "array", "items": {"type": "object"}},
+            "files": {"type": "array", "items": {}},
+            "diff": {"type": "string"},
+            "file_count": {"type": "integer"},
+            "diff_size": {"type": "integer"},
+            "total_commits": {"type": "integer"},
+            "omitted_commits": {"type": "integer"},
+            "page": {"type": "integer"},
+            "per_page": {"type": "integer"},
+            "has_more": {"type": "boolean"},
+            "truncated": {"type": "boolean"},
+        },
+    }}}}}}
+
+
+def _validate_compare_ref(value: str, name: str, *, message: str = "") -> str:
+    text = value or ""
+    if (not text or text in {".", ".."} or ".." in text
+            or any(ch.isspace() or ord(ch) < 32 for ch in text)):
+        raise HTTPException(status_code=422, detail={
+            "code": 422,
+            "error_code": "invalid_compare_ref",
+            "message": message or f"compare {name} 引用非法：不得为空/./.. /含 .. 或空白字符",
+        })
+    return text
+
+
+def _compare_commit_detail(owner: str, repo: str, sha: str, token: str, p: str,
+                           cache: dict) -> dict:
+    if sha in cache:
+        return cache[sha]
+    detail = _vcs_req(p, "GET", _commit_detail_url(p, owner, repo, sha), token)
+    if not isinstance(detail, dict):
+        raise _vcs_read_payload_error(
+            f"{p} 提交详情返回形态异常（期望对象，实际 {type(detail).__name__}）", p)
+    cache[sha] = detail
+    return detail
+
+
+def _resolve_compare_base(owner: str, repo: str, base: str, token: str, p: str,
+                          cache: dict) -> str:
+    if not base.endswith("^"):
+        return base
+    ref = _validate_compare_ref(base[:-1], "base",
+                                message="compare base 的 <ref>^ 引用非法")
+    detail = _compare_commit_detail(owner, repo, ref, token, p, cache)
+    parent_sha = _first_parent_sha(detail)
+    if parent_sha:
+        return parent_sha
+    raise HTTPException(status_code=422, detail={
+        "code": 422,
+        "error_code": "compare_base_no_parent",
+        "message": f"compare base {base!r} 无父提交：根提交或上游未返回 parents",
+    })
+
+
+def _prefetch_compare_commit_files(owner: str, repo: str, shas: list, token: str,
+                                   p: str, cache: dict) -> dict:
+    if not shas:
+        return {}
+
+    def _load(sha: str) -> list:
+        detail = _compare_commit_detail(owner, repo, sha, token, p, cache)
+        return _commit_files_from_detail(p, owner, repo, sha, detail, token)
+
+    if len(shas) == 1:
+        return {shas[0]: _load(shas[0])}
+    result: dict = {}
+    error: Exception | None = None
+    workers = min(_compare_detail_max_workers(), len(shas))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {sha: pool.submit(_load, sha) for sha in shas}
+        for sha in shas:
+            try:
+                result[sha] = futures[sha].result()
+            except Exception as exc:
+                if error is None:
+                    error = exc
+                else:
+                    log.warning(f"gitrepo_compare: additional commit detail failure "
+                                f"for {owner}/{repo}@{sha}: "
+                                f"{type(exc).__name__}: {exc}")
+    if error is not None:
+        raise error
+    return result
+
+
+def _compare_commit_sha(value) -> str:
+    if isinstance(value, dict):
+        return str(value.get("sha") or value.get("id") or "").strip()
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def _pull_diff_file_header(item: dict, diff: str) -> str:
+    head = diff.lstrip()
+    if head.startswith(("diff --git ", "--- ", "Index: ")):
+        return ""
+    old = str(item.get("old_path") or item.get("previous_filename")
+              or item.get("filename") or "")
+    new = str(item.get("new_path") or item.get("filename") or old)
+    status = str(item.get("status") or "")
+    patch = item.get("patch") if isinstance(item.get("patch"), dict) else {}
+    is_added = status == "added" or patch.get("new_file") is True
+    is_deleted = status in ("deleted", "removed") or patch.get("deleted_file") is True
+    a_path = "/dev/null" if is_added else f"a/{old}"
+    b_path = "/dev/null" if is_deleted else f"b/{new}"
+    return f"diff --git a/{old} b/{new}\n--- {a_path}\n+++ {b_path}\n"
+
+
+def _build_pull_unified_diff(files: list) -> str:
+    chunks: list[str] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        diff = item.get("diff")
+        if not isinstance(diff, str) or not diff:
+            patch = item.get("patch") if isinstance(item.get("patch"), dict) else {}
+            diff = patch.get("diff") if isinstance(patch.get("diff"), str) else ""
+        if not diff:
+            continue
+        piece = _pull_diff_file_header(item, diff) + diff
+        if not piece.endswith("\n"):
+            piece += "\n"
+        chunks.append(piece)
+    return "".join(chunks)
+
+
+def _fetch_compare_payload(owner: str, repo: str, resolved_base: str, head_ref: str,
+                           token: str, p: str) -> dict:
+    cmp = _provider_compare_payload(
+        p, _vcs_req(p, "GET", _compare_url(p, owner, repo, resolved_base, head_ref), token))
+    if not isinstance(cmp, dict):
+        raise _vcs_read_payload_error(
+            f"{p} compare 返回形态异常（期望对象，实际 {type(cmp).__name__}）", p)
+    return cmp
+
+
+def _normalize_compare_commits(cmp: dict, owner: str, repo: str) -> list:
+    raw_commits = cmp.get("commits")
+    if not isinstance(raw_commits, list):
+        if raw_commits is not None:
+            log.warning(f"gitrepo_compare: upstream commits not a list "
+                        f"({type(raw_commits).__name__}) for {owner}/{repo}")
+        raw_commits = []
+    commits = [dict(c) for c in raw_commits if isinstance(c, dict)]
+    _normalize_commits_message(commits)
+    return commits
+
+
+def _normalize_compare_range_files(cmp: dict, owner: str, repo: str,
+                                   head_ref: str) -> list:
+    raw_files = cmp.get("files")
+    if not isinstance(raw_files, list):
+        if raw_files is not None:
+            log.warning(f"gitrepo_compare: upstream files not a list "
+                        f"({type(raw_files).__name__}) for {owner}/{repo}")
+        raw_files = []
+    return _normalize_commit_files(raw_files, owner, repo, head_ref)
+
+
+def _compare_page_shas(page_items: list) -> list:
+    shas: list = []
+    for item in page_items:
+        sha = str(item.get("sha") or item.get("id") or "").strip()
+        if (sha and sha not in {".", ".."} and "/" not in sha and "\\" not in sha
+                and sha not in shas):
+            shas.append(sha)
+    return shas
+
+
+def _compare_commit_entry(item: dict, files_by_sha: dict, file_cap: int) -> dict:
+    entry = dict(item)
+    sha = str(entry.get("sha") or entry.get("id") or "").strip()
+    files: list = []
+    if sha in files_by_sha:
+        if not str(entry.get("sha") or "").strip():
+            entry["sha"] = sha
+        files = files_by_sha[sha]
+    entry["files"] = files
+    entry["files_total"] = len(files)
+    entry["files_truncated"] = len(files) >= file_cap
+    entry["diff"] = _build_pull_unified_diff(files)
+    entry["diff_size"] = len(entry["diff"])
+    return entry
+
+
+def _assemble_compare_page_commits(owner: str, repo: str, page_items: list,
+                                  token: str, p: str, cache: dict) -> tuple[list, int]:
+    page_shas = _compare_page_shas(page_items)
+    files_by_sha = _prefetch_compare_commit_files(
+        owner, repo, page_shas, token, p, cache)
+    file_cap = _commit_files_upstream_cap(p)
+    commits = [_compare_commit_entry(item, files_by_sha, file_cap)
+               for item in page_items]
+    return commits, file_cap
+
+
+def _compare_optional_int(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _compare_commit_list_truncated(upstream_truncated: bool, ahead_by,
+                                   total_commits: int) -> bool:
+    return (
+        upstream_truncated
+        or total_commits >= _COMPARE_COMMITS_UPSTREAM_CAP
+        or (ahead_by is not None and ahead_by > total_commits)
+    )
+
+
+def _compare_metadata(cmp: dict, raw_commits: list) -> dict:
+    ahead_by = _compare_optional_int(cmp.get("ahead_by"))
+    behind_by = _compare_optional_int(cmp.get("behind_by"))
+    base_sha = (_compare_commit_sha(cmp.get("base_commit"))
+                or _compare_commit_sha(cmp.get("base")))
+    merge_base_sha = _compare_commit_sha(cmp.get("merge_base_commit"))
+    head_sha = (_compare_commit_sha(cmp.get("head_commit"))
+                or _compare_commit_sha(cmp.get("head")))
+    upstream_truncated = _upstream_truncated_flag(cmp.get("truncated"))
+    commit_list_truncated = _compare_commit_list_truncated(
+        upstream_truncated, ahead_by, len(raw_commits))
+    if not head_sha and raw_commits and not commit_list_truncated:
+        head_sha = str(raw_commits[-1].get("sha") or raw_commits[-1].get("id") or "").strip()
+    return {
+        "ahead_by": ahead_by,
+        "behind_by": behind_by,
+        "base_sha": base_sha,
+        "merge_base_sha": merge_base_sha,
+        "head_sha": head_sha,
+        "upstream_truncated": upstream_truncated,
+    }
+
+
+def _compare_is_truncated(meta: dict, total_commits: int, commits: list,
+                          range_files: list, file_cap: int) -> bool:
+    return (
+        _compare_commit_list_truncated(
+            meta["upstream_truncated"], meta["ahead_by"], total_commits)
+        or len(range_files) >= file_cap
+        or any(c["files_truncated"] for c in commits)
+    )
+
+
+def _build_compare_envelope(*, owner: str, repo: str, base: str, head: str,
+                            page: int, per_page: int, offset: int,
+                            cmp: dict, commits: list, range_files: list,
+                            meta: dict, total_commits: int,
+                            truncated: bool) -> dict:
+    range_diff = _build_pull_unified_diff(range_files)
+    return {
+        "owner": owner,
+        "repo": repo,
+        "base": base,
+        "head": head,
+        "base_sha": meta["base_sha"],
+        "head_sha": meta["head_sha"],
+        "merge_base_sha": meta["merge_base_sha"],
+        "status": str(cmp.get("status") or ""),
+        "ahead_by": meta["ahead_by"],
+        "behind_by": meta["behind_by"],
+        "commits": commits,
+        "files": range_files,
+        "diff": range_diff,
+        "file_count": len(range_files),
+        "diff_size": len(range_diff),
+        "total_commits": total_commits,
+        "omitted_commits": total_commits - len(commits),
+        "page": page,
+        "per_page": per_page,
+        "has_more": offset + len(commits) < total_commits,
+        "truncated": truncated,
+    }
+
+
+def _compare_refs_payload(owner: str, repo: str, base: str, head: str,
+                          page: int, per_page: int, token: str, p: str) -> dict:
+    base_ref = _validate_compare_ref(base, "base")
+    head_ref = _validate_compare_ref(head, "head")
+    cache: dict = {}
+    resolved_base = _resolve_compare_base(owner, repo, base_ref, token, p, cache)
+    cmp = _fetch_compare_payload(owner, repo, resolved_base, head_ref, token, p)
+    raw_commits = _normalize_compare_commits(cmp, owner, repo)
+    total_commits = len(raw_commits)
+    offset = (page - 1) * per_page
+    page_items = raw_commits[offset:offset + per_page]
+    commits, file_cap = _assemble_compare_page_commits(
+        owner, repo, page_items, token, p, cache)
+    range_files = _normalize_compare_range_files(cmp, owner, repo, head_ref)
+    meta = _compare_metadata(cmp, raw_commits)
+    truncated = _compare_is_truncated(
+        meta, total_commits, commits, range_files, file_cap)
+    return _build_compare_envelope(
+        owner=owner, repo=repo, base=base_ref, head=head_ref,
+        page=page, per_page=per_page, offset=offset,
+        cmp=cmp, commits=commits, range_files=range_files,
+        meta=meta, total_commits=total_commits, truncated=truncated)

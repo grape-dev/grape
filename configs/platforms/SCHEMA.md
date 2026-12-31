@@ -26,6 +26,20 @@
 - 写路径唯一权威入口：`add_managed_repo`（归一逻辑键 `bot`/`webhook` 或存量列名别名）/ `_update_repo_bot_token` / admin `config_store` 轮换 / `db_setup` 回填迁移——新写入点须走 D90 契约评审。
 - 写 rc 成功后**同一事务**置空 managed_repos 对应平台 token 列（渐进收敛，见 D106 设计分片；SQL 精确限定 `UPDATE managed_repos`——meta 表存在同名全局键 `gitcode_webhook_token`，严禁误伤）。
 
+## 邀请权限与维护者门槛能力位
+
+平台差异用卡数据声明，调用方不得按 provider/dialect 写分支：
+
+| 键 | 形态 | 语义 |
+|---|---|---|
+| `invite_permission` | string | 默认邀请协作者的 permission |
+| `invite_permission_by_owner_type` | `{User/Organization: permission}` | 按仓库所有者类型选择邀请 permission；非空时调用方必须解析 owner_type，失败按可重试错误处理 |
+| `maintainer_roles` | `[角色/权限值, ...]` | 默认视为满足维护者门槛的权限值（统一小写；与 access_level 门槛同时生效） |
+| `maintainer_roles_by_owner_type` | `{User/Organization: [角色/权限值, ...]}` | 按仓库所有者类型覆盖维护者门槛权限值 |
+
+- GitHub 个人仓只支持 `pull/push/admin`（`maintain/triage` 返回 422），因此平台卡声明 `User: push`，维护者门槛 `User: [admin, write, push]`；组织仓保持 `invite_permission: maintain`，门槛 `[admin, maintain]`。
+- 调用方通过统一解析入口读取能力位；类型未知时不得静默回退为维护者权限。
+
 ## 一实例一卡（Issue #3580）
 
 自建 GitLab 等需要独立 host/凭据的实例**每实例一张卡**，卡文件名即 provider：

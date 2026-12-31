@@ -347,8 +347,8 @@ def _worker_version() -> str:
     if explicit:
         return explicit
     try:
-        from src.kernel.worker_package import worker_code_version
-        return str(worker_code_version() or "")
+        from src.kernel.worker_package import published_worker_version
+        return str(published_worker_version() or "")
     except Exception:
         return ""
 

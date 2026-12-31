@@ -47,9 +47,8 @@ class GitCodeProvider(GenericVcsProvider):
     def get_user_login(self, token: str) -> str:
         return _repos.get_user_gitcode_login(token)
 
-    def add_collaborator(self, api_token, owner, repo, username, permission="maintainer"):
-        ok, _err = _repos.add_collaborator(api_token, owner, repo, username, permission)
-        return ok
+    def add_collaborator(self, api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
+        return _repos.add_collaborator(api_token, owner, repo, username, permission)
 
     def remove_collaborator(self, api_token, owner, repo, username):
         try:

@@ -625,7 +625,15 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
 
         if new_bot_username != old_bot_username:
             try:
-                _vcs.add_collaborator(new_token, owner, repo_name, new_bot_username)
+                from src.domains.mgmt.user.repo_manager import resolve_invite_permission
+                _swap_permission, _swap_failure = resolve_invite_permission(
+                    provider, old_token, owner, repo_name,
+                    fallback_owner_tokens=(new_token,),
+                    log_prefix="global_bot_token_swap")
+                if _swap_failure:
+                    raise LookupError(str(_swap_failure.get("reason") or "owner_type_unavailable"))
+                _vcs.add_collaborator(
+                    new_token, owner, repo_name, new_bot_username, _swap_permission)
             except Exception as e:
                 log.warning(f"global_bot_token_swap: add_collaborator failed for {repo_key} (continuing): {e}")
 

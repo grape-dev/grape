@@ -22,7 +22,10 @@
     "user_images_base": "用户图片（头像/图标）基址",
     "download_base": "仓库归档/文件下载基址",
     "brand_color": "品牌色（登录按钮与平台标识）",
-    "legacy_token_symbol": "历史 token 取用函数名（兼容/棘轮标记，勿删）"
+    "legacy_token_symbol": "历史 token 取用函数名（兼容/棘轮标记，勿删）",
+    "invite_permission": "协作者邀请默认 permission；平台差异由平台卡声明，调用方不写平台分支",
+    "maintainer_roles": "默认视为满足维护者门槛的权限值数组（统一小写）",
+    "maintainer_roles_by_owner_type": "按仓库所有者类型（User/Organization）覆盖维护者门槛权限值数组"
   },
   "name": "GitCode",
   "dialect": "github",
@@ -41,6 +44,12 @@
   "branch_create_form": "form",
   "create_repo_options": true,
   "bot_username": "my_grape_bot",
+  "invite_permission": "admin",
+  "maintainer_roles": [
+    "admin",
+    "maintain",
+    "maintainer"
+  ],
   "user_images_base": "https://raw.gitcode.com/user-images",
   "download_base": "https://raw.gitcode.com",
   "brand_color": "#DA203E",
@@ -75,7 +84,14 @@
     "object_attributes.id"
   ],
   "webhook_object_family_paths": [
-    {"path": "object_attributes.noteable_type", "equals": "MergeRequest"}
+    {
+      "path": "object_attributes.noteable_type",
+      "equals": "MergeRequest"
+    }
   ],
-  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
+  "webhook_redact_keys": [
+    "password",
+    "hook_password",
+    "webhook_password"
+  ]
 }

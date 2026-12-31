@@ -1081,7 +1081,7 @@
         "operationId": "a2a_handoff",
         "field": "duplicated / existing_seq (new keys)",
         "was": "idempotent duplicate hits returned the same ok=false skipped envelope; no way to distinguish created from duplicate",
-        "now": "idempotent duplicate hits return ok=true + duplicated=true + existing_seq=<original seq> (new additive keys; top-level seq keeps the original-event value, skipped stays ok=false-only per schema). active_dispatch / duplicate_key / duplicate_fingerprint are idempotent successes (ok=true, duplicated=true, existing_seq echoed, no skipped key) per #6282/#6531; qa_verdict_duplicate / qa_verdict_head_aligned keep the skip envelope (ok=false + skipped, #6406/#5270/#6909 consumers) and gain the additive duplicated / existing_seq keys for machine distinction",
+        "now": "idempotent duplicate hits return ok=true + duplicated=true + existing_seq=<original seq> (new additive keys; top-level seq keeps the original-event value, skipped stays ok=false-only per schema). active_dispatch / duplicate_key / duplicate_fingerprint are idempotent successes (ok=true, duplicated=true, existing_seq echoed, no skipped key) per #6282/#6531; qa_verdict_duplicate keeps the skip envelope (ok=false + skipped) and gains the additive duplicated / existing_seq keys for machine distinction",
         "reason": "#6282 idempotent duplicate is a distinguishable success - CLI exits 0; contract text (a2a_handoff_response.schema.json) updated with the new keys",
         "migration": "clients polling the original event keep using data.seq (unchanged); success detection may additionally check data.duplicated is true; ok=false remains the only failure signal",
         "since": "2.3.1rc1",
@@ -1238,5 +1238,29 @@
         "pr": "#5255"
       }
     ]
-  }
+  },
+  "deprecation_notes": [
+    {
+      "issue": "#8635",
+      "scope": "a2a_handoff_response.schema.json",
+      "deprecated_fields": [
+        "head_anchor",
+        "head_anchor_source",
+        "adopted_tip_sha",
+        "pushed_commit_sha",
+        "reanchor"
+      ],
+      "deprecated_skip_codes": [
+        "qa_verdict_head_aligned",
+        "qa_verdict_baseline_evidence_duplicate"
+      ],
+      "deprecated_suggestion_actions": [
+        "reanchor_head",
+        "procedure_dispatch"
+      ],
+      "reason": "Dispatch gate removed (Issue #8635); fields/codes retained as optional deprecated legacy for backward compatibility.",
+      "migration": "Consumers should treat these as never-occurring; branch on force_dispatch instead of reanchor_head/procedure_dispatch.",
+      "since": "2.3.1rc1"
+    }
+  ]
 }

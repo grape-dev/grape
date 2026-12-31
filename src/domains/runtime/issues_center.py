@@ -6866,13 +6866,13 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         _resp["message"] += "（查重降级：上游查重暂不可用，已建单并安排后台补查重；如确认重复将自动关单并回链原单）"
     return _resp
 
-_ATTACH_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}
+_ATTACH_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
 _ATTACH_SYNC_URL_EXPIRES = 10 * 365 * 24 * 3600
 
-_ATTACH_DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".xml", ".html"}
+_ATTACH_DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".md", ".txt", ".csv", ".json", ".yaml", ".yml"}
 
-_ATTACH_CODE_EXTS = {".py", ".js", ".ts", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".sh", ".sql", ".tf", ".dockerfile"}
+_ATTACH_CODE_EXTS = {".py", ".ts", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".sh", ".sql", ".tf", ".dockerfile"}
 
 _ATTACH_ARCHIVE_EXTS = {".zip", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".7z"}
 

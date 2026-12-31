@@ -2053,8 +2053,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             log.warning(f"runtime_heartbeat: capability persist skipped "
                         f"credential={credential_id}: {_cap_e}")
 
-    from src.kernel.worker_package import worker_code_version
-    _latest_ver = worker_code_version()
+    from src.kernel.worker_package import published_worker_version
+    _latest_ver = published_worker_version()
 
     _wake_claims: list[dict] = []
     if not body.upgrading:
@@ -4353,8 +4353,8 @@ def runtime_start_worker_script_ps1():
 
 @router.get("/install/latest")
 def runtime_install_latest(credential_id: int = Depends(_require_credential)):
-    from src.kernel.worker_package import worker_code_version
-    return {"version": worker_code_version()}
+    from src.kernel.worker_package import published_worker_version, worker_code_version
+    return {"version": published_worker_version(), "code_version": worker_code_version()}
 
 
 def _package_sha256(path: str) -> str:
@@ -4386,6 +4386,76 @@ def _log_worker_package(route: str, pkg: str, *, phase: str) -> None:
     log.info("worker package download end route=%s bytes=%s", route, size)
 
 
+def _obs_package_source_enabled() -> bool:
+    try:
+        from src.domains.runtime.storage.worker_package_obs import is_obs_source
+        return is_obs_source()
+    except Exception:
+        return False
+
+
+def _obs_unavailable_503(message: str, reason: str) -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={"code": 503, "message": message, "reason": reason},
+        headers={"Retry-After": "60"},
+    )
+
+
+def _serve_obs_worker_package(route: str):
+    from src.domains.runtime.storage import worker_package_obs as wpo
+    try:
+        entry = wpo.get_current_release()
+        cfg = wpo.load_config(role="runtime")
+        client = wpo.make_client(cfg)
+        url = wpo.signed_get_url(cfg, client, entry["key"])
+    except wpo.WorkerPackageUnavailable as err:
+        wpo.record_download(503, route=route, reason=err.reason)
+        raise _obs_unavailable_503(err.message, err.reason)
+    except wpo.WorkerPackageConfigError as err:
+        wpo.record_download(503, route=route, reason=wpo.REASON_OBS_UNAVAILABLE)
+        raise _obs_unavailable_503(str(err), wpo.REASON_OBS_UNAVAILABLE)
+    if wpo.proxy_fallback_enabled():
+        try:
+            stream = wpo.open_object_stream(url)
+        except wpo.WorkerPackageUnavailable as err:
+            wpo.record_download(503, route=route, reason=err.reason)
+            raise _obs_unavailable_503(err.message, err.reason)
+        wpo.record_proxy_download(
+            route=route, version=entry["version"], sha256=entry["sha256"],
+            size=entry["size"], source=entry["source"])
+        headers = {"Content-Disposition": 'attachment; filename="grape-worker.tar.gz"'}
+        if entry["size"]:
+            headers["Content-Length"] = str(entry["size"])
+
+        def _iter_chunks():
+            try:
+                while True:
+                    chunk = stream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        from fastapi.responses import StreamingResponse
+        return StreamingResponse(_iter_chunks(), media_type="application/gzip",
+                                 headers=headers)
+    wpo.record_download(
+        302, route=route, version=entry["version"],
+        normalized_version=entry["normalized_version"], sha256=entry["sha256"],
+        size=entry["size"], source=entry["source"], key=entry["key"])
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(
+        url=url,
+        status_code=302,
+        headers={"Content-Disposition": 'attachment; filename="grape-worker.tar.gz"'},
+    )
+
+
 def _serve_cached_worker_package(*, nginx_redirect: bool):
     """只读下发缓存中的 worker 安装包（Issue #6923），不在请求内构建。
 
@@ -4394,6 +4464,8 @@ def _serve_cached_worker_package(*, nginx_redirect: bool):
     - 无任何可用包（冷启动）：登记后台单飞构建后返回 503 + Retry-After，
       错误体按后台构建状态区分「构建中/上次构建失败」。
     """
+    if _obs_package_source_enabled():
+        return _serve_obs_worker_package("cached")
     from fastapi.responses import FileResponse, Response
     from src.kernel import worker_package as wp
     pkg = wp.PKG_PATH
@@ -4446,6 +4518,8 @@ def runtime_worker_package_public():
     _log_worker_package("public", "", phase="start")
     from src.kernel import worker_package as wp
     try:
+        if _obs_package_source_enabled():
+            return _serve_obs_worker_package("public")
         from fastapi.responses import FileResponse, Response
         from src.kernel.worker_package import build_package
         try:
@@ -4479,6 +4553,8 @@ def runtime_worker_package_public():
 
 @router.get("/install/package")
 def runtime_install_package(credential_id: int = Depends(_require_credential)):
+    if _obs_package_source_enabled():
+        return _serve_obs_worker_package("install-package")
     from fastapi.responses import FileResponse
     from src.kernel.worker_package import build_package
     try:
@@ -7013,6 +7089,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
         _tpl_updated = 0
         _now_tpl = datetime.now(timezone.utc).isoformat()
         _eng_map: dict = {}
+        _eng_inconclusive_map: dict = {}
         for te in (body.template_engines or []):
             if not isinstance(te, dict):
                 continue
@@ -7020,12 +7097,16 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             if not _te_tid:
                 continue
             _names = []
+            _inc_names = []
             for eng in (te.get("engines") or []):
                 if isinstance(eng, dict):
                     _en = str(eng.get("engine") or "").strip()
                     if _en:
                         _names.append(_en)
+                        if eng.get("inconclusive") is True:
+                            _inc_names.append(_en)
             _eng_map[_te_tid] = _names
+            _eng_inconclusive_map[_te_tid] = _inc_names
         for t in (body.templates or []):
             if not isinstance(t, dict):
                 continue
@@ -7053,22 +7134,30 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             else:
                 _tpl_updated += 1
             _probe_done = _tid in _eng_map
+            _probe_inc = _eng_inconclusive_map.get(_tid) or []
+            _probe_partial = bool(_probe_inc)
             _mg_pub_tpl.update_sandbox_template_scan(
                 pid, _tid, name=t.get("alias") or "",
                 description=t.get("description") or "", now=_now_tpl,
-                probe_done=_probe_done, probe_ok=_probe_done,
+                probe_done=_probe_done,
+                probe_ok=bool(_probe_done and not _probe_partial),
+                probe_status=("partial" if _probe_partial
+                              else ("ok" if _probe_done else "failed")),
                 engines=_eng_map.get(_tid) or [],
+                probe_error=(f"probe partial: inconclusive engines {', '.join(_probe_inc)}"
+                             if _probe_partial else ""),
                 source=_tpl_source, visibility=_tpl_visibility)
             _tpl_upserted += 1
         _now_iso = datetime.now(timezone.utc).isoformat()
         _probe_engines_seen: set[str] = set()
+        _probe_any_partial = any(bool(v) for v in _eng_inconclusive_map.values())
         for te in (body.template_engines or []):
             if not isinstance(te, dict):
                 continue
             for eng in (te.get("engines") or []):
                 if isinstance(eng, dict):
                     _et_seen = (eng.get("engine") or "").strip()
-                    if _et_seen:
+                    if _et_seen and eng.get("inconclusive") is not True:
                         _probe_engines_seen.add(_et_seen)
         if _probe_engines_seen:
             _ph = ",".join(["?"] * len(_probe_engines_seen))
@@ -7079,7 +7168,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 f"AND engine_type IN ({_ph})",
                 (_now_iso, str(pid), *sorted(_probe_engines_seen)))
         _engines_bound = 0
-        if _user_provisioning and _probe_engines_seen:
+        if _user_provisioning and _probe_engines_seen and not _probe_any_partial:
             c.execute(
                 "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
                 "probe_ok_streak=COALESCE(probe_ok_streak,0)+1 "

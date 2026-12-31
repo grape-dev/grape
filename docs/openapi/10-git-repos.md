@@ -316,6 +316,32 @@ grapecli git diff --repo Jason7602/hello
 ```
 **错误**：401 / 403 / 404。
 
+### GET /api/git-repo/{owner}/{repo}/compare?base={base}&head={head}
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo compare --owner {owner} --repo {repo} --base {base} --head {head}`（operation_id=`gitrepo_compare`）。
+
+**入参**：Path `owner`/`repo`；Query `base`（必填，分支/tag/sha；末尾 `^` 解析第一父提交后再比较，如 `base=<sha>^&head=<sha>` 隔离单个提交）、`head`（必填，分支/tag/sha）、`page`（1-based，默认 1）、`per_page`（默认 20，上限 100，仅切分 `commits`）。
+
+**返回（200）**：`base...head`（merge-base 到 head）区间信封：
+```json
+{"owner": "o", "repo": "r", "base": "main", "head": "feat/x",
+ "base_sha": "...", "head_sha": "...", "merge_base_sha": "...",
+ "status": "ahead", "ahead_by": 2, "behind_by": 0,
+ "commits": [{"sha": "...", "message": "...", "commit": {"message": "..."},
+              "files": [{"filename": "a.py", "status": "modified", "additions": 1,
+                         "deletions": 1, "patch": {"diff": "@@ ..."}, "diff": "@@ ..."}],
+              "files_total": 1, "files_truncated": false,
+              "diff": "diff --git a/a.py b/a.py\n@@ ...", "diff_size": 48}],
+ "files": [], "diff": "区间累计 unified diff ...", "file_count": 0, "diff_size": 0,
+ "total_commits": 1, "omitted_commits": 0, "page": 1, "per_page": 20,
+ "has_more": false, "truncated": false}
+```
+- **单提交隔离 vs 区间累计**：`commits[].files`/`commits[].diff` 是该提交自身的改动文件与 diff（字段与 `commits/{sha}/files` 同构，diff 为 `.patch.diff` 裸文本 + `.diff` 别名），用于 QA 按 commit 复审；顶层 `files`/`diff` 是 `base...head` 整个区间的累计变更（等同 `pulls files`/`pulls diff` 的累计语义，但不绑定 PR 号）。定位某个修复提交的改动请读 `commits[]`，不要对累计 diff 做差。
+- **分页语义**：`page`/`per_page` 只切分 `commits`（保持 provider 返回顺序），且只为当前页的 commit 拉取提交详情（页内并发拉取，最多 8 个在途上游读）；`total_commits` 是 provider 返回的可访问提交数，`omitted_commits = total_commits - len(commits)`，`has_more` 表示后续页仍有提交。`commits[].files` 为该提交完整文件列表（上游单提交上限按 provider：GitCode 100、GitHub 300，触顶时 `commits[].files_truncated=true`）。
+- **Provider 方言**：GitLab 走 `projects/:id/repository/compare?from=&to=` 并把 `diffs` 归一为 `files`；GitCode 请求提交详情 `show_diff=true`，仅有文件名时回退单提交 compare 补 diff。
+- **截断标记**：`ahead_by > total_commits`、返回提交数达到 250 上限、区间文件数达到 provider 上限（GitCode 100 / GitHub 300）、任一 `commits[].files_truncated=true`，或上游 compare 响应自报 `truncated`（GitCode `truncated` 整数 / GitLab `compare_timeout`）时，顶层 `truncated=true`（此时不从截断的 commits 列表猜测 `head_sha`），不把被上游截断的结果当作完整集合。
+- 错误：`base`/`head` 为空、`.`/`..`、含 `..` 或空白字符时本地 422（不发上游）；`base=<root>^` 无父提交返回 422 `error_code=compare_base_no_parent`；上游引用不存在等错误原样透传（404 等，不返回 200 空结果）。
+
 ---
 
 ## 5. 标签
@@ -480,6 +506,9 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 - **GET**：返回评论数组 `[{"id":1,"body":"...","user":{"username":"x"},"created_at":"..."}]`
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
+  > Issue 评论创建 Body 可选 `comment_source`：默认空按既有口径入代发回声台账；传
+  > `external_review` 仅对以用户级身份写入的评论生效，表示外部评审输入，不作为平台自回帖
+  > 回声抑制，评论区事件正常送达审核点 owner；bot 身份写入仍记账并在服务端日志留痕。
   > **Issue #6086**：VCS 侧缺号时默认返回 404 + `error_code=VCS_ISSUE_MISSING`；
   > Body 传 `allow_platform_fallback:true` 则把评论降级写入平台事件流，返回
   > `{degraded:true, storage:"platform_event", vcs_missing:true, platform_event_seq}`；

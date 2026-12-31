@@ -224,7 +224,7 @@ def test_s59_auto_upgrade_gitee_provider_ports(gitee_card):
             patch("src.domains.mgmt.user.db._update_repo_bot_token") as m_upd:
         udb.auto_upgrade_path_b_repos("gitee", "bot_tok", "g_bot")
     m_tok.assert_called_once_with("host_user", 123, provider="gitee")
-    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "maintainer")
+    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "admin")
     m_upd.assert_called_once()
     assert m_upd.call_args.args[2] == "gitee"
 
@@ -248,7 +248,7 @@ def test_s59_auto_upgrade_gitcode_parity():
             patch("src.domains.mgmt.user.db._update_repo_bot_token") as m_upd:
         udb.auto_upgrade_path_b_repos("gitcode", "bot_tok", "g_bot")
     m_tok.assert_called_once_with("host_user", 123, provider="gitcode")
-    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "maintainer")
+    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "admin")
     m_upd.assert_called_once()
 
 
@@ -262,7 +262,10 @@ def test_s59_auto_upgrade_github_parity():
                   return_value={"id": 123, "username": "host_user"}), \
             patch("src.api.deps.get_user_token_for", return_value="host_tok"), \
             patch.object(rm, "add_github_collaborator",
-                         side_effect=lambda *a: invites.append(a) or True) as m_add, \
+                                         side_effect=lambda *a: invites.append(a) or (True, "")) as m_add, \
+                            patch.object(rm, "get_github_repo_owner_type_status",
+                                         return_value={"ok": True, "owner_type": "Organization",
+                                                       "status": 200, "error": ""}), \
             patch.object(rm, "accept_github_invite", return_value=True) as m_acc, \
             patch.object(rm, "vcs_user_permission",
                          side_effect=lambda *a, **k: {"is_maintainer": bool(invites),

@@ -1,6 +1,9 @@
 import shutil
 import subprocess
 
+from src.domains.runtime.engine.cli_env_guard import (CLI_MODULE_MISMATCH_MARKERS,
+                                                       cli_probe_timeout,
+                                                       entry_repair_hint)
 from src.kernel.cli_version import (GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION,
                              GRAPE_CLI_MIN_VERSION, MIN_PYTHON, format_version,
                              intercept_floor, parse_version, version_below)
@@ -8,7 +11,7 @@ from src.kernel.cli_version import (GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION,
 __all__ = ["GRAPE_CLI_MIN_VERSION", "GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION", "MIN_PYTHON",
            "parse_version", "version_below", "format_version", "intercept_floor",
            "issue_id_intercept_hint", "deployment_gate_hint", "python_floor_hint",
-           "probe_cli_version", "check"]
+           "probe_cli_version", "probe_cli_version_detail", "check"]
 
 WARN_TOOLCHAIN = "WARN toolchain:"
 
@@ -61,16 +64,28 @@ def python_floor_hint(python_version) -> str | None:
     )
 
 
-def probe_cli_version(binary: str = "", timeout: float = 5.0) -> str:
+def probe_cli_version_detail(binary: str = "", timeout: float = 0.0) -> dict:
     exe = binary or shutil.which("grape") or ""
     if not exe:
-        return ""
+        return {"version": "", "detail": "grape not found", "module_mismatch": False}
+    _timeout = timeout if timeout > 0 else cli_probe_timeout()
     try:
-        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=timeout)
-    except Exception:
-        return ""
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True,
+                             timeout=_timeout)
+    except Exception as e:
+        return {"version": "", "detail": f"{type(e).__name__}: {e}", "module_mismatch": False}
+    text = f"{out.stdout or ''}\n{out.stderr or ''}".strip()
+    mismatch = any(marker in text for marker in CLI_MODULE_MISMATCH_MARKERS)
     lines = [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()]
-    return lines[-1] if lines else ""
+    version = lines[-1] if lines else ""
+    if mismatch or out.returncode != 0:
+        version = ""
+    return {"version": version, "detail": text or f"exit={out.returncode}",
+            "module_mismatch": mismatch}
+
+
+def probe_cli_version(binary: str = "", timeout: float = 0.0) -> str:
+    return probe_cli_version_detail(binary, timeout=timeout).get("version") or ""
 
 
 def check(log=None, version: str | None = None, probe=None, python_version: str | None = None) -> dict:
@@ -79,8 +94,9 @@ def check(log=None, version: str | None = None, probe=None, python_version: str 
     `python_version` 缺省（None）= 未知，不判定、不告警；调用方传入运行解释器版本时才核对下限，
     避免「未知 ≠ 陈旧」误报。
 
-    `status` 区分两种漂移，因为处置不同（CLI 要重装随包轮子，python 要换解释器）：
-    `stale` = grape CLI 低于功能门/部署门（`detail` 给升级提示）；`python-stale` = 仅 python
+    `status` 区分三种漂移，因为处置不同（CLI 要重装随包轮子，python 要换解释器）：
+    `stale` = grape CLI 低于功能门/部署门（`detail` 给升级提示）；`degraded` = 入口与
+    `grape_cli` 模块失配（`detail` 给检测告警提示）；`python-stale` = 仅 python
     低于基线（`detail` 给解释器提示）；`ok` / `unknown` = 达标 / 无法解析。两者同时漂移时
     `status=stale`、`detail` 为 CLI 侧原因，`python_detail` 始终承载 python 侧原因。
     `deployment_stale` / `feature_stale` 分别承载部署门与功能门的陈旧判定。
@@ -90,14 +106,29 @@ def check(log=None, version: str | None = None, probe=None, python_version: str 
     if py_hint:
         say(py_hint)
     python_stale = bool(py_hint)
+    detail = ""
     if version is None:
-        try:
-            version = (probe or probe_cli_version)()
-        except Exception as e:
-            say(f"grape CLI 版本核对跳过（探活失败：{e}）")
-            return {"status": "unknown", "version": "", "floor": "", "detail": str(e),
-                    "python_stale": python_stale, "python_detail": py_hint or "",
-                    "deployment_stale": False, "feature_stale": False}
+        if probe is not None:
+            try:
+                version = probe()
+            except Exception as e:
+                say(f"grape CLI 版本核对跳过（探活失败：{e}）")
+                return {"status": "unknown", "version": "", "floor": "", "detail": str(e),
+                        "python_stale": python_stale, "python_detail": py_hint or "",
+                        "deployment_stale": False, "feature_stale": False}
+        else:
+            probe_result = probe_cli_version_detail()
+            version = probe_result.get("version") or ""
+            detail = probe_result.get("detail") or ""
+            if probe_result.get("module_mismatch"):
+                floor = intercept_floor()
+                hint = entry_repair_hint([detail] if detail else [])
+                say(hint)
+                return {"status": "degraded", "version": "",
+                        "floor": format_version(floor) if floor else "",
+                        "detail": hint,
+                        "python_stale": python_stale, "python_detail": py_hint or "",
+                        "deployment_stale": False, "feature_stale": False}
     floor = intercept_floor()
     deploy_hint = deployment_gate_hint(version) if floor is not None else None
     hint = issue_id_intercept_hint(version, floor=floor)
@@ -110,7 +141,7 @@ def check(log=None, version: str | None = None, probe=None, python_version: str 
         status = "ok" if parse_version(version) else "unknown"
     if python_stale and status == "ok":
         status = "python-stale"
-    detail = "\n".join(hints) if hints else ((py_hint or "") if status == "python-stale" else "")
+    detail = "\n".join(hints) if hints else ((py_hint or "") if status == "python-stale" else detail)
     return {"status": status, "version": str(version or ""),
             "floor": format_version(floor) if floor else "",
             "detail": detail,

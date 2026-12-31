@@ -465,6 +465,16 @@ def is_credential_unavailable_error(text) -> bool:
     return _error_code(text) == CREDENTIAL_UNAVAILABLE_CODE
 
 
+def _blocked_reason_fields(errors=None, error_frames=None, message="") -> dict:
+    try:
+        from src.domains.runtime.agents.termination_attribution import (
+            resolve_blocked_kind_phase)
+    except Exception:
+        return {}
+    combined = list(errors or []) + list(error_frames or [])
+    return resolve_blocked_kind_phase(combined, str(message or ""))
+
+
 def is_delivery_stage_error(text) -> bool:
     """推送失败是否可归入交付阶段：结构化码优先，推送措辞兜底。
 
@@ -2204,13 +2214,15 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     resolved = resolve_failure_message(
         error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
     message = resolved["message"]
+    _blocked_fields = _blocked_reason_fields(
+        errors, error_frames, str(message or ""))
     _explicit = _explicit_attribution_entry(error_frames, errors)
     _error_kind, _frame_retriable = _structured_frame_fields(error_frames)
     _upstream = _upstream_fields(error_frames, errors)
     _frame_cls = _structured_frame_classification(error_frames)
     # 真实信号终止时帧分类描述的是 worker 死因，不是可重试的任务失败分类。
     _term_retry = (_terminated_retry_fields()
-                   if _is_real_termination(exit_code) else {})
+                   if _is_real_termination(exit_code) and not _blocked_fields else {})
     if _term_retry:
         _frame_cls = {}
         _frame_retriable = False
@@ -2272,11 +2284,17 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             message, exit_code,
             cause_label=_cause if _cause in TERM_CAUSES else "",
             stage_text=stage_text, full_cause=True, structured=_frame_cls)
+        if _blocked_fields:
+            phase = _blocked_fields["phase"]
+            error_type = _blocked_fields["error_type"]
+            upstream = ""
+            cause_text = ""
     if _in_phase:
         phase = _in_phase
     if _in_error_type:
         error_type = _in_error_type
-    if not _explicit and _cause in TERM_CAUSES and _is_real_termination(exit_code):
+    if (not _explicit and not _blocked_fields
+            and _cause in TERM_CAUSES and _is_real_termination(exit_code)):
         if f"cause={_cause}" not in message:
             message = f"{cause_text} | {message}"
         # Issue #5432：终止摘要附 sandbox_id（缺值显式 null），供跨仓对账。
@@ -2287,12 +2305,22 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         from src.domains.runtime.agents.termination_attribution import (
             attribution_summary, extract_attribution)
         _term_attr = extract_attribution(error_frames, errors)
-        if _term_attr:
+        if _term_attr and _blocked_fields:
+            from src.domains.runtime.agents.termination_attribution import (
+                RECOVERABLE_SOURCES)
+            if str(_term_attr.get("termination_source") or "") in RECOVERABLE_SOURCES:
+                _term_attr = {**_term_attr, "termination_source": "unknown",
+                              "recoverable": False}
+        if _term_attr and not _blocked_fields:
             _summ = attribution_summary(_term_attr)
             if _summ and "termination_source=" not in message:
                 message = f"{message} | {_summ}" if message else _summ
     except Exception:  # noqa: BLE001 - 归因提取失败不得阻断失败落库
         _term_attr = None
+    if _blocked_fields and _blocked_fields.get("message"):
+        _bm = str(_blocked_fields["message"])
+        if _bm and _bm not in message:
+            message = _bm if not message else f"{_bm} | {message}"
     _info = build_failure_info(
         error_type=error_type,
         phase=phase,
@@ -2318,12 +2346,26 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                      or str(error_class or "").strip()
                      or str(_frame_cls.get("error_class") or "")),
         retryable=(_explicit.get("retryable") if "retryable" in _explicit
-                   else _frame_retriable),
-        suggested_action=(str(_explicit.get("suggested_action") or "")
-                          or str(_frame_cls.get("suggested_action") or "")
-                          or str(_term_retry.get("suggested_action") or "")),
-        action_label=(str(_frame_cls.get("action_label") or "")
-                      or str(_term_retry.get("action_label") or "")),
+                   else (False if _blocked_fields else _frame_retriable)),
+        suggested_action=(
+            str(_explicit.get("suggested_action") or "")
+            or str(_frame_cls.get("suggested_action") or "")
+            or str(_term_retry.get("suggested_action") or "")
+            or ({
+                "credential": "fix_credential_config",
+                "permission": "grant_repo_permission",
+                "account_security": "complete_account_security",
+            }.get((_blocked_fields or {}).get("kind") or "",
+                  "fix_workspace_baseline" if _blocked_fields else ""))),
+        action_label=(
+            str(_frame_cls.get("action_label") or "")
+            or str(_term_retry.get("action_label") or "")
+            or ({
+                "credential": "配置可用凭据后重试",
+                "permission": "授予仓库权限后重试",
+                "account_security": "完成账号安全校验后重试",
+            }.get((_blocked_fields or {}).get("kind") or "",
+                  "修复工作区基线后重新派发" if _blocked_fields else ""))),
         termination_signal=str((_term_attr or {}).get("termination_signal") or ""),
         termination_source=str((_term_attr or {}).get("termination_source") or ""),
         worker_context=(_term_attr or {}).get("worker_context"),

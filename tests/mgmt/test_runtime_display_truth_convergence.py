@@ -135,6 +135,12 @@ def test_template_available_for_task_requires_bound_engine():
     assert bound["engines_bound"] is True
     assert bound["available_for_task"] is True
 
+    partial = apply_template_model(
+        {**base, "probe_status": "partial", "engines": '["hermes"]'})
+    assert partial["effective_status"] == "published"
+    assert partial["available_for_task"] is True
+    assert partial["probe_status"] == "partial"
+
     # 未提供 engines 字段的旧调用保持既有判定，不凭空判不可用
     legacy = apply_template_model({k: v for k, v in base.items() if k != "engines"})
     assert legacy["available_for_task"] is True

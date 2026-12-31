@@ -723,6 +723,39 @@ class ProbeEngineTimeout(RuntimeError):
     pass
 
 
+class ProbeEngineTransient(RuntimeError):
+    def __init__(self, message: str = "", engines: list | None = None):
+        super().__init__(message)
+        self.engines = list(engines or [])
+
+
+_PROBE_MISS_MARKS = ("command not found", "no such file", "is not recognized")
+
+
+def _is_definitive_probe_miss(engine: str, output_lower: str) -> bool:
+    if any(mark in output_lower for mark in _PROBE_MISS_MARKS):
+        return True
+    # Shell "not found" is only a definitive binary miss when it names the probed
+    # engine (e.g. "hermes: not found"); transport errors such as
+    # "sandbox was not found" must stay inconclusive.
+    return f"{str(engine).lower()}: not found" in output_lower
+
+
+def probe_engines_or_raise(adapter, inst) -> list:
+    _meta: dict = {}
+    engines = adapter._probe_engines_shell(inst, _meta) or []
+    if _meta.get("inconclusive"):
+        _errors = "; ".join(_meta.get("errors") or []) or "inconclusive"
+        if engines:
+            _names = ", ".join(
+                str(e.get("engine") or "?") for e in engines if isinstance(e, dict))
+            raise ProbeEngineTransient(
+                f"engine probe inconclusive (partial engines: {_names or 'unknown'}): {_errors}",
+                engines=engines)
+        raise ProbeEngineTransient(f"engine probe inconclusive: {_errors}")
+    return engines
+
+
 class E2BAdapterBase:
 
     _PROBE_WHITELIST = tuple(
@@ -735,43 +768,63 @@ class E2BAdapterBase:
         from src.domains.runtime.engine.descriptor import get_registry
         return get_registry().sandbox_acp_deep_check(engine_name)
 
-    def _probe_engines_shell(self, sandbox) -> list:
+    def _probe_engines_shell(self, sandbox, meta: dict) -> list:
+        if not isinstance(meta, dict):
+            raise TypeError("probe metadata must be a dict")
         out = []
-        _MISS_MARKS = ("command not found", "not found", "no such file", "is not recognized")
+        # A dead CubeProxy/agent stream (incomplete chunked read, 502, "sandbox was not
+        # found") or a cold-start ACP handshake must not be reported as "engine absent".
+        # Same-sandbox retries are unreliable once the process stream is broken; callers
+        # probe through probe_engines_or_raise(), which always supplies a fresh meta
+        # dict and turns an inconclusive empty result into ProbeEngineTransient.
+        _inconclusive = False
+        _errors: list[str] = []
         for engine in self._PROBE_WHITELIST:
             try:
                 ec, ver = sandbox.run_cmd(f"{engine} --version 2>&1 | head -1", timeout=_PROBE_VERSION_TIMEOUT)
                 _v = (ver or "").strip().splitlines()[0][:64] if (ver or "").strip() else ""
                 _vl = _v.lower()
-                if ec == 0 and _v and not any(m in _vl for m in _MISS_MARKS):
-                    if self._box_acp_deep_check(engine):
-                        _acp_ok = False
+                if _is_definitive_probe_miss(engine, _vl) or (ec == 127 and not _v):
+                    # definitive miss: the engine binary is not installed
+                    continue
+                if not (ec == 0 and _v):
+                    raise RuntimeError(f"{engine} --version returned rc={ec} output={_v[:120]!r}")
+                if self._box_acp_deep_check(engine):
+                    _acp_ok = False
+                    try:
+                        _b64 = "eyJqc29ucnBjIjogIjIuMCIsICJpZCI6IDEsICJtZXRob2QiOiAiaW5pdGlhbGl6ZSIsICJwYXJhbXMiOiB7InByb3RvY29sVmVyc2lvbiI6IDEsICJjbGllbnRJbmZvIjogeyJuYW1lIjogImdyYXBlLXByb2JlIiwgInZlcnNpb24iOiAiMS4wIn0sICJjYXBhYmlsaXRpZXMiOiB7fX19CnsianNvbnJwYyI6ICIyLjAiLCAiaWQiOiAyLCAibWV0aG9kIjogInNlc3Npb24vbmV3IiwgInBhcmFtcyI6IHt9fQo="
+                        _handshake = ("(printf '%s' '" + _b64 + "' | base64 -d; sleep 40) | "
+                                      "timeout 60 hermes acp 2>/dev/null | grep -c jsonrpc")
+                        _aec, _aout = sandbox.run_cmd(_handshake, timeout=70)
+                        _cnt = 0
                         try:
-                            _b64 = "eyJqc29ucnBjIjogIjIuMCIsICJpZCI6IDEsICJtZXRob2QiOiAiaW5pdGlhbGl6ZSIsICJwYXJhbXMiOiB7InByb3RvY29sVmVyc2lvbiI6IDEsICJjbGllbnRJbmZvIjogeyJuYW1lIjogImdyYXBlLXByb2JlIiwgInZlcnNpb24iOiAiMS4wIn0sICJjYXBhYmlsaXRpZXMiOiB7fX19CnsianNvbnJwYyI6ICIyLjAiLCAiaWQiOiAyLCAibWV0aG9kIjogInNlc3Npb24vbmV3IiwgInBhcmFtcyI6IHt9fQo="
-                            _handshake = ("(printf '%s' '" + _b64 + "' | base64 -d; sleep 40) | "
-                                          "timeout 60 hermes acp 2>/dev/null | grep -c jsonrpc")
-                            _aec, _aout = sandbox.run_cmd(_handshake, timeout=70)
-                            _cnt = 0
-                            try:
-                                _cnt = int(((_aout or "").strip().splitlines() or ["0"])[-1])
-                            except Exception:
-                                _cnt = 0
-                            _acp_ok = (_aec == 0 and _cnt >= 1)
+                            _cnt = int(((_aout or "").strip().splitlines() or ["0"])[-1])
                         except Exception:
-                            _acp_ok = False
-                        if not _acp_ok:
-                            log.warning(f"[engine-probe] ACP deep check failed for {engine} "
-                                        f"— not registering it this round")
-                            continue
-                    out.append({"engine": engine, "version": _v, "source": "shell"})
+                            _cnt = 0
+                        _acp_ok = (_aec == 0 and _cnt >= 1)
+                    except Exception:
+                        _acp_ok = False
+                    if not _acp_ok:
+                        log.warning(f"[engine-probe] ACP deep check failed for {engine} "
+                                    f"— not registering it this round")
+                        _inconclusive = True
+                        _errors.append(f"{engine}: ACP deep check failed")
+                        continue
+                out.append({"engine": engine, "version": _v, "source": "shell"})
             except Exception as _e:
                 if self._is_probe_timeout(_e):
                     log.warning(f"[engine-probe] {engine} --version timeout after "
                                 f"{_PROBE_VERSION_TIMEOUT}s — likely cold start, "
-                                f"re-probe next round: {_e}")
+                                f"retry with a fresh sandbox: {_e}")
+                    meta["inconclusive"] = True
+                    meta["errors"] = [f"{engine}: version probe timeout: {_e}"]
                     raise ProbeEngineTimeout(f"{engine} version probe timed out") from _e
                 log.warning(f"engine probe failed for one engine, keep batch: {_e}")
+                _inconclusive = True
+                _errors.append(f"{engine}: {_e}")
                 continue
+        meta["inconclusive"] = bool(_inconclusive)
+        meta["errors"] = _errors
         return out
 
     @staticmethod

@@ -1,12 +1,23 @@
 """本仓流水线观测快照（`grape_t_obs_repo_pipeline_snapshot`）。
 
 数值默认（均可用环境变量覆盖）：
-- ACCESS_TRIGGER_SEC=300、ACTIVE_REFRESH_SEC=1800、ACTIVE_WINDOW_SEC=86400、LOOP_TICK_SEC=60
+- ACCESS_TRIGGER_SEC=1800、FORCE_MIN_INTERVAL_SEC=600、ACTIVE_REFRESH_SEC=1800、ACTIVE_WINDOW_SEC=86400、LOOP_TICK_SEC=60
 - VCS_MAX_PAGES=200、VCS_TIMEOUT=30、VCS_ERROR_MAX_LEN=500
 - EVENT_PAGE_SIZE=500、EVENT_MAX_ROWS=5000、EVENT_LOOKBACK_DAYS=2
 - OPEN_AGE_GE2_DAYS=2、OPEN_AGE_GE7_DAYS=7
-- MONTHLY_WINDOW_DAYS=30、MONTHLY_FUTURE_SKEW_DAYS=1、BATCH_PR_THRESHOLD=10
+- 全部时间口径通过 `all_time_*` 字段输出；原 `monthly_*` / `close_rate` / `garbage_rate` 兼容期内保持 30 天创建窗口口径
+- BATCH_PR_THRESHOLD=10
 - REFRESH_LOCK_TTL=600，刷新期间心跳续约，锁丢失时停止写入
+
+数值来源：
+- ACCESS_TRIGGER_SEC 默认 1800s：来源=显式业务需求（访问触发刷新默认 30 分钟）；上下界 30..86400 沿用既有 ACCESS_TRIGGER_SEC 约束；env OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC 可覆盖。
+- FORCE_MIN_INTERVAL_SEC 默认 600s：来源=显式业务需求（手动刷新 10 分钟冷却）；上下界 30..86400 对齐 ACCESS_TRIGGER_SEC；env OBS_REPO_PIPELINE_FORCE_MIN_INTERVAL_SEC 可覆盖。
+
+公开 API 兼容（并行口径）：
+- `monthly_total` / `monthly_closed` / `monthly_garbage` / `close_rate` / `garbage_rate` 沿用 30 天创建窗口口径，
+  `thresholds.monthly_window_days` 继续返回整数（默认 30），兼容期内取值与类型不变。
+- 全部时间口径以新字段 `all_time_total` / `all_time_closed` / `all_time_garbage` / `all_time_close_rate` /
+  `all_time_garbage_rate` 并行输出，前端读取新字段；旧字段在兼容期结束后按版本化迁移下线。
 """
 from __future__ import annotations
 
@@ -151,7 +162,11 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 
 
 def access_trigger_sec() -> int:
-    return _env_int("OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC", 300, 30, 86400)
+    return _env_int("OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC", 1800, 30, 86400)
+
+
+def force_min_interval_sec() -> int:
+    return _env_int("OBS_REPO_PIPELINE_FORCE_MIN_INTERVAL_SEC", 600, 30, 86400)
 
 
 def active_refresh_sec() -> int:
@@ -522,7 +537,7 @@ def _paginate_vcs(fetch_page, per_page: int, max_pages: int,
     return items, truncated
 
 
-def _fetch_vcs(repo_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+def _fetch_vcs(repo_key: str, need_prs: bool = True) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
     from src.domains.mgmt.public import repo_token_for
     from src.domains.runtime import public as rt_public
     from src.kernel.repo_key import parse_repo_key
@@ -537,9 +552,12 @@ def _fetch_vcs(repo_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]
     timeout = _vcs_timeout()
     per_page = 100
     max_pages = _vcs_max_pages()
-    prs_raw, prs_truncated = _paginate_vcs(
-        lambda p: client.list_prs(state="all", page=p, per_page=per_page, timeout=timeout),
-        per_page, max_pages, kind="prs")
+    if need_prs:
+        prs_raw, prs_truncated = _paginate_vcs(
+            lambda p: client.list_prs(state="all", page=p, per_page=per_page, timeout=timeout),
+            per_page, max_pages, kind="prs")
+    else:
+        prs_raw, prs_truncated = [], False
     issues_raw, issues_truncated = _paginate_vcs(
         lambda p: client.list_issues(state="all", page=p, per_page=per_page, timeout=timeout),
         per_page, max_pages, kind="issues")
@@ -739,6 +757,9 @@ class _IssueFlags:
         self.cohort: Set[int] = set()
         self.monthly_closed: Set[int] = set()
         self.garbage: Set[int] = set()
+        self.all_time_cohort: Set[int] = set()
+        self.all_time_closed: Set[int] = set()
+        self.all_time_garbage: Set[int] = set()
 
 
 def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
@@ -767,25 +788,34 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
             linked = ctx.prs_by_issue.get(num) or []
             if any(p.get("open") for p in linked):
                 flags.in_flight.add(num)
-        if record_monthly and created is not None:
-            cdt = created.astimezone(timezone.utc)
-            mdays = ctx.monthly_window_days
-            skew = ctx.monthly_future_skew_days
-            if (window.now - timedelta(days=mdays) <= cdt
-                    <= window.now + timedelta(days=skew)):
-                flags.cohort.add(num)
-                linked = ctx.prs_by_issue.get(num) or []
-                merged_any = any(p.get("merged") for p in linked)
-                effective = [p for p in linked
-                             if not (p.get("closed_unmerged") and p.get("key") in ctx.batch_keys)]
-                if merged_any and vi.get("state") == "closed":
-                    flags.monthly_closed.add(num)
-                elif effective and all(p.get("closed_unmerged") for p in effective):
-                    flags.garbage.add(num)
+        if record_monthly:
+            linked = ctx.prs_by_issue.get(num) or []
+            merged_any = any(p.get("merged") for p in linked)
+            effective = [p for p in linked
+                         if not (p.get("closed_unmerged") and p.get("key") in ctx.batch_keys)]
+            closed_ok = merged_any and vi.get("state") == "closed"
+            garbage_ok = bool(effective) and all(p.get("closed_unmerged") for p in effective)
+            flags.all_time_cohort.add(num)
+            if closed_ok:
+                flags.all_time_closed.add(num)
+            elif garbage_ok:
+                flags.all_time_garbage.add(num)
+            if created is not None:
+                cdt = created.astimezone(timezone.utc)
+                mdays = ctx.monthly_window_days
+                skew = ctx.monthly_future_skew_days
+                if (window.now - timedelta(days=mdays) <= cdt
+                        <= window.now + timedelta(days=skew)):
+                    flags.cohort.add(num)
+                    if closed_ok:
+                        flags.monthly_closed.add(num)
+                    elif garbage_ok:
+                        flags.garbage.add(num)
 
 
 def _flags_to_metrics(flags: _IssueFlags) -> Dict[str, Any]:
     denom = len(flags.cohort) - len(flags.garbage)
+    all_time_denom = len(flags.all_time_cohort) - len(flags.all_time_garbage)
     return {
         "today_assigned": 0,
         "open_issues": len(flags.open),
@@ -799,6 +829,13 @@ def _flags_to_metrics(flags: _IssueFlags) -> Dict[str, Any]:
         "close_rate": (len(flags.monthly_closed) / denom) if denom > 0 else None,
         "garbage_rate": (len(flags.garbage) / len(flags.cohort))
         if flags.cohort else None,
+        "all_time_total": len(flags.all_time_cohort),
+        "all_time_closed": len(flags.all_time_closed),
+        "all_time_garbage": len(flags.all_time_garbage),
+        "all_time_close_rate": (len(flags.all_time_closed) / all_time_denom)
+        if all_time_denom > 0 else None,
+        "all_time_garbage_rate": (len(flags.all_time_garbage) / len(flags.all_time_cohort))
+        if flags.all_time_cohort else None,
     }
 
 
@@ -853,6 +890,9 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
         total_flags.cohort |= flags.cohort
         total_flags.monthly_closed |= flags.monthly_closed
         total_flags.garbage |= flags.garbage
+        total_flags.all_time_cohort |= flags.all_time_cohort
+        total_flags.all_time_closed |= flags.all_time_closed
+        total_flags.all_time_garbage |= flags.all_time_garbage
         metrics = _flags_to_metrics(flags)
         metrics["today_assigned"] = len(today_assigned)
         row = {"scene_id": sid, "name": _scene_name(s), "pool_empty": len(pool_nums) == 0}
@@ -970,10 +1010,10 @@ def _load_review_table(repo_key: str, review_scenes: List[Dict[str, Any]],
             return _unavailable_table(), _StageError("review", str(e) or "review table failed")
 
 
-def _load_vcs_tables(repo_key: str) -> Tuple[Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]], Optional[_StageError]]:
+def _load_vcs_tables(repo_key: str, need_prs: bool = True) -> Tuple[Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]], Optional[_StageError]]:
     with _observed("vcs") as obs:
         try:
-            return _fetch_vcs(repo_key), None
+            return _fetch_vcs(repo_key, need_prs=need_prs), None
         except Exception as e:
             log.warning(f"repo_pipeline vcs fetch failed repo={repo_key}: {e}")
             msg = str(e) or "vcs fetch failed"
@@ -1029,7 +1069,7 @@ def _collect_refresh_data(repo_key: str, window: _Window,
             events_truncated = bool(review_table.get("truncated"))
     vcs_failed = False
     if stage_error is None and (delivery_scenes or non_delivery_scenes):
-        vcs_pair, stage_error = _load_vcs_tables(repo_key)
+        vcs_pair, stage_error = _load_vcs_tables(repo_key, need_prs=bool(delivery_scenes))
         if stage_error is not None:
             vcs_ok = 0
             vcs_error = stage_error.message
@@ -1274,8 +1314,9 @@ def is_refreshing(repo_key: str) -> bool:
         return repo_key in _REFRESHING
 
 
-def _due_for_refresh(row: Dict[str, Any], now: datetime) -> bool:
-    trigger = access_trigger_sec()
+def _due_for_refresh(row: Dict[str, Any], now: datetime,
+                     interval_sec: Optional[int] = None) -> bool:
+    trigger = access_trigger_sec() if interval_sec is None else int(interval_sec)
     last_attempt = _parse_dt(row.get("updated_at") or row.get("snapshot_at"))
     if last_attempt is None:
         return True
@@ -1355,7 +1396,10 @@ def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
         payload = _payload_from_row(row)
         raw_tables = payload.get("tables")
         tables: Dict[str, Any] = raw_tables if isinstance(raw_tables, dict) else {}
-        if force or _due_for_refresh(row, now):
+        if force:
+            if _due_for_refresh(row, now, force_min_interval_sec()):
+                triggered = trigger_refresh(repo_key)
+        elif _due_for_refresh(row, now):
             triggered = trigger_refresh(repo_key)
         _touch_access(repo_key, now_iso)
         return _build_response(repo_key, row, payload, tables, triggered)

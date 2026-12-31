@@ -1216,19 +1216,7 @@ def package_version(force: bool = False, *, variant: str = _VARIANT_DEFAULT) -> 
     if variant == _VARIANT_DEFAULT and not force and _cached_package_version \
             and (_now - _cached_package_version_ts) < _PACKAGE_VERSION_TTL:
         return _cached_package_version
-    base = ""
-    try:
-        if os.path.isdir(os.path.join(ROOT, ".git")) or os.path.isfile(os.path.join(ROOT, ".git")):
-            r = subprocess.run(
-                ["git", "-C", ROOT, "rev-parse", "--short=12", "HEAD"],
-                capture_output=True, text=True, timeout=5,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                base = "git-" + r.stdout.strip()
-    except Exception:
-        pass
-    if not base:
-        base = "h-" + _manifest_version()
+    base = _compute_worker_code_version()
     if _bundles_pythons(variant):
         py = _pythons_fingerprint(_scan_pythons())
         ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
@@ -1321,7 +1309,31 @@ def _current_stamp_value() -> str:
     return _fresh_stamp_value()
 
 
+def _obs_distribution_enabled() -> bool:
+    try:
+        from src.kernel.ports import worker_package as _worker_package_port
+        if not _worker_package_port.is_bound():
+            return False
+        return bool(_worker_package_port.is_obs_source())
+    except Exception:
+        return False
+
+
+def published_worker_version() -> str:
+    if not _obs_distribution_enabled():
+        return worker_code_version()
+    try:
+        from src.kernel.ports import worker_package as _worker_package_port
+        return _worker_package_port.published_version_or_code(
+            worker_code_version, normalize_worker_version)
+    except Exception as exc:
+        log.warning(f"worker_package: 已发布版本读取失败，回落本机代码版本: {exc}")
+        return worker_code_version()
+
+
 def cache_stamp_stale(variant: str = _VARIANT_DEFAULT) -> bool:
+    if _obs_distribution_enabled():
+        return False
     pkg_path, _ = _variant_artifact(variant)
     if not os.path.isfile(pkg_path):
         return True
@@ -1367,6 +1379,9 @@ def _bg_build_worker(gen: int) -> None:
 
 def start_background_build() -> dict:
     import time as _time
+    if _obs_distribution_enabled():
+        with _bg_build_lock:
+            return dict(_bg_build_state)
     with _bg_build_lock:
         if _bg_build_state["state"] == "building":
             age = _time.monotonic() - float(_bg_build_state.get("since") or 0.0)
@@ -1384,6 +1399,8 @@ def start_background_build() -> dict:
 
 
 def ensure_package_ready():
+    if _obs_distribution_enabled():
+        return
     if os.path.isfile(PKG_PATH) and not cache_stamp_stale():
         return
     start_background_build()
@@ -1399,6 +1416,11 @@ def _cached_pkg_code_version(pkg_path: str = PKG_PATH) -> str:
             return member.read().decode("utf-8", errors="replace").strip()
     except Exception:
         return ""
+
+
+def pkg_code_version(pkg_path: str = PKG_PATH) -> str:
+    """公开读取构建包内 VERSION 的入口，供发布脚本校验包版本。"""
+    return _cached_pkg_code_version(pkg_path)
 
 
 WORKER_ENTRY_MODULE = "src.domains.runtime.engine.agent"

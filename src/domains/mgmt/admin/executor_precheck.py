@@ -597,9 +597,9 @@ def worker_expected_version() -> str:
     try:
         from src.kernel.worker_package import (
             normalize_worker_version,
-            worker_code_version,
+            published_worker_version,
         )
-        return normalize_worker_version(worker_code_version() or "")
+        return normalize_worker_version(published_worker_version() or "")
     except Exception as exc:
         log.warning(f"worker capability baseline version read failed: {exc}")
         return ""

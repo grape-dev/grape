@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 565,
-  "min_endpoint_count": 508,
+  "endpoint_count": 566,
+  "min_endpoint_count": 509,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "同步 gitcode/dev ef90184e93 并集：纳入七日周合并新增端点与 /api/obs/repo-pipeline，重基线 endpoint_count 565",
-  "source_commit": "22339c9d67"
+  "change_reason": "Issue #5151: document PR head check-runs resolution, ref_kind, diagnostics, and pagination dedup semantics",
+  "source_commit": "64413d5005"
 }

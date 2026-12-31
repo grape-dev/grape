@@ -9,6 +9,7 @@ from src.domains.runtime.agents.termination_attribution import (
     attribution_entry,
     build_server_fallback_attribution,
     extract_attribution,
+    has_structured_block_reason,
 )
 
 REDISPATCH_CODE = "TERMINATION_REDISPATCH"
@@ -105,8 +106,16 @@ def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
         code = -15
     if code >= 0:
         return None
-    attribution = extract_attribution(task_errors)
     task = task or {}
+    _blocked = has_structured_block_reason(task_errors)
+    attribution = extract_attribution(task_errors)
+    if code == -1 and not attribution:
+        return None
+    if attribution and _blocked:
+        _src = str(attribution.get("termination_source") or "")
+        if _src in RECOVERABLE_SOURCES or _src == "startup_kill":
+            attribution = {**attribution, "termination_source": "unknown",
+                           "recoverable": False}
     fallback = False
     if not attribution:
         had_output = bool(
@@ -114,7 +123,7 @@ def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
             or str(result_text or "").strip())
         attribution = build_server_fallback_attribution(
             code, started_at=task.get("started_at"),
-            had_output=had_output)
+            had_output=had_output, has_structured_reason=_blocked)
         if not attribution:
             return None
         fallback = True

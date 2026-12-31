@@ -408,6 +408,8 @@ async def lifespan(app: FastAPI):
     )
     os.environ.setdefault(KEYRING_LOCAL_ADMIN_ENV, KEYRING_LOCAL_ADMIN_VALUE)
     set_local_admin_process(True)
+    from src.domains.runtime.storage.worker_package_obs import validate_startup_config
+    validate_startup_config()
 
     try:
         from src.kernel.profiling import configure_from_env as _configure_profile

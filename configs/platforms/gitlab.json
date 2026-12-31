@@ -16,7 +16,10 @@
     "bot_username": "该平台 bot 账号登录名（self-loop 判定 / 协作者邀请用；留空=该平台无 bot 身份）",
     "webhook_dialect": "托管 webhook 形态：gitlab_v4=/projects/{id}/hooks 家族（自建实例复用）",
     "webhook_secret_mode": "webhook 验签密钥模式：random_secret / token_compare",
-    "ca_bundle": "自建实例 TLS CA：PEM 绝对路径，仅 git 传输注入 http.sslCAInfo；空=系统 CA"
+    "ca_bundle": "自建实例 TLS CA：PEM 绝对路径，仅 git 传输注入 http.sslCAInfo；空=系统 CA",
+    "invite_permission": "协作者邀请默认 permission；平台差异由平台卡声明，调用方不写平台分支",
+    "maintainer_roles": "默认视为满足维护者门槛的权限值数组（统一小写）",
+    "maintainer_roles_by_owner_type": "按仓库所有者类型（User/Organization）覆盖维护者门槛权限值数组"
   },
   "name": "GitLab",
   "dialect": "gitlab",
@@ -35,6 +38,12 @@
   "token_storage_field": "",
   "webhook_token_field": "",
   "bot_username": "",
+  "invite_permission": "maintainer",
+  "maintainer_roles": [
+    "admin",
+    "maintain",
+    "maintainer"
+  ],
   "issue_write_form": "repo_path",
   "webhook_dialect": "gitlab_v4",
   "webhook_secret_mode": "random_secret",
@@ -66,7 +75,14 @@
     "object_attributes.id"
   ],
   "webhook_object_family_paths": [
-    {"path": "object_attributes.noteable_type", "equals": "MergeRequest"}
+    {
+      "path": "object_attributes.noteable_type",
+      "equals": "MergeRequest"
+    }
   ],
-  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
+  "webhook_redact_keys": [
+    "password",
+    "hook_password",
+    "webhook_password"
+  ]
 }

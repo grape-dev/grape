@@ -2759,6 +2759,11 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_insert": (
         "INSERT OR IGNORE INTO outbound_content_ledger "
         "(provider, repo_key, content_type, content_id, issue_number, actor_identity, "
+        " origin_channel, origin_task, content_hash, created_at, pr_kind) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)"),
+    "outbound_ledger_insert_legacy": (
+        "INSERT OR IGNORE INTO outbound_content_ledger "
+        "(provider, repo_key, content_type, content_id, issue_number, actor_identity, "
         " origin_channel, origin_task, content_hash, created_at) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     "outbound_ledger_purge_before": (
@@ -2785,6 +2790,13 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_origin_task": (
         "SELECT origin_task FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? LIMIT 1"),
+    "outbound_ledger_pr_kind": (
+        "SELECT pr_kind FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND content_type=? AND content_id=? LIMIT 1"),
+    "outbound_ledger_merge_gate_source": (
+        "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND content_type='pr_merge' AND origin_task=? AND content_hash=? "
+        "AND pr_kind='merge_gate_source' LIMIT 1"),
     
     
     
@@ -3683,7 +3695,8 @@ OUTBOUND_LEDGER_TABLE_SQL = """
         origin_channel TEXT DEFAULT 'webhook',
         origin_task TEXT DEFAULT '',
         content_hash TEXT DEFAULT '',
-        created_at TEXT DEFAULT ''
+        created_at TEXT DEFAULT '',
+        pr_kind TEXT DEFAULT ''
     )
 """
 
@@ -3692,9 +3705,52 @@ def outbound_ledger_ddl() -> str:
     return OUTBOUND_LEDGER_TABLE_SQL
 
 
+_outbound_pr_kind_cache: bool | None = None
+
+
+def _is_outbound_pr_kind_schema_error(exc: Exception) -> bool:
+    _msg = str(exc).lower()
+    return any(p in _msg for p in (
+        "no such column", "has no column named",
+        "unknown column", "undefined column",
+        "unrecognized token", "syntax error",
+    ))
+
+
+def _outbound_ledger_insert_with_pr_kind(c, values) -> bool:
+    global _outbound_pr_kind_cache
+    try:
+        c.execute(_any_sql("outbound_ledger_insert"), values)
+        return True
+    except Exception as exc:
+        if _is_outbound_pr_kind_schema_error(exc):
+            _outbound_pr_kind_cache = False
+            log.warning(f"outbound ledger pr_kind column not supported; "
+                        f"falling back to legacy: {exc}")
+        else:
+            _outbound_pr_kind_cache = None
+            log.warning(f"outbound ledger insert with pr_kind failed "
+                        f"(transient); will re-probe next write: {exc}")
+        c.execute(_any_sql("outbound_ledger_insert_legacy"), values[:-1])
+        return False
+
+
 def ensure_outbound_ledger_table() -> None:
+    from src.kernel.ddl_safety import ensure_column, table_columns_probe
     with _any_cursor(write=True) as c:
         c.execute(OUTBOUND_LEDGER_TABLE_SQL)
+        _cols, _probe_err = table_columns_probe(c, "outbound_content_ledger")
+        if _probe_err:
+            log.warning(f"outbound ledger column probe failed: {_probe_err}")
+        if "pr_kind" not in _cols:
+            try:
+                ensure_column(c, "outbound_content_ledger", "pr_kind", "TEXT DEFAULT ''")
+            except Exception as exc:
+                log.warning(f"outbound ledger pr_kind column migration failed: {exc}")
+        _cols_after, _ = table_columns_probe(c, "outbound_content_ledger")
+        if "pr_kind" not in _cols_after:
+            log.warning("outbound ledger pr_kind column still missing after migration; "
+                        "legacy-column inserts preserve origin_task")
         try:
             c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_ledger_cid "
                       "ON outbound_content_ledger (provider, repo_key, content_type, content_id)")
@@ -3718,15 +3774,39 @@ def ensure_outbound_ledger_table() -> None:
                       "ON outbound_content_ledger (provider, content_hash)")
         except Exception as exc:  
             log.debug(f"outbound ledger hash index skipped: {exc}")
+    global _outbound_pr_kind_cache
+    _outbound_pr_kind_cache = None
 
 
 def record_outbound_ledger(provider: str, repo_key: str, content_type: str, content_id: str,
                            issue_number: str = "", actor_identity: str = "",
                            origin_channel: str = "webhook", origin_task: str = "",
-                           content_hash: str = "", created_at: str = "") -> None:
-    exec_any("outbound_ledger_insert",
-             (provider, repo_key, content_type, content_id, issue_number, actor_identity,
-              origin_channel, origin_task, content_hash, created_at))
+                           content_hash: str = "", created_at: str = "",
+                           pr_kind: str = "") -> None:
+    global _outbound_pr_kind_cache
+    _values = (provider, repo_key, content_type, content_id, issue_number, actor_identity,
+               origin_channel, origin_task, content_hash, created_at, pr_kind)
+    with _any_cursor(write=True) as c:
+        if _outbound_pr_kind_cache is True:
+            _outbound_ledger_insert_with_pr_kind(c, _values)
+            return
+        if _outbound_pr_kind_cache is False:
+            c.execute(_any_sql("outbound_ledger_insert_legacy"), _values[:-1])
+            return
+        from src.kernel.ddl_safety import table_columns_probe
+        _cols, _err = table_columns_probe(c, "outbound_content_ledger")
+        if not _err and "pr_kind" in _cols:
+            _outbound_pr_kind_cache = True
+            _outbound_ledger_insert_with_pr_kind(c, _values)
+            return
+        _outbound_pr_kind_cache = False
+        if _err:
+            log.warning(f"outbound ledger column probe failed; falling back to "
+                        f"legacy insert to preserve origin_task: {_err}")
+        else:
+            log.warning("outbound ledger pr_kind column missing; "
+                        "falling back to legacy insert to preserve origin_task")
+        c.execute(_any_sql("outbound_ledger_insert_legacy"), _values[:-1])
 
 
 
@@ -4198,7 +4278,9 @@ def insert_sandbox_template(row_id: str, name: str, provider_id: str, template_i
 def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: str = "",
                                  description: str = "", now: str = "",
                                  probe_done: bool = False, probe_ok: bool = False,
-                                 engines=None, source_error: str = "",
+                                 probe_status: str = "", engines=None,
+                                 probe_error: str = "",
+                                 source_error: str = "",
                                  source: str = "", visibility: str = "") -> str:
     import json
     with db_registry.cursor_for("mgmt", write=True) as c:
@@ -4223,10 +4305,13 @@ def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: st
              now, now, now,
              "failed" if source_error else "ok", (source_error or "")[:500], now, rid))
         if probe_done:
+            _probe_status = (probe_status or "").strip().lower() or (
+                "ok" if probe_ok else "failed")
             c.execute(
-                "UPDATE grape_t_sandbox_templates SET probe_status=?, probe_error='', "
+                "UPDATE grape_t_sandbox_templates SET probe_status=?, probe_error=?, "
                 "engines=?, last_probe_at=?, last_check_at=?, updated_at=? WHERE id=?",
-                ("ok" if probe_ok else "failed", json.dumps(list(engines or []), ensure_ascii=False),
+                (_probe_status, (probe_error or "")[:500],
+                 json.dumps(list(engines or []), ensure_ascii=False),
                  now, now, now, rid))
         return str(rid)
 
@@ -4729,6 +4814,22 @@ def outbound_ledger_origin_task(provider: str, repo_key: str, content_type: str,
     if not row:
         return ""
     return str(row[0] or "")
+
+
+def outbound_ledger_pr_kind(provider: str, repo_key: str, content_type: str,
+                            content_id: str) -> str:
+    row = read_one_any("outbound_ledger_pr_kind",
+                       (provider, repo_key, content_type, content_id))
+    if not row:
+        return ""
+    return str(row[0] or "")
+
+
+def outbound_ledger_merge_gate_source(provider: str, repo_key: str,
+                                      origin_task: str, base_ref: str) -> bool:
+    row = read_one_any("outbound_ledger_merge_gate_source",
+                       (provider, repo_key, origin_task, base_ref))
+    return bool(row)
 
 
 def outbound_ledger_session_touched_pr(provider: str, repo_key: str, origin_task: str,
@@ -8470,7 +8571,8 @@ def report_sandbox_probe_job(job_id: str, *, worker_name: str, status: str,
         try:
             if (isinstance(_out, dict) and _out.get("provider_id")
                     and str(_out.get("job_type") or "") in ("probe", "scan")
-                    and str(_out.get("status") or "") in ("succeeded", "failed", "dead_letter")):
+                    and str(_out.get("status") or "") in ("succeeded", "failed", "dead_letter")
+                    and str(_out.get("probe_status") or "") != "partial"):
                 schedule_sandbox_template_probe_jobs(str(_out.get("provider_id") or ""))
         except (HTTPException, *DB_ERRORS) as _sch:  # 自动排程失败不影响本次回报结果
             logging.getLogger(__name__).warning(
@@ -8491,11 +8593,14 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
     from src.domains.contracts.sandbox_jobs_contract import engine_types
     _engine_types = set(engine_types())
     names = []
+    _inconclusive_names: list = []
     for e in (engines or []):
         name = e.get("engine") if isinstance(e, dict) else e
         name = (name or "").strip()
         if name and name in _engine_types and name not in names:
             names.append(name)
+            if isinstance(e, dict) and e.get("inconclusive"):
+                _inconclusive_names.append(name)
     now = datetime.now(timezone.utc).isoformat()
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("SELECT provider_id, template_db_id, template_ref, claimed_by, status, job_type, "
@@ -8550,6 +8655,10 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
 
         _res = result if isinstance(result, dict) else {}
         _ledger_missing = bool(_res.get("ledger_missing"))
+        _create_failed = bool(_res.get("create_failed")) and job_type == "probe"
+        _probe_non_retryable = (
+            bool(_res.get("non_retryable") or _res.get("cleanup_failed") or _create_failed)
+            and job_type == "probe")
         _non_retryable = _ledger_missing
         
         if job_type != "probe":
@@ -8679,6 +8788,9 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                 template_db_id=template_db_id, job_fingerprint=_job_fp)
         
         probe_status = "ok" if wanted == "succeeded" else "failed"
+        _probe_partial = bool(_inconclusive_names)
+        if wanted == "succeeded" and _probe_partial:
+            probe_status = "partial"
         if wanted == "succeeded":
             
             
@@ -8708,18 +8820,27 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
             return _finish_worker_job_failure(
                 c, job_id, provider_id, job_type, worker_name, error, _res,
                 _attempt, _max_attempts, now, _trace_id,
-                retryable=not _ledger_missing, worker_version=_worker_version,
+                retryable=not (_ledger_missing or _probe_non_retryable),
+                worker_version=_worker_version,
                 template_db_id=template_db_id, job_fingerprint=_job_fp,
                 probe_result={"engines": names, "probe_status": "failed",
                               "ledger_missing": _ledger_missing,
+                              "non_retryable": _probe_non_retryable,
+                              "create_failed": _create_failed,
+                              "inconclusive_engines": _inconclusive_names,
                               "error_code": ("WORKER_UPGRADE_REQUIRED"
-                                             if (_ledger_missing and _worker_version) else ""),
+                                             if (_ledger_missing and _worker_version)
+                                             else ("PROBE_CREATE_FAILED"
+                                                   if _create_failed
+                                                   else ("PROBE_CLEANUP_FAILED"
+                                                         if _probe_non_retryable else ""))),
                               "worker_version": (_worker_version
                                                  if (_ledger_missing and _worker_version) else ""),
                               "_trace_id": _trace_id})
         
         
-        probe_result = {"engines": names, "probe_status": "ok",
+        probe_result = {"engines": names, "probe_status": probe_status,
+                        "inconclusive_engines": _inconclusive_names,
                         "_trace_id": _trace_id}
         c.execute(
             "UPDATE grape_t_sandbox_worker_jobs SET status='succeeded', result_json=?, error='', "
@@ -8737,11 +8858,14 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
         _probe_job_event(c, job_id, provider_id, "reported", worker_name,
                          {"status": "succeeded", "probe_status": probe_status,
                           "engines": names, "trace_id": _trace_id})
+        _probe_error = (
+            f"probe partial: inconclusive engines {', '.join(_inconclusive_names)}"
+            if _probe_partial else "")
         c.execute(
             "UPDATE grape_t_sandbox_templates SET engines=?, probe_status=?, "
-            "probe_error='', last_probe_at=?, updated_at=?, updated_by=? WHERE id=?",
-            (json.dumps(names, ensure_ascii=False), probe_status, now, now,
-             f"worker:{worker_name or '-'}", template_db_id))
+            "probe_error=?, last_probe_at=?, updated_at=?, updated_by=? WHERE id=?",
+            (json.dumps(names, ensure_ascii=False), probe_status, _probe_error,
+             now, now, f"worker:{worker_name or '-'}", template_db_id))
         from src.domains.mgmt.sandbox_templates.bindings import _upsert_sandbox_binding_with
         _bound_names = []
         if names:

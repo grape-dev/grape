@@ -348,3 +348,54 @@ def test_redrive_clears_stale_result_json():
     finally:
         with db_registry.cursor_for("mgmt", write=True) as c:
             c.execute("DELETE FROM grape_t_sandbox_worker_jobs WHERE id=?", (job_id,))
+
+
+def test_probe_create_failed_report_is_non_retryable_with_create_error_code():
+    import json
+    job_id = mg.enqueue_sandbox_worker_job(
+        PID, "probe", "tester", payload={"template_ref": "tpl-1"})
+    claimed = _claim()
+    assert claimed and claimed[0]["job_id"] == job_id
+    out = mg.report_sandbox_probe_job(
+        job_id, worker_name=WORKER, credential_id=4478, status="failed",
+        error="HTTP 403 template forbidden",
+        result={"non_retryable": True, "create_failed": True})
+    assert out["status"] == "failed" and out["retryable"] is False
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT status, result_json FROM grape_t_sandbox_worker_jobs WHERE id=?",
+                  (job_id,))
+        status, raw = c.fetchone()
+    assert status == "failed"
+    payload = json.loads(raw or "{}")
+    assert payload["create_failed"] is True
+    assert payload["non_retryable"] is True
+    assert payload["error_code"] == "PROBE_CREATE_FAILED"
+
+
+def test_probe_success_preserves_inconclusive_engine_marker(monkeypatch):
+    import json
+    from src.domains.contracts import sandbox_origin
+    monkeypatch.setattr(
+        sandbox_origin, "get_sandbox_origin_port",
+        lambda: type("P", (), {"bind_probe_sandbox": lambda *a, **k: 1})())
+    sched = []
+    monkeypatch.setattr(mg, "schedule_sandbox_template_probe_jobs",
+                        lambda *a, **k: sched.append(a) or {"scheduled": 0})
+    job_id = mg.enqueue_sandbox_worker_job(
+        PID, "probe", "tester", payload={"template_ref": "tpl-1"})
+    claimed = _claim()
+    assert claimed and claimed[0]["job_id"] == job_id
+    out = mg.report_sandbox_probe_job(
+        job_id, worker_name=WORKER, credential_id=4478, status="succeeded",
+        engines=[{"engine": "opencode", "inconclusive": True}], result={})
+    assert out["status"] == "succeeded"
+    assert out["probe_status"] == "partial"
+    assert sched == []
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT result_json FROM grape_t_sandbox_worker_jobs WHERE id=?",
+                  (job_id,))
+        raw = c.fetchone()[0]
+    payload = json.loads(raw or "{}")
+    assert payload["engines"] == ["opencode"]
+    assert payload["probe_status"] == "partial"
+    assert payload["inconclusive_engines"] == ["opencode"]

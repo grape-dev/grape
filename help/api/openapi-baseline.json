@@ -5245,6 +5245,194 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/git-repo/{owner}/{repo}/compare": {
+      "get": {
+        "tags": [
+          "git-repo"
+        ],
+        "summary": "Compare two refs (per-commit files + range diff)",
+        "description": "Compares `base...head` (provider compare: commits reachable from head but not base, from the merge base to head) and returns the isolated changes of each commit in that range plus the cumulative range diff. Issue #4561: `commits[]` is the per-commit view — each commit keeps its provider fields (sha/author/committer/commit; top-level `message` is mirrored from commit.message) and gains `files` (the exact commits files shape: filename/status/additions/deletions, `patch.diff` bare diff text plus top-level `diff` alias, `diff_unavailable_reason` when no diff is available), `files_total`, `files_truncated` (provider per-commit cap: GitCode 100, GitHub 300, default 300), and `diff` (that commit's unified diff) / `diff_size`. Top-level `files` is the cumulative changed-file set across the whole range (normalized the same way) and top-level `diff` is their aggregated unified diff — this is range-cumulative like pulls files/pulls diff, so use `commits[].files` / `commits[].diff` to isolate one commit instead of subtracting cumulative diffs. `base` and `head` are required refs (branch/tag/sha); a trailing `^` on base resolves that ref's first parent commit locally before comparing (so `base=<sha>^&head=<sha>` covers a single commit; a root commit returns 422 `compare_base_no_parent`). `page`/`per_page` paginate `commits` only (default page=1, per_page=20, max 100) over the provider's returned commit list: `total_commits`/`omitted_commits`/`has_more` describe that accessible list, and per-commit details are fetched only for the current page, with bounded concurrency (at most 8 upstream reads in flight). Provider dialects are adapted (GitLab uses `/projects/:id/repository/compare?from=&to=` with `diffs` normalized to `files`, and per-commit files from `/repository/commits/:sha/diff`; GitCode requests `show_diff=true` and falls back to a single-commit compare when detail lists only filenames). `ahead_by`/`behind_by`/`status` echo the provider comparison; when `ahead_by` exceeds the returned commits, the commit list (250) or file list (provider cap) reaches the provider cap, or the upstream compare response reports `truncated`, `truncated=true` (never a silent complete claim), and `head_sha` is not guessed from a truncated commit list. Upstream errors such as a nonexistent ref pass through (404 etc., never 200 empty); malformed refs (empty/dot/`..`/whitespace) return local 422 before any upstream call.",
+        "operationId": "gitrepo_compare",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "base",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Base ref (branch/tag/sha); trailing '^' resolves the first parent commit.",
+              "title": "Base"
+            },
+            "description": "Base ref (branch/tag/sha); trailing '^' resolves the first parent commit."
+          },
+          {
+            "name": "head",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Head ref (branch/tag/sha).",
+              "title": "Head"
+            },
+            "description": "Head ref (branch/tag/sha)."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "页码（1-based，按 commits 切页）",
+              "default": 1,
+              "title": "Page"
+            },
+            "description": "页码（1-based，按 commits 切页）"
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "description": "每页提交数（默认 20，上限 100）",
+              "default": 20,
+              "title": "Per Page"
+            },
+            "description": "每页提交数（默认 20，上限 100）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "owner": {
+                      "type": "string"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "base": {
+                      "type": "string"
+                    },
+                    "head": {
+                      "type": "string"
+                    },
+                    "base_sha": {
+                      "type": "string"
+                    },
+                    "head_sha": {
+                      "type": "string"
+                    },
+                    "merge_base_sha": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "ahead_by": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "behind_by": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "commits": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": {}
+                    },
+                    "diff": {
+                      "type": "string"
+                    },
+                    "file_count": {
+                      "type": "integer"
+                    },
+                    "diff_size": {
+                      "type": "integer"
+                    },
+                    "total_commits": {
+                      "type": "integer"
+                    },
+                    "omitted_commits": {
+                      "type": "integer"
+                    },
+                    "page": {
+                      "type": "integer"
+                    },
+                    "per_page": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
     "/api/git-repo/{owner}/{repo}/tree": {
       "get": {
         "tags": [
@@ -6857,7 +7045,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CommentBody"
+                "$ref": "#/components/schemas/IssueCommentCreateBody"
               }
             }
           }
@@ -8510,7 +8698,7 @@
           "git-repo"
         ],
         "summary": "List commit check runs (CI checks)",
-        "description": "Lists CI check runs for a commit ref/head sha (read-only; Issue #2035). GitHub: passthrough of the native `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` (response shape = GitHub check-runs: total_count + check_runs[]{name,status,conclusion,details_url,...}). GitCode: no native check-runs API — adapted from the Actions v8 API (runs filtered by head_sha + per-run jobs), mapped to the same field semantics: conclusion=failure (e.g. secret-scan failed) is distinguishable from status=in_progress (checks still running). Degradation semantics are explicit and never silently empty: 404 detail.code=ref_not_found (ref does not exist), 404 checks_unavailable (Actions channel unavailable for the repo), 403 passthrough (no permission), 200 total_count=0 (channel OK, this commit simply has no checks). Prefer the PR head sha as ref (from `git-repo pulls get`) — on the GitCode channel every ref (branch names, slash refs, and full 40-hex shas) is existence-verified and resolved to its head commit sha: non-existent refs (including well-formed but fake shas) → 404 ref_not_found, matching GitHub-native behavior.",
+        "description": "Lists CI check runs for a commit ref/head sha (read-only; Issue #2035; Issue #5151: PR head sha/branch/PR-number queries resolve to the PR head's check runs instead of returning an empty list). GitHub: passthrough of the native `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` (response shape = GitHub check-runs: total_count + check_runs[]{name,status,conclusion,details_url,...}). GitCode: no native check-runs API — adapted from the Actions v8 API (runs filtered by head_sha + per-run jobs), mapped to the same field semantics: conclusion=failure (e.g. secret-scan failed) is distinguishable from status=in_progress (checks still running). Degradation semantics are explicit and never silently empty: 404 detail.code=ref_not_found (ref does not exist), 404 checks_unavailable (Actions channel unavailable for the repo), 403 passthrough (no permission), 200 total_count=0 (channel OK, this commit simply has no checks). Prefer the PR head sha as ref (from `git-repo pulls get`) — on the GitCode channel every ref (branch names, slash refs, full 40-hex and abbreviated >=7-hex commit shas) is existence-verified and resolved to its head commit sha: non-existent refs (including well-formed but fake shas) → 404 ref_not_found, matching GitHub-native behavior. Issue #4216: a pure-numeric ref is resolved as a commit/branch first and only falls back to a PR number (through `/pulls/{n}` to the PR head sha, ref_kind=pull_request) when no commit/branch matches — a numeric branch name is not silently shadowed by a same-number PR; runs are matched against the head sha field dialect (head_sha / sha / head_commit.sha, case-insensitive, >=7-char prefix) and the runs scan is terminated by the observed page capacity (an upstream that caps per_page below the requested page size no longer ends the scan early), with the upstream total_count used only as a completeness cross-check (scanned < total → scan_incomplete, never a false 'no checks' conclusion); a 404 on page 2+ is treated as the last page. Repeated pages (an upstream that ignores pagination) are detected and duplicate runs are deduplicated by run id; such a scan is marked truncated unless the first page already covered upstream total_count. A short page is treated as the last page only when the upstream total_count is covered or unknown — otherwise the scan continues. Every response carries `ref_kind` and `diagnostics` (channel/reason/upstream_runs/upstream_workflows/scanned_runs/scanned_pages/observed_page_size/matched_runs/truncated/scan_incomplete/stop_reason/message): reason=ok (checks found), no_checks_for_sha (runs scanned, none for this commit), no_actions_workflows (the repo has no GitCode Actions workflows at all — CI is not observable through this channel), no_actions_runs (workflows exist but no runs yet), workflows_probe_unavailable (runs channel answered 0 but the workflows probe is unreachable — the workflows dimension is unknown, not faked as 0), scan_truncated (the scan hit the page cap or stopped at a repeated page before covering upstream total_count; result may be incomplete), scan_incomplete (scan ended before covering the upstream total_count; inconclusive); probe values that cannot be determined are null, never fabricated. The workflows probe is diagnostic-only: its 404/403/5xx degrade to null and never turn a successful 200 empty result into an error (the checks/runs channel itself still passes 403/5xx through).",
         "operationId": "gitrepo_checks_list",
         "parameters": [
           {
@@ -22027,7 +22215,7 @@
           "scenes"
         ],
         "summary": "Upload scene icon",
-        "description": "Uploads a scene icon (temporary file). Allowed jpg/png/webp/gif/svg <= 2MB. Returns {file_id, icon, obs_icon_key}.",
+        "description": "Uploads a scene icon (temporary file). Allowed jpg/png/webp/gif <= 2MB. Returns {file_id, icon, obs_icon_key}.",
         "operationId": "scenes_market_icon_upload",
         "requestBody": {
           "content": {
@@ -33174,7 +33362,7 @@
           "feedback"
         ],
         "summary": "Upload feedback attachment",
-        "description": "Uploads a feedback attachment (image or zip, <=5MB), user-only.",
+        "description": "Uploads a feedback attachment (jpg/png/webp/gif/zip, <=5MB), user-only.",
         "operationId": "feedback_upload",
         "requestBody": {
           "content": {
@@ -54238,6 +54426,82 @@
         },
         "type": "object",
         "title": "DevBoxRevalidateBody"
+      },
+      "IssueCommentCreateBody": {
+        "properties": {
+          "body": {
+            "type": "string",
+            "title": "Body"
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "allow_platform_fallback": {
+            "type": "boolean",
+            "title": "Allow platform event fallback when the VCS issue is missing",
+            "description": "平台台账有 Issue 但 VCS 侧缺号时，true=评论落平台事件流（degraded），false=返回 404 + error_code=VCS_ISSUE_MISSING",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "allow_merged_fallback": {
+            "type": "boolean",
+            "title": "Allow merged-PR comment fallback to the linked Issue",
+            "description": "PR 已合入/关闭导致上游 405 时，true（默认）=改投唯一关联 Issue 评论流并返回 degraded=true；false=返回 422 + error_code=pr_comment_channel_closed（fail-closed opt-in）",
+            "default": true,
+            "examples": [
+              true
+            ]
+          },
+          "cross_link": {
+            "type": "boolean",
+            "title": "Controlled cross-repo link",
+            "description": "Enable the controlled cross-repository entry for this request and auto-embed the source link (`owner/repo#N`, derived from the session token's repo_key + current task Issue) into the written body. Default false.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "source_repo": {
+            "type": "string",
+            "title": "Source repository",
+            "description": "Optional explicit declaration of the source repository (owner/repo or provider:owner/repo). Must equal the session token's repo_key, otherwise the request is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the controlled cross-repository entry.",
+            "default": "",
+            "examples": [
+              "grape-dev/grape-skills"
+            ]
+          },
+          "source_issue": {
+            "type": "string",
+            "title": "Source Issue number",
+            "description": "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED.",
+            "default": "",
+            "examples": [
+              "12042"
+            ]
+          },
+          "comment_source": {
+            "type": "string",
+            "title": "Comment source",
+            "description": "Optional origin of an Issue comment. Default empty keeps the existing behavior (non-chat system replies are recorded for outbound echo suppression). Set `external_review` only for external review input written as a user-level identity; bot-authored comments keep the outbound ledger behavior and are not bypassed.",
+            "default": "",
+            "examples": [
+              "external_review"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "body"
+        ],
+        "title": "IssueCommentCreateBody"
       }
     },
     "securitySchemes": {
@@ -54327,6 +54591,7 @@
       "/api/devbox/credentials/install-status",
       "/api/devbox/credentials/revalidate",
       "/api/devbox/credentials/status",
+      "/api/git-repo/{owner}/{repo}/compare",
       "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize",
       "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
       "/api/git-repo/{owner}/{repo}/review-materials",
@@ -54595,7 +54860,7 @@
         "operationId": "a2a_handoff",
         "field": "duplicated / existing_seq (new keys)",
         "was": "idempotent duplicate hits returned the same ok=false skipped envelope; no way to distinguish created from duplicate",
-        "now": "idempotent duplicate hits return ok=true + duplicated=true + existing_seq=<original seq> (new additive keys; top-level seq keeps the original-event value, skipped stays ok=false-only per schema). active_dispatch / duplicate_key / duplicate_fingerprint are idempotent successes (ok=true, duplicated=true, existing_seq echoed, no skipped key) per #6282/#6531; qa_verdict_duplicate / qa_verdict_head_aligned keep the skip envelope (ok=false + skipped, #6406/#5270/#6909 consumers) and gain the additive duplicated / existing_seq keys for machine distinction",
+        "now": "idempotent duplicate hits return ok=true + duplicated=true + existing_seq=<original seq> (new additive keys; top-level seq keeps the original-event value, skipped stays ok=false-only per schema). active_dispatch / duplicate_key / duplicate_fingerprint are idempotent successes (ok=true, duplicated=true, existing_seq echoed, no skipped key) per #6282/#6531; qa_verdict_duplicate keeps the skip envelope (ok=false + skipped) and gains the additive duplicated / existing_seq keys for machine distinction",
         "reason": "#6282 idempotent duplicate is a distinguishable success - CLI exits 0; contract text (a2a_handoff_response.schema.json) updated with the new keys",
         "migration": "clients polling the original event keep using data.seq (unchanged); success detection may additionally check data.duplicated is true; ok=false remains the only failure signal",
         "since": "2.3.1rc1",
@@ -54754,7 +55019,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 565,
+  "x-endpoint-count": 566,
   "x-groups": [
     "a2a",
     "agents",
@@ -54801,8 +55066,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "22339c9d67",
-  "x-generated-at": "2026-12-31T06:19:54.954362+00:00",
-  "change_reason": "同步 gitcode/dev ef90184e93 并集：纳入七日周合并新增端点与 /api/obs/repo-pipeline，重基线 endpoint_count 565",
-  "updated_at": "2026-12-31T06:21:10.649010+00:00"
+  "x-source-commit": "64413d5005",
+  "x-generated-at": "2026-12-31T11:23:54.475417+00:00",
+  "change_reason": "Issue #5151: document PR head check-runs resolution, ref_kind, diagnostics, and pagination dedup semantics",
+  "updated_at": "2026-12-31T11:24:27.262635+00:00"
 }

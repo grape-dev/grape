@@ -92,7 +92,46 @@ unset PYTHONPATH
 # 启动前剥离，后续子进程不再继承。
 unset PYTHONHOME
 # .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
-export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:${GRAPE_GO_BIN_DIR:-/usr/local/go/bin}:$PATH"
+_GRAPE_CLI_PROBE_TIMEOUT_S="${GRAPE_CLI_PROBE_TIMEOUT_S:-10}"
+_grape_cli_entry_venv() {
+  local _dir=""
+  [ -n "$1" ] || return 1
+  _dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd)" || return 1
+  _dir="$(cd "$_dir/.." 2>/dev/null && pwd)" || return 1
+  printf '%s\n' "$_dir"
+}
+_grape_cli_module_ok() {
+  local _py="$1/bin/python"
+  [ -n "$1" ] || return 1
+  [ -x "$_py" ] || return 0
+  (
+    unset PYTHONHOME PYTHONPATH
+    "$_py" -c 'import grape_cli' >/dev/null 2>&1
+  )
+}
+_grape_cli_entry_ok() {
+  local _bin="$1" _out="" _rc=0 _venv=""
+  [ -n "$_bin" ] && [ -x "$_bin" ] || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    _out="$(timeout "$_GRAPE_CLI_PROBE_TIMEOUT_S" "$_bin" --version 2>&1)" || _rc=$?
+  else
+    _out="$("$_bin" --version 2>&1)" || _rc=$?
+  fi
+  [ "$_rc" -eq 0 ] || return 1
+  case "$_out" in
+    *"No module named 'grape_cli'"*|*'No module named "grape_cli"'*|*"No module named grape_cli"*) return 1 ;;
+  esac
+  _venv="$(_grape_cli_entry_venv "$_bin")" || return 1
+  _grape_cli_module_ok "$_venv"
+}
+_grape_cli_setup_path() {
+  local _local="$WORKER_DIR/.venv/bin/grape"
+  if [ -e "$_local" ] && ! _grape_cli_entry_ok "$_local"; then
+    echo "[start-worker] warning: grape CLI self-check failed at $_local (entry/module mismatch); continuing without auto-repair" >&2
+  fi
+  export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:${GRAPE_GO_BIN_DIR:-/usr/local/go/bin}:$PATH"
+}
+_grape_cli_setup_path
 # Issue #4758：凭据归一已在 daemon 分支前完成，runtime.env 亦已加载（见脚本头部）。
 unset JWT_SECRET
 if [ -d "${PWSH_HOME:-/opt/pwsh}" ]; then

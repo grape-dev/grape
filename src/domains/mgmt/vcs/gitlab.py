@@ -5,7 +5,7 @@ from src.kernel.ports import im as _im
 from src.kernel.ports import repos as _repos
 from src.kernel.ports import tokens as _tokens
 
-from .base import GenericVcsProvider, VCSProvider, _require_card
+from .base import GenericVcsProvider, VCSProvider, _require_card, structured_http_status
 
 
 class GitLabProvider(GenericVcsProvider):
@@ -53,19 +53,30 @@ class GitLabProvider(GenericVcsProvider):
     def get_user_login(self, token: str) -> str:
         return str(self.verify_token(token).get("username", ""))
 
-    def add_collaborator(self, api_token, owner, repo, username, permission="maintainer"):
+    def add_collaborator(self, api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
+        self.last_add_error = ""
+        self.last_add_status = 0
         try:
             users = self._http("GET", f"/users?username={username}", api_token)
             uid = 0
             if isinstance(users, list) and users and isinstance(users[0], dict):
                 uid = int(users[0].get("id", 0) or 0)
             if not uid:
-                return False
-            self._http("POST", f"{self._pid(owner, repo)}/members", api_token,
-                       {"user_id": uid, "access_level": self._GL_MAINTAINER})
-            return True
-        except Exception:
-            return False
+                self.last_add_error = f"user not found: {username}"
+                return False, self.last_add_error
+            params = {"user_id": uid, "access_level": self._GL_MAINTAINER}
+            _url = f"{self._pid(owner, repo)}/members"
+            try:
+                self._http("POST", _url, api_token, params)
+            except Exception as exc:
+                if int(getattr(exc, "status_code", 0) or 0) != 409:
+                    raise
+                self._http("PUT", f"{_url}/{uid}", api_token, {"access_level": self._GL_MAINTAINER})
+            return True, ""
+        except Exception as exc:
+            self.last_add_error = str(exc)
+            self.last_add_status = structured_http_status(exc)
+            return False, self.last_add_error
 
     def remove_collaborator(self, api_token, owner, repo, username):
         try:

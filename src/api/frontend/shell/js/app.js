@@ -277,6 +277,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       param === 'undefined' || param === 'null';
   }
 
+  const TASK_VIEW_VALUES = ['board', 'list'];
+  const VIEW_MODE_VALUES = ['mine', 'repo_all'];
+
+  function _parseHashIssue(rawHash) {
+    const dl = window.GrapeDeepLink;
+    return dl && typeof dl.parseHashIssue === 'function' ? dl.parseHashIssue(rawHash) : '';
+  }
+
   function _pushHistory(view, param, opts) {
     if (_replaying) return;
     // Issue #4260：skill 视图缺参不生成半截 #skill（刷新/复制链接会复现 undefined 请求），
@@ -288,9 +296,32 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     // Issue #5394：Agent 事件历史深链带目标事件 seq（#coding/5394/159539），
     // 刷新/复制链接仍能精确定位；不带 seq 时 hash 形态与现状一致。
     const seq = opts && opts.seq ? String(opts.seq) : '';
+    // 事件所属需求上下文（#event/<seq>?issue=<issue_number>），单独打开/刷新事件页仍可回到需求。
+    const issue = opts && /^\d+$/.test(String(opts.issue || '')) ? String(opts.issue) : '';
+    const taskView = opts && TASK_VIEW_VALUES.indexOf(opts.taskView) !== -1 ? opts.taskView : '';
+    const viewMode = opts && VIEW_MODE_VALUES.indexOf(opts.viewMode) !== -1 ? opts.viewMode : '';
     const hash = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '')
-      + (seq ? '/' + encodeURIComponent(seq) : '');
-    if (window.location.hash === hash) return; // 同一视图不重复入栈
+      + (seq ? '/' + encodeURIComponent(seq) : '')
+      + (issue ? '?issue=' + encodeURIComponent(issue) : '');
+    if (window.location.hash === hash) {
+      _histReady = true;
+      if (!window.history.state && window.history.replaceState) {
+        try {
+          const cold = {
+            view: view,
+            param: (param !== undefined && param !== null) ? param : null,
+            seq: seq || null,
+            repo: currentRepo(),
+            trail: [],
+          };
+          if (issue) cold.issue = issue;
+          if (taskView) cold.taskView = taskView;
+          if (viewMode) cold.viewMode = viewMode;
+          window.history.replaceState(cold, '', hash);
+        } catch (e) {}
+      }
+      return;
+    } // 同一视图不重复入栈；当前 hash 已是可回放的真实历史条目
     try {
       const fn = _histReady ? 'pushState' : 'replaceState';
       if (window.history[fn]) {
@@ -306,13 +337,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           : curTrail).slice(-6);
         // 把仓库上下文一并写入 history：跨仓跳转后按浏览器返回，先恢复来源仓库，
         // 再回放来源需求，避免「#tasks/20 在目标仓里查不到」。
-        window.history[fn]({
+        const state = {
           view: view,
           param: (param !== undefined && param !== null) ? param : null,
           seq: seq || null,
           repo: currentRepo(),
           trail: trail,
-        }, '', hash);
+        };
+        if (issue) state.issue = issue;
+        if (taskView) state.taskView = taskView;
+        if (viewMode) state.viewMode = viewMode;
+        window.history[fn](state, '', hash);
         _histReady = true;
       }
     } catch (e) {}
@@ -1771,12 +1806,13 @@ function loadEngineMeta() {
       // OAuth 回调携带 hash），原逻辑直接 nav() 落在空 dashboard，绕过绑定引导页
       // ——用户首次进入看不到 GitCode/GitHub 绑定提示，只剩密码补全条。
       // 修正：未绑定且无当前仓库 → 一律引导页（hash 丢弃）；绑定引导完成后正常走路由。
-      const parts = hash.substring(1).split('/');
+      const parts = hash.split('?')[0].substring(1).split('/');
       const view = parts[0];
       const param = parts[1] ? decodeURIComponent(parts[1]) : undefined;
       // Issue #5394：第三段为可选事件 seq（#coding/5394/159539）
       const hashSeq = parts[2] ? decodeURIComponent(parts[2]) : undefined;
-      const hashOpts = hashSeq ? { seq: hashSeq } : undefined;
+      const hashIssue = _parseHashIssue(hash);
+      const hashOpts = hashSeq || hashIssue ? { seq: hashSeq, issue: hashIssue } : undefined;
       // D109 收口：先认「用户↔仓库平台关系」，再看当前仓库。
       // 进需要仓库的视图（含 #repos 本身）时，没有关系一律引导页——
       // sessionStorage 里残留的 currentRepo 不能代替关系（撤绑后它还在）。
@@ -3210,13 +3246,15 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var _h = window.location.hash;
     var _restored = false;
     if (_h && _h.length > 1) {
-      var _hp = _h.substring(1).split('/');
+      var _hp = _h.split('?')[0].substring(1).split('/');
       var _hv = _hp[0];
       // 包含 VIEWS 数组 + nav() 视图开关中的额外视图（不在 VIEWS 但有对应渲染分支）
       var _validHashViews = VIEWS.concat(['skill-sub', 'scene-detail-local', 'autopilot', 'autopilot-detail', 'organizations', 'org-pipeline']);
       if (_validHashViews.indexOf(_hv) !== -1) {
+        var _hseq = _hp[2] ? decodeURIComponent(_hp[2]) : undefined;
+        var _hissue = _parseHashIssue(_h);
         nav(_hv, _hp[1] ? decodeURIComponent(_hp[1]) : undefined,
-          _hp[2] ? { seq: decodeURIComponent(_hp[2]) } : undefined);
+          _hseq || _hissue ? { seq: _hseq, issue: _hissue } : undefined);
         _restored = true;
       }
     }
@@ -4270,6 +4308,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     const title = $('pageTitle');
     const repoTitle = $('repoTitle');
     const pc = $('pageContent');
+    const _navFromView = window._currentView;
+    const _inPlaceTasksRoute = view === 'tasks' && _navFromView === 'tasks' && typeof window._applyTasksRoute === 'function';
 
     // Issue #67: 离开 knowledge 页面时先卸载 Vue 应用（必须在 innerHTML 替换之前）
     if (view !== 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp) {
@@ -4283,7 +4323,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
 
     // Issue #67: 已在 knowledge 页面且 Vue 应用存在时，不覆盖 DOM（避免 Vue 虚拟 DOM 不一致）
-    if (!(view === 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp)) {
+    if (!_inPlaceTasksRoute && !(view === 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp)) {
       pc.innerHTML = wbTinyLoadingHtml(_tSafe('common.loading', null, '加载中...'));
     }
 
@@ -4526,7 +4566,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       title.textContent = _tSafe('app.current_project');
       // Issue #341: #tasks/<issue号> 深链——把 hash 中的编号透传给需求中心，
       // 纯数字 param 由 renderTasks 解析为待打开详情的 issue_number
-      _ensureViewFn('renderTasks', function () { renderTasks(param); });
+      if (_inPlaceTasksRoute) window._applyTasksRoute(param);
+      else _ensureViewFn('renderTasks', function () { renderTasks(param); });
     } else if (view === 'settings') {
       title.textContent = _tSafe('app.current_project');
       _ensureViewFn('renderSettings', function () { renderSettings(param || 'gitcode'); });
@@ -4648,17 +4689,22 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         }
       }
       if (s && s.view === 'repos') goToRepos();          // 全屏仓库选择页
-      else if (s && s.view) nav(s.view, s.param, { seq: s.seq });
-      else {
+      else if (s && s.view) {
+        // Issue #5394 事件 seq 回放；事件条目携带需求上下文时一并回放（#event/<seq>?issue=N）
+        if (s.issue) nav(s.view, s.param, { seq: s.seq, issue: s.issue });
+        else nav(s.view, s.param, { seq: s.seq });
+      } else {
         // No state — try hash-based navigation
         const hash = window.location.hash;
         if (hash && hash.length > 1) {
-          const parts = hash.substring(1).split('/');
+          const parts = hash.split('?')[0].substring(1).split('/');
           const view = parts[0];
           const noRepoViews = NO_REPO_VIEWS;
           if (noRepoViews.includes(view) || currentRepo()) {
+            const hashSeq2 = parts[2] ? decodeURIComponent(parts[2]) : undefined;
+            const hashIssue2 = _parseHashIssue(hash);
             nav(view, parts[1] ? decodeURIComponent(parts[1]) : undefined,
-              parts[2] ? { seq: decodeURIComponent(parts[2]) } : undefined);
+              hashSeq2 || hashIssue2 ? { seq: hashSeq2, issue: hashIssue2 } : undefined);
           } else if (currentRepo()) {
             nav(_defaultView());
           } else {

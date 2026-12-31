@@ -5237,12 +5237,15 @@ def _run_once_terminal(ctx):
     ctx._termination_attr = None
     if isinstance(_attr_code, int) and _attr_code < 0:
         from src.domains.runtime.agents.termination_attribution import (
-            build_termination_attribution)
+            build_termination_attribution, has_structured_block_reason)
+        _pre_block = has_structured_block_reason(
+            list(ctx.error_frames or []) + list(ctx._final_errors or []))
         ctx._termination_attr = build_termination_attribution(
             _attr_code,
             had_output=bool(ctx.full_text.strip()),
             elapsed_seconds=time.monotonic() - ctx._run_started_at,
-            oom_kill_baseline=ctx._oom_kill_baseline)
+            oom_kill_baseline=ctx._oom_kill_baseline,
+            has_structured_reason=_pre_block)
 
     def _diag(text: str) -> None:
         ctx._final_errors.append(text)

@@ -46,7 +46,7 @@ Grape 把任意 Git 项目变成一支 AI 自主开发团队。工作以 **Loop*
 **一句话：把你的 Git 项目变成一组会自己交付的 AI Loop。**
 
 <p align="center">
-  <img src="assets/screenshots/loop-list-zh.png" alt="Grape Loop 页：Loop = 理解 + 执行 + 验证 + 反馈，「探索Loop」横幅通往 Loop 市场，一个工作区里有 44 条 Loop">
+  <img src="assets/screenshots/loop-list-zh-v2.png" alt="Grape Loop 页：Loop = 理解 + 执行 + 验证 + 反馈，「探索Loop」横幅通往 Loop 市场，hello-calculator 工作区里有 5 条 Loop（全部 5 · 个人 3）">
 </p>
 
 > **四条设计原则**

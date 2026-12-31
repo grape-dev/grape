@@ -124,7 +124,27 @@
     "permission_denied": "No permission to host this repository: use the repository owner's credentials, or grant the bot admin permission and retry",
     "repo_not_found": "Repository {{repo}} does not exist on the code hosting platform or you have no access; check repository ownership and authorization",
     "rate_limited": "Too many requests, please retry in {{minutes}} minute(s)",
-    "upstream_error": "Hosting service temporarily unavailable ({{msg}}), please retry later; if the webhook was created but hosting is unfinished, use 'Repair Hosting' to self-heal"
+    "upstream_error": "Hosting service temporarily unavailable ({{msg}}), please retry later; if the webhook was created but hosting is unfinished, use 'Repair Hosting' to self-heal",
+    "reason": {
+      "bot_default": "the platform bot",
+      "invite_permission_denied": "The current account has no repository admin permission and cannot invite {{bot}}; re-host with a repository admin account",
+      "invite_not_found": "The repository does not exist or the hosting account cannot access it; check repository ownership and platform",
+      "invite_invalid": "The bot invitation was rejected by {{provider}}; check the platform bot configuration and retry; for GitHub personal repositories grant Write/Push, and for organization repositories grant Maintainer/Admin",
+      "invite_member_conflict": "The bot is already a repository member but lacks permission; raise its permission and retry (Write/Push for GitHub personal repositories; Maintainer/Admin for organization repositories)",
+      "invite_rate_limited": "{{provider}} is rate limiting requests; retry later",
+      "invite_upstream_error": "{{provider}} is temporarily unavailable; retry later, or use 'Repair Hosting' if the webhook was already created",
+      "invite_failed": "Failed to add {{bot}} as a maintainer; check repository admin permission and platform bot configuration",
+      "accept_failed": "Invited {{bot}} but automatic acceptance failed; accept the invitation in repository members/invitations or raise {{bot}}'s permission manually and retry (Write/Push for GitHub personal repositories; Maintainer/Admin for organization repositories)",
+      "insufficient_permission": "{{bot}} joined the repository but lacks permission; raise {{bot}}'s permission and retry (Write/Push for GitHub personal repositories; Maintainer/Admin for organization repositories)",
+      "permission_probe_failed": "{{provider}} permission verification is temporarily unavailable; retry later",
+      "missing_credentials": "The platform global bot is not configured or its credential is unavailable; contact the admin and retry",
+      "credentials_unavailable": "The platform global bot is not configured or its credential is unavailable; contact the admin and retry",
+      "owner_token": "Missing repository owner hosting credential; sign in again or bind the credential and retry",
+      "host_token_missing": "Missing repository owner hosting credential; sign in again or bind the repository owner's credential and retry",
+      "owner_type_unavailable": "Could not determine whether this repository is personal or an organization, so the bot invitation permission is unknown; retry later, and if it persists verify the repository owner account can still access the repository",
+      "default": "Host failed; check repository admin permission and platform bot configuration and retry",
+      "default_retryable": "The hosting service is temporarily unavailable; retry later, or use 'Repair Hosting' if the webhook was already created"
+    }
   },
   "create": {
     "title": "Create New Project",
@@ -168,10 +188,10 @@
   "bot": {
     "title": "Bot Collaborator Required",
     "not_configured": "GitHub Bot is not configured. Please ask the admin to set GitHub Bot Token and Username in the config center. The repository is hosted, but Agent operations may be limited.",
-    "invite_pending": "Bot {{bot}} has been invited to the repository, but the invitation has not been accepted yet.\nPlease go to GitHub repository Settings → Collaborators to accept the invitation, or manually add {{bot}} as a maintainer.",
-    "add_failed": "Failed to automatically add Bot {{bot}} as a repository maintainer.\nPlease go to GitHub repository Settings → Collaborators and manually add {{bot}} as a Maintainer.",
-    "insufficient": "Bot {{bot}} has joined the repository but has insufficient permissions.\nPlease set {{bot}}'s permission to Maintainer or Admin in GitHub repository Settings → Collaborators.",
-    "default": "Please add Bot {{bot}} as a maintainer in the GitHub repository to ensure Agent can operate normally.",
+    "invite_pending": "Bot {{bot}} has been invited to the repository, but the invitation has not been accepted yet.\nPlease go to GitHub repository Settings → Collaborators to accept the invitation, or manually add {{bot}} as a collaborator (Write/Push for personal repositories; Maintainer/Admin for organization repositories).",
+    "add_failed": "Failed to automatically add Bot {{bot}} as a repository collaborator.\nPlease go to GitHub repository Settings → Collaborators and manually add {{bot}} (Write/Push for personal repositories; Maintainer/Admin for organization repositories).",
+    "insufficient": "Bot {{bot}} has joined the repository but has insufficient permissions.\nPlease set {{bot}}'s permission to Write/Push for personal repositories or Maintainer/Admin for organization repositories in GitHub repository Settings → Collaborators.",
+    "default": "Please add Bot {{bot}} as a collaborator in the GitHub repository (Write/Push for personal repositories; Maintainer/Admin for organization repositories) to ensure Agent can operate normally.",
     "go_github": "Go to GitHub Settings",
     "enter_repo": "Enter Repository First",
     "come_back": "After setting up on GitHub, come back to re-host or refresh"

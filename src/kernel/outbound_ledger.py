@@ -82,7 +82,7 @@ def _cleanup_expired():
 def record_outbound(provider: str, repo_key: str, content_type: str, content_id: str,
                     issue_number: str = "", actor_identity: str = "",
                     origin_channel: str = "webhook", origin_task: str = "",
-                    content_hash: str = "") -> bool:
+                    content_hash: str = "", pr_kind: str = "") -> bool:
     if not provider or not repo_key or not content_type:
         return False
     _cid = str(content_id or issue_number or "")
@@ -99,7 +99,8 @@ def record_outbound(provider: str, repo_key: str, content_type: str, content_id:
             origin_channel=origin_channel or "webhook",
             origin_task=origin_task or "",
             content_hash=content_hash or "",
-            created_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+            created_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            pr_kind=pr_kind or "")
         _cleanup_expired()
         return True
     except Exception as e:
@@ -186,6 +187,32 @@ def origin_task_of(provider: str, repo_key: str, content_type: str, content_id: 
     except Exception as e:
         log.warning(f"outbound_ledger origin_task lookup failed (fail-open): {e}")
         return ""
+
+
+def pr_kind_of(provider: str, repo_key: str, content_type: str, content_id: str) -> str:
+    if not provider or not repo_key or not content_type or not content_id:
+        return ""
+    try:
+        _ensure_table()
+        return _pipeline.outbound_ledger_pr_kind(
+            provider, repo_key, content_type, str(content_id))
+    except Exception as e:
+        log.warning(f"outbound_ledger pr_kind lookup failed (fail-open): {e}")
+        return ""
+
+
+def merge_gate_source_of(provider: str, repo_key: str, origin_task: str,
+                         base_ref: str) -> bool:
+    if not provider or not repo_key or not origin_task or not base_ref:
+        return False
+    try:
+        _ensure_table()
+        return bool(_pipeline.outbound_ledger_merge_gate_source(
+            provider, repo_key, str(origin_task), str(base_ref)))
+    except Exception as e:
+        log.warning(f"outbound_ledger merge_gate_source lookup failed "
+                    f"(fail-closed): {e}")
+        return False
 
 
 def session_touched_pr(provider: str, repo_key: str, origin_task: str,

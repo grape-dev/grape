@@ -14,7 +14,10 @@
     "pat_create_url": "私人令牌创建页直达链接",
     "token_storage_field": "显式空串=该平台无 managed_repos 物理列，仓库凭据唯一落点=grape_t_repo_credentials 单表",
     "webhook_token_field": "同上，webhook 凭据也走单表；显式空串≠键缺席（缺席会回退派生列名）",
-    "bot_username": "该平台 bot 账号登录名（self-loop 判定 / 协作者邀请用；留空=该平台无 bot 身份）"
+    "bot_username": "该平台 bot 账号登录名（self-loop 判定 / 协作者邀请用；留空=该平台无 bot 身份）",
+    "invite_permission": "协作者邀请默认 permission；平台差异由平台卡声明，调用方不写平台分支",
+    "maintainer_roles": "默认视为满足维护者门槛的权限值数组（统一小写）",
+    "maintainer_roles_by_owner_type": "按仓库所有者类型（User/Organization）覆盖维护者门槛权限值数组"
   },
   "name": "Gitee",
   "dialect": "github",
@@ -61,8 +64,24 @@
     "object_attributes.id"
   ],
   "webhook_object_family_paths": [
-    {"path": "object_attributes.noteable_type", "equals": "MergeRequest"},
-    {"path": "noteable_type", "equals": "MergeRequest"}
+    {
+      "path": "object_attributes.noteable_type",
+      "equals": "MergeRequest"
+    },
+    {
+      "path": "noteable_type",
+      "equals": "MergeRequest"
+    }
   ],
-  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
+  "webhook_redact_keys": [
+    "password",
+    "hook_password",
+    "webhook_password"
+  ],
+  "invite_permission": "admin",
+  "maintainer_roles": [
+    "admin",
+    "maintain",
+    "maintainer"
+  ]
 }

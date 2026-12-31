@@ -1203,23 +1203,10 @@ def _qa_verdict_dispatch_markers(gate: dict) -> dict:
     if not isinstance(gate, dict):
         return {}
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
-        REASON_BASELINE_EVIDENCE_CHANGED,
         REASON_VERDICT_MUSTFIX_UNRESOLVED,
-        REASON_VERDICT_SUPERSEDED,
     )
     _reason = str(gate.get("reason") or "")
-    # Issue #7686：基线证据冲突同步派发——写入 _qa_dispatch_baseline_* 键，
-    # 供 find_coding_dispatch_for_baseline_evidence 读侧去重匹配。
-    if _reason == REASON_BASELINE_EVIDENCE_CHANGED:
-        return {
-            "_qa_dispatch_baseline_head_sha": str(gate.get("live_head_sha") or ""),
-            "_qa_dispatch_baseline_base_sha": str(gate.get("live_base_sha") or ""),
-            "_qa_dispatch_baseline_mergeable": gate.get("mergeable"),
-            "_qa_dispatch_baseline_conflict_passed": gate.get("conflict_passed"),
-        }
-    if _reason not in (
-            "verdict_fail_dispatch", REASON_VERDICT_MUSTFIX_UNRESOLVED,
-            REASON_VERDICT_SUPERSEDED):
+    if _reason not in ("verdict_fail_dispatch", REASON_VERDICT_MUSTFIX_UNRESOLVED):
         return {}
     if str(gate.get("verdict") or "") not in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX, "fail"):
         return {}
@@ -1239,68 +1226,12 @@ def _qa_verdict_force_guidance() -> dict:
     return {
         "switch": "force=true",
         "placement": ("顶层 force（body 顶层）或 payload.force=true，二者等价，"
-                      "任一处为 true 即越过本门禁立即派发"),
-        "usage": ("仅在确认本次交办不改代码（纯 rebase/squash/基线同步/门禁维护）"
-                  "或已人工核实无需重新修复时才使用；正常工序交办优先在 payload 标注 "
-                  "task_kind=procedure 或 context 明示『未引入任何代码改动』，"
-                  "守卫会自动放行"),
+                      "任一处为 true 即越过派发去重门禁立即派发"),
+        "usage": "仅在人工确认需要重复派发同一轮 QA 结论对应的 coding 整改时使用",
         "boundary": ("force 只越过派发去重门禁，不改变 QA 结论、不修复真实 head 不一致，"
-                     "也不代表 QA Required 已处理；不得用于掩盖未完成的代码修复，"
-                     "滥用会重复派发 coding 代码修复"),
+                     "也不代表 QA Required 已处理；不得用于掩盖未完成的代码修复"),
         "audit": ("force=true 越过本门禁时写审计留痕：a2a_force_handoff + "
                   "a2a_qa_verdict_force_bypass（含 verdict_seq/verdict_head/live_head）"),
-    }
-
-
-def _qa_verdict_procedure_hint() -> str:
-    return ("纯 rebase/squash 等不改代码工序：在 payload 传 task_kind=procedure，"
-            "或在 context 同时写明 rebase/squash 等工序且『未引入任何代码改动』，"
-            "守卫在 QA pass + head 一致时直接放行，无需 force")
-
-
-def _qa_verdict_reanchor_guidance() -> dict:
-    return {
-        "switch": "payload.head_sha=<worktree HEAD>",
-        "placement": "payload.head_sha（也接受 worktree_head_sha / delivery_sha）",
-        "usage": ("当 verdict=pass 且 worktree HEAD 与远端 PR head.sha 指向同一提交时，"
-                  "在 payload 传 head_sha；守卫据此重锚对齐并放行"),
-        "boundary": ("重锚只改变对齐判定锚点，不改变 QA 结论；锚点无法证明与远端 head "
-                     "一致时 fail-open 放行并留断言日志，绝不静默派发过期代码"),
-    }
-
-
-def _qa_verdict_suggestion_request_qa_review(pr_number) -> dict:
-    return {
-        "action": "request_qa_review",
-        "params": {"agent": "qa",
-                   "payload": {"pr_number": str(pr_number or ""),
-                               "context": "同 head 复审：确认本轮是否出现新的 Required 发现"}},
-        "description": ("同 head 已有 pass 结论；已发现新的 Required 时，先让 QA 在同一 "
-                        "head 上产出一轮新结论"),
-        "expected_result": ("QA 产出晚于旧 pass 的新 verdict；新结论含未解决 Required 时 "
-                            "coding 交办放行（reason=qa_verdict_superseded_dispatch），"
-                            "否则维持本拒绝"),
-    }
-
-
-def _qa_verdict_suggestion_reanchor() -> dict:
-    return {
-        "action": "reanchor_head",
-        "params": {"payload": {"head_sha": "<worktree HEAD>"}},
-        "description": ("worktree HEAD 与远端 PR head 指向同一提交时，用该提交显式"
-                        "重锚对齐判定"),
-        "expected_result": ("对齐即放行（reason=head_anchor_aligned_reanchor）；无法证明"
-                            "一致时 fail-open 并留断言日志"),
-    }
-
-
-def _qa_verdict_suggestion_procedure() -> dict:
-    return {
-        "action": "procedure_dispatch",
-        "params": {"payload": {"task_kind": "procedure"}},
-        "description": "纯 rebase/squash/基线同步等不改代码的交办",
-        "expected_result": ("放行（reason=qa_verdict_procedure_dispatch），不进入代码修复"
-                            "去重阻断"),
     }
 
 
@@ -1308,7 +1239,7 @@ def _qa_verdict_suggestion_force() -> dict:
     return {
         "action": "force_dispatch",
         "params": {"force": True},
-        "description": "人工确认本次交办无需重新代码修复时，越过本门禁立即派发",
+        "description": "人工确认需要重复派发时，越过派发去重门禁立即派发",
         "expected_result": ("派发并写 a2a_force_handoff / a2a_qa_verdict_force_bypass 审计；"
                             "不改变 QA 结论、不代表 Required 已处理"),
     }
@@ -1349,10 +1280,7 @@ def _qa_verdict_suggestions(kind: str, gate_reason: str, pr_number,
     if kind == "dedupe":
         return [_qa_verdict_suggestion_wait(existing_seq),
                 _qa_verdict_suggestion_force()]
-    return [_qa_verdict_suggestion_request_qa_review(pr_number),
-            _qa_verdict_suggestion_reanchor(),
-            _qa_verdict_suggestion_procedure(),
-            _qa_verdict_suggestion_force()]
+    return [_qa_verdict_suggestion_force()]
 
 
 def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
@@ -1375,22 +1303,11 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     _origin_extra = {"verdict_issue_number": verdict_issue,
                      "verdict_created_at": verdict_at}
     _force_guide = _qa_verdict_force_guidance()
-    _procedure_hint = _qa_verdict_procedure_hint()
     response_detail = None
     criterion = ""
     skip_message = ""
     skip_reason_code = ""
     skip_retryable = None
-    _reanchor = _qa_verdict_reanchor_guidance()
-    _anchor_extra = {
-        "compared_head_sha": str((gate or {}).get("compared_head_sha") or verdict_head),
-        "compared_live_head_sha": str((gate or {}).get("compared_live_head_sha") or live_head),
-        "head_anchor": str((gate or {}).get("head_anchor_sha") or ""),
-        "head_anchor_source": str((gate or {}).get("head_anchor_source") or ""),
-        "adopted_tip_sha": str((gate or {}).get("adopted_tip_sha") or ""),
-        "pushed_commit_sha": str((gate or {}).get("pushed_commit_sha") or ""),
-        "reanchor": _reanchor,
-    }
     _suggestions = _qa_verdict_suggestions(
         kind, gate_reason, pr_number, int((gate or {}).get("existing_seq") or 0))
     if kind == "dedupe":
@@ -1413,6 +1330,9 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
             "同一轮 QA fail verdict（按 verdict_seq + head_sha）已派发过 "
             "coding 代码修复，幂等键 repo+pr+head_sha+verdict 命中；"
             "重复派发会被丢弃")
+        skip_message = (
+            f"{reason} — {criterion}. "
+            f"确需重派：{_force_guide.get('switch')}（{_force_guide.get('placement')}）。")
         extra = {"existing_seq": _existing,
                  "pr_number": str(pr_number or ""),
                  "verdict_seq": verdict_seq,
@@ -1420,15 +1340,13 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "head_sha": verdict_head,
                  "verdict_head": verdict_head,
                  "pr_live_head": live_head,
-                 "aligned": True,
                  "criterion": criterion,
                  "mustfix_unresolved": int(gate.get("mustfix_unresolved") or 0),
                  "mustfix_summary": str(gate.get("mustfix_summary") or ""),
                  "force": _force_guide,
-                 "procedure_hint": _procedure_hint,
                  "conflict_reason": skipped,
                  "suggestion": _suggestions,
-                 **_anchor_extra, **_origin_extra}
+                 **_origin_extra}
     elif gate_reason == QA_INFRA_ERROR_RETRY_REASON:
         reason = f"qa_verdict_infra_error_retry:{verdict_seq}"
         skipped = "qa_verdict_infra_error_retry"
@@ -1535,39 +1453,30 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "suggestion": _suggestions,
                  **_origin_extra}
     else:
-        reason = f"qa_verdict_head_aligned:{verdict_seq}"
-        skipped = "qa_verdict_head_aligned"
-        error_code = "A2A_QA_VERDICT_ALIGNED"
+        log.warning(f"A2A #5034: unrecognized qa verdict gate reason "
+                    f"reason={gate_reason or '-'} pr=#{pr_number} "
+                    f"verdict_seq={verdict_seq}; fail-closed")
+        reason = f"qa_verdict_gate_unknown:{gate_reason or '-'}:{verdict_seq}"
+        skipped = "unregistered_skip_reason"
+        error_code = "A2A_QA_VERDICT_GATE_UNKNOWN"
         detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
-                  f"verdict={gate.get('verdict') or ''} "
-                  f"head={verdict_head[:12]} live_head={live_head[:12]} "
-                  f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
-        criterion = ("最新 QA 结论为 pass，且 verdict 依据的 head "
-                     "(verdict_head) 与 PR 当前 live head 一致 → 该 head "
-                     "已审完，默认不再派发 coding 代码修复（aligned=true）；"
-                     "仅拒绝「代码修复去重」，编辑工序不在此列")
+                  f"gate_reason={gate_reason or '-'} action={kind or '-'}")
+        skip_message = ("coding dispatch blocked by an unrecognized qa_verdict "
+                        "gate reason; fail-closed, coding remediation was NOT "
+                        "dispatched.")
+        criterion = "未知 qa_verdict 门禁原因（fail-closed，不派发 coding）"
+        skip_retryable = False
+        _suggestions = []
         extra = {"existing_seq": 0,
                  "pr_number": str(pr_number or ""),
                  "verdict_seq": verdict_seq,
-                 "verdict": gate.get("verdict") or "",
-                 "head_sha": verdict_head,
-                 "verdict_head": verdict_head,
-                 "pr_live_head": live_head,
-                 "aligned": True,
+                 "gate_reason": gate_reason,
                  "criterion": criterion,
-                 "force": _force_guide,
-                 "procedure_hint": _procedure_hint,
                  "conflict_reason": skipped,
-                 "suggestion": _suggestions,
-                 **_anchor_extra, **_origin_extra}
-    if gate_reason in (QA_INFRA_ERROR_RETRY_REASON, REASON_VERDICT_INCONCLUSIVE):
-        message = skip_message
-    else:
-        message = (f"{reason} — {criterion}. "
-                   f"工序放行：{_procedure_hint}. "
-                   f"重锚自愈：{_reanchor.get('switch')}（{_reanchor.get('placement')}）。 "
-                   f"确需重派：{_force_guide.get('switch')}（{_force_guide.get('placement')}），"
-                   f"仅越过派发去重门禁，不改 QA 结论、不修复真实 head 不一致，越界写审计留痕。")
+                 "suggestion": [],
+                 **_origin_extra}
+    message = skip_message
+    if kind == "dedupe":
         extra["error"] = message
     record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
     try:
@@ -1577,7 +1486,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     log.info(f"A2A #5034: coding dispatch gated — issue=#{issue_number} "
              f"agent={agent_name} pr=#{pr_number} reason={reason} "
              f"verdict_issue=#{verdict_issue or '-'} verdict_at={verdict_at or '-'}")
-    _qa_verdict_dup = skipped in ("qa_verdict_duplicate", "qa_verdict_head_aligned")
+    _qa_verdict_dup = skipped == "qa_verdict_duplicate"
     _extra_qv = dict(extra or {})
     if _qa_verdict_dup:
         _extra_qv["duplicated"] = True
@@ -1981,7 +1890,7 @@ _A2A_NON_RETRYABLE_SKIPS = {
     "issue_closed_prematurely", "repo_mismatch",
     "pr_subscription_a2a_disabled",
     "sre_subscribed", "forward_skip_rejected", "already_taken_over",
-    "qa_verdict_duplicate", "qa_verdict_head_aligned",
+    "qa_verdict_duplicate",
     "issue_sync_already_handed_off",
 }
 """这些跳过原因需修正目标/单号/权限后才能重试，直接重试无意义。"""

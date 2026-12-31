@@ -5720,6 +5720,7 @@ async def clarify_reply_core(repo_key: str, issue_number: int, conv_id: str,
 async def upload_issue_attachment(issue_id: int, file: UploadFile = File(...),
                                   user: dict = Depends(require_no_session_token)):
     from src.domains.runtime.issues_center import (_attach_save, _ATTACH_ALL_EXTS, _ATTACH_MAX_SIZE)
+    from src.domains.runtime.storage.upload_guard import validate_upload
     from src.kernel.repo_key import split_owner_repo
     with runtime_read(_rt_db) as c:
         c.execute("SELECT repo_key, issue_number FROM issue WHERE id=?", (issue_id,))
@@ -5729,12 +5730,9 @@ async def upload_issue_attachment(issue_id: int, file: UploadFile = File(...),
     repo_key, issue_number = row[0], row[1]
     owner, rname = split_owner_repo(repo_key)
     original_name = file.filename or "unnamed"
-    ext = os.path.splitext(original_name)[1].lower()
-    if ext not in _ATTACH_ALL_EXTS:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": f"不支持的文件类型: {ext}"})
     content = await file.read()
-    if len(content) > _ATTACH_MAX_SIZE:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": f"文件大小超过 {_ATTACH_MAX_SIZE // (1024 * 1024)}MB 限制"})
+    ext = validate_upload(original_name, file.content_type, content,
+                          _ATTACH_ALL_EXTS, max_size=_ATTACH_MAX_SIZE)
     import uuid
     safe_name = f"{uuid.uuid4().hex}{ext}"
     dir_name = str(issue_number) if issue_number else "pending"
@@ -5859,6 +5857,7 @@ async def pre_upload_attachment(file: UploadFile = File(...),
     """创建 Issue 前的临时附件上传。文件存到 pending 目录，创建时按 safe_name 列表精确关联。"""
     from src.domains.runtime.routes.repo_access import require_repo_access
     from src.domains.runtime.routes.tasks import _attach_save, _ATTACH_ALL_EXTS, _ATTACH_MAX_SIZE
+    from src.domains.runtime.storage.upload_guard import validate_upload
     from src.kernel.repo_key import to_repo_key, split_owner_repo
     rk = to_repo_key(repo_key)
     if not rk:
@@ -5866,12 +5865,9 @@ async def pre_upload_attachment(file: UploadFile = File(...),
     require_repo_access(user, rk)
     owner, rname = split_owner_repo(rk)
     original_name = file.filename or "unnamed"
-    ext = os.path.splitext(original_name)[1].lower()
-    if ext not in _ATTACH_ALL_EXTS:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": f"不支持的文件类型: {ext}"})
     content = await file.read()
-    if len(content) > _ATTACH_MAX_SIZE:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": f"文件大小超过 {_ATTACH_MAX_SIZE // (1024 * 1024)}MB 限制"})
+    ext = validate_upload(original_name, file.content_type, content,
+                          _ATTACH_ALL_EXTS, max_size=_ATTACH_MAX_SIZE)
     import uuid
     safe_name = f"{uuid.uuid4().hex}{ext}"
     url = _attach_save(owner, rname, "pending", safe_name, content)

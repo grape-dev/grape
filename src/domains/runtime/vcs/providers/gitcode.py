@@ -3,6 +3,15 @@ from . import base
 
 API_BASE = "https://gitcode.com/api/v5"
 
+COMMIT_DETAIL_PARAMS = {"show_diff": "true"}
+
+# 来源=厂商 API 文档（五源②）：show_diff=true 时 files 字段至多 100 个变更文件名；
+# 本地存档 docs/new-version/gitcode-api-guidance.md；
+# https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-commits-sha
+COMMIT_FILES_UPSTREAM_CAP = 100
+
+COMMIT_DETAIL_FALLBACK_COMPARE = True
+
 def request(method, url, token, body=None, timeout=None):
     from src.domains.mgmt.public import gitcode_req, gitcode_req_form
     _body = None if method == "GET" or body is None else body

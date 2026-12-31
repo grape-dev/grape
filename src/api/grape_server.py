@@ -153,6 +153,8 @@ async def lifespan(app: FastAPI):
     global im_engine
     global bot_manager
     from src.kernel.config import log
+    from src.domains.runtime.storage.worker_package_obs import validate_startup_config
+    validate_startup_config()
 
     try:
         from src.kernel.profiling import configure_from_env as _configure_profile

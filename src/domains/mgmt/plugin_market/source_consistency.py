@@ -7,7 +7,9 @@ import os
 import re
 import urllib.parse
 import zipfile
+from dataclasses import dataclass
 
+from src.kernel import archive_limits
 from src.kernel.config import log
 
 HASH_EXCLUDE_DIRS = ("__pycache__", ".git")
@@ -27,6 +29,14 @@ _GITCODE_API_TIMEOUT_SEC = 30
 _GITHUB_API_TIMEOUT_SEC = 30
 _ARCHIVE_TIMEOUT_SEC = 60
 _MIN_ARCHIVE_BYTES = 100
+SOURCE_ARCHIVE_ALLOWED_REDIRECT_HOSTS = frozenset({
+    "raw.gitcode.com", "gitcode.com",
+    "api.github.com", "codeload.github.com", "github.com",
+})
+# 来源=五源登记：<undecided: 缺流式读取分块大小对内存峰值与吞吐影响的实测>；
+# 待决策占位，登记见 docs/issue-8155/pending-values.md；沿用 safe_zip._READ_CHUNK /
+# source_fetch._READ_CHUNK_BYTES 的 64 KiB 流式步长惯例，只影响读取粒度，不改变限额判定。
+_ARCHIVE_STREAM_CHUNK_BYTES = 64 * 1024
 
 def is_commit_sha40(value: str) -> bool:
     return bool(_SHA40_RE.match((value or "").strip()))
@@ -180,8 +190,102 @@ def _gitcode_v5_get(path: str, token: str) -> dict:
     return resp.json() if resp.text.strip() else {}
 
 
-def _download_gitcode_archive(owner: str, repo: str, branch: str, token: str) -> bytes:
+@dataclass(frozen=True)
+class _DownloadLimits:
+    max_bytes: int
+    max_redirects: int
+    allowed_hosts: frozenset
+    stream_chunk_bytes: int = _ARCHIVE_STREAM_CHUNK_BYTES
+
+
+def _require_positive_int(name: str, value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise RuntimeError(f"来源仓归档防护配置非法：{name} 必须为正整数")
+    return value
+
+
+def _require_allowed_hosts(hosts) -> set:
+    if not isinstance(hosts, (set, frozenset, list, tuple)) or not hosts:
+        raise RuntimeError("来源仓归档防护配置非法：SOURCE_ARCHIVE_ALLOWED_REDIRECT_HOSTS 必须为非空主机集合")
+    normalized = set()
+    for host in hosts:
+        if not isinstance(host, str) or not host.strip():
+            raise RuntimeError("来源仓归档防护配置非法：重定向白名单主机必须为非空字符串")
+        normalized.add(host.strip().lower())
+    return normalized
+
+
+def _load_download_limits() -> _DownloadLimits:
+    return _DownloadLimits(
+        max_bytes=_require_positive_int(
+            "TARBALL_MAX_DOWNLOAD_BYTES", archive_limits.TARBALL_MAX_DOWNLOAD_BYTES),
+        max_redirects=_require_positive_int(
+            "TARBALL_MAX_REDIRECTS", archive_limits.TARBALL_MAX_REDIRECTS),
+        allowed_hosts=frozenset(_require_allowed_hosts(
+            SOURCE_ARCHIVE_ALLOWED_REDIRECT_HOSTS)),
+    )
+
+
+def _resolve_redirect(current_url: str, current_headers: dict, resp,
+                      limits: _DownloadLimits, redirects: int) -> tuple:
+    if redirects >= limits.max_redirects:
+        raise RuntimeError(f"来源仓归档重定向次数超过上限（{limits.max_redirects}）")
+    location = (resp.headers.get("Location")
+                or resp.headers.get("location") or "").strip()
+    if not location:
+        raise RuntimeError("来源仓归档重定向缺少目标地址")
+    target = urllib.parse.urljoin(current_url, location)
+    parsed = urllib.parse.urlparse(target)
+    if parsed.scheme != "https":
+        raise RuntimeError("来源仓归档重定向目标必须为 https 协议")
+    host = (parsed.hostname or "").lower()
+    if host not in limits.allowed_hosts:
+        raise RuntimeError(f"来源仓归档重定向目标主机不在白名单内: {host}")
+    next_headers = current_headers
+    current_host = (urllib.parse.urlparse(current_url).hostname or "").lower()
+    if host != current_host:
+        next_headers = {
+            k: v for k, v in current_headers.items()
+            if k.lower() != "authorization"}
+    return target, next_headers
+
+
+def _read_limited_archive_body(resp, limits: _DownloadLimits) -> bytes:
+    buf = bytearray()
+    for chunk in resp.iter_content(chunk_size=limits.stream_chunk_bytes):
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > limits.max_bytes:
+            raise RuntimeError(
+                f"来源仓归档超过下载大小上限（{limits.max_bytes} 字节）")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _download_archive_bytes(url: str, headers: dict, timeout: int) -> bytes:
     import requests
+    limits = _load_download_limits()
+    current_url = url
+    current_headers = dict(headers)
+    redirects = 0
+    while True:
+        resp = requests.get(current_url, headers=current_headers, timeout=timeout,
+                            stream=True, allow_redirects=False)
+        try:
+            if resp.is_redirect:
+                current_url, current_headers = _resolve_redirect(
+                    current_url, current_headers, resp, limits, redirects)
+                redirects += 1
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"下载来源仓归档失败（{resp.status_code}）: {current_url}")
+            return _read_limited_archive_body(resp, limits)
+        finally:
+            resp.close()
+
+
+def _download_gitcode_archive(owner: str, repo: str, branch: str, token: str) -> bytes:
     headers = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -189,14 +293,11 @@ def _download_gitcode_archive(owner: str, repo: str, branch: str, token: str) ->
            f"/{urllib.parse.quote(repo, safe='')}"
            f"/archive/refs/heads/{urllib.parse.quote(branch, safe='')}.zip")
     log.info(f"gitcode archive download: {url} (timeout={_ARCHIVE_TIMEOUT_SEC}s)")
-    resp = requests.get(url, headers=headers, timeout=_ARCHIVE_TIMEOUT_SEC, allow_redirects=True)
-    if resp.status_code >= 400:
-        log.warning(f"gitcode archive download failed: HTTP {resp.status_code} {url}")
-        raise RuntimeError(f"下载来源仓归档失败（{resp.status_code}）: {url}")
-    if len(resp.content or b"") < _MIN_ARCHIVE_BYTES:
-        log.warning(f"gitcode archive suspiciously small: {len(resp.content or b'')} bytes {url}")
+    raw = _download_archive_bytes(url, headers, _ARCHIVE_TIMEOUT_SEC)
+    if len(raw) < _MIN_ARCHIVE_BYTES:
+        log.warning(f"gitcode archive suspiciously small: {len(raw)} bytes {url}")
         raise RuntimeError("来源仓归档为空或过小")
-    return resp.content
+    return raw
 
 
 def _github_head(owner: str, repo: str, token: str, branch: str = "") -> tuple:
@@ -228,7 +329,6 @@ def _github_head(owner: str, repo: str, token: str, branch: str = "") -> tuple:
 
 
 def _download_github_archive(owner: str, repo: str, ref: str, token: str) -> bytes:
-    import requests
     headers = {"Accept": "application/vnd.github+json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -236,31 +336,63 @@ def _download_github_archive(owner: str, repo: str, ref: str, token: str) -> byt
            f"/{urllib.parse.quote(repo, safe='')}"
            f"/zipball/{urllib.parse.quote(ref, safe='')}")
     log.info(f"github archive download: {url} (timeout={_ARCHIVE_TIMEOUT_SEC}s)")
-    resp = requests.get(url, headers=headers, timeout=_ARCHIVE_TIMEOUT_SEC, allow_redirects=True)
-    if resp.status_code >= 400:
-        log.warning(f"github archive download failed: HTTP {resp.status_code} {url}")
-        raise RuntimeError(f"下载来源仓归档失败（{resp.status_code}）: {url}")
-    if len(resp.content or b"") < _MIN_ARCHIVE_BYTES:
-        log.warning(f"github archive suspiciously small: {len(resp.content or b'')} bytes")
+    raw = _download_archive_bytes(url, headers, _ARCHIVE_TIMEOUT_SEC)
+    if len(raw) < _MIN_ARCHIVE_BYTES:
+        log.warning(f"github archive suspiciously small: {len(raw)} bytes")
         raise RuntimeError("来源仓归档为空或过小")
-    return resp.content
+    return raw
+
+
+def _read_zip_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo,
+                    max_file_bytes: int, max_total_bytes: int,
+                    total_read: int) -> bytes:
+    buf = bytearray()
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(_ARCHIVE_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            size = len(buf) + len(chunk)
+            if size > max_file_bytes:
+                raise RuntimeError(
+                    f"来源仓归档单文件超过解压大小上限（{max_file_bytes} 字节）: "
+                    f"{info.filename}")
+            if total_read + size > max_total_bytes:
+                raise RuntimeError(
+                    f"来源仓归档累计解压大小超过上限（{max_total_bytes} 字节）")
+            buf.extend(chunk)
+    return bytes(buf)
 
 
 def _archive_tree(archive: bytes) -> dict:
+    max_entries = _require_positive_int(
+        "TARBALL_MAX_MEMBERS", archive_limits.TARBALL_MAX_MEMBERS)
+    max_total_bytes = _require_positive_int(
+        "TARBALL_MAX_EXTRACT_BYTES", archive_limits.TARBALL_MAX_EXTRACT_BYTES)
+    max_file_bytes = max_total_bytes
     files: dict[str, bytes] = {}
     with zipfile.ZipFile(io.BytesIO(archive), "r") as zf:
-        names = [n for n in zf.namelist() if not n.endswith("/")]
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise RuntimeError(
+                f"来源仓归档条目数超过上限（{max_entries}）")
+        file_infos = [info for info in infos if not info.filename.endswith("/")]
+        names = [info.filename for info in file_infos]
         if not names:
             raise RuntimeError("来源仓归档中无文件")
         prefix = ""
         firsts = {n.split("/", 1)[0] for n in names if "/" in n}
         if len(firsts) == 1 and all("/" in n for n in names):
             prefix = firsts.pop() + "/"
-        for name in names:
+        total_read = 0
+        for info in file_infos:
+            name = info.filename
             rel = name[len(prefix):] if prefix and name.startswith(prefix) else name
             if not rel or _is_path_junk(rel):
                 continue
-            files[rel] = zf.read(name)
+            data = _read_zip_entry(zf, info, max_file_bytes, max_total_bytes, total_read)
+            total_read += len(data)
+            files[rel] = data
     return files
 
 

@@ -178,7 +178,8 @@ class StorageBackend(ABC):
     def temporary_url(self, key: str, expires: int = 300) -> str:
         pass
 
-    def list_objects_with_meta(self, prefix: str, cursor: str = "", limit: int = 1000) -> tuple[list[dict], str | None]:
+    def list_objects_with_meta(self, prefix: str, cursor: str = "", limit: int = 1000,
+                               raise_on_error: bool = False) -> tuple[list[dict], str | None]:
         keys = self.list_keys(prefix)
         items = [{"key": k, "size": 0, "last_modified": ""} for k in keys]
         return items, None

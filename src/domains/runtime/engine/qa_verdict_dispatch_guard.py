@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 
 from src.api.pipeline_constants import (
-    NO_CODE_CHANGE_RE as _NO_CODE_CHANGE_RE,
     QA_INFRA_ERROR_RETRY_REASON,
     QA_VERDICT_INFRA_ERROR,
     QA_VERDICT_PASS_WITH_MUSTFIX,
@@ -14,36 +13,9 @@ from src.kernel.issue_ident import normalize_issue_ident
 from src.kernel.pr_scope import normalize_pr_number
 from src.kernel.sha_snapshot import MIN_SHA_LEN as _MIN_SHA_LEN
 
-REASON_VERDICT_ALIGNED = "qa_verdict_head_aligned"
 REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
-REASON_PROCEDURE_DISPATCH = "qa_verdict_procedure_dispatch"
-REASON_VERDICT_SUPERSEDED = "qa_verdict_superseded_dispatch"
 REASON_VERDICT_MUSTFIX_UNRESOLVED = "qa_verdict_mustfix_unresolved"
 REASON_VERDICT_MUSTFIX_DUPLICATE = "qa_verdict_mustfix_duplicate"
-# Issue #7686：QA pass 且 head 对齐时，基线侧证据（base sha 前进 / mergeable 或
-# conflict_passed 变为 false）变化 → 视为新证据，放行一次冲突同步派发。
-REASON_BASELINE_EVIDENCE_CHANGED = "qa_verdict_baseline_changed_dispatch"
-# 同一基线侧证据（pr + head + base sha + mergeable + conflict_passed）已派发过 →
-# 幂等去重，避免基线证据重复触发无限冲突同步。
-REASON_BASELINE_EVIDENCE_DUPLICATE = "qa_verdict_baseline_evidence_duplicate"
-
-_PROCEDURE_INTENT_FIELDS = (
-    "task_kind", "task_type", "intent", "dispatch_intent", "change_kind",
-    "_dispatch_intent",
-)
-_PROCEDURE_INTENT_VALUES = frozenset({
-    "procedure", "ops", "operation", "housekeeping", "maintenance",
-    "rebase", "squash", "no_code_change", "no-code-change",
-    "baseline_sync", "git_housekeeping",
-})
-_PROCEDURE_TEXT_FIELDS = (
-    "context", "message", "summary", "description", "intent_text",
-)
-_PROCEDURE_OP_RE = re.compile(
-    r"\b(?:rebase|squash|baseline[ _-]?sync|merge[ _-]?baseline|housekeeping)\b"
-    r"|变基|压合|压栈|合并基线|基线同步|纯工序|工序类|流程类|门禁维护",
-    re.IGNORECASE,
-)
 REASON_INFRA_ERROR_RETRY = QA_INFRA_ERROR_RETRY_REASON
 REASON_POLICY_BLOCKED = "qa_policy_blocked"
 REASON_VERDICT_INCONCLUSIVE = "qa_verdict_inconclusive"
@@ -103,19 +75,6 @@ _REVIEWED_HEAD_TEXT_RE = re.compile(
     re.IGNORECASE)
 _LIVE_HEAD_ATTEMPTS = 3
 
-_DISPATCH_HEAD_ANCHOR_FIELDS = (
-    "_worktree_head_sha", "worktree_head_sha",
-    "head_sha", "_head_sha",
-    "delivery_sha", "_delivery_sha",
-)
-_ADOPTED_TIP_FIELDS = ("adopted_tip_sha", "_adopted_tip_sha",
-                       "adopted_tip", "_adopted_tip")
-_PUSHED_COMMIT_FIELDS = ("pushed_commit_sha", "_pushed_commit_sha",
-                         "pushed_commit", "_pushed_commit")
-
-REASON_HEAD_ANCHOR_ALIGNED = "head_anchor_aligned_reanchor"
-REASON_HEAD_ANCHOR_MISMATCH = "head_anchor_mismatch_fail_open"
-REANCHOR_FIELD = "head_sha"
 
 
 def _normalize_pr(pr_number) -> str:
@@ -314,26 +273,6 @@ def event_round(payload: dict, idempotency_key: str = "",
     return extract_round_from_text(result, summary)
 
 
-def _first_sha_field(payload: dict, fields) -> tuple[str, str]:
-    if not isinstance(payload, dict):
-        return "", ""
-    for key in fields:
-        val = str(payload.get(key) or "").strip().lower()
-        if len(val) >= _MIN_SHA_LEN:
-            return val, key
-    return "", ""
-
-
-def dispatch_head_anchor(payload: dict) -> tuple[str, str]:
-    return _first_sha_field(payload, _DISPATCH_HEAD_ANCHOR_FIELDS)
-
-
-def diagnostic_transfer_shas(payload: dict) -> dict:
-    adopted, _ = _first_sha_field(payload, _ADOPTED_TIP_FIELDS)
-    pushed, _ = _first_sha_field(payload, _PUSHED_COMMIT_FIELDS)
-    return {"adopted_tip_sha": adopted, "pushed_commit_sha": pushed}
-
-
 def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
     if not isinstance(payload, dict):
         return "", ""
@@ -463,83 +402,6 @@ def resolve_live_pr_head(repo_key: str, pr_number) -> tuple[str, str]:
         return "", f"pr_query_failed: {e}"
 
 
-def _tri_bool(value):
-    """把基线证据布尔归一为 True/False/None（未知），None 表示证据不可得。"""
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return None
-    text = str(value).strip().lower()
-    if text in ("true", "1", "yes"):
-        return True
-    if text in ("false", "0", "no"):
-        return False
-    return None
-
-
-def resolve_live_pr_baseline(repo_key: str, pr_number) -> dict:
-    """读取 PR 当前基线侧证据（Issue #7686）。
-
-    返回 ``{head_sha, base_sha, mergeable, conflict_passed, reason}``；任一字段缺失
-    保持空串/None，由判定侧按「证据不可得则保守拦截」处理，绝不 fail-open。
-    """
-    try:
-        from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
-
-        out = resolve_pr_head_from_api(
-            repo_key, pr_number, attempts=_LIVE_HEAD_ATTEMPTS, with_base=True) or {}
-        return {
-            "head_sha": str(out.get("sha") or "").strip(),
-            "base_sha": str(out.get("base_sha") or "").strip(),
-            "mergeable": _tri_bool(out.get("mergeable")),
-            "conflict_passed": _tri_bool(out.get("conflict_passed")),
-            "reason": str(out.get("reason") or ""),
-        }
-    except Exception as e:
-        log.warning(f"qa verdict guard: live pr baseline read failed "
-                    f"({repo_key}/#{pr_number}): {e}")
-        return {"head_sha": "", "base_sha": "", "mergeable": None,
-                "conflict_passed": None, "reason": f"baseline_query_failed: {e}"}
-
-
-def baseline_change_evidence(verdict_base_sha: str, live_base_sha: str,
-                             mergeable, conflict_passed) -> str:
-    """归一基线侧变化证据；无变化或证据全不可得返回空串。
-
-    变化判据与 Issue #7686 一致：base sha 前进（相对 verdict 快照），或
-    ``mergeable`` / ``conflict_passed`` 变为 false。三者皆缺失视为证据不可得，
-    调用方据此保持原「head 对齐」拦截，不做 fail-open 放行。
-    """
-    evidence = []
-    _vbase = str(verdict_base_sha or "").strip()
-    _lbase = str(live_base_sha or "").strip()
-    if _vbase and _lbase and not _sha_aligned(_vbase, _lbase):
-        evidence.append("base_sha_advanced")
-    if mergeable is False:
-        evidence.append("mergeable_false")
-    if conflict_passed is False:
-        evidence.append("conflict_passed_false")
-    return ",".join(evidence)
-
-
-def build_baseline_changed_context(verdict_info: dict, live_head: str,
-                                   live_base_sha: str, evidence: str,
-                                   mergeable, conflict_passed) -> str:
-    """冲突同步派发交给 coding 的基线证据上下文（供回执审计与复现）。"""
-    info = verdict_info or {}
-    parts = [
-        f"PR #{info.get('pr_number') or ''} QA verdict={info.get('verdict') or ''} "
-        f"(seq={info.get('seq') or 0}) head 未变（head_sha={live_head or '-'}），"
-        f"但基线侧证据变化（{evidence or '-'}）。",
-        f"verdict_base_sha={info.get('base_sha') or '-'} "
-        f"live_base_sha={live_base_sha or '-'} "
-        f"mergeable={mergeable if mergeable is not None else '-'} "
-        f"conflict_passed={conflict_passed if conflict_passed is not None else '-'}。",
-        "请按当前基线做一次冲突/基线同步（rebase/merge），无需重新走代码审查修复。",
-    ]
-    return "\n".join(parts)
-
-
 def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
                                original_context: str = "") -> str:
     info = verdict_info or {}
@@ -568,116 +430,6 @@ def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
     return "\n".join(parts)
 
 
-def _conclusion_text_of(event: dict) -> str:
-    structured = event.get("structured")
-    if isinstance(structured, dict):
-        _c = str(structured.get("conclusion") or "").strip()
-        if _c:
-            return _c
-    return str(event.get("result") or "").strip()
-
-
-def _created_at_not_earlier(new_value, old_value) -> bool:
-    if not (new_value and old_value):
-        return True
-    try:
-        from datetime import datetime
-
-        from src.kernel.time_utils import normalize_event_time
-
-        def _parse(raw):
-            return datetime.fromisoformat(
-                str(normalize_event_time(raw)).replace("Z", "+00:00").replace(" ", "T"))
-
-        return _parse(new_value) >= _parse(old_value)
-    except Exception:
-        return True
-
-
-def newer_conclusion_overriding_pass(repo_key: str, pr_number, anchor: dict,
-                                     live_head: str) -> dict:
-    from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
-    from src.domains.runtime.event_store import find_qa_events_after_seq_by_pr
-
-    events = find_qa_events_after_seq_by_pr(
-        repo_key, pr_number, int(anchor.get("seq") or 0))
-    if not events:
-        return {}
-    newest = events[0]
-    payload = newest.get("payload") or {}
-    result = newest.get("result") or ""
-    summary = newest.get("summary") or ""
-    structured = newest.get("structured")
-    head = _event_head_sha(payload, result, summary)
-    if not head or not _sha_aligned(head, live_head):
-        return {}
-    if not _created_at_not_earlier(newest.get("created_at"), anchor.get("created_at")):
-        return {}
-    _eval = evaluate_qa_conclusion(
-        newest.get("status") or "", result, structured,
-        failure_info=newest.get("failure_info"),
-        exit_code=newest.get("exit_code"), duration=newest.get("duration"))
-    verdict = str(_eval.get("verdict") or "unknown")
-    if verdict not in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX, "fail"):
-        return {}
-    conclusion = _conclusion_text_of(newest)
-    required = int(_eval.get("mustfix_unresolved") or 0)
-    if required <= 0:
-        required = count_unresolved_required(conclusion)
-    if verdict == "pass" and required <= 0:
-        return {}
-    return {"seq": int(newest.get("seq") or 0),
-            "verdict": verdict,
-            "head_sha": head,
-            "created_at": str(newest.get("created_at") or ""),
-            "issue_number": _payload_issue_number(payload),
-            "pr_number": _normalize_pr(pr_number),
-            "conclusion": conclusion,
-            "required_count": required,
-            "mustfix_unresolved": required,
-            "mustfix_summary": str(_eval.get("mustfix_summary") or "")}
-
-
-def build_superseded_coding_context(new_info: dict, anchor: dict,
-                                    live_head: str = "") -> str:
-    info = new_info or {}
-    old = anchor or {}
-    seq = int(info.get("seq") or 0)
-    verdict = str(info.get("verdict") or "unknown")
-    head = str(info.get("head_sha") or "")
-    conclusion = str(info.get("conclusion") or "").strip()
-    required = int(info.get("required_count") or 0)
-    parts = [f"PR #{info.get('pr_number') or ''} QA 复审新结论覆盖前次 pass"
-             f"（旧 pass seq={int(old.get('seq') or 0)} "
-             f"head_sha={str(old.get('head_sha') or '') or '-'}；"
-             f"新结论 seq={seq} verdict={verdict} "
-             f"head_sha={head or live_head or '-'}）：{conclusion}"]
-    if required > 0:
-        parts.append(f"新结论含未解决 Required {required} 项，请按上述条目完成整改。")
-    return "\n".join(parts)
-
-
-def detect_procedure_intent(dispatch_payload: dict) -> str:
-    if not isinstance(dispatch_payload, dict):
-        return ""
-    for key in _PROCEDURE_INTENT_FIELDS:
-        val = str(dispatch_payload.get(key) or "").strip().lower()
-        if val.replace("-", "_") in _PROCEDURE_INTENT_VALUES:
-            return f"explicit:{key}={val}"
-    for key in ("no_code_change", "no_code_changes"):
-        if dispatch_payload.get(key) is True:
-            return f"explicit:{key}"
-    for key in ("code_changes", "changes_code", "code_changed"):
-        val = dispatch_payload.get(key)
-        if val is False or str(val or "").strip().lower() in ("false", "no", "0"):
-            return f"explicit:{key}=false"
-    text = "\n".join(str(dispatch_payload.get(k) or "")
-                     for k in _PROCEDURE_TEXT_FIELDS)
-    if text and _NO_CODE_CHANGE_RE.search(text) and _PROCEDURE_OP_RE.search(text):
-        return "text:no_code_change+procedure"
-    return ""
-
-
 def evaluate_coding_dispatch(repo_key: str, pr_number,
                              dispatch_payload: dict | None = None) -> dict:
     out = _evaluate_coding_dispatch_impl(repo_key, pr_number, dispatch_payload)
@@ -689,18 +441,11 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                                    dispatch_payload: dict | None = None) -> dict:
     out = {"action": "allow", "verdict": "", "verdict_seq": 0,
            "verdict_head_sha": "", "live_head_sha": "", "existing_seq": 0,
-           "fresh_context": "", "procedure_intent": "", "reason": "",
-           "skipped": "", "verdict_issue_number": "", "verdict_created_at": "",
+           "fresh_context": "", "reason": "", "skipped": "",
+           "verdict_issue_number": "", "verdict_created_at": "",
            "infra_cause": "", "infra_signal": "", "infra_duration": None,
            "infra_reason_code": "",
-           "head_anchor_sha": "", "head_anchor_source": "",
-           "compared_head_sha": "", "compared_live_head_sha": "",
-           "adopted_tip_sha": "", "pushed_commit_sha": "",
-           "previous_verdict_seq": 0, "previous_verdict_head_sha": "",
-           "new_required_count": 0, "reanchor_field": "",
-           "mustfix_unresolved": 0, "mustfix_summary": "", "verdict_round": 0,
-           "verdict_base_sha": "", "live_base_sha": "",
-           "mergeable": None, "conflict_passed": None, "baseline_evidence": ""}
+           "mustfix_unresolved": 0, "mustfix_summary": "", "verdict_round": 0}
     _pr = _normalize_pr(pr_number)
     _payload = dispatch_payload or {}
     _issue = _payload_issue_number(_payload)
@@ -708,7 +453,7 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
         out["skipped"] = "no_pr"
         log.info(f"qa verdict guard: skipped=no_pr (repo={repo_key or '-'} "
                  f"issue=#{_issue or '-'} pr={str(pr_number or '') or '-'}); "
-                 f"issue-level dispatch bypasses QA verdict alignment")
+                 f"issue-level dispatch bypasses QA verdict checks")
         return out
     if not repo_key:
         out["skipped"] = "no_repo"
@@ -722,7 +467,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
         out.update(verdict=info.get("verdict") or "",
                    verdict_seq=int(info.get("seq") or 0),
                    verdict_head_sha=info.get("head_sha") or "",
-                   verdict_base_sha=info.get("base_sha") or "",
                    verdict_issue_number=info.get("issue_number") or _issue,
                    verdict_created_at=info.get("created_at") or "",
                    mustfix_unresolved=int(info.get("mustfix_unresolved") or 0),
@@ -785,34 +529,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                         f"fail-open dispatch")
             out["reason"] = "live_head_unresolved_fail_open"
             return out
-        _payload = dispatch_payload or {}
-        anchor_sha, anchor_src = dispatch_head_anchor(_payload)
-        transfer = diagnostic_transfer_shas(_payload)
-        out.update(head_anchor_sha=anchor_sha, head_anchor_source=anchor_src,
-                   adopted_tip_sha=transfer["adopted_tip_sha"],
-                   pushed_commit_sha=transfer["pushed_commit_sha"],
-                   reanchor_field=REANCHOR_FIELD)
-        if anchor_sha:
-            out.update(compared_head_sha=anchor_sha,
-                       compared_live_head_sha=live_sha)
-            if verdict == "pass" and not _has_mustfix:
-                if _sha_aligned(anchor_sha, live_sha):
-                    out["reason"] = REASON_HEAD_ANCHOR_ALIGNED
-                    log.info(f"qa verdict guard: explicit head anchor aligned pr=#{_pr} "
-                             f"anchor={anchor_sha[:12]} source={anchor_src} "
-                             f"live_head={live_sha[:12]}; dispatch re-anchored")
-                else:
-                    out["reason"] = REASON_HEAD_ANCHOR_MISMATCH
-                    log.warning(
-                        f"qa verdict guard assertion: explicit head anchor mismatch pr=#{_pr} "
-                        f"anchor={anchor_sha[:12]} source={anchor_src} "
-                        f"live_head={live_sha[:12]} "
-                        f"adopted_tip={out['adopted_tip_sha'][:12] or '-'} "
-                        f"pushed_commit={out['pushed_commit_sha'][:12] or '-'}; "
-                        f"transfer anchors are diagnostic only, fail-open dispatch")
-                return out
-        out.update(compared_head_sha=out["verdict_head_sha"],
-                   compared_live_head_sha=live_sha)
         if not _sha_aligned(out["verdict_head_sha"], live_sha):
             log.info(f"qa verdict guard: head mismatch pr=#{_pr} "
                      f"verdict_head={out['verdict_head_sha'][:12]} "
@@ -839,118 +555,9 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                      f"head={out['verdict_head_sha'][:12]}")
             return out
         if verdict == "pass":
-            procedure = detect_procedure_intent(dispatch_payload or {})
-            if procedure:
-                out["procedure_intent"] = procedure
-                out["reason"] = REASON_PROCEDURE_DISPATCH
-                log.info(f"qa verdict guard: procedure dispatch allowed pr=#{_pr} "
-                         f"verdict_seq={out['verdict_seq']} intent={procedure}")
-                return out
-            _anchor = {"seq": out["verdict_seq"],
-                       "head_sha": out["verdict_head_sha"],
-                       "created_at": out["verdict_created_at"]}
-            _newer = newer_conclusion_overriding_pass(
-                repo_key, _pr, _anchor, live_sha)
-            if _newer:
-                from src.domains.runtime.event_store import (
-                    find_coding_dispatch_for_qa_verdict,
-                )
-
-                _existing = find_coding_dispatch_for_qa_verdict(
-                    repo_key, _pr, _newer["seq"], _newer.get("head_sha") or "")
-                out.update(previous_verdict_seq=out["verdict_seq"],
-                           previous_verdict_head_sha=out["verdict_head_sha"],
-                           verdict=_newer.get("verdict") or "",
-                           verdict_seq=int(_newer.get("seq") or 0),
-                           verdict_head_sha=_newer.get("head_sha") or "",
-                           verdict_created_at=_newer.get("created_at") or "",
-                           verdict_issue_number=_newer.get("issue_number") or "",
-                           new_required_count=int(_newer.get("required_count") or 0),
-                           mustfix_unresolved=int(
-                               _newer.get("mustfix_unresolved") or 0),
-                           mustfix_summary=str(_newer.get("mustfix_summary") or ""),
-                           compared_head_sha=_newer.get("head_sha") or "",
-                           compared_live_head_sha=live_sha)
-                if _existing:
-                    out.update(action="dedupe",
-                               existing_seq=int(_existing.get("seq") or 0),
-                               reason=REASON_VERDICT_DUPLICATE)
-                    log.info(
-                        f"qa verdict guard: superseded verdict already dispatched "
-                        f"pr=#{_pr} verdict_seq={out['verdict_seq']} "
-                        f"existing_seq={out['existing_seq']}; dedupe")
-                    return out
-                out["fresh_context"] = build_superseded_coding_context(
-                    _newer, _anchor, live_sha)
-                out["reason"] = REASON_VERDICT_SUPERSEDED
-                log.info(
-                    f"qa verdict guard: new conclusion supersedes old pass "
-                    f"pr=#{_pr} old_seq={_anchor['seq']} "
-                    f"new_seq={out['verdict_seq']} "
-                    f"verdict={out['verdict']} "
-                    f"required={out['new_required_count']} "
-                    f"head={out['verdict_head_sha'][:12]}; allow dispatch")
-                return out
-            # Issue #7686：head 未变但基线侧证据变化（base sha 前进 / mergeable
-            # 或 conflict_passed 变为 false）→ 合法的冲突同步派发。证据不可得时
-            # 保持原 head 对齐拦截（保守，不 fail-open）。
-            _baseline = resolve_live_pr_baseline(repo_key, _pr)
-            _b_head = str(_baseline.get("head_sha") or "").strip()
-            _b_base = str(_baseline.get("base_sha") or "").strip()
-            _b_mergeable = _baseline.get("mergeable")
-            _b_conflict = _baseline.get("conflict_passed")
-            if _b_head and not _sha_aligned(_b_head, live_sha):
-                log.warning(f"qa verdict guard: baseline head mismatch pr=#{_pr} "
-                            f"baseline_head={_b_head[:12]} live_head={live_sha[:12]}; "
-                            f"ignore stale baseline evidence")
-                _b_base, _b_mergeable, _b_conflict = "", None, None
-            _evidence = baseline_change_evidence(
-                out["verdict_base_sha"], _b_base, _b_mergeable, _b_conflict)
-            out.update(live_base_sha=_b_base, mergeable=_b_mergeable,
-                       conflict_passed=_b_conflict, baseline_evidence=_evidence)
-            if _evidence:
-                from src.domains.runtime.event_store import (
-                    find_coding_dispatch_for_baseline_evidence,
-                )
-
-                _existing = find_coding_dispatch_for_baseline_evidence(
-                    repo_key, _pr, live_sha, _b_base, _b_mergeable, _b_conflict)
-                if _existing:
-                    out.update(action="dedupe",
-                               existing_seq=int(_existing.get("seq") or 0),
-                               reason=REASON_BASELINE_EVIDENCE_DUPLICATE)
-                    log.info(f"qa verdict guard: baseline evidence already "
-                             f"dispatched pr=#{_pr} head={live_sha[:12]} "
-                             f"base={_b_base[:12] or '-'} "
-                             f"mergeable={_b_mergeable} conflict={_b_conflict} "
-                             f"existing_seq={out['existing_seq']}; dedupe")
-                    return out
-                out["fresh_context"] = build_baseline_changed_context(
-                    info, live_sha, _b_base, _evidence,
-                    _b_mergeable, _b_conflict)
-                out["reason"] = REASON_BASELINE_EVIDENCE_CHANGED
-                log.info(f"qa verdict guard: baseline evidence changed "
-                         f"pr=#{_pr} verdict_seq={out['verdict_seq']} "
-                         f"head={live_sha[:12]} evidence={_evidence} "
-                         f"base={_b_base[:12] or '-'} "
-                         f"mergeable={_b_mergeable} conflict={_b_conflict}; "
-                         f"allow conflict sync dispatch")
-                return out
-            if not (_b_base or _b_mergeable is not None
-                    or _b_conflict is not None):
-                log.warning(f"qa verdict guard: baseline evidence unavailable "
-                            f"pr=#{_pr} ({_baseline.get('reason') or '-'}); "
-                            f"keep head-aligned dedupe")
-            out["action"] = "block"
-            out["reason"] = REASON_VERDICT_ALIGNED
-            log.warning(
-                f"qa verdict guard assertion: aligned head still rejected pr=#{_pr} "
-                f"verdict_seq={out['verdict_seq']} "
-                f"verdict_head={out['verdict_head_sha'][:12]} "
-                f"live_head={live_sha[:12]} anchor=- "
-                f"adopted_tip={out['adopted_tip_sha'][:12] or '-'} "
-                f"pushed_commit={out['pushed_commit_sha'][:12] or '-'}; "
-                f"reanchor via payload.{REANCHOR_FIELD} if the worktree tip is the PR head")
+            log.info(f"qa verdict guard: pass aligned dispatch allowed pr=#{_pr} "
+                     f"verdict_seq={out['verdict_seq']} "
+                     f"head={out['verdict_head_sha'][:12]}")
             return out
         from src.domains.runtime.event_store import find_coding_dispatch_for_qa_verdict
 

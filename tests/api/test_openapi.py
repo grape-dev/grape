@@ -242,6 +242,7 @@ EXPECTED_PUBLIC = {
     "get_identities_api_auth_identities_get": ("get", "/api/auth/identities"),
     "gitrepo_branches": ("get", "/api/git-repo/{owner}/{repo}/branches"),
     "gitrepo_commits": ("get", "/api/git-repo/{owner}/{repo}/commits"),
+    "gitrepo_compare": ("get", "/api/git-repo/{owner}/{repo}/compare"),
     "gitrepo_contents": ("get", "/api/git-repo/{owner}/{repo}/contents/{path}"),
     "gitrepo_contents_root": ("get", "/api/git-repo/{owner}/{repo}/contents"),
     "gitrepo_issues_close": ("post", "/api/git-repo/{owner}/{repo}/issues/{number}/close"),

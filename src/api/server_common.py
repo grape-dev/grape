@@ -50,7 +50,28 @@ __all__ = [
 ]
 
 
-class IssueAttachmentStaticFiles(StaticFiles):
+class SafeUploadStaticFiles(StaticFiles):
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        from src.domains.runtime.storage.upload_guard import (
+            apply_upload_security_headers)
+        return apply_upload_security_headers(response, path)
+
+
+class ProtectedFrontendStaticFiles(StaticFiles):
+
+    def lookup_path(self, path):
+        full_path, stat_result = super().lookup_path(path)
+        if full_path:
+            from src.domains.runtime.storage.upload_guard import (
+                is_protected_upload_path)
+            if is_protected_upload_path(full_path):
+                return "", None
+        return full_path, stat_result
+
+
+class IssueAttachmentStaticFiles(SafeUploadStaticFiles):
 
     async def get_response(self, path, scope):
         parts = str(path or "").strip("/").split("/")
@@ -66,7 +87,10 @@ class IssueAttachmentStaticFiles(StaticFiles):
                             f"{owner}/{repo}/{filename}: {e}")
                 target = None
             if target:
-                return RedirectResponse(target, status_code=302)
+                from src.domains.runtime.storage.upload_guard import (
+                    apply_upload_security_headers)
+                return apply_upload_security_headers(
+                    RedirectResponse(target, status_code=302), path)
         return await super().get_response(path, scope)
 
 
@@ -550,11 +574,14 @@ def attach_frontend(app: FastAPI) -> None:
     os.makedirs(_ISSUE_ATTACH_DIR, exist_ok=True)
     app.mount("/static/issue_attachments", IssueAttachmentStaticFiles(directory=_ISSUE_ATTACH_DIR), name="issue_attachments")
 
-    _COMMUNITY_UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "community_uploads")
-    os.makedirs(_COMMUNITY_UPLOAD_DIR, exist_ok=True)
-    app.mount("/static/community_uploads", StaticFiles(directory=_COMMUNITY_UPLOAD_DIR), name="community_uploads")
-
     _api_dir = os.path.dirname(os.path.abspath(__file__))
+    _COMMUNITY_UPLOAD_DIR = os.path.join(_api_dir, "data", "community_uploads")
+    os.makedirs(_COMMUNITY_UPLOAD_DIR, exist_ok=True)
+    app.mount("/static/community_uploads", SafeUploadStaticFiles(directory=_COMMUNITY_UPLOAD_DIR), name="community_uploads")
+
+    _UPLOADS_DIR = os.path.join(_api_dir, "frontend", "shell", "uploads")
+    os.makedirs(_UPLOADS_DIR, exist_ok=True)
+    app.mount("/static/uploads", SafeUploadStaticFiles(directory=_UPLOADS_DIR), name="uploads_static")
     from src.api.admin_page import serve_admin_page
     from src.api.frontend_assets import (
         resolve_frontend_static_dirs,
@@ -565,7 +592,7 @@ def attach_frontend(app: FastAPI) -> None:
     if os.path.isdir(STATIC_DIR):
         if STATIC_JS_DIR and not any(getattr(r, "name", None) == "static_js" for r in app.routes):
             app.mount("/static/js", StaticFiles(directory=STATIC_JS_DIR), name="static_js")
-        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+        app.mount("/static", ProtectedFrontendStaticFiles(directory=STATIC_DIR), name="static")
 
     _VUE_DIST_DIR = vue_dist_dir(_api_dir)
     if not os.path.isdir(_VUE_DIST_DIR):

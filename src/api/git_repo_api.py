@@ -4,8 +4,10 @@ import os
 import re
 import threading
 import time
+from dataclasses import dataclass, field, replace
 
 from src.kernel.user_ids import has_user_id
+from src.kernel.sha_snapshot import MIN_SHA_LEN as _CHECKS_MIN_SHA_LEN
 import urllib.parse
 import datetime as _dt
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -95,15 +97,17 @@ from src.domains.runtime.vcs.git_repo_support import (
     _authoritative_branch_tip,
     _branch_tip_single,
     _canonical_pull_file_status,
+    _compare_envelope_schema,
+    _compare_refs_payload,
     _cred_source_of,
     _ident_of,
     _is_labels_write,
     _is_permanent_upstream_status,
-    _iter_pull_file_dicts,
     _labels_write_403_error_code,
     _log_upstream_failure,
     _normalize_pull_files_diff,
     _observe_archived,
+    _project_pull_files_diff,
     _project_pull_files_status,
     _provider_branch_tip,
     _provider_module,
@@ -427,6 +431,14 @@ _SOURCE_ISSUE_FIELD_DESC = (
     "equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED."
 )
 
+_EXTERNAL_REVIEW_COMMENT_SOURCE = "external_review"
+_COMMENT_SOURCE_FIELD_DESC = (
+    "Optional origin of an Issue comment. Default empty keeps the existing behavior (non-chat "
+    "system replies are recorded for outbound echo suppression). Set `external_review` only "
+    "for external review input written as a user-level identity; bot-authored comments keep "
+    "the outbound ledger behavior and are not bypassed."
+)
+
 
 class PRCreateBody(BaseModel):
     title: str = ""
@@ -656,6 +668,12 @@ class CommentBody(BaseModel):
                              examples=["grape-dev/grape-skills"])
     source_issue: str = Field("", title="Source Issue number",
                               description=_SOURCE_ISSUE_FIELD_DESC, examples=["12042"])
+
+
+class IssueCommentCreateBody(CommentBody):
+    comment_source: str = Field("", title="Comment source",
+                                description=_COMMENT_SOURCE_FIELD_DESC,
+                                examples=["external_review"])
 
 
 def _normalize_labels(value: str | list[str] | None) -> list[str] | str:
@@ -1745,11 +1763,35 @@ def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
             degradation="把新增内容追加到正文尾部；重排/删改请人工执行。")
 
 
-def _agent_self_merge_denied(number) -> HTTPException:
+def _agent_self_merge_denied(number, *, pr_kind: str = "normal",
+                             reason: str = "self_merge_denied",
+                             base_ref: str = "", owner: str = "",
+                             repo: str = "") -> HTTPException:
+    _pr_kind = str(pr_kind or "normal")
+    _reason = str(reason or "self_merge_denied")
+    _repo = f"{owner}/{repo}" if owner and repo else ""
+    _flow = {
+        "mode": "independent_slot",
+        "action": "independent_slot_merge",
+        "pr_number": number,
+        "repository": _repo,
+        "target_branch": str(base_ref or ""),
+        "pr_kind": _pr_kind,
+        "reason": _reason,
+        "steps": [
+            "将合并动作交给同一 Issue 链路上未创建该 PR 的独立棒位任务（qa/sre 或维护者）",
+            f"独立棒位任务核验 PR #{number} 的归属、目标分支与变更后执行 pulls merge",
+            "维护者兜底：在仓库 PR 页面人工确认并合并",
+        ],
+    }
     return _agent_write_error(
         "agent_self_merge_denied",
         f"PR #{number} 由当前任务创建，同一任务不得合并自己产出的 PR（禁止自审自合）。"
         f"合并应由链上的独立棒位（qa/sre）或维护者执行。",
+        pr_kind=_pr_kind,
+        reason=_reason,
+        allowed_fallback="independent_slot",
+        fallback_flow=_flow,
         degradation="把合并动作交给独立棒位或维护者；本任务继续做实现/修复。")
 
 
@@ -1826,9 +1868,82 @@ def _pr_origin_task(provider: str, owner: str, repo: str, number) -> str:
         return ""
 
 
+_PR_KIND_NORMAL = "normal"
+_PR_KIND_BACKFILL = "backfill"
+_PR_KIND_MERGE_GATE_SOURCE = "merge_gate_source"
+_ARTICLE_SRE_SKILL = "article-sre"
 _BACKFILL_MERGE_WHITELIST_ENV = "GRAPE_BACKFILL_MERGE_WHITELIST"
 _BACKFILL_MERGE_ALLOWED = "pr_merge_backfill_allowed"
 _BACKFILL_MERGE_DENIED = "pr_merge_backfill_denied"
+
+
+def _task_pr_kind_context(session_key: str) -> tuple[str, str]:
+    if not session_key:
+        return "", ""
+    try:
+        from src.domains.runtime.public import read_one_any
+        _row = read_one_any("task_brief_row", (str(session_key),))
+    except Exception as _e:
+        log.warning(f"pr_kind task context lookup failed task={session_key}: {_e}")
+        return "", ""
+    if not _row:
+        return "", ""
+    if isinstance(_row, dict):
+        return str(_row.get("agent_type") or ""), str(_row.get("skill") or "")
+    _agent_type = str(_row[1] or "") if len(_row) > 1 else ""
+    _skill = str(_row[2] or "") if len(_row) > 2 else ""
+    return _agent_type, _skill
+
+
+def _is_article_sre_identity(user: dict | None) -> bool:
+    _sk = str((user or {}).get("session_key") or "").strip()
+    if not _sk:
+        return False
+    _token_agent = str((user or {}).get("agent_type") or "").strip().lower()
+    if _token_agent and _token_agent != "sre":
+        return False
+    _row_agent, _skill = _task_pr_kind_context(_sk)
+    _agent = (_row_agent or _token_agent).strip().lower()
+    if _agent != "sre":
+        return False
+    return _skill.strip().lower() == _ARTICLE_SRE_SKILL
+
+
+def _merge_gate_source_of(provider: str, owner: str, repo: str,
+                          session_key: str, base_ref: str) -> bool:
+    if not session_key or not base_ref:
+        return False
+    try:
+        from src.kernel.outbound_ledger import merge_gate_source_of
+        return merge_gate_source_of(
+            provider, _repo_key_for(provider, owner, repo),
+            str(session_key), str(base_ref))
+    except Exception as _e:
+        log.warning(f"merge_gate_source ledger lookup failed: {_e}")
+        return False
+
+
+def _server_pr_kind(user: dict | None, *, provider: str = "",
+                    owner: str = "", repo: str = "", base_ref: str = "") -> str:
+    if not _is_article_sre_identity(user):
+        return _PR_KIND_NORMAL
+    _sk = str((user or {}).get("session_key") or "").strip()
+    if not (provider and owner and repo and base_ref):
+        return _PR_KIND_NORMAL
+    if _merge_gate_source_of(provider, owner, repo, _sk, base_ref):
+        return _PR_KIND_BACKFILL
+    return _PR_KIND_NORMAL
+
+
+def _pr_kind_of(provider: str, owner: str, repo: str, number) -> str:
+    try:
+        from src.kernel.outbound_ledger import pr_kind_of
+        return str(pr_kind_of(
+            provider, _repo_key_for(provider, owner, repo), "pr", str(number)) or ""
+        ).strip().lower()
+    except Exception as _e:
+        log.warning(f"pr_kind ledger lookup failed (fail-closed): {_e}")
+        return _PR_KIND_NORMAL
 
 
 def _backfill_merge_rules() -> list[tuple[list[str], list[str]]]:
@@ -1916,11 +2031,27 @@ def _record_backfill_merge_audit(p: str, owner: str, repo: str, number: int,
 def _evaluate_backfill_merge(owner: str, repo: str, number: int, pr_detail,
                              token: str, p: str, session_key: str,
                              user: dict | None) -> dict:
+    _pr_kind = _pr_kind_of(p, owner, repo, number)
+    _base_ref = _backfill_base_ref(pr_detail)
+    if _pr_kind != _PR_KIND_BACKFILL:
+        _reason = "not_merge_gate_source"
+        _audit_ref = _record_backfill_merge_audit(
+            p, owner, repo, number, session_key, _BACKFILL_MERGE_DENIED, user,
+            base_ref=_base_ref, whitelist_hit=[], reason=_reason)
+        return {"allowed": False, "whitelist_hit": [], "base_ref": _base_ref,
+                "audit_ref": _audit_ref, "reason": _reason,
+                "pr_kind": _pr_kind or _PR_KIND_NORMAL, "source": "",
+                "allowed_fallback": "independent_slot"}
     _rules = _backfill_merge_rules()
     if not _rules:
-        return {"allowed": False, "whitelist_hit": [], "audit_ref": "",
-                "reason": "whitelist_unconfigured"}
-    _base_ref = _backfill_base_ref(pr_detail)
+        _reason = "whitelist_unconfigured"
+        _audit_ref = _record_backfill_merge_audit(
+            p, owner, repo, number, session_key, _BACKFILL_MERGE_DENIED, user,
+            base_ref=_base_ref, whitelist_hit=[], reason=_reason)
+        return {"allowed": False, "whitelist_hit": [], "base_ref": _base_ref,
+                "audit_ref": _audit_ref, "reason": _reason,
+                "pr_kind": _PR_KIND_BACKFILL, "source": "",
+                "allowed_fallback": "independent_slot"}
     _hit: list[str] = []
     _file_patterns: list[str] = []
     for _branches, _files in _rules:
@@ -1969,7 +2100,9 @@ def _evaluate_backfill_merge(owner: str, repo: str, number: int, pr_detail,
             p, owner, repo, number, session_key, _BACKFILL_MERGE_DENIED, user,
             base_ref=_base_ref, whitelist_hit=_hit, reason=_reason)
     return {"allowed": _allowed, "whitelist_hit": _hit, "base_ref": _base_ref,
-            "audit_ref": _audit_ref, "reason": _reason}
+            "audit_ref": _audit_ref, "reason": _reason, "pr_kind": _PR_KIND_BACKFILL,
+            "source": "whitelist" if _allowed else "",
+            "allowed_fallback": "independent_slot"}
 
 
 def _bot_fallback_enabled() -> bool:
@@ -3025,6 +3158,55 @@ def list_commits(owner: str, repo: str, per_page: int = Query(20, ge=1, le=100),
         params["sha"] = sha
     return _vcs_req(p, "GET", _vcs_url(owner, repo, "/commits", params, p),
                     _repo_token(owner, repo, user, p))
+
+
+@router.get("/{owner}/{repo}/compare", operation_id="gitrepo_compare",
+            summary="Compare two refs (per-commit files + range diff)",
+            description="Compares `base...head` (provider compare: commits reachable from head "
+                        "but not base, from the merge base to head) and returns the isolated "
+                        "changes of each commit in that range plus the cumulative range diff. "
+                        "Issue #4561: `commits[]` is the per-commit view — each commit keeps its "
+                        "provider fields (sha/author/committer/commit; top-level `message` is "
+                        "mirrored from commit.message) and gains `files` (the exact commits files "
+                        "shape: filename/status/additions/deletions, `patch.diff` bare diff text "
+                        "plus top-level `diff` alias, `diff_unavailable_reason` when no diff is "
+                        "available), `files_total`, `files_truncated` (provider per-commit cap: "
+                        "GitCode 100, GitHub 300, default 300), and `diff` (that commit's unified "
+                        "diff) / `diff_size`. Top-level `files` is the cumulative changed-file set "
+                        "across the whole range (normalized the same way) and top-level `diff` is "
+                        "their aggregated unified diff — this is range-cumulative like pulls "
+                        "files/pulls diff, so use `commits[].files` / `commits[].diff` to isolate "
+                        "one commit instead of subtracting cumulative diffs. `base` and `head` are "
+                        "required refs (branch/tag/sha); a trailing `^` on base resolves that ref's "
+                        "first parent commit locally before comparing (so `base=<sha>^&head=<sha>` "
+                        "covers a single commit; a root commit returns 422 `compare_base_no_parent`). "
+                        "`page`/`per_page` paginate `commits` only (default page=1, per_page=20, "
+                        "max 100) over the provider's returned commit list: "
+                        "`total_commits`/`omitted_commits`/`has_more` describe that accessible list, "
+                        "and per-commit details are fetched only for the current page, with bounded "
+                        "concurrency (at most 8 upstream reads in flight). Provider dialects are "
+                        "adapted (GitLab uses `/projects/:id/repository/compare?from=&to=` with "
+                        "`diffs` normalized to `files`, and per-commit files from "
+                        "`/repository/commits/:sha/diff`; GitCode requests `show_diff=true` and "
+                        "falls back to a single-commit compare when detail lists only filenames). "
+                        "`ahead_by`/`behind_by`/`status` echo the provider comparison; when "
+                        "`ahead_by` exceeds the returned commits, the commit list (250) or file list "
+                        "(provider cap) reaches the provider cap, or the upstream compare response "
+                        "reports `truncated`, `truncated=true` (never a silent complete claim), and "
+                        "`head_sha` is not guessed from a truncated commit list. Upstream errors such as "
+                        "a nonexistent ref pass through (404 etc., never 200 empty); malformed refs "
+                        "(empty/dot/`..`/whitespace) return local 422 before any upstream call.",
+            openapi_extra=_compare_envelope_schema())
+def compare_refs(owner: str, repo: str,
+                 base: str = Query(..., description="Base ref (branch/tag/sha); trailing '^' resolves the first parent commit."),
+                 head: str = Query(..., description="Head ref (branch/tag/sha)."),
+                 page: int = Query(1, ge=1, description="页码（1-based，按 commits 切页）"),
+                 per_page: int = Query(20, ge=1, le=100,
+                                       description="每页提交数（默认 20，上限 100）"),
+                 user: dict = Depends(get_current_user_or_api_key),
+                 p: str = Depends(_provider)):
+    token = _repo_token(owner, repo, user, p)
+    return _compare_refs_payload(owner, repo, base, head, page, per_page, token, p)
 
 
 @router.get("/{owner}/{repo}/tree", operation_id="gitrepo_tree", summary="Repository tree (single-level; GitHub recursive)", description="Repository directory tree. Single-level (default) resolves ref existence then proxies git/trees/{sha}; depth=recursive is GitHub-only (GitCode rejects it). ref empty resolves the default branch; nonexistent ref returns 404 (Issue #734).")
@@ -4831,7 +5013,7 @@ def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
              description="Creates a comment on an issue (body required). Issue #7497: the response `id` retains its original (hex string) form for backward compatibility; the numeric id is in `note_id` (use it for update/delete); `id_hex` is an alias for the hex id. The issue number must be a positive integer (non-positive/non-numeric returns 400 with a readable message before any upstream call).",
              openapi_extra=_write_idempotency_contract())
 @audited
-def create_issue_comment(owner: str, repo: str, number: int | str, body: CommentBody,
+def create_issue_comment(owner: str, repo: str, number: int | str, body: IssueCommentCreateBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     _validate_comment_number(number, "Issue", p)
     # Issue #2225 P1（QA 裁定 11-16）：评论正文落上游前过一致性断言——目标 Issue 或正文
@@ -4924,7 +5106,23 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
             # A14 B1: keep original id (hex string) — do NOT override with numeric.
     _normalized_resp = normalize_comment_record(_normalized_resp)
     _canonical_id = str(normalize_comment_id(_normalized_resp) or _comment_id)
-    if user.get("agent_type") != "chat":
+    _declared_source = str(getattr(body, "comment_source", "") or "").strip().lower()
+    _token_source = str(getattr(_token, "source", "") or "")
+    _external_review = (_declared_source == _EXTERNAL_REVIEW_COMMENT_SOURCE
+                        and _token_source == "user")
+    _record_outbound = user.get("agent_type") != "chat"
+    _rk_audit = _repo_key_for(p, owner, repo)
+    _actor_audit = user.get("username") or ""
+    if _declared_source == _EXTERNAL_REVIEW_COMMENT_SOURCE and not _external_review:
+        log.warning(f"outbound_ledger.external_review_ignored repo={_rk_audit} "
+                    f"issue=#{number} comment={_canonical_id} token_source={_token_source or 'unknown'} "
+                    f"agent_type={user.get('agent_type') or ''} actor={_actor_audit}")
+    if _external_review:
+        log.info(f"outbound_ledger.external_review_accepted repo={_rk_audit} "
+                 f"issue=#{number} comment={_canonical_id} token_source=user "
+                 f"auth_type={user.get('auth_type') or ''} session={user.get('session_key') or ''} "
+                 f"actor={_actor_audit}")
+    if _record_outbound and not _external_review:
         try:
             from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
             _rk = _repo_key_for(p, owner, repo)
@@ -5141,10 +5339,14 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
                         f"{owner}/{repo}: {_e}")
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
+        _pr_kind = _server_pr_kind(
+            user, provider=p, owner=owner, repo=repo,
+            base_ref=str(body.base or "").strip())
         record_outbound(p, _repo_key_for(p, owner, repo), "pr", extract_content_id(resp, "issue"),
                         issue_number=extract_content_id(resp, "issue"),
                         origin_task=str((user or {}).get("session_key") or ""),
-                        content_hash=content_hash_md5(_body) if _body else "")
+                        content_hash=content_hash_md5(_body) if _body else "",
+                        pr_kind=_pr_kind)
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull) failed: {_e}")
     if _defer_auto_close:
@@ -6074,6 +6276,14 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
                 f"回退写入失败：{str(getattr(exc2, 'detail', exc2))[:400]}",
                 http_status=getattr(exc2, "status_code", None), fallback=fallback)
     comment_id = _pull_comment_numeric_id(resp)
+    if comment_id is not None:
+        try:
+            from src.kernel.outbound_ledger import record_outbound
+            record_outbound(p, _repo_key_for(p, owner, repo), "issue_comment",
+                            str(comment_id), issue_number=str(target_number),
+                            origin_channel="api")
+        except Exception as _le:
+            log.warning(f"outbound_ledger record (merge verdict comment) failed: {_le}")
     if comment_id is None:
         return _verdict_comment_failure(
             "identity", "unverified_comment_id",
@@ -6124,7 +6334,13 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
             _backfill_info = _evaluate_backfill_merge(
                 owner, repo, number, _pr_detail, _token, p, _session_key, user)
             if not _backfill_info.get("allowed"):
-                raise _agent_self_merge_denied(number)
+                raise _agent_self_merge_denied(
+                    number,
+                    pr_kind=_backfill_info.get("pr_kind") or _PR_KIND_NORMAL,
+                    reason=_backfill_info.get("reason") or "self_merge_denied",
+                    base_ref=(_backfill_info.get("base_ref")
+                              or _backfill_base_ref(_pr_detail)),
+                    owner=owner, repo=repo)
         if not _origin:
             log.warning("agent merge without ledger origin_task (legacy/external PR): "
                         f"repo={owner}/{repo} pr={number} "
@@ -6284,8 +6500,16 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
                     f"hard={_post.get('hard_hits')} soft={_post.get('soft_hits')}")
     try:
         from src.kernel.outbound_ledger import record_outbound
-        record_outbound(p, _repo_key_for(p, owner, repo), "pr_merge", str(number),
-                        issue_number=str(number))
+        _merge_gate_source = bool(
+            _is_agent_caller(user) and _session_key
+            and _is_article_sre_identity(user))
+        record_outbound(
+            p, _repo_key_for(p, owner, repo), "pr_merge", str(number),
+            issue_number=str(number),
+            origin_task=_session_key if _merge_gate_source else "",
+            content_hash=str(_base_info.get("ref") or "")
+            if _merge_gate_source else "",
+            pr_kind=_PR_KIND_MERGE_GATE_SOURCE if _merge_gate_source else "")
     except Exception as _e:
         log.warning(f"outbound_ledger record (merge_pull) failed: {_e}")
     if isinstance(resp, dict):
@@ -7000,67 +7224,6 @@ def _pull_files_normalize(resp, *, p: str, page: int = 1,
 
 
 
-_PULL_FILES_BINARY_EXTENSIONS = frozenset((
-    "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff", "psd", "ai",
-    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
-    "zip", "gz", "bz2", "xz", "tar", "tgz", "7z", "rar", "jar", "war", "ear",
-    "exe", "dll", "so", "dylib", "bin", "obj", "o", "a", "lib", "class", "pyc", "pyd",
-    "ttf", "otf", "woff", "woff2", "eot",
-    "mp3", "wav", "flac", "ogg", "mp4", "avi", "mov", "mkv", "webm", "wmv",
-    "sqlite", "db", "iso", "dmg",
-))
-
-
-
-
-def _any_flag_true(*objs, keys):
-    return any(obj.get(key) is True for obj in objs for key in keys)
-
-
-_PULL_FILES_REASON_PREFIX_MAP = (
-    ("too_large", ("too_large",)),
-    ("binary", ("binary",)),
-    ("empty_file", ("empty_file", "empty", "unchanged")),
-    ("upstream_missing", ("no_diff", "upstream_missing")),
-)
-
-
-def _pull_file_diff_unavailable_reason(item: dict, patch: dict) -> str:
-    reason = patch.get("reason")
-    if isinstance(reason, str) and reason.strip():
-        low = reason.strip().lower()
-        for enum, prefixes in _PULL_FILES_REASON_PREFIX_MAP:
-            if low.startswith(prefixes):
-                return enum
-    if _any_flag_true(item, patch, keys=("too_large",)):
-        return "too_large"
-    if _any_flag_true(item, patch, keys=("binary", "binary_file")):
-        return "binary"
-    filename = str(item.get("filename") or "")
-    if filename and filename.rsplit(".", 1)[-1].lower() in _PULL_FILES_BINARY_EXTENSIONS:
-        return "binary"
-    additions = item.get("additions")
-    deletions = item.get("deletions")
-    if (str(item.get("status") or "") in ("added", "unchanged")
-            and additions is not None and deletions is not None
-            and not additions and not deletions):
-        return "empty_file"
-    return "upstream_missing"
-
-
-def _project_pull_files_diff(resp):
-    for item in _iter_pull_file_dicts(resp):
-        patch = item.get("patch")
-        diff = patch.get("diff") if isinstance(patch, dict) else ""
-        item["diff"] = diff if isinstance(diff, str) else ""
-        item.pop("diff_unavailable_reason", None)
-        if item["diff"]:
-            continue
-        item["diff_unavailable_reason"] = _pull_file_diff_unavailable_reason(
-            item, patch if isinstance(patch, dict) else {})
-    return resp
-
-
 @router.get("/{owner}/{repo}/pulls/{number}/files", operation_id="gitrepo_pulls_files", summary="List PR changed files",
             description="Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider "
                         "(GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). "
@@ -7200,6 +7363,14 @@ _GITCODE_ACTIONS_API_BASE = "https://api.gitcode.com/api/v8"
 _ACTIONS_RUNS_PER_PAGE = 100
 _ACTIONS_RUNS_SCAN_MAX_PAGES: int = 10
 _ACTIONS_RUNS_SCAN_PER_PAGE: int = 100
+# Git SHA-1 hex digest is 40 chars (git object format); MIN_SHA_LEN (7) is the
+# repository-wide abbreviated-sha minimum. Numeric-PR candidates keep the
+# existing 1..9 digit upper bound; both are shared by regexes and comparisons.
+_CHECKS_SHA_HEX_MAX_LEN = 40
+_CHECKS_PR_NUMBER_MAX_DIGITS = 9
+_CHECKS_SHA_LIKE_RE = re.compile(
+    rf"[0-9a-fA-F]{{{_CHECKS_MIN_SHA_LEN},{_CHECKS_SHA_HEX_MAX_LEN}}}")
+_CHECKS_PR_NUMBER_RE = re.compile(rf"[0-9]{{1,{_CHECKS_PR_NUMBER_MAX_DIGITS}}}")
 
 _CHECK_STATUS_MAP = {
     "RUNNING": ("in_progress", None),
@@ -7222,6 +7393,84 @@ _CHECK_STATUS_MAP = {
 def _checks_404(code: str, message: str, owner: str, repo: str, ref: str):
     raise HTTPException(status_code=404,
                         detail=_vcs_404_detail(code, message, owner, repo, ref))
+
+
+@dataclass(frozen=True)
+class _ChecksTargetContext:
+    owner: str
+    repo: str
+    ref: str
+    token: str = field(repr=False)
+    target_sha: str = ""
+    ref_kind: str = ""
+
+
+_CHECKS_WORKFLOWS_CACHE_TTL_DEFAULT = 60.0  # rationale: docs/issue-5151/pending-values.md; 来源=五源登记：<undecided: needs workflows-probe hit-rate/staleness measurement>
+_CHECKS_WORKFLOWS_CACHE_MAX_DEFAULT = 256  # rationale: docs/issue-5151/pending-values.md; 来源=五源登记：<undecided: needs workflows-probe memory-budget measurement>
+_CHECKS_WORKFLOWS_CACHE_MIN_CAPACITY = 16  # rationale: docs/issue-5151/pending-values.md; 来源=五源登记：<undecided: needs workflows-probe memory-budget measurement>
+_CHECKS_WORKFLOWS_CACHE_EVICT_MIN = 4  # rationale: docs/issue-5151/pending-values.md; 来源=五源登记：<undecided: needs workflows-probe memory-budget measurement>
+_CHECKS_WORKFLOWS_CACHE_EVICT_DIVISOR = 4  # rationale: docs/issue-5151/pending-values.md; 来源=五源登记：<undecided: needs workflows-probe memory-budget measurement>
+_CHECKS_WORKFLOWS_CACHE_TTL = _env_number(
+    "GRAPE_GITREPO_CHECK_WORKFLOWS_CACHE_TTL", _CHECKS_WORKFLOWS_CACHE_TTL_DEFAULT, float)
+_CHECKS_WORKFLOWS_CACHE_MAX = _env_number(
+    "GRAPE_GITREPO_CHECK_WORKFLOWS_CACHE_MAX", _CHECKS_WORKFLOWS_CACHE_MAX_DEFAULT, int)
+_checks_workflows_cache: dict[tuple, tuple[float, int | None]] = {}
+_checks_workflows_cache_lock = threading.Lock()
+_CHECKS_WORKFLOWS_CACHE_MISS = object()
+
+
+def _checks_workflows_cache_get(key: tuple):
+    if _CHECKS_WORKFLOWS_CACHE_TTL <= 0:
+        return _CHECKS_WORKFLOWS_CACHE_MISS
+    with _checks_workflows_cache_lock:
+        entry = _checks_workflows_cache.get(key)
+        if not entry:
+            return _CHECKS_WORKFLOWS_CACHE_MISS
+        if entry[0] <= time.monotonic():
+            _checks_workflows_cache.pop(key, None)
+            return _CHECKS_WORKFLOWS_CACHE_MISS
+        return entry[1]
+
+
+def _checks_workflows_cache_put(key: tuple, value: int | None) -> None:
+    if _CHECKS_WORKFLOWS_CACHE_TTL <= 0:
+        return
+    with _checks_workflows_cache_lock:
+        if len(_checks_workflows_cache) >= max(
+                _CHECKS_WORKFLOWS_CACHE_MIN_CAPACITY, _CHECKS_WORKFLOWS_CACHE_MAX):
+            _evict = max(
+                _CHECKS_WORKFLOWS_CACHE_EVICT_MIN,
+                _CHECKS_WORKFLOWS_CACHE_MAX // _CHECKS_WORKFLOWS_CACHE_EVICT_DIVISOR)
+            for _k in list(_checks_workflows_cache)[:_evict]:
+                _checks_workflows_cache.pop(_k, None)
+        _checks_workflows_cache[key] = (time.monotonic() + _CHECKS_WORKFLOWS_CACHE_TTL, value)
+
+
+def clear_git_repo_checks_workflows_cache() -> int:
+    with _checks_workflows_cache_lock:
+        _n = len(_checks_workflows_cache)
+        _checks_workflows_cache.clear()
+    return _n
+
+
+def _gitcode_actions_workflow_count(ctx: _ChecksTargetContext) -> int | None:
+    key = ("gitcode", (ctx.owner or "").lower(), (ctx.repo or "").lower())
+    cached = _checks_workflows_cache_get(key)
+    if cached is not _CHECKS_WORKFLOWS_CACHE_MISS:
+        return cached
+    try:
+        data = _vcs_req("gitcode", "GET",
+                        _gitcode_actions_url(ctx.owner, ctx.repo, "/actions/workflows",
+                                             {"per_page": 1}), ctx.token)
+    except HTTPException as e:
+        log.warning(f"gitrepo_checks_list: actions workflows probe unavailable "
+                    f"(status={getattr(e, 'status_code', None)}) for {ctx.owner}/{ctx.repo}")
+        _checks_workflows_cache_put(key, None)
+        return None
+    count = data["total_count"] if (isinstance(data, dict)
+                                    and isinstance(data.get("total_count"), int)) else None
+    _checks_workflows_cache_put(key, count)
+    return count
 
 
 def _gitcode_actions_url(owner: str, repo: str, subpath: str, params: dict | None = None) -> str:
@@ -7259,6 +7508,70 @@ def _commit_sha_or_404(provider: str, owner: str, repo: str, ref: str, token: st
     return sha
 
 
+def _commit_sha_soft(provider: str, ctx: _ChecksTargetContext) -> str | None:
+    try:
+        return _ref_to_commit_sha(provider, ctx.owner, ctx.repo, ctx.ref, ctx.token)
+    except HTTPException as e:
+        if getattr(e, "status_code", None) == 404:
+            return None
+        raise
+
+
+def _looks_pull_request_number(ref: str) -> bool:
+    return bool(_CHECKS_PR_NUMBER_RE.fullmatch((ref or "").strip()))
+
+
+def _checks_pull_head_sha(ctx: _ChecksTargetContext) -> str | None:
+    try:
+        data = _vcs_req("gitcode", "GET",
+                        _vcs_url(ctx.owner, ctx.repo, f"/pulls/{ctx.ref}", None, "gitcode"),
+                        ctx.token)
+    except HTTPException as e:
+        if getattr(e, "status_code", None) == 404:
+            return None
+        raise
+    head = data.get("head") if isinstance(data, dict) else None
+    sha = head.get("sha") if isinstance(head, dict) else None
+    return (str(sha).strip() or None) if sha else None
+
+
+def _run_identity(run: dict) -> str:
+    if not isinstance(run, dict):
+        return ""
+    for key in ("workflow_run_id", "run_id", "id"):
+        value = run.get(key)
+        if value not in (None, ""):
+            return f"{key}:{value}"
+    return json.dumps(run, sort_keys=True, default=str)
+
+
+def _run_head_sha(run: dict) -> str:
+    if not isinstance(run, dict):
+        return ""
+    for key in ("head_sha", "head_commit_sha", "commit_sha", "sha"):
+        v = run.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    for key in ("head_commit", "head", "commit"):
+        obj = run.get(key)
+        if isinstance(obj, dict):
+            v = obj.get("sha") or obj.get("id")
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
+
+
+def _sha_matches(run_sha: str, target_sha: str) -> bool:
+    _a = (run_sha or "").strip().lower()
+    _b = (target_sha or "").strip().lower()
+    if not _a or not _b:
+        return False
+    if _a == _b:
+        return True
+    _short, _long = (_a, _b) if len(_a) <= len(_b) else (_b, _a)
+    return len(_short) >= _CHECKS_MIN_SHA_LEN and _long.startswith(_short)
+
+
 def _map_actions_check(raw_status) -> tuple[str, str | None]:
     key = str(raw_status or "").strip().upper()
     if key in _CHECK_STATUS_MAP:
@@ -7268,7 +7581,7 @@ def _map_actions_check(raw_status) -> tuple[str, str | None]:
     return ("unknown", None)
 
 
-def _actions_check_entry(run: dict, job: dict | None) -> dict:
+def _actions_check_entry(run: dict, job: dict | None, head_sha: str | None = None) -> dict:
     job = job or {}
     status, conclusion = _map_actions_check(job.get("status") or run.get("status"))
     details_url = (job.get("html_url") or run.get("html_url")
@@ -7284,76 +7597,231 @@ def _actions_check_entry(run: dict, job: dict | None) -> dict:
         "run_id": run.get("workflow_run_id"),
         "run_number": run.get("run_number"),
         "job_id": job.get("id"),
-        "head_sha": run.get("head_sha") or "",
+        "head_sha": head_sha or _run_head_sha(run),
         "start_time": job.get("start_time") or run.get("start_time"),
         "end_time": job.get("end_time") or run.get("end_time"),
     }
 
 
-def _gitcode_checks_for_sha(owner: str, repo: str, ref: str, token: str) -> dict:
-    ref = (ref or "").strip()
-    target_sha = _commit_sha_or_404("gitcode", owner, repo, ref, token)
+def _resolve_checks_target(ctx: _ChecksTargetContext) -> _ChecksTargetContext:
+    target_sha: str | None = None
+    resolved_via_pull = False
+    if _looks_pull_request_number(ctx.ref):
+        target_sha = _commit_sha_soft("gitcode", ctx)
+        if not target_sha:
+            target_sha = _checks_pull_head_sha(ctx)
+            if target_sha:
+                resolved_via_pull = True
+            else:
+                _checks_404("ref_not_found", f"ref not found: {ctx.ref}",
+                            ctx.owner, ctx.repo, ctx.ref)
+    if not target_sha:
+        target_sha = _commit_sha_or_404("gitcode", ctx.owner, ctx.repo, ctx.ref, ctx.token)
+    if resolved_via_pull:
+        return replace(ctx, target_sha=target_sha, ref_kind="pull_request")
+    is_sha_prefix = (bool(_CHECKS_SHA_LIKE_RE.fullmatch(ctx.ref))
+                     and target_sha.lower().startswith(ctx.ref.lower()))
+    return replace(ctx, target_sha=target_sha,
+                   ref_kind="sha" if is_sha_prefix else "branch")
 
+
+def _scan_actions_runs(ctx: _ChecksTargetContext) -> dict[str, Any]:
     runs: list = []
+    seen_run_keys: set[str] = set()
+    prev_page_keys: frozenset[str] | None = None
     scan_truncated = False
-    try:
-        for _page_no in range(1, _ACTIONS_RUNS_SCAN_MAX_PAGES + 1):
+    upstream_runs: int | None = None
+    scanned_runs = 0
+    scanned_pages = 0
+    observed_page_size = 0
+    stop_reason = "none"
+    for _page_no in range(1, _ACTIONS_RUNS_SCAN_MAX_PAGES + 1):
+        try:
             data = _vcs_req("gitcode", "GET",
-                           _gitcode_actions_url(owner, repo, "/actions/runs",
+                           _gitcode_actions_url(ctx.owner, ctx.repo, "/actions/runs",
                                                  {"per_page": _ACTIONS_RUNS_PER_PAGE,
-                                                  "page": _page_no}), token)
-            items = data.get("workflow_runs") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-            if not isinstance(items, list):
-                items = []
-            runs.extend(r for r in items
-                        if isinstance(r, dict) and r.get("head_sha") == target_sha)
-            if len(items) < _ACTIONS_RUNS_PER_PAGE:
+                                                  "page": _page_no}), ctx.token)
+        except HTTPException as e:
+            if getattr(e, "status_code", None) == 404 and _page_no > 1:
+                stop_reason = "last_page_404"
                 break
-        else:
-            scan_truncated = True
-            log.warning(f"gitrepo_checks_list: actions runs scan hit page cap "
-                        f"({_ACTIONS_RUNS_SCAN_MAX_PAGES}) for {owner}/{repo} ref={ref}")
-    except HTTPException as e:
-        if getattr(e, "status_code", None) == 404:
-            _checks_404("checks_unavailable",
-                        f"GitCode Actions 通道不可用或未启用（ref 已解析存在）: {ref}",
-                        owner, repo, ref)
-        raise
+            if getattr(e, "status_code", None) == 404:
+                _checks_404("checks_unavailable",
+                            f"GitCode Actions 通道不可用或未启用（ref 已解析存在）: {ctx.ref}",
+                            ctx.owner, ctx.repo, ctx.ref)
+            raise
+        items = data.get("workflow_runs") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(items, list):
+            items = []
+        scanned_pages = _page_no
+        if upstream_runs is None and isinstance(data, dict) and isinstance(data.get("total_count"), int):
+            upstream_runs = data["total_count"]
+        if not items:
+            stop_reason = "empty_page"
+            break
+        page_keys = frozenset(_run_identity(r) for r in items if isinstance(r, dict))
+        if page_keys and prev_page_keys is not None and page_keys == prev_page_keys:
+            stop_reason = "duplicate_page"
+            if upstream_runs is None or scanned_runs < upstream_runs:
+                scan_truncated = True
+            break
+        prev_page_keys = page_keys
+        scanned_runs += len(items)
+        observed_page_size = max(observed_page_size, len(items))
+        for r in items:
+            if not isinstance(r, dict):
+                continue
+            _key = _run_identity(r)
+            if _key in seen_run_keys:
+                continue
+            seen_run_keys.add(_key)
+            if _sha_matches(_run_head_sha(r), ctx.target_sha):
+                runs.append(r)
+        if len(items) < observed_page_size:
+            if upstream_runs is None or scanned_runs >= upstream_runs:
+                stop_reason = "short_page"
+                break
+    else:
+        scan_truncated = True
+        stop_reason = "page_cap"
+        log.warning(f"gitrepo_checks_list: actions runs scan hit page cap "
+                    f"({_ACTIONS_RUNS_SCAN_MAX_PAGES}) for {ctx.owner}/{ctx.repo} ref={ctx.ref} "
+                    f"scanned_runs={scanned_runs} upstream_runs={upstream_runs}")
+    scan_incomplete = (not scan_truncated and upstream_runs is not None
+                       and scanned_runs < upstream_runs)
+    return {
+        "runs": runs,
+        "truncated": scan_truncated,
+        "incomplete": scan_incomplete,
+        "upstream_runs": upstream_runs,
+        "scanned_runs": scanned_runs,
+        "scanned_pages": scanned_pages,
+        "observed_page_size": observed_page_size,
+        "stop_reason": stop_reason,
+    }
 
-    check_runs: list = []
+
+def _collect_check_runs(ctx: _ChecksTargetContext, runs: list) -> list[dict]:
+    check_runs: list[dict] = []
     for run in runs:
         rid = run.get("workflow_run_id")
         jobs: list = []
         try:
             jobs_resp = _vcs_req("gitcode", "GET",
-                                 _gitcode_actions_url(owner, repo, f"/actions/runs/{rid}/jobs"),
-                                 token)
+                                 _gitcode_actions_url(ctx.owner, ctx.repo,
+                                                     f"/actions/runs/{rid}/jobs"),
+                                 ctx.token)
             jobs = jobs_resp.get("jobs") if isinstance(jobs_resp, dict) else []
         except HTTPException as e:
             if getattr(e, "status_code", None) != 404:
                 raise
             jobs = []
         if isinstance(jobs, list) and jobs:
-            check_runs.extend(_actions_check_entry(run, j) for j in jobs if isinstance(j, dict))
+            check_runs.extend(_actions_check_entry(run, j, ctx.target_sha)
+                              for j in jobs if isinstance(j, dict))
         else:
-            check_runs.append(_actions_check_entry(run, None))
+            check_runs.append(_actions_check_entry(run, None, ctx.target_sha))
+    return check_runs
 
+
+def _empty_checks_diagnosis(ctx: _ChecksTargetContext,
+                            scan: dict[str, Any]) -> tuple[str, int | None, str]:
+    upstream_runs = scan["upstream_runs"]
+    scanned_runs = scan["scanned_runs"]
+    scanned_pages = scan["scanned_pages"]
+    stop_reason = scan["stop_reason"]
+    if scan["truncated"]:
+        if stop_reason == "page_cap":
+            return ("scan_truncated", None,
+                    (f"runs scan hit page cap ({_ACTIONS_RUNS_SCAN_MAX_PAGES}) before covering "
+                     f"upstream total_count ({upstream_runs}); result may be incomplete"))
+        return ("scan_truncated", None,
+                (f"runs scan stopped at {stop_reason} after {scanned_runs} run(s) before "
+                 f"covering upstream total_count ({upstream_runs}); result may be incomplete"))
+    if scan["incomplete"]:
+        return ("scan_incomplete", None,
+                (f"scanned {scanned_runs} run(s) but upstream reported total_count "
+                 f"{upstream_runs} (stop={stop_reason}); scan ended before covering the "
+                 f"reported total — cannot conclude this commit has no checks"))
+    if upstream_runs == 0:
+        upstream_workflows = _gitcode_actions_workflow_count(ctx)
+        if upstream_workflows == 0:
+            return ("no_actions_workflows", upstream_workflows,
+                    ("repository has no GitCode Actions workflows (workflows=0, runs=0): "
+                     "CI checks are not observable through this channel for any commit — "
+                     "wire the repo CI to GitCode Actions, or verify CI in its actual system"))
+        if upstream_workflows is None:
+            return ("workflows_probe_unavailable", upstream_workflows,
+                    ("runs channel answered 0 runs but the workflows probe was unavailable: "
+                     "cannot tell whether the repo has no workflows or has workflows with "
+                     "no runs yet; this commit has no checks in the runs channel, and the "
+                     "workflows dimension is unknown (not a runs-channel query failure)"))
+        return ("no_actions_runs", upstream_workflows,
+                (f"repository has GitCode Actions workflows={upstream_workflows} but no "
+                 f"runs yet: this commit has no checks"))
+    return ("no_checks_for_sha", None,
+            (f"scanned {scanned_runs} run(s) across {scanned_pages} page(s); none target "
+             f"head_sha {ctx.target_sha} — this commit has no checks (channel OK)"))
+
+
+def _build_checks_diagnostics(ctx: _ChecksTargetContext, check_runs: list[dict],
+                              scan: dict[str, Any]) -> dict:
+    if not check_runs:
+        reason, upstream_workflows, message = _empty_checks_diagnosis(ctx, scan)
+    else:
+        reason, upstream_workflows = "ok", None
+        if scan["truncated"]:
+            message = (f"runs scan truncated (stop={scan['stop_reason']}); matched checks are "
+                       f"returned but the scan may be incomplete")
+        elif scan["incomplete"]:
+            message = (f"matched {len(scan['runs'])} run(s) but scan ended at "
+                       f"{scan['scanned_runs']}/{scan['upstream_runs']} "
+                       f"(stop={scan['stop_reason']}); returned checks may be incomplete")
+        else:
+            message = ""
+    return {
+        "channel": "gitcode_actions",
+        "reason": reason,
+        "upstream_runs": scan["upstream_runs"],
+        "upstream_workflows": upstream_workflows,
+        "scanned_runs": scan["scanned_runs"],
+        "scanned_pages": scan["scanned_pages"],
+        "observed_page_size": scan["observed_page_size"],
+        "matched_runs": len(scan["runs"]),
+        "truncated": bool(scan["truncated"]),
+        "scan_incomplete": bool(scan["incomplete"]),
+        "stop_reason": scan["stop_reason"],
+        "message": message,
+    }
+
+
+def _gitcode_checks_for_sha(owner: str, repo: str, ref: str, token: str) -> dict:
+    ref = (ref or "").strip()
+    ctx = _resolve_checks_target(
+        _ChecksTargetContext(owner=owner, repo=repo, ref=ref, token=token))
+    scan = _scan_actions_runs(ctx)
+    check_runs = _collect_check_runs(ctx, scan["runs"])
+    diagnostics = _build_checks_diagnostics(ctx, check_runs, scan)
     out = {
         "total_count": len(check_runs),
         "check_runs": check_runs,
         "provider": "gitcode",
         "source": "actions",
-        "head_sha": target_sha,
-        "ref": ref,
+        "head_sha": ctx.target_sha,
+        "ref": ctx.ref,
+        "ref_kind": ctx.ref_kind,
+        "diagnostics": diagnostics,
     }
-    if scan_truncated:
+    if diagnostics["truncated"]:
         out["scan_truncated"] = True
+    if diagnostics["scan_incomplete"]:
+        out["scan_incomplete"] = True
     return out
 
 
 @router.get("/{owner}/{repo}/commits/{ref:path}/check-runs", operation_id="gitrepo_checks_list",
             summary="List commit check runs (CI checks)",
-            description="Lists CI check runs for a commit ref/head sha (read-only; Issue #2035). "
+            description="Lists CI check runs for a commit ref/head sha (read-only; Issue #2035; Issue #5151: PR head sha/branch/PR-number queries resolve to the PR head's check runs instead of returning an empty list). "
                         "GitHub: passthrough of the native `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` "
                         "(response shape = GitHub check-runs: total_count + check_runs[]{name,status,conclusion,details_url,...}). "
                         "GitCode: no native check-runs API — adapted from the Actions v8 API "
@@ -7364,10 +7832,40 @@ def _gitcode_checks_for_sha(owner: str, repo: str, ref: str, token: str) -> dict
                         "(Actions channel unavailable for the repo), 403 passthrough (no permission), "
                         "200 total_count=0 (channel OK, this commit simply has no checks). "
                         "Prefer the PR head sha as ref (from `git-repo pulls get`) — on the GitCode "
-                        "channel every ref (branch names, slash refs, and full 40-hex shas) is "
-                        "existence-verified and resolved to its head commit sha: non-existent refs "
-                        "(including well-formed but fake shas) → 404 ref_not_found, matching "
-                        "GitHub-native behavior.")
+                        "channel every ref (branch names, slash refs, full 40-hex and abbreviated "
+                        ">=7-hex commit shas) is existence-verified and resolved to its head commit "
+                        "sha: non-existent refs (including well-formed but fake shas) → 404 "
+                        "ref_not_found, matching GitHub-native behavior. Issue #4216: a pure-numeric "
+                        "ref is resolved as a commit/branch first and only falls back to a PR number "
+                        "(through `/pulls/{n}` to the PR head sha, ref_kind=pull_request) when no "
+                        "commit/branch matches — a numeric branch name is not silently shadowed by a "
+                        "same-number PR; runs are matched against the head sha field dialect "
+                        "(head_sha / sha / head_commit.sha, case-insensitive, >=7-char prefix) and "
+                        "the runs scan is terminated by the observed page capacity (an upstream that "
+                        "caps per_page below the requested page size no longer ends the scan early), "
+                        "with the upstream total_count used only as a completeness cross-check "
+                        "(scanned < total → scan_incomplete, never a false 'no checks' conclusion); "
+                        "a 404 on page 2+ is treated as the last page. Repeated pages (an upstream "
+                        "that ignores pagination) are detected and duplicate runs are deduplicated by "
+                        "run id; such a scan is marked truncated unless the first page already covered "
+                        "upstream total_count. A short page is treated as the last page only when the "
+                        "upstream total_count is covered or unknown — otherwise the scan continues. "
+                        "Every response carries `ref_kind` and `diagnostics` "
+                        "(channel/reason/upstream_runs/upstream_workflows/scanned_runs/scanned_pages/"
+                        "observed_page_size/matched_runs/truncated/scan_incomplete/stop_reason/message): "
+                        "reason=ok (checks found), no_checks_for_sha (runs scanned, none for this "
+                        "commit), no_actions_workflows "
+                        "(the repo has no GitCode Actions workflows at all — CI is not observable "
+                        "through this channel), no_actions_runs (workflows exist but no runs yet), "
+                        "workflows_probe_unavailable (runs channel answered 0 but the workflows probe "
+                        "is unreachable — the workflows dimension is unknown, not faked as 0), "
+                        "scan_truncated (the scan hit the page cap or stopped at a repeated page "
+                        "before covering upstream total_count; result may be incomplete), scan_incomplete "
+                        "(scan ended before covering the upstream total_count; inconclusive); probe "
+                        "values that cannot be determined are null, never fabricated. The workflows "
+                        "probe is diagnostic-only: its 404/403/5xx degrade to null and never turn a "
+                        "successful 200 empty result into an error (the checks/runs channel itself "
+                        "still passes 403/5xx through).")
 def list_check_runs(owner: str, repo: str, ref: str,
                     user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     token = _repo_token(owner, repo, user, p)

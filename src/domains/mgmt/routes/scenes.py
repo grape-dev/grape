@@ -3406,36 +3406,27 @@ def check_scene_name(name: str, scope: str, user: dict = Depends(require_no_sess
     )
     return {"exists": exists}
 
-@router.post("/market/icon-upload", operation_id="scenes_market_icon_upload", summary="Upload scene icon", description="Uploads a scene icon (temporary file). Allowed jpg/png/webp/gif/svg <= 2MB. Returns {file_id, icon, obs_icon_key}.")
+@router.post("/market/icon-upload", operation_id="scenes_market_icon_upload", summary="Upload scene icon", description="Uploads a scene icon (temporary file). Allowed jpg/png/webp/gif <= 2MB. Returns {file_id, icon, obs_icon_key}.")
 @audited
 async def upload_scene_icon(file: UploadFile = File(...),
                             user: dict = Depends(require_no_session_token)):
     """上传场景图标（临时文件，保存时落定）。
 
-    限制：格式 jpg/png/webp/gif/svg，大小 ≤ 2MB。
+    限制：格式 jpg/png/webp/gif，大小 ≤ 2MB。
     返回 {file_id, icon, obs_icon_key}。
     """
     import uuid as _uuid
     from src.domains.mgmt.user.db import insert_uploaded_file
     from src.domains.runtime.public import get_storage
+    from src.domains.runtime.storage.upload_guard import validate_upload
 
-    # 校验格式
-    allowed_types = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml"}
-    allowed_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg"}
+    allowed_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
     content_type = file.content_type or ""
     filename = file.filename or ""
-    ext = os.path.splitext(filename)[1].lower()
 
-    if content_type not in allowed_types and ext not in allowed_exts:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "仅支持 jpg/png/webp/gif/svg 格式"})
-
-    # 读取并校验大小
     content = await file.read()
-    if len(content) > 2 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "图标文件不能超过 2MB"})
-
-    if not ext:
-        ext = ".png"  # 兜底
+    ext = validate_upload(filename, content_type, content, allowed_exts,
+                          max_size=2 * 1024 * 1024, label="图标文件")
 
     # 生成临时 key
     tmp_uuid = _uuid.uuid4().hex[:12]
@@ -3449,7 +3440,7 @@ async def upload_scene_icon(file: UploadFile = File(...),
         obs_icon_key = file_key
     else:
         # 非 OBS 模式：写本地
-        static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
+        static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
         os.makedirs(static_dir, exist_ok=True)
         local_path = os.path.join(static_dir, f"tmp-{tmp_uuid}{ext}")
         with open(local_path, "wb") as f:
@@ -3496,7 +3487,7 @@ def _finalize_scene_icon(file_id: int, market_id: int, obs_icon_key: str, user: 
         final_obs_key = new_key
     else:
         # 非 OBS 模式：重命名本地文件
-        static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
+        static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
         old_path = os.path.join(static_dir, os.path.basename(old_key))
         new_path = os.path.join(static_dir, f"{market_id}{ext}")
         try:
@@ -3527,7 +3518,7 @@ def _delete_scene_icon_file(file_key: str):
             log.warning(f"Scene icon delete (OBS): {e}")
     else:
         # 非 OBS 模式
-        static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
+        static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
         local_path = os.path.join(static_dir, os.path.basename(file_key))
         try:
             if os.path.exists(local_path):

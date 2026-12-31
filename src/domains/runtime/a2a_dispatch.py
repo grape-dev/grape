@@ -996,10 +996,11 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             evt["_env_extra"] = ext
         if fields.get("target_base_sha"):
             ext["GRAPE_TARGET_BASE_SHA"] = fields["target_base_sha"]
-            if fields.get("target_base_ref"):
-                ext["GRAPE_TARGET_BASE_REF"] = fields["target_base_ref"]
-                from src.kernel.sha_snapshot import inject_article_target_branch_env
-                inject_article_target_branch_env(ext, base_ref=fields["target_base_ref"])
+        if fields.get("target_base_ref"):
+            ext["GRAPE_TARGET_BASE_REF"] = fields["target_base_ref"]
+            from src.kernel.sha_snapshot import inject_article_target_branch_env
+            inject_article_target_branch_env(ext, base_ref=fields["target_base_ref"])
+        if fields.get("target_base_sha") or fields.get("target_base_ref"):
             evt["_env_extra"] = ext
         # Issue #7722: always propagate empty_repo state to _env_extra so
         # downstream gates and env injection can read it even when there is

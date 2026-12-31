@@ -513,6 +513,7 @@
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
+import { hostFailureReasonKey, hostFailureToast } from '../lib/hostFailure.js'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
@@ -1032,28 +1033,28 @@ function showBotCollaboratorPrompt(resp, fullName, owner, name, repoKey) {
       'GitHub Bot 未配置，请联系管理员在配置中心设置 GitHub Bot Token 和 Username。仓库已托管，但 Agent 自动操作可能受限。'
     )
   } else if (status === 'invite_pending') {
-    title = tOr('repos.bot.title', '需要添加 Bot 为维护者')
+    title = tOr('repos.bot.title', '需要添加 Bot 为协作者')
     message = tOr(
       'repos.bot.invite_pending',
-      'Bot {{bot}} 已被邀请加入仓库，但邀请尚未被接受。\n请前往 GitHub 仓库 Settings → Collaborators 接受邀请，或手动将 {{bot}} 添加为维护者。'
+      'Bot {{bot}} 已被邀请加入仓库，但邀请尚未被接受。\n请前往 GitHub 仓库 Settings → Collaborators 接受邀请，或手动将 {{bot}} 添加为协作者（个人仓 Write/Push，组织仓 Maintainer/Admin）。'
     ).replace(/\{\{bot\}\}/g, botUser)
   } else if (status === 'add_failed') {
     title = tOr('repos.bot.title', '需要手动添加 Bot')
     message = tOr(
       'repos.bot.add_failed',
-      '自动添加 Bot {{bot}} 为仓库维护者失败。\n请前往 GitHub 仓库 Settings → Collaborators 手动添加 {{bot}} 为维护者（Maintainer）。'
+      '自动添加 Bot {{bot}} 为仓库协作者失败。\n请前往 GitHub 仓库 Settings → Collaborators 手动添加 {{bot}}（个人仓 Write/Push，组织仓 Maintainer/Admin）。'
     ).replace(/\{\{bot\}\}/g, botUser)
   } else if (status === 'insufficient_permission') {
     title = tOr('repos.bot.title', 'Bot 权限不足')
     message = tOr(
       'repos.bot.insufficient',
-      'Bot {{bot}} 已加入仓库但权限不足。\n请在 GitHub 仓库 Settings → Collaborators 中将 {{bot}} 的权限设为 Maintainer 或 Admin。'
+      'Bot {{bot}} 已加入仓库但权限不足。\n请在 GitHub 仓库 Settings → Collaborators 中将 {{bot}} 的权限设为个人仓 Write/Push、组织仓 Maintainer/Admin。'
     ).replace(/\{\{bot\}\}/g, botUser)
   } else {
-    title = tOr('repos.bot.title', '需要添加 Bot 为维护者')
+    title = tOr('repos.bot.title', '需要添加 Bot 为协作者')
     message = tOr(
       'repos.bot.default',
-      '请前往 GitHub 仓库将 Bot {{bot}} 添加为维护者，确保 Agent 可以正常操作仓库。'
+      '请前往 GitHub 仓库将 Bot {{bot}} 添加为协作者（个人仓 Write/Push，组织仓 Maintainer/Admin），确保 Agent 可以正常操作仓库。'
     ).replace(/\{\{bot\}\}/g, botUser)
   }
   if (G.window._grapeConfirm) {
@@ -1105,8 +1106,11 @@ function hostAndSelect(r, event) {
         // Issue #5472：失败阶段与原因必须可见（不再只给笼统「托管失败」）。
         const _stage = _det.step ? ' [' + _det.step + ']' : ''
         const _reason = _det.message || (e && e.message) || ''
+        const _reasonKey = hostFailureReasonKey(_det)
         let toastMsg
-        if (code === 'PERMISSION_DENIED' || code === 'TOKEN_PERMISSION_INSUFFICIENT') {
+        if (_reasonKey) {
+          toastMsg = hostFailureToast(_det, _reasonKey, { t, platformLabel: window.platformLabel })
+        } else if (code === 'PERMISSION_DENIED' || code === 'TOKEN_PERMISSION_INSUFFICIENT') {
           toastMsg = t('repos.host.permission_denied')
         } else if (code === 'REPO_NOT_FOUND') {
           toastMsg = t('repos.host.repo_not_found', { repo: fullName })
@@ -1251,7 +1255,12 @@ function repairHostFor(r) {
     .catch((e) => {
       repairingRepo.value = ''
       const det = (e && (e.detail || {})) || {}
-      G.app.showToast(t('repos.card.repair_host_failed') + ' ' + (det.message || (e && e.message) || ''))
+      const reasonKey = hostFailureReasonKey(det)
+      if (reasonKey) {
+        G.app.showToast(hostFailureToast(det, reasonKey, { t, platformLabel: window.platformLabel }))
+      } else {
+        G.app.showToast(t('repos.card.repair_host_failed') + ' ' + (det.message || (e && e.message) || ''))
+      }
     })
 }
 
