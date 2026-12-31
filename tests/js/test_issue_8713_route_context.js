@@ -1,6 +1,3 @@
-/*
- * Issue #8713 — 需求与事件详情 URL 路由及面包屑上下文回归。
- */
 'use strict';
 
 const assert = require('assert');
