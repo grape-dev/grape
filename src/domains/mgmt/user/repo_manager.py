@@ -4279,7 +4279,8 @@ def _owner_type_unavailable_failure(status: int) -> dict:
 
 
 def _resolve_github_owner_type(owner_type: str, owner_token: str,
-                               owner: str, repo: str) -> tuple[str, dict | None]:
+                               owner: str, repo: str,
+                               log_prefix: str = "owner_type_probe") -> tuple[str, dict | None]:
     _normalized = normalize_github_owner_type(owner_type)
     if _normalized:
         return _normalized, None
@@ -4287,7 +4288,7 @@ def _resolve_github_owner_type(owner_type: str, owner_token: str,
     if _info.get("ok") and _info.get("owner_type"):
         return str(_info["owner_type"]), None
     log.warning(
-        "ensure_bot_maintainer: GitHub owner_type unavailable "
+        f"{log_prefix}: GitHub owner_type unavailable "
         f"status={_info.get('status') or 0} error={_info.get('error') or ''}")
     return "", _owner_type_unavailable_failure(_info.get("status") or 0)
 
@@ -4331,7 +4332,7 @@ def _refresh_bot_maintainer_state(out: dict, provider: str, bot_token: str,
     return _ok, _level, _reason
 
 
-def _perform_bot_invite(provider: str, owner: str, repo: str, bot_token: str,
+def _perform_bot_invite(provider: str, owner: str, repo: str,
                         bot_username: str, owner_token: str, permission: str,
                         add_fn) -> dict:
     invite_exc = None
@@ -4371,8 +4372,7 @@ def _perform_bot_invite(provider: str, owner: str, repo: str, bot_token: str,
     elif not invite_ok:
         invite_status = _invite_http_status(invite_detail_obj or invite_detail)
     return {"ok": invite_ok, "detail": invite_detail,
-            "detail_obj": invite_detail_obj, "status": invite_status,
-            "exc": invite_exc}
+            "status": invite_status, "exc": invite_exc}
 
 
 def _accept_bot_invitation(provider: str, bot_token: str, owner: str,
@@ -4402,7 +4402,8 @@ def _resolve_invite_permission(provider: str, owner_type: str,
                                repo: str) -> tuple[str, dict | None]:
     if _dialect_of(provider) == "github_web":
         owner_type, _ot_failure = _resolve_github_owner_type(
-            owner_type, owner_token, owner, repo)
+            owner_type, owner_token, owner, repo,
+            log_prefix="ensure_bot_maintainer")
         if _ot_failure:
             return "", _ot_failure
     _perm = (invite_permission_for(provider, owner_type)
@@ -4438,7 +4439,7 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
         out.update(_ot_failure)
         return out
     _invite = _perform_bot_invite(
-        provider, owner, repo, bot_token, bot_username, owner_token, _perm, _add)
+        provider, owner, repo, bot_username, owner_token, _perm, _add)
     if not _invite["ok"]:
         if _accept_pending_bot_invitation(provider, bot_token, owner, repo):
             _ok, _level, _probe_reason = _refresh_bot_maintainer_state(
@@ -4491,7 +4492,8 @@ def repair_path_b_repo_identity(provider: str, repo_row: dict, bot_token: str,
     owner_type = normalize_github_owner_type(str(repo_row.get("owner_type") or ""))
     if not owner_type and _dialect_of(provider) == "github_web":
         owner_type, _ot_failure = _resolve_github_owner_type(
-            "", host_token, owner, repo)
+            "", host_token, owner, repo,
+            log_prefix="repair_path_b_repo_identity")
         if _ot_failure:
             return {"ok": False, **_ot_failure}
     out = ensure_bot_maintainer(provider, owner, repo, bot_token,
