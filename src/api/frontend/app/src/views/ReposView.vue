@@ -1077,6 +1077,42 @@ function showBotCollaboratorPrompt(resp, fullName, owner, name, repoKey) {
   }
 }
 
+const HOST_FAILURE_REASONS = [
+  'invite_permission_denied',
+  'invite_not_found',
+  'invite_invalid',
+  'invite_rate_limited',
+  'invite_upstream_error',
+  'invite_failed',
+  'accept_failed',
+  'insufficient_permission',
+  'credentials_unavailable',
+  'owner_token',
+]
+
+function hostFailureReasonKey(det) {
+  const reason = String((det && det.reason) || '')
+  if (!reason) return ''
+  if (reason.indexOf('permission_probe_failed') === 0) {
+    return 'repos.host.reason.permission_probe_failed'
+  }
+  if (HOST_FAILURE_REASONS.indexOf(reason) >= 0) {
+    return 'repos.host.reason.' + reason
+  }
+  return 'repos.host.reason.default'
+}
+
+function hostFailureToast(det, reasonKey) {
+  const _det = det || {}
+  const prov = String(_det.provider || '')
+  const provider = prov && typeof window.platformLabel === 'function' ? window.platformLabel(prov) : prov
+  const bot = _det.bot_username || t('repos.host.reason.bot_default')
+  if (reasonKey === 'repos.host.reason.default' && _det.retryable) {
+    return t('repos.host.reason.default_retryable', { provider, bot })
+  }
+  return t(reasonKey, { provider, bot })
+}
+
 function hostAndSelect(r, event) {
   const fullName = r.full_name
   const owner = r.owner
@@ -1105,8 +1141,11 @@ function hostAndSelect(r, event) {
         // Issue #5472：失败阶段与原因必须可见（不再只给笼统「托管失败」）。
         const _stage = _det.step ? ' [' + _det.step + ']' : ''
         const _reason = _det.message || (e && e.message) || ''
+        const _reasonKey = hostFailureReasonKey(_det)
         let toastMsg
-        if (code === 'PERMISSION_DENIED' || code === 'TOKEN_PERMISSION_INSUFFICIENT') {
+        if (_reasonKey) {
+          toastMsg = hostFailureToast(_det, _reasonKey)
+        } else if (code === 'PERMISSION_DENIED' || code === 'TOKEN_PERMISSION_INSUFFICIENT') {
           toastMsg = t('repos.host.permission_denied')
         } else if (code === 'REPO_NOT_FOUND') {
           toastMsg = t('repos.host.repo_not_found', { repo: fullName })
@@ -1251,7 +1290,12 @@ function repairHostFor(r) {
     .catch((e) => {
       repairingRepo.value = ''
       const det = (e && (e.detail || {})) || {}
-      G.app.showToast(t('repos.card.repair_host_failed') + ' ' + (det.message || (e && e.message) || ''))
+      const reasonKey = hostFailureReasonKey(det)
+      if (reasonKey) {
+        G.app.showToast(hostFailureToast(det, reasonKey))
+      } else {
+        G.app.showToast(t('repos.card.repair_host_failed') + ' ' + (det.message || (e && e.message) || ''))
+      }
     })
 }
 
