@@ -3878,11 +3878,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             except Exception:
                 _wh_maint = False
             if not _wh_maint:
-                _wh_owner_type = ""
                 _wh_out = ensure_bot_maintainer(
                     provider, owner, repo_name, webhook_token,
-                    global_bot_username, _owner_token,
-                    owner_type=_wh_owner_type) or {}
+                    global_bot_username, _owner_token) or {}
                 if not _wh_out.get("ok"):
                     if _token_401_rejected(_owner_token):
                         _mark("partial", "invite_bot",
@@ -4522,7 +4520,6 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="å¹
     _cfg = get_hosting_provider_config(_provider)
     bot_token = _cfg["bot_token"]
     bot_username = _cfg["bot_username"]
-    _repair_owner_type = ""
     _rc_bot_ready = False
     _rc_bot_token = ""
     _rc_bot_username = ""
@@ -4568,8 +4565,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="å¹
                     _rc_maint = False
                 if not _rc_maint:
                     _out = ensure_bot_maintainer(
-                        _provider, owner, repo, _rc_token, _rc_user, api_token,
-                        owner_type=_repair_owner_type) or {}
+                        _provider, owner, repo, _rc_token, _rc_user, api_token) or {}
                     if not _out.get("ok"):
                         _raise_bot_permission_required(
                             repo_key, _provider,
@@ -4651,8 +4647,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="å¹
     elif _global_bot_ready:
         try:
             _ensure_bot_identity_for_hosting(
-                repo_key, owner, repo, bot_token, bot_username, api_token, _provider,
-                owner_type=_repair_owner_type)
+                repo_key, owner, repo, bot_token, bot_username, api_token, _provider)
         except _PermissionProbeError as _rl:
             _retry_after = _upstream_retry_after(_rl)
             _rl_text = _host_rate_limited_text(_rl)

@@ -3679,9 +3679,10 @@ _ACCEPT_NAMES = {
 }
 
 
-def add_gitee_collaborator(api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
+def _wrap_vcs_add_collaborator(provider: str, api_token, owner, repo,
+                               username, permission) -> tuple[bool, str]:
     from src.domains.mgmt.vcs import create_provider
-    _prov = create_provider("gitee")
+    _prov = create_provider(provider)
     _res = _prov.add_collaborator(api_token, owner, repo, username, permission)
     ok, detail = _res if isinstance(_res, tuple) else (bool(_res), "")
     if ok:
@@ -3689,6 +3690,11 @@ def add_gitee_collaborator(api_token, owner, repo, username, permission="maintai
     return False, InviteFailureDetail(
         str(detail or getattr(_prov, "last_add_error", "") or ""),
         status_code=int(getattr(_prov, "last_add_status", 0) or 0))
+
+
+def add_gitee_collaborator(api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
+    return _wrap_vcs_add_collaborator(
+        "gitee", api_token, owner, repo, username, permission)
 
 
 def remove_gitee_collaborator(api_token, owner, repo, username):
@@ -3703,16 +3709,8 @@ def accept_gitee_invite(bot_token, owner, repo):
 
 
 def add_gitlab_collaborator(api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
-    from src.domains.mgmt.vcs import create_provider
-    _prov = create_provider("gitlab")
-    _res = _prov.add_collaborator(
-        api_token, owner, repo, username, permission)
-    ok, detail = _res if isinstance(_res, tuple) else (bool(_res), "")
-    if ok:
-        return True, ""
-    return False, InviteFailureDetail(
-        str(detail or getattr(_prov, "last_add_error", "") or ""),
-        status_code=int(getattr(_prov, "last_add_status", 0) or 0))
+    return _wrap_vcs_add_collaborator(
+        "gitlab", api_token, owner, repo, username, permission)
 
 
 def remove_gitlab_collaborator(api_token, owner, repo, username):
@@ -4273,95 +4271,91 @@ def _mark_invite_failure(provider: str, invite_status: int, invite_detail: str,
                upstream_status=invite_status or 0, detail=invite_detail)
 
 
-def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
-                                bot_token: str, bot_username: str,
-                                owner_token: str, accept_fn=None,
-                                owner_type: str = "") -> dict:
-    """owner 令牌邀请 bot → 接受邀请 → 复核 Maintainer（>=40 或 GitHub maintain/admin）。"""
-    out = {"ok": False, "bot_status": "not_configured",
-           "access_level": 0, "reason": "", "upstream_status": 0,
-           "retryable": False, "detail": ""}
-    if not bot_token or not bot_username or not owner_token:
-        out["reason"] = "missing_credentials"
-        return out
+def _owner_type_unavailable_failure(status: int) -> dict:
+    return {"bot_status": "error", "reason": "owner_type_unavailable",
+            "access_level": 0, "retryable": True,
+            "upstream_status": int(status or 0),
+            "detail": "GitHub 仓库归属类型读取失败，无法确定邀请权限，请稍后重试"}
 
-    _probe_error = {"status": 0, "detail": ""}
 
-    def _has_maintainer() -> tuple[bool, int, str]:
-        _probe_error.update(status=0, detail="")
-        try:
-            perm = vcs_user_permission(provider, bot_token, owner, repo, bot_username)
-        except Exception as e:
-            _probe_error.update(status=_invite_http_status(e), detail=str(e))
-            return False, 0, f"permission_probe_failed:{type(e).__name__}"
-        if not isinstance(perm, dict):
-            return False, 0, "permission_unverifiable"
-        try:
-            level = int(perm.get("access_level") or 0)
-        except (TypeError, ValueError):
-            level = 0
-        role = str(perm.get("role") or "").lower()
-        ok = bool(perm.get("is_maintainer")) or level >= _BOT_MAINTAINER_ACCESS_LEVEL \
-            or role in ("admin", "maintain", "maintainer")
-        return ok, level, ""
+def _resolve_github_owner_type(owner_type: str, owner_token: str,
+                               owner: str, repo: str) -> tuple[str, dict | None]:
+    _normalized = normalize_github_owner_type(owner_type)
+    if _normalized:
+        return _normalized, None
+    _info = get_github_repo_owner_type_status(owner_token, owner, repo)
+    if _info.get("ok") and _info.get("owner_type"):
+        return str(_info["owner_type"]), None
+    log.warning(
+        "ensure_bot_maintainer: GitHub owner_type unavailable "
+        f"status={_info.get('status') or 0} error={_info.get('error') or ''}")
+    return "", _owner_type_unavailable_failure(_info.get("status") or 0)
 
-    def _set_probe_failure(level: int, probe_reason: str) -> None:
-        out.update(bot_status="error", reason=probe_reason, access_level=level,
-                   retryable=True,
-                   upstream_status=int(_probe_error.get("status") or 0),
-                   detail=str(_probe_error.get("detail") or ""))
 
-    ok, level, probe_reason = _has_maintainer()
-    if ok:
-        out.update(ok=True, bot_status="ok", access_level=level)
-        return out
-    if probe_reason.startswith("permission_probe_failed:"):
-        _set_probe_failure(level, probe_reason)
-        return out
-
-    _add = None
+def _probe_bot_maintainer(provider: str, bot_token: str, owner: str,
+                          repo: str, bot_username: str) -> dict:
     try:
-        _add, _ = get_collaborator_funcs(provider)
-    except Exception:
-        _add = None
-    if _dialect_of(provider) == "github_web":
-        _ot_info = {"ok": True, "owner_type": normalize_github_owner_type(owner_type),
-                    "status": 0, "error": ""}
-        if not _ot_info["owner_type"]:
-            _ot_info = get_github_repo_owner_type_status(owner_token, owner, repo)
-        if not _ot_info.get("ok") or not _ot_info.get("owner_type"):
-            out.update(bot_status="error", reason="owner_type_unavailable",
-                       retryable=True,
-                       upstream_status=int(_ot_info.get("status") or 0),
-                       detail="GitHub 仓库归属类型读取失败，无法确定邀请权限，请稍后重试")
-            log.warning(
-                "ensure_bot_maintainer: GitHub owner_type unavailable "
-                f"status={_ot_info.get('status') or 0} error={_ot_info.get('error') or ''}")
-            return out
-        owner_type = str(_ot_info["owner_type"])
-    _perm = invite_permission_for(provider, owner_type) if owner_type else invite_permission_for(provider)
+        perm = vcs_user_permission(provider, bot_token, owner, repo, bot_username)
+    except Exception as e:
+        return {"ok": False, "level": 0,
+                "probe_reason": f"permission_probe_failed:{type(e).__name__}",
+                "upstream_status": _invite_http_status(e), "detail": str(e)}
+    if not isinstance(perm, dict):
+        return {"ok": False, "level": 0, "probe_reason": "permission_unverifiable",
+                "upstream_status": 0, "detail": ""}
+    try:
+        level = int(perm.get("access_level") or 0)
+    except (TypeError, ValueError):
+        level = 0
+    role = str(perm.get("role") or "").lower()
+    ok = bool(perm.get("is_maintainer")) or level >= _BOT_MAINTAINER_ACCESS_LEVEL \
+        or role in ("admin", "maintain", "maintainer")
+    return {"ok": ok, "level": level, "probe_reason": "",
+            "upstream_status": 0, "detail": ""}
+
+
+def _refresh_bot_maintainer_state(out: dict, provider: str, bot_token: str,
+                                  owner: str, repo: str,
+                                  bot_username: str) -> tuple[bool, int, str]:
+    _probe = _probe_bot_maintainer(provider, bot_token, owner, repo, bot_username)
+    _ok = bool(_probe["ok"])
+    _level = int(_probe["level"])
+    _reason = str(_probe["probe_reason"])
+    if _ok:
+        out.update(ok=True, bot_status="ok", access_level=_level)
+    elif _reason.startswith("permission_probe_failed:"):
+        out.update(bot_status="error", reason=_reason, access_level=_level,
+                   retryable=True,
+                   upstream_status=int(_probe["upstream_status"]),
+                   detail=str(_probe["detail"]))
+    return _ok, _level, _reason
+
+
+def _perform_bot_invite(provider: str, owner: str, repo: str, bot_token: str,
+                        bot_username: str, owner_token: str, permission: str,
+                        add_fn) -> dict:
     invite_exc = None
     invite_detail = ""
+    invite_detail_obj = ""
     invite_status = 0
+    _res = (False, "")
     try:
-        if _add is not None:
-            _res = _add(owner_token, owner, repo, bot_username, _perm)
+        if add_fn is not None:
+            _res = add_fn(owner_token, owner, repo, bot_username, permission)
         else:
             from src.domains.mgmt.vcs import create_provider
             _res = create_provider(provider).add_collaborator(
-                owner_token, owner, repo, bot_username, _perm)
+                owner_token, owner, repo, bot_username, permission)
     except TypeError:
         try:
-            _res = _add(owner_token, owner, repo, bot_username) if _add is not None else False
+            _res = (add_fn(owner_token, owner, repo, bot_username)
+                    if add_fn is not None else (False, ""))
         except Exception as e:
             log.warning(f"ensure_bot_maintainer: invite failed ({provider}): {type(e).__name__}")
-            _res = False
             invite_exc = e
     except Exception as e:
         log.warning(f"ensure_bot_maintainer: invite failed ({provider}): {type(e).__name__}")
-        _res = False
         invite_exc = e
-    invite_detail_obj = ""
     if isinstance(_res, tuple):
         invite_ok = bool(_res[0]) if _res else False
         if len(_res) > 1 and not invite_ok:
@@ -4376,58 +4370,100 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
             invite_detail = str(invite_exc)
     elif not invite_ok:
         invite_status = _invite_http_status(invite_detail_obj or invite_detail)
-    if invite_ok:
-        if callable(accept_fn):
-            try:
-                _accepted = bool(accept_fn(bot_token, owner, repo))
-            except Exception as _accept_exc:
-                log.warning(f"ensure_bot_maintainer: accept invite failed "
-                            f"({provider}): {type(_accept_exc).__name__}")
-                _accepted = False
-        else:
-            _accepted = accept_bot_invite(provider, bot_token, owner, repo)
-        if not _accepted:
-            ok, level, probe_reason = _has_maintainer()
-            if ok:
-                out.update(ok=True, bot_status="ok", access_level=level)
-                return out
-            if probe_reason.startswith("permission_probe_failed:"):
-                _set_probe_failure(level, probe_reason)
-                return out
-            out.update(bot_status="accept_failed", reason="accept_failed",
-                       access_level=level)
-            return out
-    else:
-        _accepted_pending = False
+    return {"ok": invite_ok, "detail": invite_detail,
+            "detail_obj": invite_detail_obj, "status": invite_status,
+            "exc": invite_exc}
+
+
+def _accept_bot_invitation(provider: str, bot_token: str, owner: str,
+                           repo: str, accept_fn) -> bool:
+    if callable(accept_fn):
         try:
-            _accepted_pending = bool(
-                accept_invite_for_repo(bot_token, owner, repo, provider))
-        except Exception as _pending_exc:
-            log.warning(f"ensure_bot_maintainer: pending invite accept failed "
-                        f"({provider}): {type(_pending_exc).__name__}")
-            _accepted_pending = False
-        if _accepted_pending:
-            ok, level, probe_reason = _has_maintainer()
-            if ok:
-                out.update(ok=True, bot_status="ok", access_level=level)
-                return out
-            if probe_reason.startswith("permission_probe_failed:"):
-                _set_probe_failure(level, probe_reason)
-                return out
-        _mark_invite_failure(provider, invite_status, invite_detail,
-                             invite_exc, out, level)
+            return bool(accept_fn(bot_token, owner, repo))
+        except Exception as _accept_exc:
+            log.warning(f"ensure_bot_maintainer: accept invite failed "
+                        f"({provider}): {type(_accept_exc).__name__}")
+            return False
+    return accept_bot_invite(provider, bot_token, owner, repo)
+
+
+def _accept_pending_bot_invitation(provider: str, bot_token: str,
+                                   owner: str, repo: str) -> bool:
+    try:
+        return bool(accept_invite_for_repo(bot_token, owner, repo, provider))
+    except Exception as _pending_exc:
+        log.warning(f"ensure_bot_maintainer: pending invite accept failed "
+                    f"({provider}): {type(_pending_exc).__name__}")
+        return False
+
+
+def _resolve_invite_permission(provider: str, owner_type: str,
+                               owner_token: str, owner: str,
+                               repo: str) -> tuple[str, dict | None]:
+    if _dialect_of(provider) == "github_web":
+        owner_type, _ot_failure = _resolve_github_owner_type(
+            owner_type, owner_token, owner, repo)
+        if _ot_failure:
+            return "", _ot_failure
+    _perm = (invite_permission_for(provider, owner_type)
+             if owner_type else invite_permission_for(provider))
+    return _perm, None
+
+
+def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
+                                bot_token: str, bot_username: str,
+                                owner_token: str, accept_fn=None,
+                                owner_type: str = "") -> dict:
+    """owner 令牌邀请 bot → 接受邀请 → 复核 Maintainer（>=40 或 GitHub maintain/admin）。"""
+    out = {"ok": False, "bot_status": "not_configured",
+           "access_level": 0, "reason": "", "upstream_status": 0,
+           "retryable": False, "detail": ""}
+    if not bot_token or not bot_username or not owner_token:
+        out["reason"] = "missing_credentials"
         return out
-    ok, level, probe_reason = _has_maintainer()
-    if ok:
-        out.update(ok=True, bot_status="ok", access_level=level)
-    elif probe_reason.startswith("permission_probe_failed:"):
-        _set_probe_failure(level, probe_reason)
-    elif invite_ok:
-        out.update(bot_status="insufficient_permission",
-                   access_level=level, reason="insufficient_permission")
-    else:
-        _mark_invite_failure(provider, invite_status, invite_detail,
-                             invite_exc, out, level)
+
+    _ok, _level, _probe_reason = _refresh_bot_maintainer_state(
+        out, provider, bot_token, owner, repo, bot_username)
+    if _ok or _probe_reason.startswith("permission_probe_failed:"):
+        return out
+
+    _add = None
+    try:
+        _add, _ = get_collaborator_funcs(provider)
+    except Exception:
+        _add = None
+    _perm, _ot_failure = _resolve_invite_permission(
+        provider, owner_type, owner_token, owner, repo)
+    if _ot_failure:
+        out.update(_ot_failure)
+        return out
+    _invite = _perform_bot_invite(
+        provider, owner, repo, bot_token, bot_username, owner_token, _perm, _add)
+    if not _invite["ok"]:
+        if _accept_pending_bot_invitation(provider, bot_token, owner, repo):
+            _ok, _level, _probe_reason = _refresh_bot_maintainer_state(
+                out, provider, bot_token, owner, repo, bot_username)
+            if _ok or _probe_reason.startswith("permission_probe_failed:"):
+                return out
+        _mark_invite_failure(provider, int(_invite["status"]),
+                             str(_invite["detail"]), _invite["exc"], out, _level)
+        return out
+
+    if not _accept_bot_invitation(provider, bot_token, owner, repo, accept_fn):
+        _ok, _level, _probe_reason = _refresh_bot_maintainer_state(
+            out, provider, bot_token, owner, repo, bot_username)
+        if _ok or _probe_reason.startswith("permission_probe_failed:"):
+            return out
+        out.update(bot_status="accept_failed", reason="accept_failed",
+                   access_level=_level)
+        return out
+
+    _ok, _level, _probe_reason = _refresh_bot_maintainer_state(
+        out, provider, bot_token, owner, repo, bot_username)
+    if _ok or _probe_reason.startswith("permission_probe_failed:"):
+        return out
+    out.update(bot_status="insufficient_permission",
+               access_level=_level, reason="insufficient_permission")
     return out
 
 
@@ -4453,26 +4489,11 @@ def repair_path_b_repo_identity(provider: str, repo_row: dict, bot_token: str,
     owner = str(repo_row.get("repo_owner") or "")
     repo = str(repo_row.get("repo_name") or "")
     owner_type = normalize_github_owner_type(str(repo_row.get("owner_type") or ""))
-    if not owner_type:
-        try:
-            if _dialect_of(provider) == "github_web":
-                _ot = get_github_repo_owner_type_status(host_token, owner, repo)
-                if not _ot.get("ok"):
-                    log.warning(
-                        "repair_path_b_repo_identity: owner_type unavailable "
-                        f"({provider}) status={_ot.get('status') or 0}")
-                    return {"ok": False, "reason": "owner_type_unavailable",
-                            "bot_status": "error", "retryable": True,
-                            "upstream_status": int(_ot.get("status") or 0),
-                            "detail": "GitHub 仓库归属类型读取失败，无法确定邀请权限，请稍后重试"}
-                owner_type = str(_ot["owner_type"])
-        except Exception as _owner_type_exc:
-            log.warning(f"repair_path_b_repo_identity: owner_type probe failed "
-                        f"({provider}): {type(_owner_type_exc).__name__}")
-            return {"ok": False, "reason": "owner_type_unavailable",
-                    "bot_status": "error", "retryable": True,
-                    "upstream_status": 0,
-                    "detail": "GitHub 仓库归属类型读取失败，无法确定邀请权限，请稍后重试"}
+    if not owner_type and _dialect_of(provider) == "github_web":
+        owner_type, _ot_failure = _resolve_github_owner_type(
+            "", host_token, owner, repo)
+        if _ot_failure:
+            return {"ok": False, **_ot_failure}
     out = ensure_bot_maintainer(provider, owner, repo, bot_token,
                                 bot_username, host_token, owner_type=owner_type)
     if not out.get("ok"):
