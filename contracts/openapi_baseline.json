@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #4561: add git-repo compare endpoint",
-  "source_commit": "7826b697df"
+  "change_reason": "Issue #5151: document PR head check-runs resolution, ref_kind, diagnostics, and pagination dedup semantics",
+  "source_commit": "64413d5005"
 }

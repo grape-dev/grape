@@ -103,8 +103,28 @@ EVENT_CATALOG = [
      "props": {"tool": {"type": "string", "max": 64},
                "duration_ms": {"type": "integer", "min": 0, "max": 600000},
                "outcome": {"enum": ["ok", "error", "timeout"]},
-               "channel": {"enum": ["native", "cli", "run"]}},
-     "description": "宿主工具调用（工具/耗时/结果/通道）"},
+               "channel": {"enum": ["native", "cli", "run"]},
+               "category": {"type": "string", "max": 32},
+               "write": {"type": "boolean"},
+               "handoff": {"type": "boolean"},
+               "err": {"type": "string", "max": 64},
+               "session_kind": {"type": "string", "max": 32}},
+     "repo_ref": True,
+     "description": "宿主工具调用（工具/耗时/结果/通道/分类/写操作/交办/错误/会话类型）"},
+
+    {"name": "voice.capture", "type": "action",
+     "props": {"origin": {"type": "string", "max": 32},
+               "kind": {"enum": ["complaint", "wish", "error_report"]},
+               "ok": {"type": "boolean"}},
+     "description": "语音采集（来源/类型/是否成功，不含正文）"},
+    {"name": "voice.prompt", "type": "action",
+     "props": {"matched": {"type": "boolean"}},
+     "description": "语音提示（是否命中）"},
+    {"name": "app.start", "type": "action",
+     "props": {"version": {"type": "string", "max": 32},
+               "first_run": {"type": "boolean"},
+               "channel": {"type": "string", "max": 16}},
+     "description": "应用启动（版本/是否首次/渠道）"},
 
     {"name": "kit.tool.invoke", "type": "action",
      "props": {"tool": {"type": "string", "max": 64},
@@ -165,7 +185,7 @@ EVENT_CATALOG = [
 ]
 
 OWNER = "grape-dsh"
-CATALOG_VERSION = "2026-12-01"
+CATALOG_VERSION = "2026-12-30"
 
 PAGE_EVENTS = {e["name"] for e in EVENT_CATALOG if e["type"] == "pageview"}
 ACTION_EVENTS = {e["name"] for e in EVENT_CATALOG if e["type"] == "action"}

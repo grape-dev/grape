@@ -36,12 +36,15 @@ def test_tool_invoke_catalog_entry_matches_dsh_contract():
     entry = catalog.BY_NAME.get("tool.invoke")
     assert entry is not None, "tool.invoke 未播种"
     assert entry["type"] == "action"
-    assert entry.get("repo_ref") is not True
+    assert entry.get("repo_ref") is True
     assert entry["props"]["tool"] == {"type": "string", "max": 64}
     assert entry["props"]["duration_ms"] == {"type": "integer", "min": 0, "max": 600000}
     assert entry["props"]["outcome"] == {"enum": TOOL_OUTCOME}
     assert entry["props"]["channel"] == {"enum": TOOL_CHANNEL}
-    assert set(entry["props"]) == {"tool", "duration_ms", "outcome", "channel"}
+    assert set(entry["props"]) == {
+        "tool", "duration_ms", "outcome", "channel",
+        "category", "write", "handoff", "err", "session_kind",
+    }
     desc = entry.get("description") or ""
     assert desc.strip(), "tool.invoke description 为空"
     for bad in ("http://", "https://", "/home/", "/Users/", "\\"):

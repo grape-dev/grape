@@ -149,6 +149,7 @@ def _client_ctx_columns_ready() -> bool:
 
 _VOICE_COLUMNS_READY = None
 _VOICE_COLUMNS = ("app_id", "origin")
+_KIND_COLUMN_READY = None
 
 
 def _feedback_voice_columns_ready() -> bool:
@@ -179,6 +180,37 @@ def _feedback_voice_columns_ready() -> bool:
     _VOICE_COLUMNS_READY = True if ready else None
     if not ready:
         log.warning("feedback: user_feedback 缺声音来源两列（迁移 202612280001 未生效？）")
+    return ready
+
+
+def _feedback_kind_column_ready() -> bool:
+    global _KIND_COLUMN_READY
+    if _KIND_COLUMN_READY is not None:
+        return _KIND_COLUMN_READY
+    ready = False
+    try:
+        from src.kernel.ddl_safety import table_columns
+        from src.kernel.session_manager import db as _db, db_lock
+
+        with db_lock:
+            cols = set(table_columns(_db.cursor(), "user_feedback"))
+        ready = "kind" in cols
+        if not ready:
+            try:
+                from src.domains.mgmt.migrations.feedback_origin_kind_column import (
+                    add_feedback_kind_column,
+                )
+                add_feedback_kind_column()
+                with db_lock:
+                    cols = set(table_columns(_db.cursor(), "user_feedback"))
+                ready = "kind" in cols
+            except Exception as _he:
+                log.warning(f"feedback: 原始 kind 列补列失败，降级为空字段: {_he}")
+    except Exception as _e:
+        log.warning(f"feedback: 探测原始 kind 列失败，降级为空字段: {_e}")
+    _KIND_COLUMN_READY = True if ready else None
+    if not ready:
+        log.warning("feedback: user_feedback 缺原始 kind 列（迁移 202612300005 未生效？）")
     return ready
 
 
@@ -213,6 +245,14 @@ def _annotate_issue_states(items: list) -> list:
                 state_map[str(r[0])] = (r[1] or "", r[2] or "", True)
         except Exception as e:
             log.warning(f"feedback issue state lookup failed: {e}")
+    node_map = {}
+    node_keys = [_node_key(it) for it in items]
+    wanted = [(repo_key, num) for repo_key, num in node_keys if repo_key and num]
+    if wanted:
+        try:
+            node_map = _rt_public.issue_latest_agent_nodes_batch(wanted)
+        except Exception as e:
+            log.warning(f"feedback issue node lookup failed: {e}")
     for it in items:
         iid = it.get("issue_id")
         stage, status, known = ("", "", False)
@@ -226,12 +266,19 @@ def _annotate_issue_states(items: list) -> list:
             except Exception as e:
                 log.debug(f"feedback external issue state lookup failed: {e}")
         it["issue_stage"] = stage
+        it["issue_node"] = node_map.get(_node_key(it), "")
         it["issue_status"] = status
         it["issue_terminal"] = issue_is_terminal(stage, status) if known else None
         it["needs_verification"] = (
             feedback_needs_verification(it.get("status", ""), stage, status)
             if known else False)
     return items
+
+
+def _node_key(it: dict) -> tuple:
+    repo_key = str(it.get("repo_key") or "").strip()
+    num = str(it.get("issue_number") or "").strip().lstrip("#")
+    return (repo_key, num)
 
 
 def _check_context_access(user: dict, repo_key: str) -> None:
@@ -544,6 +591,7 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
             engine_info = ''
     has_ctx = _client_ctx_columns_ready()
     has_voice = _feedback_voice_columns_ready()
+    has_kind = _feedback_kind_column_ready()
     insert_cols = [
         "user_id", "username", "category", "title", "description", "page_url",
         "repo_key", "attachment_url", "attachment_name", "status", "event_seq",
@@ -567,6 +615,9 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
     if has_voice:
         insert_cols += ["app_id", "origin"]
         insert_vals += [app_id, origin]
+    if has_kind:
+        insert_cols += ["kind"]
+        insert_vals += [raw_kind]
     try:
         with db_lock:
             c = db.cursor()
@@ -582,7 +633,7 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
                  f"channel={client_channel or '-'} os={client_os or '-'} "
                  f"plugin_version={plugin_version or '-'}")
         return {"id": fid, "status": "open", "message": "反馈已提交",
-                "app_id": app_id, "origin": origin}
+                "app_id": app_id, "origin": origin, "kind": raw_kind}
     except HTTPException:
         raise
     except Exception as e:
@@ -662,6 +713,8 @@ def list_feedback(
                 select_cols += ["client_channel", "plugin_version", "client_os"]
             if has_voice:
                 select_cols += ["app_id", "origin"]
+            if _feedback_kind_column_ready():
+                select_cols += ["kind"]
             c.execute(
                 f"SELECT {', '.join(select_cols)} FROM user_feedback{where} "
                 f"ORDER BY created_at DESC LIMIT ? OFFSET ?",
@@ -691,6 +744,7 @@ def list_feedback(
                 "client_os": (d.get("client_os") or '') if has_ctx else '',
                 "app_id": (d.get("app_id") or '') if has_voice else '',
                 "origin": (d.get("origin") or '') if has_voice else '',
+                "kind": d.get("kind") or '',
             })
         _annotate_issue_states(items)
         _backfill_issue_urls(items)
@@ -1083,6 +1137,9 @@ def my_feedback(
             select_cols += ["client_channel", "plugin_version", "client_os"]
         if has_voice:
             select_cols += ["app_id", "origin"]
+        if _feedback_kind_column_ready():
+            select_cols += ["kind"]
+
         with db_lock:
             c = db.cursor()
             c.execute("SELECT COUNT(*) FROM user_feedback" + where, tuple(params))
@@ -1113,6 +1170,7 @@ def my_feedback(
                 "client_os": (d.get("client_os") or '') if has_ctx else '',
                 "app_id": (d.get("app_id") or '') if has_voice else '',
                 "origin": (d.get("origin") or '') if has_voice else '',
+                "kind": d.get("kind") or '',
             })
         _annotate_issue_states(items)
         _backfill_issue_urls(items)

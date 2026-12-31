@@ -38,7 +38,7 @@
 | `feedback_kind` | string | 否：Agent 元类别（cli_ux / skill_quality / token_waste / other） |
 | `app_id` | string | 否：应用标识（`grape-dsh` / `grape-kit` / `grape-cli`），非法值 400；平台**不**据此推导仓库 |
 | `origin` | string | 否：声音来源（`manual_form` / `conversation` / `client_telemetry`），非法值 400；非空即声音类反馈，必须有显式非空 `repo_key`（缺失/空白 400） |
-| `kind` | string | 否：声音类别（`complaint` / `wish` / `error_report`），映射 `complaint`→`other`、`wish`→`suggestion`、`error_report`→`bug`；非法值 400 |
+| `kind` | string | 否：声音类别（`complaint` / `wish` / `error_report`），映射 `complaint`→`other`、`wish`→`suggestion`、`error_report`→`bug`；原始值落库并在 `mine`/`list` 回传；非法值 400 |
 | `client_channel` | string | 否：反馈渠道（`dsh` / `aishell`）；非法值置空不报错 |
 | `plugin_version` | string | 否：插件版本（≤64 字符，超长截断）；空时回退 `client_version`；字面量 `unknown`/`other` 归一为空串（避让哨兵/聚合桶），`\r`/`\n` 替换为空格 |
 | `client_os` | string | 否：系统（`windows` / `macos` / `linux`；兼容 `win32`→`windows`、`darwin`→`macos`） |
@@ -74,7 +74,7 @@ grape feedback submit --json '{"category":"bug","title":"x","description":"y"}'
 grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","description":"...","feedback_kind":"cli_ux"}'
 ```
 
-| 出参 | `{id, status: "open", message, app_id, origin}` |
+| 出参 | `{id, status: "open", message, app_id, origin, kind}` |
 | 返回 | 200；401 未认证；429 超限 |
 
 ## GET /api/feedback/mine — 我的反馈列表
@@ -82,7 +82,7 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 > CLI：`grape feedback mine [--page 1] [--size 10]`
 
 | Query | `page`（**1-based，默认 1，合法范围 `1..total_pages`**；`page=0` → 422，越界 page 返回空列表）`size`（默认 10，≤100）`app_id`（应用过滤）`origin`（声音来源过滤） |
-| 出参 | `{items:[{id,category,title,description,attachment_url,attachment_name,status,priority,handler_name,handler_remark,created_at,updated_at,source,skill_name,issue_url,issue_number,issue_id,repo_key,issue_stage,issue_status,issue_terminal,needs_verification,client_channel,plugin_version,client_os,app_id,origin}], total, page, total_pages}`（`page` 回显请求页，1-based；`total_pages` 为页数，即合法页范围 `1..total_pages`；Issue #5216：`issue_stage/issue_status` 为关联 Issue 实时状态，`needs_verification=true` 表示 resolved 但关联 Issue 未终态，前端展示「待验证」） |
+| 出参 | `{items:[{id,category,title,description,attachment_url,attachment_name,status,priority,handler_name,handler_remark,created_at,updated_at,source,skill_name,issue_url,issue_number,issue_id,repo_key,issue_stage,issue_status,issue_node,issue_terminal,needs_verification,client_channel,plugin_version,client_os,app_id,origin,kind}], total, page, total_pages}`（`page` 回显请求页，1-based；`total_pages` 为页数，即合法页范围 `1..total_pages`；Issue #5216：`issue_stage/issue_status` 为关联 Issue 实时状态，`needs_verification=true` 表示 resolved 但关联 Issue 未终态，前端展示「待验证」） |
 | 返回 | 200；401 未认证 |
 
 ## GET /api/feedback/context/{event_seq} — 反馈上下文
@@ -113,7 +113,7 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 
 | 端点 | 说明 |
 |------|------|
-| `GET /api/feedback/list?status=&category=&search=&source=user|agent&app_id=&origin=&channel=&os=&plugin_version=&page=&size=` | 管理列表（含 source/app_id/origin 筛选、skill/issue 列、客户端上下文三过滤；出参回传 `client_channel`/`plugin_version`/`client_os`/`app_id`/`origin`）；分页 **0-based**（`page` 默认 0，合法范围 `0..ceil(total/size)-1`），与本文件其余 1-based 列表不同，迁移管理台时注意 |
+| `GET /api/feedback/list?status=&category=&search=&source=user|agent&app_id=&origin=&channel=&os=&plugin_version=&page=&size=` | 管理列表（含 source/app_id/origin 筛选、skill/issue 列、客户端上下文三过滤；出参回传 `client_channel`/`plugin_version`/`client_os`/`app_id`/`origin`/`kind`/`issue_node`）；分页 **0-based**（`page` 默认 0，合法范围 `0..ceil(total/size)-1`），与本文件其余 1-based 列表不同，迁移管理台时注意 |
 | `PUT /api/feedback/{fid}/status` | 状态流转（handler_name 取 admin token username）；Issue #5216：置 `resolved` 时校验关联 Issue 终态，非终态返回 **409** `{detail:{code,message,issue_stage,issue_status,needs_confirmation:true}}`，请求体带 `confirm=true` 二次确认后放行；admin 手工 resolved/closed 不被自动对账覆盖；Issue #7527：技能类反馈置 `resolved` 前必须有关联 Issue（`issue_url` 非空），仅凭 `handler_remark` 直接 resolved 返回 `{success:false,code:"ISSUE_LINK_REQUIRED"}`；请求可带 `issue_url`，或 `issue_number` + `issue_repo_key`（缺省行 `repo_key`）挂接既有单，同条 UPDATE 写入同源 `issue_url`/`issue_number`；`issue_url` 尾号与 `issue_number` 不一致返回 `ISSUE_LINK_MISMATCH` |
 | `POST /api/feedback/link-issue` | Issue #7527 批量挂接：Body `{feedback_ids:[...], issue_url}` 或 `{feedback_ids:[...], issue_number, issue_repo_key}`；每条反馈在同一 UPDATE 写入同源 `issue_url`/`issue_number`（URL 尾号必须与单号一致），返回 `{success,updated,issue_url,issue_number,items}` |
 | `GET /api/feedback/stats?app_id=&origin=` | 统计（byStatus / byCategory / bySource / byChannel / byOs / byPluginVersion / byAppId / byOrigin；`app_id`/`origin` 过滤收窄全部桶） |

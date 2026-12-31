@@ -156,6 +156,15 @@ def check_event(evt, anon: bool = False):
     if why:
         return None, why
 
+    raw_props = evt.get("props") if isinstance(evt.get("props"), dict) else {}
+    agent_fields = {}
+    for field, width in (("agent_type", 32), ("agent_node", 64)):
+        raw = raw_props.get(field)
+        if raw is not None and not isinstance(raw, str):
+            return None, f"bad_type:{field}"
+        value = props.get(field)
+        agent_fields[field] = value[:width] if isinstance(value, str) else ""
+
     repo_ref = evt.get("repo_ref") if isinstance(evt.get("repo_ref"), str) else ""
     if len(repo_ref) > 256:
         return None, "bad_shape"
@@ -168,6 +177,8 @@ def check_event(evt, anon: bool = False):
         "page_id": (page or {}).get("id", "")[:48] if page else "",
         "props": props,
         "repo_ref": repo_ref,
+        "agent_type": agent_fields["agent_type"],
+        "agent_node": agent_fields["agent_node"],
         "sample": _clamp_sample(evt.get("sample")),
         "rejected_props": rej,
         "redacted_props": red,

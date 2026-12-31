@@ -3070,7 +3070,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "health_task_rows_total", "health_task_status_counts",
            "health_task_inflight_count", "health_runtime_rows",
            "task_sampler_snapshot_any",
-           "issue_stage_status_rows",
+           "issue_stage_status_rows", "issue_latest_agent_nodes_batch",
            "task_issue_id_rows", "runtime_credential_display_names", "runtime_engine_names",
            "issue_business_stage_status_any", "issue_state_stage_any", "segment_task_rows_any",
            "a2a_active_event_rows", "a2a_active_dup_rows", "a2a_window_dedup_rows",
@@ -5101,6 +5101,9 @@ def issue_vcs_checked_count_any(repo_key: str) -> int:
 
 
 _ISSUE_ID_CHUNK = 500
+# SQLite default SQLITE_MAX_VARIABLE_NUMBER=999 (same cap as
+# src/domains/insight/observability/log_signatures.py).
+_SQLITE_MAX_SQL_VARIABLES = 999
 
 
 def issue_stage_status_rows(ids, chunk: int = _ISSUE_ID_CHUNK) -> list[tuple]:
@@ -5116,6 +5119,62 @@ def issue_stage_status_rows(ids, chunk: int = _ISSUE_ID_CHUNK) -> list[tuple]:
             c.execute(f"SELECT id, stage, status FROM issue WHERE id IN ({ph})",
                       tuple(part))
             out.extend(tuple(r) for r in (c.fetchall() or []))
+    return out
+
+
+def issue_latest_agent_nodes_batch(keys, chunk: int = _ISSUE_ID_CHUNK) -> dict[tuple, str]:
+    pairs = []
+    seen = set()
+    for repo_key, num in keys or []:
+        rk = str(repo_key or "").strip()
+        n = str(num if num is not None else "").strip().lstrip("#")
+        if rk and n and (rk, n) not in seen:
+            seen.add((rk, n))
+            pairs.append((rk, n))
+    if not pairs:
+        return {}
+    from src.domains.runtime.pipeline_status import (
+        DEDUP_LEFTOVER_STATUSES,
+        SYSTEM_TRACE_EVENT_TYPES,
+    )
+    ignored = ("admin_action", "assignee_changed", *SYSTEM_TRACE_EVENT_TYPES)
+    ign_ph = ",".join("?" for _ in ignored)
+    left_ph = ",".join("?" for _ in DEDUP_LEFTOVER_STATUSES)
+    filters = (
+        f"COALESCE(e.event_type,'') NOT IN ({ign_ph}) "
+        f"AND COALESCE(e.status,'') NOT IN ({left_ph}) "
+        "AND COALESCE(e.agent_type,'')<>'' "
+        "AND e.seq = (SELECT MAX(seq) FROM events e2 WHERE e2.repo_key=e.repo_key "
+        "AND e2.issue_id=e.issue_id "
+        f"AND COALESCE(e2.event_type,'') NOT IN ({ign_ph}) "
+        f"AND COALESCE(e2.status,'') NOT IN ({left_ph}) "
+        "AND COALESCE(e2.agent_type,'')<>'')"
+    )
+    fixed_params = 2 * (len(ignored) + len(DEDUP_LEFTOVER_STATUSES))
+    max_chunk = max(1, (_SQLITE_MAX_SQL_VARIABLES - fixed_params) // 3)
+    size = max(1, min(int(chunk or _ISSUE_ID_CHUNK), max_chunk))
+    out: dict[tuple, str] = {}
+    for i in range(0, len(pairs), size):
+        part = pairs[i:i + size]
+        conds = []
+        match_params = []
+        for rk, n in part:
+            conds.append("(e.repo_key=? AND e.issue_id IN (?,?))")
+            match_params.extend([rk, f"#{n}", n])
+        sql = (
+            "SELECT e.repo_key, e.issue_id, e.agent_type FROM events e "
+            f"WHERE ({' OR '.join(conds)}) AND {filters}"
+        )
+        params = (*match_params, *ignored, *DEDUP_LEFTOVER_STATUSES,
+                  *ignored, *DEDUP_LEFTOVER_STATUSES)
+        with _any_cursor() as c:
+            c.execute(sql, params)
+            for repo_key, iid, agent in (c.fetchall() or []):
+                rk = str(repo_key or "").strip()
+                key = str(iid or "").strip().lstrip("#")
+                node = str(agent or "").strip()
+                if rk and key and node and (rk, key) not in out:
+                    out[(rk, key)] = node
     return out
 
 
