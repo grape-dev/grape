@@ -16,8 +16,13 @@ def script_text():
 def extract_function(name, text=None):
     text = text if text is not None else script_text()
     marker = f"{name}() {{"
-    start = text.find(marker)
-    assert start != -1, f"install-worker.sh 应包含 {name}()"
+    found = text.find(f"\n{marker}")
+    if found != -1:
+        start = found + 1
+    elif text.startswith(marker):
+        start = 0
+    else:
+        raise AssertionError(f"install-worker.sh 应包含 {name}()")
     depth = 0
     for i in range(start + len(marker) - 1, len(text)):
         ch = text[i]

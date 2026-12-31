@@ -388,6 +388,7 @@ registry_clear() { :; }
 registry_register() { printf 'REGISTER %s\n' "${1:-}" >> "$CALLS"; }
 _stop_pidfile() { :; }
 _kill_pids_matching() { printf 'KILLMATCH %s\n' "$1" >> "$CALLS"; }
+kill() { printf 'KILL %s\n' "$*" >> "$CALLS"; return 0; }
 @MODULE_CONSTANTS@
 @PGREP@
 @REGEX_ESCAPE@
@@ -409,8 +410,16 @@ _kill_pids_matching() { printf 'KILLMATCH %s\n' "$1" >> "$CALLS"; }
     return prelude, calls, install_dir
 
 
+def _scope_extra(*functions):
+    names = (
+        "own_agent_pids", "own_agent_patterns", "_own_agent_patterns_init",
+        "_interpreter_argv0_paths", "_pat_add", "proc_cwd", "_kill_own_agent_pids",
+    ) + functions
+    return "\n".join(harness.extract_function(fn) for fn in names)
+
+
 def test_stop_own_worker_and_own_agent_pids_match_no_trailing_arg_cmdline(tmp_path):
-    extra = "\n".join(harness.extract_function(fn) for fn in ("stop_own_worker", "own_agent_pids"))
+    extra = _scope_extra("stop_own_worker")
     prelude, calls, _ = _reuse_harness(tmp_path, modules=(AGENT_MODULE,), extra=extra)
     body = prelude + r"""
 _pids="$(own_agent_pids)"
@@ -421,13 +430,13 @@ stop_own_worker
     log = _calls(calls)
     assert "OWN_PIDS=9002" in log, f"无尾随参数的真实 cmdline 必须被判活命中: {log}"
 
+    assert "KILL -TERM 9002" in log, f"停旧必须按本实例 PID 快照停止: {log}"
     match = [ln for ln in log.splitlines() if ln.startswith("KILLMATCH ")]
-    assert match, f"停旧必须走到 venv 前缀 + 模块右边界兜底: {log}"
-    assert "-m " + _escaped_module() + "( |$)" in match[0], match[0]
+    assert match, f"停旧仍须清理本实例 start-worker.sh: {log}"
 
 
 def test_stop_own_worker_pattern_does_not_match_same_prefix_module(tmp_path):
-    extra = "\n".join(harness.extract_function(fn) for fn in ("stop_own_worker", "own_agent_pids"))
+    extra = _scope_extra("stop_own_worker")
     prelude, calls, _ = _reuse_harness(
         tmp_path, modules=(AGENT_MODULE + "_pool",), extra=extra)
     body = prelude + r"""
@@ -440,8 +449,7 @@ printf 'OWN_PIDS=%s\n' "$(own_agent_pids)" >> "$CALLS"
 
 
 def test_rollback_prints_rollback_ok_with_real_cmdline(tmp_path):
-    extra = "\n".join(harness.extract_function(fn)
-                      for fn in ("stop_own_worker", "own_agent_pids", "restore_upgrade_backup"))
+    extra = _scope_extra("stop_own_worker", "restore_upgrade_backup", "rollback_reason_label")
     prelude, calls, _ = _reuse_harness(tmp_path, modules=(AGENT_MODULE,), extra=extra)
     body = prelude + "\nrestore_upgrade_backup nohup\n"
     _run(body)

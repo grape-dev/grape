@@ -67,6 +67,12 @@ def _rollback_dependencies():
 {_extract_function("rollback_reason_label")}
 {_extract_sed_escape_constant()}
 {_extract_function("regex_escape_path")}
+{_extract_function("_own_agent_patterns_init")}
+{_extract_function("own_agent_patterns")}
+{_extract_function("_pat_add")}
+{_extract_function("_interpreter_argv0_paths")}
+{_extract_function("proc_cwd")}
+{_extract_function("_kill_own_agent_pids")}
 WORKER_MODULE={MODULE!r}
 {_extract_module_constants()}
 {_extract_function("stop_own_worker")}
@@ -123,15 +129,17 @@ restore_upgrade_backup nohup
         assert r.returncode == 0, f"harness 失败: {r.stderr}"
 
         calls = open(call_log).read().strip().splitlines()
-        kill_lines = [ln for ln in calls if ln.startswith("KILLMATCH ")]
+        kill_lines = [ln for ln in calls if ln.startswith("KILL ")]
         assert kill_lines, f"nohup 回滚必须先停残留新进程, calls={calls}"
-        kill_idx = next(i for i, ln in enumerate(calls) if ln.startswith("KILLMATCH "))
+        kill_idx = next(i for i, ln in enumerate(calls) if ln.startswith("KILL "))
         nohup_idx = next(i for i, ln in enumerate(calls) if ln.startswith("NOHUP "))
         assert kill_idx < nohup_idx, f"停旧必须先于 nohup 起旧版: {calls}"
-        pat = kill_lines[0]
-        assert f"{install_dir}/.venv/bin/python".replace(".", r"\.") in pat, f"停旧应为限域模式: {pat}"
-        assert "-m src\\.domains\\.runtime\\.engine\\.agent( |$)" in pat, pat
-        assert not pat.startswith("python "), f"停旧不得退回裸命令: {pat}"
+        assert kill_lines[0] == "KILL -TERM 4242", kill_lines[0]
+        pgrep_lines = [ln for ln in calls if ln.startswith("PGREP ")]
+        assert pgrep_lines, f"判活必须走限域 pgrep: {calls}"
+        escaped_venv = f"{install_dir}/.venv/bin/python".replace(".", r"\.")
+        assert any(escaped_venv in ln and "-m src\\.domains\\.runtime\\.engine\\.agent( |$)" in ln
+                   for ln in pgrep_lines), pgrep_lines
 
 
 def test_restore_upgrade_backup_systemd_mode_keeps_restart():
