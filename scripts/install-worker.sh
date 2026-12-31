@@ -1713,7 +1713,7 @@ umask 077
 _PRESERVED_KEYS=""
 # 受管键清单（受管块整段重写；未带入键告警用全表）。
 _MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_MAX_CONCURRENT_SOURCE|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|GRAPE_RUNTIME_MODE|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
-# [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
+# [配置目录实例化] 不做共享→实例的迁移（错误配置也会被
 # 带过来）；保证的是「重写不丢键」：非受管键由下方 _PRESERVED_KEYS 从实例
 # ENV_FILE 保留（实例文件在=升级/重装场景，键在文件里），全新首装（实例文件
 # 不存在）本就无键可保，直接写新文件。
@@ -1725,7 +1725,7 @@ if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ] && [ ! -f "$ENV_FILE" ]; then
   if [ -f "$_OLD_ENV" ]; then
     _NOT_CARRIED=$(grep -vE "$_MANAGED_KEYS_RE" "$_OLD_ENV" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | grep -oE '^[A-Za-z_][A-Za-z0-9_]*' | sort -u | tr '\n' ' ' || true)
     if [ -n "$_NOT_CARRIED" ]; then
-      log "WARN: shared runtime.env ($_OLD_ENV) has non-managed keys NOT carried into the instance config: $_NOT_CARRIED-- copy them manually into $ENV_FILE if still needed (first switch does not migrate, per user ruling 2026-12-10)"
+      log "WARN: shared runtime.env ($_OLD_ENV) has non-managed keys NOT carried into the instance config: $_NOT_CARRIED-- copy them manually into $ENV_FILE if still needed (first switch does not migrate)"
     fi
   fi
 fi
@@ -1745,7 +1745,7 @@ fi
 if [ -f "$ENV_FILE" ]; then
   # 受管键=脚本重写的键 + 脚本自管键（GRAPESANDBOX_DISABLED_PLATFORMS 的平台
   # 自证清空、GRAPE_ALLOW_ROOT_ENGINE 的 root 放行、配置目录事实键）——自管键
-  # 不得从旧文件保留（1118 行清空会被旧值反向覆盖），见下方受管块重写。
+  # 不得从旧文件保留（受管块会清空自管键，旧值保留会反向覆盖），见下方受管块重写。
     _PRESERVED_KEYS=$(grep -vE "$_MANAGED_KEYS_RE" "$ENV_FILE" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | grep -vE '^[[:space:]]*(export[[:space:]]+)?JWT_SECRET=' || true)
 fi
 if [ "$CRED_TYPE" = "sandbox" ]; then
@@ -1797,7 +1797,7 @@ if [ "$CFG_DIR" = "$INSTALL_DIR/etc" ]; then
 fi
 # 最终 unit 名写入受管块：自动升级继承 runtime.env 后复用同名 unit。
 printf 'GRAPE_WORKER_SERVICE_UNIT_NAME=%s\n' "$SERVICE_NAME" >> "$ENV_FILE"
-# [F2 中改 2026-12-10] 本形态不重写的自管键从旧文件保留（受管 heredoc 截断重写
+# 非本形态重写的自管键从旧文件保留（受管 heredoc 截断重写
 # 会把整文件换掉，两个自管键不在保留行过滤表内，若不显式补回会静默丢键）：
 # ① 非 root 安装不重写 GRAPE_ALLOW_ROOT_ENGINE（运维手写的 0/1 原样保留；
 #    root 形态由下方放行块按快照回写）；
@@ -1806,7 +1806,7 @@ printf 'GRAPE_WORKER_SERVICE_UNIT_NAME=%s\n' "$SERVICE_NAME" >> "$ENV_FILE"
 if [ "$ROOT_MODE" != "1" ] && [ -n "${_PREV_ALLOW_ROOT:-}" ]; then
   printf 'GRAPE_ALLOW_ROOT_ENGINE=%s\n' "$_PREV_ALLOW_ROOT" >> "$ENV_FILE"
 fi
-# R1（第 10 轮）：sandbox + SANDBOX_KEEP_DISABLED_PLATFORMS=1 逃生门形态下沙箱块
+# sandbox + SANDBOX_KEEP_DISABLED_PLATFORMS=1 逃生门形态下沙箱块
 # 不写该键（保留环境级下架语义），旧值同样必须补回——否则受管表剔除 + 沙箱块不写
 # + 补回块按 sandbox 跳过三路皆空，环境级下架清单静默消失、语义反转。
 if [ -n "${_PREV_DISABLED_PLATFORMS:-}" ] && \

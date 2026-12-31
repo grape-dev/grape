@@ -356,3 +356,121 @@ def test_busy_query_failure_blocks_like_claim(engines, monkeypatch):
     assert dec["dispatch_blocked"] is True
     assert dec["dispatch_block_reason"] == "engine_saturated"
     assert dec["dispatch_block_detail"]["query_failed"] is True
+
+
+def test_dispatch_block_presentation_single_mapping_covers_reason_codes():
+    from src.domains.runtime.engine.claim_predicate import (
+        dispatch_block_presentation)
+
+    expected = {
+        "low_score": ("engine_blocked_anomaly", "engine_block_detail_low_score"),
+        "consecutive_failures": ("engine_blocked_anomaly",
+                                 "engine_block_detail_consecutive"),
+        "heartbeat_lost": ("engine_blocked_anomaly",
+                           "engine_block_detail_heartbeat"),
+        "health_unavailable": ("engine_blocked_unavailable", ""),
+        "engine_missing": ("engine_blocked_unavailable", ""),
+        "executor_unverified": ("engine_blocked_executor",
+                                "engine_block_detail_executor"),
+        "engine_saturated": ("engine_blocked_capacity",
+                             "engine_block_detail_concurrency"),
+        "provider_at_capacity": ("engine_blocked_capacity",
+                                 "engine_block_detail_capacity"),
+        "worker_saturated": ("engine_blocked_capacity",
+                             "engine_block_detail_worker"),
+    }
+    for code, (label_key, detail_key) in expected.items():
+        out = dispatch_block_presentation(code, {})
+        assert out["label_key"] == label_key
+        assert out["detail_key"] == detail_key
+    unknown = dispatch_block_presentation("unmapped_new_reason", {})
+    assert unknown["label_key"] == "engine_blocked_anomaly"
+    assert unknown["detail_key"] == ""
+    assert unknown["detail_params"] == {}
+
+
+def test_dispatch_block_presentation_locale_keys_exist():
+    import json
+    from pathlib import Path
+    from src.domains.runtime.engine.claim_predicate import (
+        DISPATCH_BLOCK_SPECS, DEFAULT_DISPATCH_BLOCK_SPEC)
+
+    root = Path(__file__).resolve().parents[2]
+    zh = json.loads((root / "src/api/frontend/shell/locales/zh/dashboard.json")
+                    .read_text(encoding="utf-8"))
+    en = json.loads((root / "src/api/frontend/shell/locales/en/dashboard.json")
+                    .read_text(encoding="utf-8"))
+    specs = list(DISPATCH_BLOCK_SPECS.values()) + [DEFAULT_DISPATCH_BLOCK_SPEC]
+    keys = sorted({key for spec in specs
+                   for key in (spec["label_key"], spec["detail_key"]) if key})
+    for key in keys:
+        assert zh.get(key), f"zh missing {key}"
+        assert en.get(key), f"en missing {key}"
+
+
+def test_blocked_verdict_exposes_single_mapping_presentation(engines):
+    from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
+
+    dec = evaluate_engine_dispatch(_rid(engines, "-unverified"))
+    assert dec["dispatch_block_label_key"] == "engine_blocked_executor"
+    assert dec["dispatch_block_detail_key"] == "engine_block_detail_executor"
+    assert dec["dispatch_block_detail_params"] == {"probe": "spawn_failed"}
+    ok = evaluate_engine_dispatch(_rid(engines, "-idle"))
+    assert ok["dispatch_block_label_key"] == ""
+    assert ok["dispatch_block_detail_key"] == ""
+    assert ok["dispatch_block_detail_params"] == {}
+
+
+def test_dispatch_block_presentation_empty_detail_value_renders_dash():
+    from src.domains.runtime.engine.claim_predicate import (
+        dispatch_block_presentation)
+
+    out = dispatch_block_presentation(
+        "executor_unverified", {"probe_status": ""})
+    assert out["detail_params"]["probe"] == "-"
+
+
+def test_machine_health_import_failure_emits_degraded_fields(engines, monkeypatch):
+    import sys
+    import src.domains.runtime.routes.runtime as rt
+
+    rows = [{"runtime_id": _rid(engines, "-idle"),
+             "health_score": 100, "health_abnormal": False,
+             "total_tasks": 5, "failed_tasks": 0, "failure_rate": 0.0,
+             "consecutive_failures": 0, "last_failure_at": "",
+             "heartbeat_alive": True, "health_reason": ""}]
+    monkeypatch.setattr(rt, "_DISPATCH_BLOCK_CACHE_TTL", 0.0)
+    monkeypatch.setitem(
+        sys.modules, "src.domains.runtime.engine.claim_predicate", None)
+    monkeypatch.setitem(
+        sys.modules, "src.domains.runtime.engine.dispatch_decision", None)
+
+    rt._attach_dispatch_block(rows)
+
+    assert rows[0]["dispatch_blocked"] is True
+    assert rows[0]["dispatch_block_reason"] == "health_unavailable"
+    assert rows[0]["dispatch_block_detail"] == {"query_failed": True}
+    assert rows[0]["dispatch_block_label_key"] == "engine_blocked_unavailable"
+    assert rows[0]["dispatch_block_detail_key"] == ""
+    assert rows[0]["dispatch_block_detail_params"] == {}
+
+
+def test_scene_engine_entry_survives_presentation_import_failure(
+        engines, monkeypatch):
+    import sys
+    from src.domains.mgmt.routes.scenes import _engine_health_entry
+    from src.domains.runtime.engine import dispatch_decision
+
+    monkeypatch.setattr(
+        dispatch_decision, "evaluate_engine_dispatch",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("probe boom")))
+    monkeypatch.setitem(
+        sys.modules, "src.domains.runtime.engine.claim_predicate", None)
+
+    entry = _engine_health_entry(_rid(engines, "-idle"), "coding")
+
+    assert entry["dispatch_blocked"] is True
+    assert entry["dispatch_block_reason"] == "health_unavailable"
+    assert entry["dispatch_block_label_key"] == "engine_blocked_unavailable"
+    assert entry["dispatch_block_detail_key"] == ""
+    assert entry["dispatch_block_detail_params"] == {}

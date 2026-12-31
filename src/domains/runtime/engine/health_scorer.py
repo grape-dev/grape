@@ -921,7 +921,7 @@ def _sandbox_auto_reset_quiet_seconds() -> float:
     """自动复位静默窗口（秒）：近 N 分钟无自因失败才允许复位；env 可调。
 
     非法值（<=0 / 非数值）一律回落默认 30 分钟——0 会让静默窗口坍塌为
-    「每轮刷新都洗白」，正是本单要防的掩盖真实故障形态（QA R3）。
+    「每轮刷新都洗白」，会掩盖真实故障形态。
     """
     try:
         minutes = float(os.environ.get(
@@ -1064,7 +1064,7 @@ def _maybe_auto_reset_sandbox(runtime_id: int, stats: dict, heartbeat_alive: boo
     probe 证据（probe_ok_streak）不作为门槛：它若新鲜，连败已按 0 计、分数下限 50，
     is_healthy 必然为真——再要求它作门槛会让本通道永远不可达。它只作为审计线索。
     判定顺序按成本从低到高：健康检查零 DB 查询，只有确实会被拒派的引擎才继续
-    做类型/复位窗口查询（QA R4）。
+    做类型/复位窗口查询。
     """
     if not _sandbox_auto_reset_gate(runtime_id, stats, heartbeat_alive, blocked):
         return ""
@@ -1388,7 +1388,7 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     allow_compute=False 时忽略 force_refresh，仅读档不现算。
     表中无记录（全新引擎 / 服务刚迁移）→ 现算一条落表。
     allow_compute=False：只读查询路径（如 GET engine-status）——无档时返回 None，
-    不触发 _compute_and_persist 的现算落表副作用（Issue #3508 复审）。
+    不触发 _compute_and_persist 的现算落表副作用（Issue #3508）。
     返回 dict：{runtime_id, health_score, total_tasks, failed_tasks,
                completed_tasks, consecutive_failures, failure_rate,
                last_status, heartbeat_alive, window_days, updated_at}
@@ -1687,7 +1687,7 @@ def record_task_completion(runtime_id: int, status: str):
     runtime_health_scores 表，增强健康度分析的及时性。
     不改变广播/分发语义——仅在任务终态后异步刷新。
 
-    Issue #4346（复审 R1）：session 熔断/半开的收口**不在这里**。它必须覆盖全部终态
+    Issue #4346：session 熔断/半开的收口**不在这里**。它必须覆盖全部终态
     （取消 / exit!=0 业务失败 / 超时判死），而本函数只拿得到「是 completed 就复位」这
     一半语义；收口点已统一到 `service.update_task_status` 终态事务内的
     `session_guard.note_claim_outcome(c, runtime_id, status)`（方案 §4 的

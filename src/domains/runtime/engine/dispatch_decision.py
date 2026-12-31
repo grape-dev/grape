@@ -5,6 +5,7 @@ from src.domains.runtime.engine.claim_predicate import (
     CLAIM_REJECT_EXECUTOR_UNVERIFIED as REASON_DISPATCH_EXECUTOR_UNVERIFIED,
     CLAIM_REJECT_WORKER_SATURATED as REASON_DISPATCH_WORKER_SATURATED,
     CLAIM_REJECT_PROVIDER_AT_CAPACITY as REASON_DISPATCH_PROVIDER_AT_CAPACITY,
+    dispatch_block_presentation,
 )
 
 REASON_OFFLINE = "engine_offline"
@@ -217,7 +218,7 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
     ``busy_fn(runtime_id, max_concurrent) -> dict``、
     ``worker_fn(credential_id) -> dict | None``（worker 维度 active/max，Issue #6734）与
     ``cap_fn(runtime_id, runtime_type, runtime_info) -> dict | None`` 均为惰性调用：只在
-    健康档/执行器闸全部通过后才取值（成本从低到高，QA R4）；批量路径传入查表闭包
+    健康档/执行器闸全部通过后才取值（成本从低到高）；批量路径传入查表闭包
     （零查询）。
     ``row`` 为 None 时按 engine_missing / health_unavailable 收口（``health`` 不消费）。
     """
@@ -246,19 +247,21 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
         "dispatch_blocked": False,
         "dispatch_block_reason": "",
         "dispatch_block_detail": {},
+        "dispatch_block_label_key": "",
+        "dispatch_block_detail_key": "",
+        "dispatch_block_detail_params": {},
         # Issue #6734：worker（凭据）维度 active/max；无 worker（本机直连 credential_id=0）
         # 或未配置时为 None/0。
         "worker_active": None,
         "worker_max_concurrent": 0,
     }
     if not row:
-        base["dispatch_blocked"] = True
         if query_failed:
-            base["dispatch_block_reason"] = REASON_DISPATCH_HEALTH_UNAVAILABLE
-            base["dispatch_block_detail"] = {"runtime_id": rid, "query_failed": True}
+            _mark_dispatch_block(base, REASON_DISPATCH_HEALTH_UNAVAILABLE,
+                                 {"runtime_id": rid, "query_failed": True})
         else:
-            base["dispatch_block_reason"] = REASON_DISPATCH_ENGINE_MISSING
-            base["dispatch_block_detail"] = {"runtime_id": rid}
+            _mark_dispatch_block(base, REASON_DISPATCH_ENGINE_MISSING,
+                                 {"runtime_id": rid})
         return base
 
     from src.domains.runtime.engine.health import engine_claimable_ok, upgrading_claim_block_reason
@@ -388,10 +391,18 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
                     block_detail = dict(cap, runtime_id=rid)
     if dispatch_reason:
         block_detail["reason"] = dispatch_reason
-        base["dispatch_blocked"] = True
-        base["dispatch_block_reason"] = dispatch_reason
-        base["dispatch_block_detail"] = block_detail
+        _mark_dispatch_block(base, dispatch_reason, block_detail)
     return base
+
+
+def _mark_dispatch_block(base: dict, reason: str, detail: dict) -> None:
+    pres = dispatch_block_presentation(reason, detail)
+    base["dispatch_blocked"] = True
+    base["dispatch_block_reason"] = reason
+    base["dispatch_block_detail"] = detail
+    base["dispatch_block_label_key"] = pres["label_key"]
+    base["dispatch_block_detail_key"] = pres["detail_key"]
+    base["dispatch_block_detail_params"] = pres["detail_params"]
 
 
 

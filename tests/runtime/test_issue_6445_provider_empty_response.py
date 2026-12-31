@@ -222,6 +222,36 @@ class TestMetrics:
         assert any("provider_empty_response" in m for m in records)
         assert any("tool_count=37" in m for m in records)
 
+    def test_engine_label_normalized_to_fixed_enum(self):
+        pytest.importorskip("prometheus_client")
+        from prometheus_client import CollectorRegistry, generate_latest
+
+        registry = CollectorRegistry()
+        assert provider_empty_metrics.install(registry) is True
+        try:
+            provider_empty_metrics.record_provider_empty_response(
+                EMPTY_TEXT, task_id="t-6445-enum",
+                engine="custom-instance-42", tool_count=1, outcome="requeued")
+            body = generate_latest(registry).decode("utf-8", "replace")
+            assert 'engine="other"' in body
+            assert "custom-instance-42" not in body
+
+            provider_empty_metrics.record_provider_empty_response(
+                EMPTY_TEXT, task_id="t-6445-enum",
+                engine="Hermes-main", tool_count=1, outcome="requeued")
+            body = generate_latest(registry).decode("utf-8", "replace")
+            assert 'engine="hermes"' in body
+
+            provider_empty_metrics.record_provider_empty_response(
+                EMPTY_TEXT, task_id="t-6445-enum",
+                engine="", tool_count=1, outcome="requeued")
+            body = generate_latest(registry).decode("utf-8", "replace")
+            assert 'engine="other"' in body
+        finally:
+            provider_empty_metrics._INSTALLS[:] = [
+                inst for inst in provider_empty_metrics._INSTALLS
+                if inst["registry"] is not registry]
+
 
 class _FakeCursor:
     def __init__(self, db):
@@ -570,3 +600,24 @@ class TestCompleteBranchRecovery:
             [{"message": EMPTY_TEXT, "error_kind": "tool_execution_error"}], "")
         assert out == "not_backend"
         assert calls["requeue"] == []
+
+
+def test_engine_labels_cover_registered_descriptors_and_backend_commands():
+    from pathlib import Path
+    from src.domains.runtime.engine import backend_capability
+
+    root = Path(__file__).resolve().parents[2]
+    descriptor_dir = root / "src/domains/runtime/engine/descriptors"
+    registered = {
+        json.loads(path.read_text(encoding="utf-8"))["canonical"]
+        for path in descriptor_dir.glob("*.json")
+    }
+    assert registered
+    labels = set(provider_empty_metrics.PROVIDER_EMPTY_ENGINE_LABELS)
+    assert labels == set(backend_capability.ENGINE_BACKEND_COMMANDS)
+    unmapped = {
+        name for name in registered
+        if name != "mock-acp"
+        and provider_empty_metrics._norm_engine(name) not in labels
+    }
+    assert not unmapped, sorted(unmapped)

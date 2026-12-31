@@ -34,6 +34,8 @@ from src.kernel.sandbox_states import (
     ABNORMAL_TERMINAL_SANDBOX_STATES, KILL_RETRY_SANDBOX_STATES, LIVE_SANDBOX_STATES,
 )
 from src.domains.runtime.engine import service
+from src.domains.runtime.engine.dispatch_block_keys import (
+    fallback_presentation as _dispatch_block_fallback)
 from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES as AGENT_TAGS, _PRIO_GLOBAL
 from src.domains.runtime.engine.role_caps import _DEFAULT_MAX_CONCURRENT
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
@@ -2164,6 +2166,29 @@ _DISPATCH_BLOCK_CACHE_MAX = _cache_env_int(
     "MACHINE_HEALTH_DISPATCH_CACHE_MAX", 1024)
 
 
+def _dispatch_block_unavailable_fields() -> dict:
+    _pres = _dispatch_block_fallback("health_unavailable")
+    return {
+        "dispatch_blocked": True,
+        "dispatch_block_reason": "health_unavailable",
+        "dispatch_block_detail": {"query_failed": True},
+        "dispatch_block_label_key": _pres["label_key"],
+        "dispatch_block_detail_key": _pres["detail_key"],
+        "dispatch_block_detail_params": _pres["detail_params"],
+    }
+
+
+def _mark_dispatch_block_unavailable(rows: list[dict]) -> None:
+    _fields = _dispatch_block_unavailable_fields()
+    for s in rows or []:
+        s.update({
+            **_fields,
+            "dispatch_block_detail": {"query_failed": True},
+            "dispatch_block_detail_params":
+                dict(_fields["dispatch_block_detail_params"]),
+        })
+
+
 def _attach_dispatch_block(rows: list[dict]) -> None:
     import time as _time
     try:
@@ -2173,12 +2198,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             machine_health_capacity_reader)
     except Exception as _ie:
         log.warning(f"machine-health: dispatch decision import failed: {_ie}")
-        for s in rows or []:
-            s.update({
-                "dispatch_blocked": True,
-                "dispatch_block_reason": "health_unavailable",
-                "dispatch_block_detail": {"query_failed": True},
-            })
+        _mark_dispatch_block_unavailable(rows)
         return
     _now = _time.monotonic()
     _pending: list[tuple[dict, int]] = []
@@ -2205,12 +2225,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             health_rows=_health_rows)
     except Exception as _e:
         log.warning(f"machine-health: dispatch decision batch failed: {_e}")
-        for s, _rid in _pending:
-            s.update({
-                "dispatch_blocked": True,
-                "dispatch_block_reason": "health_unavailable",
-                "dispatch_block_detail": {"query_failed": True},
-            })
+        _mark_dispatch_block_unavailable([s for s, _rid in _pending])
         return
     for s, _rid in _pending:
         _dec = _decs.get(_rid) or {}
@@ -2218,6 +2233,10 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            "dispatch_block_label_key": _dec.get("dispatch_block_label_key") or "",
+            "dispatch_block_detail_key": _dec.get("dispatch_block_detail_key") or "",
+            "dispatch_block_detail_params":
+                _dec.get("dispatch_block_detail_params") or {},
             # worker（凭据）维度 active/max 与认领链同尺子暴露。
             "worker_active": _dec.get("worker_active"),
             "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,

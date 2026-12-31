@@ -41,11 +41,14 @@ check('DashboardView 消费 dispatch_blocked/reason/detail', () => {
   assert.ok(DASH.includes('dispatch_block_detail'));
 });
 
-check('阻断文案区分拒派中（异常）与暂不可派（执行器/容量）', () => {
-  assert.ok(DASH.includes("t('engine_blocked_anomaly')"));
-  assert.ok(DASH.includes("t('engine_blocked_unavailable')"));
-  assert.ok(DASH.includes("t('engine_blocked_executor')"));
-  assert.ok(DASH.includes("t('engine_blocked_capacity')"));
+check('前端不再复制原因码分类数组，改为消费后端单映射字段', () => {
+  assert.ok(!DASH.includes('DISPATCH_BLOCK_ANOMALY'));
+  assert.ok(!DASH.includes('DISPATCH_BLOCK_UNAVAILABLE'));
+  assert.ok(!DASH.includes('DISPATCH_BLOCK_EXECUTOR'));
+  assert.ok(!DASH.includes('DISPATCH_BLOCK_CAPACITY'));
+  assert.ok(DASH.includes('dispatch_block_label_key'));
+  assert.ok(DASH.includes('dispatch_block_detail_key'));
+  assert.ok(DASH.includes('dispatch_block_detail_params'));
 });
 
 check('classifyEngineHealth 对被阻断引擎返回黄徽章', () => {
@@ -55,22 +58,27 @@ check('classifyEngineHealth 对被阻断引擎返回黄徽章', () => {
   assert.ok(seg.includes("'yellow'"), '阻断应转黄');
 });
 
-check('数值 detail 走 i18n 模板（并发/容量/心跳/健康分/连败）', () => {
-  ['engine_block_detail_concurrency', 'engine_block_detail_capacity',
-   'engine_block_detail_heartbeat', 'engine_block_detail_low_score',
-   'engine_block_detail_consecutive'].forEach((k) => {
-    assert.ok(DASH.includes("t('" + k + "'"), '应使用 ' + k);
-  });
+check('阻断文案与 detail 均走单一映射 key 的 i18n 渲染', () => {
+  const i = DASH.indexOf('function dispatchBlockLabel');
+  const j = DASH.indexOf('function engineReasonText');
+  const seg = DASH.slice(i, j);
+  assert.ok(seg.includes('dispatch_block_label_key'));
+  assert.ok(seg.includes('dispatch_block_detail_key'));
+  assert.ok(seg.includes('dispatch_block_detail_params'));
 });
 
-check('中英语言包齐备（原因码文案 + 数值 detail）', () => {
-  const keys = [
-    'engine_blocked_anomaly', 'engine_blocked_unavailable',
-    'engine_blocked_executor', 'engine_blocked_capacity',
-    'engine_block_detail_concurrency', 'engine_block_detail_capacity',
-    'engine_block_detail_heartbeat', 'engine_block_detail_low_score',
-    'engine_block_detail_consecutive', 'engine_block_detail_executor',
-  ];
+check('中英语言包覆盖后端单映射全部 label/detail key', () => {
+  const pred = ['claim_predicate.py', 'dispatch_block_keys.py'].map((name) =>
+    fs.readFileSync(
+      path.join(ROOT, 'src/domains/runtime/engine', name),
+      'utf8'
+    )
+  ).join('\n');
+  const keys = new Set();
+  for (const m of pred.matchAll(/"(engine_block(?:ed|_detail)_[a-z_]+)"/g)) {
+    keys.add(m[1]);
+  }
+  assert.ok(keys.size >= 10, '应从 claim_predicate 映射解析出全部词条 key');
   keys.forEach((k) => {
     assert.ok(ZH[k], 'zh 缺少 ' + k);
     assert.ok(EN[k], 'en 缺少 ' + k);

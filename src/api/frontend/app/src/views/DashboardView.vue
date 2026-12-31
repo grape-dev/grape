@@ -3805,65 +3805,14 @@ const REASON_CODES = [
   'heartbeat_expired',
 ]
 // Issue #6501：引擎侧接活原因码（后端 dispatch_block_reason，与认领链同尺子）。
-// 异常类用「拒派中」，容量/并发与执行器未就绪用「暂不可派」。
-const DISPATCH_BLOCK_ANOMALY = ['low_score', 'consecutive_failures', 'heartbeat_lost']
-const DISPATCH_BLOCK_UNAVAILABLE = ['health_unavailable', 'engine_missing']
-const DISPATCH_BLOCK_EXECUTOR = ['executor_unverified']
-const DISPATCH_BLOCK_CAPACITY = ['engine_saturated', 'provider_at_capacity', 'worker_saturated']
-function dispatchBlockCategory(h) {
-  if (!h || h.dispatch_blocked !== true) return ''
-  const r = h.dispatch_block_reason || ''
-  if (DISPATCH_BLOCK_EXECUTOR.indexOf(r) >= 0) return 'executor'
-  if (DISPATCH_BLOCK_CAPACITY.indexOf(r) >= 0) return 'capacity'
-  if (DISPATCH_BLOCK_UNAVAILABLE.indexOf(r) >= 0) return 'unavailable'
-  if (DISPATCH_BLOCK_ANOMALY.indexOf(r) >= 0) return 'anomaly'
-  return 'anomaly'
-}
+// 分类与文案 key 统一由后端映射下发，前端不维护原因码集合。
 function dispatchBlockLabel(h) {
-  const cat = dispatchBlockCategory(h)
-  if (cat === 'executor') return t('engine_blocked_executor')
-  if (cat === 'capacity') return t('engine_blocked_capacity')
-  if (cat === 'unavailable') return t('engine_blocked_unavailable')
-  return t('engine_blocked_anomaly')
+  if (!h || h.dispatch_blocked !== true) return ''
+  return t(h.dispatch_block_label_key || 'engine_blocked_anomaly')
 }
 function dispatchBlockDetailText(h) {
-  const d = (h && h.dispatch_block_detail) || {}
-  const r = (h && h.dispatch_block_reason) || ''
-  if (r === 'engine_saturated')
-    return t('engine_block_detail_concurrency', {
-      active: d.active != null ? d.active : '-',
-      max: d.max_concurrent != null ? d.max_concurrent : '-',
-    })
-  if (r === 'provider_at_capacity')
-    return t('engine_block_detail_capacity', {
-      active: d.active != null ? d.active : '-',
-      max: d.max_sandboxes != null ? d.max_sandboxes : '-',
-    })
-  if (r === 'worker_saturated')
-    return t('engine_block_detail_worker', {
-      active: d.active != null ? d.active : '-',
-      max: d.max_concurrent != null ? d.max_concurrent : '-',
-    })
-  if (r === 'heartbeat_lost') {
-    const hb = d.heartbeat || {}
-    return t('engine_block_detail_heartbeat', {
-      age: hb.age_seconds != null ? hb.age_seconds : '-',
-      timeout: hb.timeout_seconds != null ? hb.timeout_seconds : '-',
-    })
-  }
-  if (r === 'low_score')
-    return t('engine_block_detail_low_score', {
-      score: d.health_score != null ? d.health_score : '-',
-      threshold: d.threshold != null ? d.threshold : '-',
-    })
-  if (r === 'consecutive_failures')
-    return t('engine_block_detail_consecutive', {
-      count: d.consecutive_failures != null ? d.consecutive_failures : '-',
-      threshold: d.threshold != null ? d.threshold : '-',
-    })
-  if (r === 'executor_unverified')
-    return t('engine_block_detail_executor', { probe: d.probe_status || '-' })
-  return ''
+  if (!h || !h.dispatch_block_detail_key) return ''
+  return t(h.dispatch_block_detail_key, h.dispatch_block_detail_params || {})
 }
 function engineReasonText(h) {
   // Issue #5208：优先展示后端同口径门槛差距文案（含实际值/阈值/gap），
@@ -3919,6 +3868,9 @@ function candidateEngineHealth(e) {
     dispatch_blocked: !!(mh && mh.dispatch_blocked),
     dispatch_block_reason: (mh && mh.dispatch_block_reason) || '',
     dispatch_block_detail: (mh && mh.dispatch_block_detail) || {},
+    dispatch_block_label_key: (mh && mh.dispatch_block_label_key) || '',
+    dispatch_block_detail_key: (mh && mh.dispatch_block_detail_key) || '',
+    dispatch_block_detail_params: (mh && mh.dispatch_block_detail_params) || {},
   }
 }
 function engineHealthChipHtml(node) {

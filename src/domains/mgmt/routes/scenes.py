@@ -947,7 +947,10 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
              "health_reason": health_reason, "node": node_tag,
              "dispatch_blocked": dispatch_blocked,
              "dispatch_block_reason": dispatch_block_reason,
-             "dispatch_block_detail": dispatch_block_detail}
+             "dispatch_block_detail": dispatch_block_detail,
+             "dispatch_block_label_key": "",
+             "dispatch_block_detail_key": "",
+             "dispatch_block_detail_params": {}}
     # Issue #5208：场景编辑页与派发拒绝错误体共用同一判定入口——逐引擎补
     # heartbeat/阈值/失败率/连败/命中规则/未达标差距（只读，不触发现算落表）。
     _dispatch_degraded = False
@@ -973,6 +976,10 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            "dispatch_block_label_key": _dec.get("dispatch_block_label_key") or "",
+            "dispatch_block_detail_key": _dec.get("dispatch_block_detail_key") or "",
+            "dispatch_block_detail_params":
+                _dec.get("dispatch_block_detail_params") or {},
             # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
             "worker_active": _dec.get("worker_active"),
             "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
@@ -1029,6 +1036,23 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
             or ("" if _eligible
                 else (entry.get("reason_code")
                       or entry.get("health_reason") or "")))
+    if entry.get("dispatch_blocked") and not entry.get("dispatch_block_label_key"):
+        _reason = entry.get("dispatch_block_reason") or ""
+        try:
+            from src.domains.runtime.engine.claim_predicate import (
+                dispatch_block_presentation)
+            _pres = dispatch_block_presentation(
+                _reason, entry.get("dispatch_block_detail") or {})
+        except Exception as _pe:
+            log.warning(
+                f"engine-status: dispatch block presentation failed "
+                f"runtime={rid}: {_pe}")
+            from src.domains.runtime.engine.dispatch_block_keys import (
+                fallback_presentation)
+            _pres = fallback_presentation(_reason)
+        entry["dispatch_block_label_key"] = _pres["label_key"]
+        entry["dispatch_block_detail_key"] = _pres["detail_key"]
+        entry["dispatch_block_detail_params"] = _pres["detail_params"]
     return entry
 
 

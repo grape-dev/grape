@@ -62,8 +62,8 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_5284_session_gitdir_alternates.py \
             tests/runtime/test_issue_5359_missing_registered_worktree.py
       - name: Worker config-dir instance split regression
-        # PR #3546 QA C-2：root 放行快照/自动升级 --dir 等此前只在本地跑，CI 无入口。
-        # os_adapter 为本 PR 核心判据套件，一并登记（跨形态用例均显式注入形态）。
+        # root 放行快照/自动升级 --dir 与 os_adapter 跨形态用例统一登记入口；
+        # 用例均显式注入形态。
         run: |
           python -m pytest -q tests/runtime/test_worker_auto_upgrade.py \
             tests/runtime/test_os_adapter.py \
@@ -536,7 +536,8 @@ jobs:
         # 段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/api/test_issue_6501_engine_dispatch_block.py \
-                            tests/runtime/test_issue_5208_dispatch_decision.py
+                            tests/runtime/test_issue_5208_dispatch_decision.py \
+                            tests/runtime/test_issue_6668_quality_rectification.py
           node tests/js/test_issue_6501_engine_dispatch_badge.js
       - name: "Replay ok self-heal vs probe-fail counter regression (issue #6556)"
         # CI 为逐文件登记、无全量 pytest 兜底：本套件不进清单就等于没跑。
