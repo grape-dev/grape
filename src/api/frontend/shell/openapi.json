@@ -41216,6 +41216,70 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/repo-pipeline": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Observability repo pipeline snapshot (delivery / non-delivery / review tables)",
+        "description": "Read-only per-repository pipeline snapshot split into delivery, non-delivery and PR review/guard tables. Visibility follows the observability overview: an empty or out-of-scope ?repo returns 404. Data comes from the background snapshot store; an expired snapshot triggers one asynchronous refresh while returning the previous snapshot, and a VCS failure keeps the last successful snapshot marked stale.",
+        "operationId": "obs_repo_pipeline",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/q/metrics/catalog": {
       "get": {
         "tags": [
@@ -53911,6 +53975,83 @@
         },
         "type": "object",
         "title": "DevBoxRevalidateBody"
+      },
+      "FeedbackBody": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "feedback_type": {
+            "type": "string",
+            "title": "Feedback Type",
+            "default": "create_issue"
+          },
+          "comment": {
+            "type": "string",
+            "title": "Comment",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq"
+        ],
+        "title": "FeedbackBody"
+      },
+      "ConfigBody": {
+        "properties": {
+          "sandbox_mode": {
+            "type": "string",
+            "title": "Sandbox Mode",
+            "default": "required"
+          },
+          "degrade_policy": {
+            "type": "string",
+            "title": "Degrade Policy",
+            "default": "compatible"
+          }
+        },
+        "type": "object",
+        "title": "ConfigBody"
+      },
+      "WhitelistBody": {
+        "properties": {
+          "backend_name": {
+            "type": "string",
+            "title": "Backend Name"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method"
+          },
+          "path_prefix": {
+            "type": "string",
+            "title": "Path Prefix",
+            "default": "*"
+          },
+          "scheme": {
+            "type": "string",
+            "title": "Scheme",
+            "default": "https"
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port",
+            "default": 443
+          }
+        },
+        "type": "object",
+        "required": [
+          "backend_name",
+          "domain",
+          "method"
+        ],
+        "title": "WhitelistBody"
       }
     },
     "securitySchemes": {
@@ -54031,6 +54172,7 @@
       "/api/obs/pr-family/recurrence",
       "/api/obs/q/metrics/catalog",
       "/api/obs/queue-triage",
+      "/api/obs/repo-pipeline",
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
       "/api/obs/tasks/{task_id}/events",
@@ -54424,7 +54566,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 562,
+  "x-endpoint-count": 563,
   "x-groups": [
     "a2a",
     "agents",
@@ -54471,6 +54613,11 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-30T07:09:18.320214+00:00"
+  "x-source-commit": "05f04fa239",
+  "x-generated-at": "2026-12-31T01:51:54.860482+00:00",
+  "tags": [],
+  "x-contract-missing-groups": [],
+  "x-contract-missing-operations": 0,
+  "x-contract-complete": false,
+  "x-contract-degraded-reason": "OpenAPI contract degraded: endpoint_count=563 (baseline exact=562, baseline groups=44). Refusing to serve a contract that deviates from the baseline (see contracts/openapi_baseline.json and contracts/required_operations.json). For intentional changes, re-baseline: python scripts/regenerate_openapi.py --update-baseline --reason '<contract change note>'"
 }
