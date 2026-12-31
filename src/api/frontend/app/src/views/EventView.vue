@@ -676,12 +676,8 @@ function readRouteIssueNum() {
   const st = G.window.history && G.window.history.state
   if (st && st.view === 'event' && /^\d+$/.test(String(st.issue || ''))) return String(st.issue)
   const hash = String((G.window.location && G.window.location.hash) || '')
-  const qi = hash.indexOf('?')
-  if (qi >= 0) {
-    const m = hash.slice(qi + 1).match(/(?:^|&)issue=(\d+)(?:&|$)/)
-    if (m) return m[1]
-  }
-  return ''
+  const dl = G.window.GrapeDeepLink
+  return dl && typeof dl.parseHashIssue === 'function' ? dl.parseHashIssue(hash) : ''
 }
 const hasTrailCtx = computed(() => {
   const _d = data.value
@@ -753,12 +749,12 @@ const PREV_VIEW_CRUMB_KEYS = {
 function goTaskBoard() {
   G.window._eventFromTask = null
   G.window._eventNavFromTask = false
-  const restore = G.window._taskReturnView || null
+  const restore = G.window._taskReturnView || currentEventTaskRestore() || null
   G.window._pendingTaskViewRestore = restore || null
   G.window._taskReturnView = null
   syncEventRepoContext(crumbRepoKey.value)
   if (G.app && typeof G.app.nav === 'function') {
-    G.app.nav('tasks', undefined, restore && (restore.taskView || restore.viewMode) ? { taskView: restore.taskView, viewMode: restore.viewMode } : undefined)
+    G.app.nav('tasks', undefined, restore ? { taskView: restore.taskView, viewMode: restore.viewMode } : undefined)
   }
 }
 const eventCrumbs = computed(function () {

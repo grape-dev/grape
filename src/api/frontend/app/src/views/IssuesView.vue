@@ -1032,7 +1032,7 @@ import {
   repoLabel as formatRepoLabel,
 } from '../lib/repo-scope.js'
 // Issue #6693：事件返回落点判定（有真实 Issue 号且带仓库才直达详情）
-import { resolveBackTarget, taskViewRestoreFromState } from '../lib/event-issue-nav.js'
+import { resolveBackTarget, taskViewRestoreFromState, normalizeTaskViewState } from '../lib/event-issue-nav.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
 import { rowsFromNodes, rowsFromStatuses } from '../lib/agentStatusCard.js'
 import {
@@ -3349,7 +3349,9 @@ function pushDetailHistory(tk) {
     }, '', hash)
     detailHistoryPushed = true
     G.window._currentParam = num
-  } catch (e) {}
+  } catch (e) {
+    if (G.window.console && G.window.console.warn) G.window.console.warn('[tasks] push detail history failed', hash, e)
+  }
 }
 function syncDetailUrlOnClose() {
   const cur = G.window.history && G.window.history.state
@@ -3367,9 +3369,13 @@ function syncDetailUrlOnClose() {
       seq: null,
       repo: cur.repo || null,
       trail: Array.isArray(cur.trail) ? cur.trail.slice(0, -1) : [],
+      taskView: taskView.value,
+      viewMode: viewMode.value,
     }, '', '#tasks')
     G.window._currentParam = null
-  } catch (e) {}
+  } catch (e) {
+    if (G.window.console && G.window.console.warn) G.window.console.warn('[tasks] sync detail close history failed', e)
+  }
 }
 function closeDetail(opts) {
   detailView.value = null
@@ -5102,8 +5108,9 @@ function onRepoContextChanged() {
 }
 function applyTaskReturnView(restore) {
   if (!restore) return
-  if (restore.taskView === 'board' || restore.taskView === 'list') taskView.value = restore.taskView
-  if (restore.viewMode === 'mine' || restore.viewMode === 'repo_all') viewMode.value = restore.viewMode
+  const normalized = normalizeTaskViewState(restore)
+  if (normalized.taskView) taskView.value = normalized.taskView
+  if (normalized.viewMode) viewMode.value = normalized.viewMode
 }
 onMounted(function () {
   G.window._currentView = 'tasks' // renderTasks 入口契约（app.js 已设，防御性再设）
@@ -5116,22 +5123,17 @@ onMounted(function () {
     props.initialParam !== null &&
     /^\d+$/.test(String(props.initialParam))
   const hs = G.window.history && G.window.history.state
-  const stateCtx = numericParam && hs && hs.view === 'tasks' && hs.param && String(hs.param) === String(props.initialParam) &&
-    (hs.taskView === 'board' || hs.taskView === 'list' || hs.viewMode === 'mine' || hs.viewMode === 'repo_all')
-    ? { taskView: hs.taskView, viewMode: hs.viewMode } : null
+  const hsNorm = numericParam && hs && hs.view === 'tasks' && hs.param && String(hs.param) === String(props.initialParam)
+    ? normalizeTaskViewState(hs) : null
+  const stateCtx = hsNorm && (hsNorm.taskView || hsNorm.viewMode) ? hsNorm : null
   if (numericParam) {
     const pin = String(props.initialParam)
     const restore = G.window._pendingTaskViewRestore || stateCtx
     G.window._pendingTaskViewRestore = null
     G.window._taskReturnView = null
-    const restoreView =
-      restore && (restore.taskView === 'board' || restore.taskView === 'list')
-        ? restore.taskView
-        : 'board'
-    const restoreVm =
-      restore && (restore.viewMode === 'mine' || restore.viewMode === 'repo_all')
-        ? restore.viewMode
-        : ''
+    const restoreNorm = normalizeTaskViewState(restore)
+    const restoreView = restoreNorm.taskView || 'board'
+    const restoreVm = restoreNorm.viewMode || ''
     G.window._deeplinkIssueNumber = pin
     if (restoreVm) viewMode.value = restoreVm
     if (restore && restoreView === 'list') {

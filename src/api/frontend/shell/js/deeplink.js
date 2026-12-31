@@ -57,5 +57,14 @@
     return String(a || '').toLowerCase() === String(b || '').toLowerCase();
   }
 
-  return { parseAppPath: parseAppPath, buildAppPath: buildAppPath, sameRepo: sameRepo };
+  /** 解析 hash 路由中的需求上下文：#event/<seq>?issue=<issue_number> → issue_number。 */
+  function parseHashIssue(rawHash) {
+    var s = String(rawHash || '');
+    var qi = s.indexOf('?');
+    if (qi < 0) return '';
+    var m = s.slice(qi + 1).match(/(?:^|&)issue=(\d+)(?:&|$)/);
+    return m ? m[1] : '';
+  }
+
+  return { parseAppPath: parseAppPath, buildAppPath: buildAppPath, sameRepo: sameRepo, parseHashIssue: parseHashIssue };
 });

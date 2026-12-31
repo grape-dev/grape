@@ -277,12 +277,12 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       param === 'undefined' || param === 'null';
   }
 
+  const TASK_VIEW_VALUES = ['board', 'list'];
+  const VIEW_MODE_VALUES = ['mine', 'repo_all'];
+
   function _parseHashIssue(rawHash) {
-    const s = String(rawHash || '');
-    const qi = s.indexOf('?');
-    if (qi < 0) return '';
-    const m = s.slice(qi + 1).match(/(?:^|&)issue=(\d+)(?:&|$)/);
-    return m ? m[1] : '';
+    const dl = window.GrapeDeepLink;
+    return dl && typeof dl.parseHashIssue === 'function' ? dl.parseHashIssue(rawHash) : '';
   }
 
   function _pushHistory(view, param, opts) {
@@ -298,8 +298,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     const seq = opts && opts.seq ? String(opts.seq) : '';
     // 事件所属需求上下文（#event/<seq>?issue=<issue_number>），单独打开/刷新事件页仍可回到需求。
     const issue = opts && /^\d+$/.test(String(opts.issue || '')) ? String(opts.issue) : '';
-    const taskView = opts && (opts.taskView === 'board' || opts.taskView === 'list') ? opts.taskView : '';
-    const viewMode = opts && (opts.viewMode === 'mine' || opts.viewMode === 'repo_all') ? opts.viewMode : '';
+    const taskView = opts && TASK_VIEW_VALUES.indexOf(opts.taskView) !== -1 ? opts.taskView : '';
+    const viewMode = opts && VIEW_MODE_VALUES.indexOf(opts.viewMode) !== -1 ? opts.viewMode : '';
     const hash = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '')
       + (seq ? '/' + encodeURIComponent(seq) : '')
       + (issue ? '?issue=' + encodeURIComponent(issue) : '');

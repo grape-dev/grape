@@ -892,11 +892,8 @@ var I18N = (function () {
       var hash = window.location.hash;
       if (hash && hash.length > 1) {
         var qi = hash.indexOf('?');
-        var hashIssue = '';
-        if (qi >= 0) {
-          var im = hash.slice(qi + 1).match(/(?:^|&)issue=(\d+)(?:&|$)/);
-          hashIssue = im ? im[1] : '';
-        }
+        var hashIssue = (window.GrapeDeepLink && typeof window.GrapeDeepLink.parseHashIssue === 'function')
+          ? window.GrapeDeepLink.parseHashIssue(hash) : '';
         var parts = (qi >= 0 ? hash.slice(0, qi) : hash).substring(1).split('/');
         view = parts[0];
         param = parts[1] ? decodeURIComponent(parts[1]) : null;
