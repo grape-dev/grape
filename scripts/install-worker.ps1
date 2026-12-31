@@ -58,18 +58,6 @@ if ($env:GRAPE_CLI_PROBE_TIMEOUT_S) {
 
 function Log([string]$msg) { Write-Host "[install-worker] $msg" }
 function Fail([string]$msg) { Write-Error "[install-worker] ERROR: $msg"; exit 1 }
-function Select-GrapeWheel {
-    param([string]$WheelsDir)
-    if (-not $WheelsDir) { return $null }
-    $candidates = @(Get-ChildItem -Path (Join-Path $WheelsDir "grape*.whl") -ErrorAction SilentlyContinue | Sort-Object Name)
-    if ($candidates.Count -eq 0) { return $null }
-    $named = @($candidates | Where-Object { $_.Name -like "grape_cli-*" })
-    if ($named.Count -gt 0) { return $named[0] }
-    $pure = @($candidates | Where-Object { $_.Name -like "*py3-none-any*" })
-    if ($pure.Count -gt 0) { return $pure[0] }
-    return $candidates[0]
-}
-
 function Invoke-GrapeCliProbe {
     param([string]$Binary, [int]$TimeoutMs = 0)
     if ($TimeoutMs -le 0) { $TimeoutMs = $GrapeCliProbeTimeoutMs }

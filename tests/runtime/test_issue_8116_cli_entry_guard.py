@@ -275,6 +275,7 @@ def test_scripts_keep_detection_only_no_auto_repair():
         assert banned not in install_ps1, banned
         assert banned not in start_ps1, banned
     assert "force-reinstall" not in install_ps1
+    assert install_ps1.count("function Select-GrapeWheel") == 1
     assert "_grape_cli_self_check" in install_sh
     assert "self-check failed" in install_sh
     assert "self-check failed" in start_sh
