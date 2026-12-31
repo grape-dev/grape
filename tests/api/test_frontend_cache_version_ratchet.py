@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '595',
+        'all-views.css': '598',
         'api.js': '47',
         'app.css': '33',
         'app.js': '416',
@@ -173,7 +173,7 @@ def test_register_and_forgot_agree():
 # 2026-12-31（issue #7941 并集到 dev）：RuntimesView 增加 runtime-tab-url 导入与 tab URL 同步，源指纹变化，587→588，重算指纹。
 # 2026-12-31（QA r1 CS8-03 整改）：RuntimesView 改用 runtime-tab-url 的纯函数行为接缝，源指纹变化，588→589，重算指纹。
 # 2026-12-31（同步 gitcode/dev ef90184e93 并集）：dev 周合并与 PR 侧 view 样式并集并重算指纹，594→595。
-ALL_VIEWS = ('595', 'a32b39d06154d3dd')
+ALL_VIEWS = ('598', '0ce99521a69e2f25')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
