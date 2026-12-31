@@ -8,10 +8,34 @@ import sys
 import time
 import logging
 import hashlib
+import re
 
 log = logging.getLogger("cloud_worker")
 
 _PROBE_RESOURCE_BUSY_CODE = "130597"
+_PROBE_RESOURCE_BUSY_RETRIES_DEFAULT = 3
+_PROBE_RESOURCE_BUSY_BACKOFFS_S = (3, 8, 15)
+_PROBE_RETRYABLE_HTTP_STATUSES = (408, 425, 429)
+_PROBE_CREATE_TRANSIENT_MARKERS = (
+    "bad gateway", "gateway timeout", "service unavailable", "overloaded",
+    "connection reset", "connection refused", "connection aborted",
+    "connection timeout", "connect timeout", "read timeout", "write timeout",
+    "request timeout", "timed out", "temporary failure", "temporarily unavailable",
+    "name resolution", "could not resolve", "no route to host",
+    "network is unreachable", "incomplete chunked", "unexpected eof",
+    "eof occurred", "resource busy", "no more resource", "too many requests",
+    "name or service not known", "getaddrinfo", "nodename nor servname",
+)
+_PROBE_CREATE_HTTP_STATUS_RE = re.compile(
+    r"\b(?:http(?:/\d(?:\.\d)?)?\s+(?:(?:status|error)\s*)?"
+    r"|status(?:_code|\s+code)?\s*[=:]?\s*)"
+    r"(\d{3}|5[xX]{2})\b",
+    re.I)
+
+
+def _is_retryable_probe_http_status(status: int) -> bool:
+    return (status in _PROBE_RETRYABLE_HTTP_STATUSES
+            or 500 <= status <= 599)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -22,6 +46,10 @@ def _env_int(name: str, default: int) -> int:
 
 
 class ProbeCleanupFailed(RuntimeError):
+    pass
+
+
+class ProbeCreationFailed(RuntimeError):
     pass
 
 
@@ -43,19 +71,213 @@ def _is_retryable_probe_exception(exc: BaseException) -> bool:
     return isinstance(exc, (ProbeEngineTransient, ProbeEngineTimeout)) or _PROBE_RESOURCE_BUSY_CODE in str(exc)
 
 
+def _probe_resource_busy_retries() -> int:
+    raw = (os.environ.get("PROBE_RESOURCE_RETRIES") or "").strip()
+    if not raw:
+        return _PROBE_RESOURCE_BUSY_RETRIES_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("PROBE_RESOURCE_RETRIES=%r invalid; fallback to default", raw)
+        return _PROBE_RESOURCE_BUSY_RETRIES_DEFAULT
+    if value < 0:
+        log.warning("PROBE_RESOURCE_RETRIES=%s must be >= 0; fallback to default", value)
+        return _PROBE_RESOURCE_BUSY_RETRIES_DEFAULT
+    if value > _PROBE_RESOURCE_BUSY_RETRIES_DEFAULT:
+        log.warning(
+            "PROBE_RESOURCE_RETRIES=%s exceeds hard cap %s; clamping to %s",
+            value, _PROBE_RESOURCE_BUSY_RETRIES_DEFAULT,
+            _PROBE_RESOURCE_BUSY_RETRIES_DEFAULT)
+        return _PROBE_RESOURCE_BUSY_RETRIES_DEFAULT
+    return value
+
+
+def _is_retryable_probe_create_exception(exc: BaseException) -> bool:
+    from src.domains.runtime.agents.sandbox.backends.cloud_base import (
+        _http_status_of, _is_network_failure)
+    _chain = []
+    _seen: set[int] = set()
+    _cur: BaseException | None = exc
+    while isinstance(_cur, BaseException) and id(_cur) not in _seen:
+        _seen.add(id(_cur))
+        _chain.append(_cur)
+        _cur = _cur.__cause__ or _cur.__context__
+    for _item in _chain:
+        _text = str(_item or "")
+        if _PROBE_RESOURCE_BUSY_CODE in _text:
+            return True
+        for _attr in ("code", "error_code"):
+            if str(getattr(_item, _attr, "") or "") == _PROBE_RESOURCE_BUSY_CODE:
+                return True
+        try:
+            _status = _http_status_of(_item)
+        except Exception:
+            _status = 0
+        if _status:
+            return _is_retryable_probe_http_status(_status)
+        _matches = list(_PROBE_CREATE_HTTP_STATUS_RE.finditer(_text))
+        if _matches:
+            for _match in _matches:
+                _token = _match.group(1)
+                if _token.lower() == "5xx":
+                    return True
+                if _is_retryable_probe_http_status(int(_token)):
+                    return True
+            return False
+        if _is_network_failure(_item):
+            return True
+        _low = _text.lower()
+        if any(marker in _low for marker in _PROBE_CREATE_TRANSIENT_MARKERS):
+            return True
+    return False
+
+
+def _probe_instance_has_sandbox(inst) -> bool:
+    try:
+        if getattr(inst, "_sandbox_id", None):
+            return True
+        if getattr(inst, "_sandbox", None) is not None:
+            return True
+    except AttributeError:
+        return False
+    except Exception as _exc:
+        log.warning(f"[engine-probe] failed to inspect probe sandbox state, "
+                    f"assuming created for cleanup: {_exc}")
+        return True
+    return False
+
+
+def _mark_partial_probe_engines(engines: list) -> list:
+    out = []
+    for engine in engines or []:
+        if isinstance(engine, dict):
+            marked = dict(engine)
+            marked["inconclusive"] = True
+            out.append(marked)
+        else:
+            out.append(engine)
+    return out
+
+
+def _engines_are_partial(engines: list) -> bool:
+    return any(isinstance(engine, dict) and engine.get("inconclusive")
+               for engine in engines or [])
+
+
+def _raise_probe_creation_exception(exc: BaseException) -> None:
+    from src.domains.runtime.agents.sandbox.backends.cloud_base import (
+        ProbeEngineTransient)
+    if _is_retryable_probe_create_exception(exc):
+        raise ProbeEngineTransient(
+            f"probe sandbox create failed: {exc}") from exc
+    if isinstance(exc, ProbeCreationFailed):
+        raise exc
+    raise ProbeCreationFailed(str(exc)) from exc
+
+
+def _probe_job_failure_result(exc: BaseException, error: str) -> dict | None:
+    if (error or "").startswith("probe ledger missing"):
+        return {"ledger_missing": True}
+    if isinstance(exc, ProbeCreationFailed):
+        return {"non_retryable": True, "create_failed": True}
+    if isinstance(exc, ProbeCleanupFailed):
+        return {"non_retryable": True, "cleanup_failed": True}
+    return None
+
+
+def _format_engine_names(engines: list) -> str:
+    return ", ".join(
+        str(e.get("engine") or "?") for e in engines or [] if isinstance(e, dict))
+
+
+def _probe_engines_accept_partial(adapter, inst, label: str) -> list:
+    from src.domains.runtime.agents.sandbox.backends.cloud_base import (
+        ProbeEngineTransient, probe_engines_or_raise)
+    try:
+        return probe_engines_or_raise(adapter, inst)
+    except ProbeEngineTransient as _exc:
+        _partial = getattr(_exc, "engines", None)
+        if not _partial:
+            raise
+        _names = _format_engine_names(_partial)
+        log.warning(f"[engine-probe] {label} accepting healthy partial engines "
+                    f"({_names or 'unknown'}) after inconclusive probe: {_exc}")
+        return _mark_partial_probe_engines(_partial)
+
+
+def _accept_probe_partial_engines(exc: BaseException, *, label: str,
+                                  used: int, limit: int, total: int,
+                                  global_limit: int) -> list | None:
+    from src.domains.runtime.agents.sandbox.backends.cloud_base import (
+        ProbeEngineTransient)
+    if not isinstance(exc, ProbeEngineTransient):
+        return None
+    _partial = getattr(exc, "engines", None)
+    if not _partial:
+        return None
+    log.warning(
+        f"[engine-probe] {label} transient retry budget exhausted "
+        f"({used}/{limit}, total {total}/{global_limit}); "
+        f"accepting healthy partial engines: "
+        f"{_format_engine_names(_partial) or 'unknown'}: {exc}")
+    return _mark_partial_probe_engines(_partial)
+
+
+def _probe_attempt_delay(ladder: list, used: int) -> float:
+    return ladder[min(used - 1, len(ladder) - 1)] if ladder else 0
+
+
+def _log_probe_attempt_retry(label: str, *, is_resource: bool,
+                             used: int, limit: int, delay: float,
+                             ladder: list, exc: BaseException) -> None:
+    if is_resource:
+        _schedule = "/".join(str(x) for x in ladder) or "0"
+        log.warning(f"[engine-probe] {label} resource-busy (130597) probe failure "
+                    f"(attempt {used}/{limit}), new sandbox retry in {delay}s "
+                    f"(backoff schedule: {_schedule}s): {exc}")
+        return
+    log.warning(f"[engine-probe] {label} transient probe failure "
+                f"(attempt {used}/{limit}), new sandbox retry in {delay}s: {exc}")
+
+
 def run_probe_attempts(attempt_fn, *, max_attempts: int, backoffs,
-                       label: str = "", sleep_fn=None):
+                       label: str = "", sleep_fn=None,
+                       resource_max_attempts: int | None = None,
+                       resource_backoffs=None):
     _sleep = time.sleep if sleep_fn is None else sleep_fn
     _max = max(1, int(max_attempts))
-    for _attempt in range(1, _max + 1):
+    _res_max = (_max if resource_max_attempts is None
+                else max(1, int(resource_max_attempts)))
+    _res_ladder = (list(resource_backoffs) if resource_backoffs is not None
+                   else list(backoffs or []))
+    _counts = {"transient": 0, "resource": 0, "total": 0}
+    _global_limit = max(_max, _res_max)
+    while True:
         try:
             return attempt_fn()
         except Exception as _exc:
-            if _attempt >= _max or not _is_retryable_probe_exception(_exc):
+            if not _is_retryable_probe_exception(_exc):
                 raise
-            _delay = backoffs[min(_attempt - 1, len(backoffs) - 1)] if backoffs else 0
-            log.warning(f"[engine-probe] {label} transient probe failure "
-                        f"(attempt {_attempt}/{_max}), new sandbox retry in {_delay}s: {_exc}")
+            _counts["total"] += 1
+            _is_resource = _PROBE_RESOURCE_BUSY_CODE in str(_exc)
+            _key = "resource" if _is_resource else "transient"
+            _counts[_key] += 1
+            _limit = _res_max if _is_resource else _max
+            _used = _counts[_key]
+            _ladder = _res_ladder if _is_resource else list(backoffs or [])
+            if _used >= _limit or _counts["total"] >= _global_limit:
+                _partial = None
+                if not _is_resource:
+                    _partial = _accept_probe_partial_engines(
+                        _exc, label=label, used=_used, limit=_limit,
+                        total=_counts["total"], global_limit=_global_limit)
+                if _partial is not None:
+                    return _partial
+                raise
+            _delay = _probe_attempt_delay(_ladder, _used)
+            _log_probe_attempt_retry(
+                label, is_resource=_is_resource, used=_used, limit=_limit,
+                delay=_delay, ladder=_ladder, exc=_exc)
             _sleep(_delay)
 
 
@@ -71,31 +293,49 @@ def run_probe_template(adapter, pcfg, tid, *, device, label,
             audit=None, credential=None, seccomp=None,
             alert_engine=AlertEngine(),
             config=dict(pcfg, template_id=tid))
-        inst = prov.create_sandbox(task_id=f"probe-{device[:12]}-{tid[:8]}",
-                                   template_id=tid, purpose="probe")
+        inst = None
+        _entered = False
         try:
+            inst = prov.create_sandbox(
+                task_id=f"probe-{device[:12]}-{tid[:8]}",
+                template_id=tid, purpose="probe")
             with inst:
+                _entered = True
                 return probe_engines_or_raise(adapter, inst)
+        except Exception as _exc:
+            if (not _entered
+                    and (inst is None or not _probe_instance_has_sandbox(inst))):
+                _raise_probe_creation_exception(_exc)
+            raise
         finally:
-            _sid, _sid_error = _read_probe_sandbox_id(inst, f"template {tid[:24]}")
-            _cleaned = wait_probe_cleanup(
-                inst, label=f"template {tid[:24]}",
-                fallback_kill=(lambda: adapter.kill_sandbox(pcfg, _sid)) if _sid else None)
-            if _sid and leak_watch is not None:
-                try:
-                    leak_watch.add(_sid)
-                except Exception as _lw_exc:
-                    log.warning(
-                        f"[probe-cleanup] template {tid[:24]} leak_watch.add failed "
-                        f"for sandbox {_sid}: {_lw_exc}")
-            if not _cleaned:
-                raise ProbeCleanupFailed(
-                    f"probe cleanup failed for template {tid[:24]}"
-                    + (f"; sandbox_id read failed: {_sid_error}" if _sid_error else ""))
+            if inst is not None and (_entered or _probe_instance_has_sandbox(inst)):
+                _cleanup_probe_template_sandbox(
+                    adapter, pcfg, inst, tid, leak_watch=leak_watch)
 
     return run_probe_attempts(
         _attempt, max_attempts=max_attempts, backoffs=backoffs,
-        label=label, sleep_fn=sleep_fn)
+        label=label, sleep_fn=sleep_fn,
+        resource_max_attempts=_probe_resource_busy_retries() + 1,
+        resource_backoffs=_PROBE_RESOURCE_BUSY_BACKOFFS_S)
+
+
+def _cleanup_probe_template_sandbox(adapter, pcfg, inst, tid, *,
+                                    leak_watch=None) -> None:
+    _sid, _sid_error = _read_probe_sandbox_id(inst, f"template {tid[:24]}")
+    _cleaned = wait_probe_cleanup(
+        inst, label=f"template {tid[:24]}",
+        fallback_kill=(lambda: adapter.kill_sandbox(pcfg, _sid)) if _sid else None)
+    if _sid and leak_watch is not None:
+        try:
+            leak_watch.add(_sid)
+        except Exception as _lw_exc:
+            log.warning(
+                f"[probe-cleanup] template {tid[:24]} leak_watch.add failed "
+                f"for sandbox {_sid}: {_lw_exc}")
+    if not _cleaned:
+        raise ProbeCleanupFailed(
+            f"probe cleanup failed for template {tid[:24]}"
+            + (f"; sandbox_id read failed: {_sid_error}" if _sid_error else ""))
 
 
 def _probe_cleanup_options(kill_attempts, timeout_sec, poll_sec):
@@ -3805,6 +4045,10 @@ def main():
             for entry in out:
                 if any(e.get("source") == "cache" for e in entry.get("engines", []) or []):
                     continue
+                if _engines_are_partial(entry.get("engines") or []):
+                    log.warning(f"[engine-probe] partial probe result for template "
+                                f"{entry.get('template_id')} not cached")
+                    continue
                 _new[entry["template_id"]] = _probe_cache_entry(
                     entry.get("engines") or [], _probed_at)
             with open(_probe_state_json_path(), "w", encoding="utf-8") as f:
@@ -4132,41 +4376,50 @@ def main():
                 audit=None, credential=None, seccomp=None,
                 alert_engine=AlertEngine(),
                 config=dict(pcfg, template_id=template_ref))
-            inst = prov.create_sandbox(
-                task_id="",
-                template_id=template_ref, purpose="probe",
-                state_reporter=_probe_reporter)
+            inst = None
             _engines: list = []
+            _entered = False
             try:
-                from src.domains.runtime.agents.sandbox.backends.cloud_base import (
-                    probe_engines_or_raise)
+                inst = prov.create_sandbox(
+                    task_id="",
+                    template_id=template_ref, purpose="probe",
+                    state_reporter=_probe_reporter)
                 if hasattr(inst, "__enter__"):
                     with inst:
+                        _entered = True
                         _require_ledger_evidence()
-                        _engines = probe_engines_or_raise(adapter, inst)
+                        _engines = _probe_engines_accept_partial(
+                            adapter, inst, f"probe job {job_id}")
                 else:
+                    _entered = True
                     _require_ledger_evidence()
-                    _engines = probe_engines_or_raise(adapter, inst)
+                    _engines = _probe_engines_accept_partial(
+                        adapter, inst, f"probe job {job_id}")
+            except Exception as _exc:
+                if not _entered and not _probe_instance_has_sandbox(inst):
+                    _raise_probe_creation_exception(_exc)
+                raise
             finally:
-                _sid, _sid_error = _read_probe_sandbox_id(inst, f"probe job {job_id}")
+                if _entered or _probe_instance_has_sandbox(inst):
+                    _sid, _sid_error = _read_probe_sandbox_id(inst, f"probe job {job_id}")
 
-                def _fallback_kill():
-                    if not _sid:
-                        return False
-                    _killed = bool(adapter.kill_sandbox(pcfg, _sid))
-                    if _killed:
-                        _probe_reporter(
-                            state="killed", sandbox_id=_sid,
-                            provider=str(pcfg.get("platform") or ""),
-                            provider_id=pcfg.get("provider_id") or 0)
-                    return _killed
+                    def _fallback_kill():
+                        if not _sid:
+                            return False
+                        _killed = bool(adapter.kill_sandbox(pcfg, _sid))
+                        if _killed:
+                            _probe_reporter(
+                                state="killed", sandbox_id=_sid,
+                                provider=str(pcfg.get("platform") or ""),
+                                provider_id=pcfg.get("provider_id") or 0)
+                        return _killed
 
-                if not wait_probe_cleanup(
-                        inst, label=f"probe job {job_id}",
-                        fallback_kill=_fallback_kill if _sid else None):
-                    raise ProbeCleanupFailed(
-                        f"probe cleanup failed for job {job_id}; sandbox={_sid or '-'}"
-                        + (f"; sandbox_id read failed: {_sid_error}" if _sid_error else ""))
+                    if not wait_probe_cleanup(
+                            inst, label=f"probe job {job_id}",
+                            fallback_kill=_fallback_kill if _sid else None):
+                        raise ProbeCleanupFailed(
+                            f"probe cleanup failed for job {job_id}; sandbox={_sid or '-'}"
+                            + (f"; sandbox_id read failed: {_sid_error}" if _sid_error else ""))
             return _engines
 
         async def _probe_heartbeat(job_id: str, worker_name: str, trace_id: str = ""):
@@ -4318,14 +4571,7 @@ def main():
                                      f"worker_version={_current_worker_version()}")
                         except Exception as _pe:
                             _perr = str(_pe)
-                            _ledger_missing = _perr.startswith("probe ledger missing")
-                            _cleanup_failed = isinstance(_pe, ProbeCleanupFailed)
-                            if _ledger_missing:
-                                _pe_result = {"ledger_missing": True}
-                            elif _cleanup_failed:
-                                _pe_result = {"non_retryable": True, "cleanup_failed": True}
-                            else:
-                                _pe_result = None
+                            _pe_result = _probe_job_failure_result(_pe, _perr)
                             log.warning(f"[probe-job] {job_id} failed "
                                         f"trace_id={_trace_id or '-'}: {_perr}")
                             await _report_probe_result(

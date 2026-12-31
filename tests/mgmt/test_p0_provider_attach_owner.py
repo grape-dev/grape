@@ -238,6 +238,51 @@ def test_legacy_provider_owner_report_can_rotate(monkeypatch, report_conn):
     assert calls and calls[0][1] == "https://legacy-new.example"
 
 
+def test_report_partial_probe_engines_marks_template_partial_and_binds_subset(
+        monkeypatch, report_conn):
+    import src.domains.mgmt.public as mg
+    scan_calls = []
+    bind_calls = []
+    report_conn.execute(
+        "CREATE TABLE agent_runtimes (id INTEGER PRIMARY KEY, runtime_type TEXT, "
+        "provider_id TEXT, template_id TEXT, engine_type TEXT, credential_id INTEGER, "
+        "probe_status TEXT, probe_last TEXT, probe_ok_streak INTEGER, status TEXT, updated_at TEXT)")
+    monkeypatch.setattr(mg, "sandbox_template_id", lambda pid, tid: "tpl-db-1")
+    monkeypatch.setattr(mg, "update_sandbox_template_scan",
+                        lambda pid, tid, **kw: scan_calls.append((pid, tid, kw)) or "tpl-db-1")
+    monkeypatch.setattr(mg, "sandbox_template_row", lambda pid, tid: ("tpl-db-1", 1))
+    monkeypatch.setattr(mg, "sandbox_template_visibility_for_scope",
+                        lambda scope: "user")
+    monkeypatch.setattr(mg, "template_policy_for_scope",
+                        lambda scope: SimpleNamespace(auto_probe=False))
+    monkeypatch.setattr(mg, "count_manual_sandbox_bindings", lambda pid, et: 0)
+    monkeypatch.setattr(mg, "upsert_sandbox_template_binding",
+                        lambda *a, **k: bind_calls.append((a, k)) or "inserted")
+    monkeypatch.setattr(mg, "schedule_sandbox_template_probe_jobs",
+                        lambda *a, **k: {"scheduled": 0})
+    client, _ = _report_client(
+        monkeypatch, report_conn, credential_id=VICTIM_CRED, rid=VICTIM_CRED,
+        updated_by="victim", owner_name="victim")
+    r = client.post("/api/runtime/sandbox-provider-report", json={
+        "platform": "cubesandbox",
+        "templates": [{"template_id": "tpl-1", "alias": "t", "status": "ready"}],
+        "template_engines": [{
+            "template_id": "tpl-1",
+            "engines": [{"engine": "opencode", "version": "1", "inconclusive": True}],
+        }],
+    })
+    assert r.status_code == 200, r.text
+    assert len(scan_calls) == 1
+    kw = scan_calls[0][2]
+    assert kw["probe_done"] is True
+    assert kw["probe_ok"] is False
+    assert kw["probe_status"] == "partial"
+    assert kw["engines"] == ["opencode"]
+    assert kw["probe_error"] == "probe partial: inconclusive engines opencode"
+    assert len(bind_calls) == 1
+    assert bind_calls[0][0][1] == "opencode"
+
+
 def test_legacy_provider_other_user_report_denied(monkeypatch, report_conn):
     client, calls = _report_client(monkeypatch, report_conn, credential_id=301,
                                    rid=0, updated_by="legacyowner",

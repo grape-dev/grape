@@ -724,7 +724,9 @@ class ProbeEngineTimeout(RuntimeError):
 
 
 class ProbeEngineTransient(RuntimeError):
-    pass
+    def __init__(self, message: str = "", engines: list | None = None):
+        super().__init__(message)
+        self.engines = list(engines or [])
 
 
 _PROBE_MISS_MARKS = ("command not found", "no such file", "is not recognized")
@@ -748,7 +750,8 @@ def probe_engines_or_raise(adapter, inst) -> list:
             _names = ", ".join(
                 str(e.get("engine") or "?") for e in engines if isinstance(e, dict))
             raise ProbeEngineTransient(
-                f"engine probe inconclusive (partial engines: {_names or 'unknown'}): {_errors}")
+                f"engine probe inconclusive (partial engines: {_names or 'unknown'}): {_errors}",
+                engines=engines)
         raise ProbeEngineTransient(f"engine probe inconclusive: {_errors}")
     return engines
 

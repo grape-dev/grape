@@ -36,7 +36,7 @@ def effective_template_status(row: Mapping[str, Any]) -> str:
         return "disabled"
     if review in ("disabled", "offline", "offline_pending", "deprecated", "needs_reprobe"):
         return "disabled"
-    if review == "published" and probe == "ok" and enabled:
+    if review == "published" and probe in ("ok", "partial") and enabled:
         return "published"
     return "draft"
 

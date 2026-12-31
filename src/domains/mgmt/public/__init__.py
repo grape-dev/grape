@@ -4198,7 +4198,9 @@ def insert_sandbox_template(row_id: str, name: str, provider_id: str, template_i
 def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: str = "",
                                  description: str = "", now: str = "",
                                  probe_done: bool = False, probe_ok: bool = False,
-                                 engines=None, source_error: str = "",
+                                 probe_status: str = "", engines=None,
+                                 probe_error: str = "",
+                                 source_error: str = "",
                                  source: str = "", visibility: str = "") -> str:
     import json
     with db_registry.cursor_for("mgmt", write=True) as c:
@@ -4223,10 +4225,13 @@ def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: st
              now, now, now,
              "failed" if source_error else "ok", (source_error or "")[:500], now, rid))
         if probe_done:
+            _probe_status = (probe_status or "").strip().lower() or (
+                "ok" if probe_ok else "failed")
             c.execute(
-                "UPDATE grape_t_sandbox_templates SET probe_status=?, probe_error='', "
+                "UPDATE grape_t_sandbox_templates SET probe_status=?, probe_error=?, "
                 "engines=?, last_probe_at=?, last_check_at=?, updated_at=? WHERE id=?",
-                ("ok" if probe_ok else "failed", json.dumps(list(engines or []), ensure_ascii=False),
+                (_probe_status, (probe_error or "")[:500],
+                 json.dumps(list(engines or []), ensure_ascii=False),
                  now, now, now, rid))
         return str(rid)
 
@@ -8470,7 +8475,8 @@ def report_sandbox_probe_job(job_id: str, *, worker_name: str, status: str,
         try:
             if (isinstance(_out, dict) and _out.get("provider_id")
                     and str(_out.get("job_type") or "") in ("probe", "scan")
-                    and str(_out.get("status") or "") in ("succeeded", "failed", "dead_letter")):
+                    and str(_out.get("status") or "") in ("succeeded", "failed", "dead_letter")
+                    and str(_out.get("probe_status") or "") != "partial"):
                 schedule_sandbox_template_probe_jobs(str(_out.get("provider_id") or ""))
         except (HTTPException, *DB_ERRORS) as _sch:  # 自动排程失败不影响本次回报结果
             logging.getLogger(__name__).warning(
@@ -8491,11 +8497,14 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
     from src.domains.contracts.sandbox_jobs_contract import engine_types
     _engine_types = set(engine_types())
     names = []
+    _inconclusive_names: list = []
     for e in (engines or []):
         name = e.get("engine") if isinstance(e, dict) else e
         name = (name or "").strip()
         if name and name in _engine_types and name not in names:
             names.append(name)
+            if isinstance(e, dict) and e.get("inconclusive"):
+                _inconclusive_names.append(name)
     now = datetime.now(timezone.utc).isoformat()
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("SELECT provider_id, template_db_id, template_ref, claimed_by, status, job_type, "
@@ -8550,8 +8559,9 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
 
         _res = result if isinstance(result, dict) else {}
         _ledger_missing = bool(_res.get("ledger_missing"))
+        _create_failed = bool(_res.get("create_failed")) and job_type == "probe"
         _probe_non_retryable = (
-            bool(_res.get("non_retryable") or _res.get("cleanup_failed"))
+            bool(_res.get("non_retryable") or _res.get("cleanup_failed") or _create_failed)
             and job_type == "probe")
         _non_retryable = _ledger_missing
         
@@ -8682,6 +8692,9 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                 template_db_id=template_db_id, job_fingerprint=_job_fp)
         
         probe_status = "ok" if wanted == "succeeded" else "failed"
+        _probe_partial = bool(_inconclusive_names)
+        if wanted == "succeeded" and _probe_partial:
+            probe_status = "partial"
         if wanted == "succeeded":
             
             
@@ -8717,16 +8730,21 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                 probe_result={"engines": names, "probe_status": "failed",
                               "ledger_missing": _ledger_missing,
                               "non_retryable": _probe_non_retryable,
+                              "create_failed": _create_failed,
+                              "inconclusive_engines": _inconclusive_names,
                               "error_code": ("WORKER_UPGRADE_REQUIRED"
                                              if (_ledger_missing and _worker_version)
-                                             else ("PROBE_CLEANUP_FAILED"
-                                                   if _probe_non_retryable else "")),
+                                             else ("PROBE_CREATE_FAILED"
+                                                   if _create_failed
+                                                   else ("PROBE_CLEANUP_FAILED"
+                                                         if _probe_non_retryable else ""))),
                               "worker_version": (_worker_version
                                                  if (_ledger_missing and _worker_version) else ""),
                               "_trace_id": _trace_id})
         
         
-        probe_result = {"engines": names, "probe_status": "ok",
+        probe_result = {"engines": names, "probe_status": probe_status,
+                        "inconclusive_engines": _inconclusive_names,
                         "_trace_id": _trace_id}
         c.execute(
             "UPDATE grape_t_sandbox_worker_jobs SET status='succeeded', result_json=?, error='', "
@@ -8744,11 +8762,14 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
         _probe_job_event(c, job_id, provider_id, "reported", worker_name,
                          {"status": "succeeded", "probe_status": probe_status,
                           "engines": names, "trace_id": _trace_id})
+        _probe_error = (
+            f"probe partial: inconclusive engines {', '.join(_inconclusive_names)}"
+            if _probe_partial else "")
         c.execute(
             "UPDATE grape_t_sandbox_templates SET engines=?, probe_status=?, "
-            "probe_error='', last_probe_at=?, updated_at=?, updated_by=? WHERE id=?",
-            (json.dumps(names, ensure_ascii=False), probe_status, now, now,
-             f"worker:{worker_name or '-'}", template_db_id))
+            "probe_error=?, last_probe_at=?, updated_at=?, updated_by=? WHERE id=?",
+            (json.dumps(names, ensure_ascii=False), probe_status, _probe_error,
+             now, now, f"worker:{worker_name or '-'}", template_db_id))
         from src.domains.mgmt.sandbox_templates.bindings import _upsert_sandbox_binding_with
         _bound_names = []
         if names:

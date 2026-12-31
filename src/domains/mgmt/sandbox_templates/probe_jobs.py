@@ -47,7 +47,7 @@ def enqueue_sandbox_template_probe_job(cursor, provider_id: str, template_db_id,
 
 def schedule_sandbox_template_probe_jobs(provider_id: str, *, scope: str | None = None,
                                          created_by: str = "template-probe-scheduler") -> dict:
-    """服务端自动排程 Probe job：pending/stale/failed 的已发布启用模板。
+    """服务端自动排程 Probe job：pending/stale/failed/partial 的已发布启用模板。
 
     只对 user/repo scope 生效（global 管理台既有流程不变）。复用 worker job
     体系的容量门、并发门、去重与失败次数上限：最近一次 probe job 已终态失败/
@@ -73,7 +73,7 @@ def schedule_sandbox_template_probe_jobs(provider_id: str, *, scope: str | None 
             "SELECT t.id, t.template_id FROM grape_t_sandbox_templates t "
             "WHERE t.provider_id=? AND COALESCE(t.review_status,'')='published' "
             "AND COALESCE(t.enabled,0)=1 AND COALESCE(t.source_status,'')='ready' "
-            "AND COALESCE(t.probe_status,'pending') IN ('pending','stale','failed') "
+            "AND COALESCE(t.probe_status,'pending') IN ('pending','stale','failed','partial') "
             "AND COALESCE(t.template_id,'')<>'' ORDER BY t.id", (pid,))
         candidates = [(str(r[0] or ""), str(r[1] or "")) for r in (c.fetchall() or [])
                       if str(r[0] or "") and str(r[1] or "")]
