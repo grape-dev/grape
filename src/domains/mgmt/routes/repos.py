@@ -2177,9 +2177,11 @@ def _host_owner_conflict(repo_key: str, user: dict, org_id: str = "") -> None:
             "message": "该仓库已由其他组织托管；如需转移请先在原组织解除托管"})
 
 
+_HOST_PRECHECK_STEP = "precheck_permission"
+
+
 def _raise_unless_host_probe_allowed(res, *, deny_message: str,
-                                     fail_message: str, error_code: str,
-                                     step: str = "precheck_permission") -> None:
+                                     fail_message: str, error_code: str) -> None:
     if not isinstance(res, dict):
         res = {}
     state = str(res.get("state") or "").lower()
@@ -2188,7 +2190,7 @@ def _raise_unless_host_probe_allowed(res, *, deny_message: str,
     if state in ("denied", "deny"):
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "PERMISSION_DENIED",
-            "message": deny_message, "step": step})
+            "message": deny_message, "step": _HOST_PRECHECK_STEP})
     if int(res.get("upstream_status") or 0) == 429:
         retry_after = _vcs_error_map.default_retry_after_seconds()
         raise HTTPException(
@@ -2196,11 +2198,11 @@ def _raise_unless_host_probe_allowed(res, *, deny_message: str,
             detail=_host_rate_limited_detail(
                 "host_precheck", RuntimeError("rate limited (429)"),
                 message=_vcs_error_map.rate_limited_message(retry_after),
-                retry_after=retry_after, step="precheck_permission"),
+                retry_after=retry_after, step=_HOST_PRECHECK_STEP),
             headers={"Retry-After": str(retry_after)})
     raise HTTPException(status_code=502, detail={
         "code": 502, "error_code": error_code, "message": fail_message,
-        "step": step})
+        "step": _HOST_PRECHECK_STEP})
 
 
 def _gitlab_host_precheck(provider: str, owner: str, repo_name: str, api_token: str) -> None:

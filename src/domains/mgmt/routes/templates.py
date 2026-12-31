@@ -188,6 +188,7 @@ def _pick_platform_token(user: dict) -> tuple[str, str]:
         return "", ""
 
 def _template_persisted_host_step(full_name: str, provider: str) -> str:
+    import sqlite3
     try:
         from src.kernel.repo_key import to_repo_key as _tk_rk
         from src.domains.mgmt.user.db import get_host_detail as _gd
@@ -199,7 +200,8 @@ def _template_persisted_host_step(full_name: str, provider: str) -> str:
         if not _step:
             _step = str((_ghf(_rk) or {}).get("step") or "").strip()
         return _step
-    except Exception:
+    except (ImportError, AttributeError, TypeError, ValueError, sqlite3.Error) as _e:
+        log.debug(f"template persisted host step unavailable ({full_name}): {_e}")
         return ""
 
 

@@ -144,7 +144,7 @@ def test_create_new_repo_host_failure_returns_structured_error(monkeypatch):
         _cleanup(repo_key)
 
 
-def _patch_template(monkeypatch, host_fn):
+def _patch_template(monkeypatch, host_fn=None, adapter=None):
     class _Adapter:
         def verify_token(self, token):
             return {"login": "me"}
@@ -161,10 +161,11 @@ def _patch_template(monkeypatch, host_fn):
     monkeypatch.setattr(templates_mod, "precheck_template_source", lambda *a, **k: None)
     monkeypatch.setattr(templates_mod, "push_template_to_repo",
                         lambda *a, **k: {"ok": True, "pushed_to": "main"})
-    monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda provider="": _Adapter())
+    monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda provider="": adapter or _Adapter())
     monkeypatch.setattr("src.api.oauth_token.with_oauth_token",
                         lambda user, provider, fn, *a, **k: fn("tok"))
-    monkeypatch.setattr("src.domains.mgmt.routes.repos.host_repo", host_fn)
+    if host_fn is not None:
+        monkeypatch.setattr("src.domains.mgmt.routes.repos.host_repo", host_fn)
     monkeypatch.setattr("src.domains.runtime.onboarding.trigger_onboarding",
                         lambda *a, **k: {"ok": True})
     monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data",
@@ -450,6 +451,7 @@ def test_claim_probe_github_5xx_is_503_unavailable(monkeypatch):
 
 def test_template_uses_persisted_host_step_when_detail_lacks_step(monkeypatch):
     repo_key = "gitcode:me/tpl-repo"
+    _cleanup(repo_key)
     repos_mod.user_db.add_managed_repo(repo_key, "me", "tpl-repo",
                                        webhook_id=None, dev_scene=None, bot_username=None)
     repos_mod.user_db.set_host_status(repo_key, "partial", "precheck_permission", "denied")
@@ -467,9 +469,7 @@ def test_template_uses_persisted_host_step_when_detail_lacks_step(monkeypatch):
         assert data["error_code"] == "PERMISSION_DENIED"
         assert data["step"] == "precheck_permission"
     finally:
-        with db_lock:
-            db.cursor().execute("DELETE FROM managed_repos WHERE repo_key=?", (repo_key,))
-            db.commit()
+        _cleanup(repo_key)
 
 
 def test_template_surfaces_real_host_repo_precheck_denial(monkeypatch):
@@ -496,24 +496,7 @@ def test_template_surfaces_real_host_repo_precheck_denial(monkeypatch):
         degraded = []
         login = ""
 
-    monkeypatch.setattr(templates_mod, "_find_template", lambda tid: {
-        "template": {"id": "tpl", "source": "local", "default_repo_name": "tpl-repo",
-                     "scene_id": ""},
-        "scene_id": ""})
-    monkeypatch.setattr(templates_mod, "get_user_token_for", lambda *a, **k: "tok")
-    monkeypatch.setattr(templates_mod, "_load_global_bot_config",
-                        lambda provider="gitcode": ("", "grape_bot"))
-    monkeypatch.setattr(templates_mod, "precheck_template_source", lambda *a, **k: None)
-    monkeypatch.setattr(templates_mod, "push_template_to_repo",
-                        lambda *a, **k: {"ok": True, "pushed_to": "main"})
-    monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda provider="": _Prov())
-    monkeypatch.setattr("src.api.oauth_token.with_oauth_token",
-                        lambda user, provider, fn, *a, **k: fn("tok"))
-    monkeypatch.setattr("src.domains.runtime.onboarding.trigger_onboarding",
-                        lambda *a, **k: {"ok": True})
-    monkeypatch.setattr("src.domains.runtime.onboarding.cleanup_stale_repo_data",
-                        lambda *a, **k: None)
-
+    _patch_template(monkeypatch, adapter=_Prov())
     monkeypatch.setattr(R, "with_oauth_token",
                         lambda user, provider, fn, *a, **k: fn("tok"))
     monkeypatch.setattr(R, "get_user_token_for", lambda *a, **k: "legacy-user-token")
