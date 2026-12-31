@@ -15,6 +15,9 @@ def test_contract_switches_declared():
     assert gitcode.MILESTONE_DUE_ON_REQUIRED is True
     assert gitee.MILESTONE_DUE_ON_REQUIRED is True
     assert getattr(github, "MILESTONE_DUE_ON_REQUIRED", False) is False
+    assert gitcode.MILESTONE_UPDATE_PRESERVE_STATE is True
+    assert getattr(github, "MILESTONE_UPDATE_PRESERVE_STATE", False) is False
+    assert getattr(gitee, "MILESTONE_UPDATE_PRESERVE_STATE", False) is False
 
 
 def _mock_transport(monkeypatch):
