@@ -295,3 +295,54 @@ def test_sandbox_criterion_matrix_engine_override(
     assert all(eng in ("", "atomcode") for eng in stub.engines)
     if env_val is None:
         assert stub.engines.count("atomcode") >= 5
+
+
+@pytest.mark.parametrize("cloud_env", [
+    {"GRAPE_RUNTIME_MODE": "cloud_worker"},
+    {"CLOUD_WORKER_PROVIDER": "e2b"},
+], ids=["runtime_mode_cloud_worker", "provider_e2b"])
+def test_configsync_cloud_worker_defaults_agent_sandbox_on(cloud_env, monkeypatch):
+    from src.domains.runtime.agents.sandbox import config_sync as cs
+    from src.domains.runtime.agents.sandbox.manager import SandboxManager
+
+    monkeypatch.delenv("GRAPE_RUNTIME_MODE", raising=False)
+    monkeypatch.delenv("CLOUD_WORKER_PROVIDER", raising=False)
+    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.delenv("WORKER_MODE", raising=False)
+    for key, value in cloud_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("RUNTIME_SERVER_URL", "http://192.0.2.10:8080")
+
+    fresh = cs.ConfigSync()
+    assert fresh.get("agent_sandbox") == "on"
+    assert fresh.get_engine_sandbox("opencode") == "on"
+    monkeypatch.setattr(cs, "get_config_sync", lambda: fresh)
+    assert cs.sandbox_enabled_for("opencode") is True
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
+    assert fresh.get("agent_sandbox") == "on"
+    assert fresh.get_engine_sandbox("opencode") == "on"
+    assert cs.sandbox_enabled_for("opencode") is True
+    assert fresh.apply_remote({"agent_sandbox": "off", "sandbox_mode": "required"}, 1) is True
+    assert fresh.get("agent_sandbox") == "on"
+    assert fresh.get_engine_sandbox("opencode") == "on"
+    assert cs.sandbox_enabled_for("opencode") is True
+    mgr = SandboxManager(registry={})
+    assert mgr.get_sandbox_mode("opencode", 1).value == "required"
+
+
+def test_configsync_main_service_defaults_off_but_env_on_wins(monkeypatch):
+    from src.domains.runtime.agents.sandbox import config_sync as cs
+
+    monkeypatch.delenv("GRAPE_RUNTIME_MODE", raising=False)
+    monkeypatch.delenv("CLOUD_WORKER_PROVIDER", raising=False)
+    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    fresh = cs.ConfigSync()
+    assert fresh.get("agent_sandbox") == "off"
+    assert fresh.get_engine_sandbox("opencode") == "off"
+
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "on")
+    assert fresh.get("agent_sandbox") == "on"
+    assert fresh.get_engine_sandbox("opencode") == "on"
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
+    assert fresh.get("agent_sandbox") == "off"
+    assert fresh.get_engine_sandbox("opencode") == "off"
