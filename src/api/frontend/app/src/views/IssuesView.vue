@@ -200,7 +200,7 @@
                 <th scope="col">{{ t('detail.created_at') }}</th>
               </tr></thead>
               <tbody>
-                <tr v-for="tk in pageRows" :key="tk.id" @click="openDetailFromBoard(tk)">
+                <tr v-for="tk in pageRows" :key="tk.id" @click="openDetailFromBoard(tk, $event)" @auxclick.middle="openDetailFromBoard(tk, $event)">
                   <td>
                     <div class="isk-cell-task">
                       <span class="isk-task-code">{{ tk.is_pr_event ? 'PR #' : '#' }}{{ tk.issue_number }}</span>
@@ -363,7 +363,8 @@
                 'isk-bcard',
                 isRunning(tk) ? 'tsk-card-radar' : '',
               ]"
-              @click="openDetailFromBoard(tk)"
+              @click="openDetailFromBoard(tk, $event)"
+              @auxclick.middle="openDetailFromBoard(tk, $event)"
             >
               <div v-if="isRunning(tk)" class="tsk-radar-sweep" :style="radarBg(tk)"></div>
               <div class="isk-bcard-in">
@@ -382,7 +383,7 @@
                     >
                   </span>
                 </div>
-                <button type="button" class="isk-bcard-title" :title="tk.title" @click.stop="openDetailFromBoard(tk)">{{ tk.title || '—' }}</button>
+                <button type="button" class="isk-bcard-title" :title="tk.title" @click.stop="openDetailFromBoard(tk, $event)">{{ tk.title || '—' }}</button>
                 <div class="isk-bcard-meta">
                   <span v-if="cardOwner(tk)" class="isk-owner-avatar" aria-hidden="true">{{ cardOwner(tk).charAt(0).toUpperCase() }}</span>
                   <span class="isk-card-owner" :title="cardOwner(tk) || bareRepo(tk.repo_key)">{{ cardOwner(tk) || bareRepo(tk.repo_key) }}</span>
@@ -1031,7 +1032,7 @@ import {
   repoLabel as formatRepoLabel,
 } from '../lib/repo-scope.js'
 // Issue #6693：事件返回落点判定（有真实 Issue 号且带仓库才直达详情）
-import { resolveBackTarget } from '../lib/event-issue-nav.js'
+import { resolveBackTarget, taskViewRestoreFromState } from '../lib/event-issue-nav.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
 import { rowsFromNodes, rowsFromStatuses } from '../lib/agentStatusCard.js'
 import {
@@ -1097,6 +1098,7 @@ const loaded = ref(false)
 const props = defineProps({ initialParam: { type: [String, Number], default: null } })
 const tasks = ref([]) // Issue #926：已加载卡片缓存（分屏增量追加，不是全量）
 const detailView = ref(null) // 全屏详情（看板/深链）
+let detailHistoryPushed = false
 const detailCardEl = ref(null)
 const descExpanded = ref(false)
 const descOverflow = ref(false)
@@ -2908,7 +2910,10 @@ function jumpToNodeEvent(seq) {
   G.window._eventNavFromTask = true
   G.window._taskReturnView = { taskView: taskView.value, viewMode: viewMode.value }
   if (tk && tk.repo_key) setRepoFromKey(tk.repo_key)
-  G.window.location.hash = '#event/' + seq
+  const navOpts = { taskView: taskView.value, viewMode: viewMode.value }
+  const issueNum = tk && !tk.is_pr_event && tk.issue_number ? String(tk.issue_number) : ''
+  if (issueNum) navOpts.issue = issueNum
+  app().nav('event', seq, navOpts)
 }
 function jumpToPipePage() {
   const tk = currentDetailTask()
@@ -3290,15 +3295,108 @@ function loadPrQa() {
 }
 
 // ═══════════ 详情打开/关闭 ═══════════
-function openDetailFromBoard(tk) {
+function openDetailFromBoard(tk, ev, fromRoute) {
+  if (ev && (ev.type === 'auxclick' || ev.ctrlKey || ev.metaKey || ev.shiftKey)) {
+    ev.preventDefault()
+    openDetailInNewTab(tk)
+    return
+  }
   detailView.value = tk
   stopPoll() // 老代码进详情停轮询防覆盖
   loadDetailExtras(tk)
+  if (fromRoute === true) return
+  if (G.window._taskDetailFromScene) return
+  pushDetailHistory(tk)
 }
-function closeDetail() {
+function openDetailInNewTab(tk) {
+  const num = tk && !tk.is_pr_event && tk.issue_number ? String(tk.issue_number) : ''
+  if (!num) return
+  const curRk = stripRepoPrefix(currentRepoKey())
+  const tkRk = stripRepoPrefix(tk.repo_key || '')
+  let base = G.window.location.pathname
+  if (tkRk && tkRk !== curRk) {
+    const parts = tkRk.split('/')
+    if (parts.length === 2) {
+      const m = String(base).match(/^(.*?)\/app\//)
+      base = (m ? m[1] : '') + '/app/' + parts[0] + '/' + parts[1] + '/'
+    }
+  }
+  G.window.open(base + '#tasks/' + encodeURIComponent(num), '_blank')
+}
+function pushDetailHistory(tk) {
+  const num = tk && !tk.is_pr_event && tk.issue_number ? String(tk.issue_number) : ''
+  if (!num) return
+  const hash = '#tasks/' + encodeURIComponent(num)
+  if (G.window.location.hash === hash) return
+  const cur = G.window.history.state
+  const curTrail = cur && Array.isArray(cur.trail) ? cur.trail : []
+  const trail = (cur && cur.view
+    ? curTrail.concat([{
+        view: cur.view,
+        param: cur.param !== undefined && cur.param !== null ? cur.param : null,
+        seq: cur.seq || null,
+      }])
+    : curTrail).slice(-6)
+  try {
+    G.window.history.pushState({
+      view: 'tasks',
+      param: num,
+      seq: null,
+      repo: app().currentRepo ? app().currentRepo() : (cur && cur.repo) || null,
+      trail: trail,
+      taskView: taskView.value,
+      viewMode: viewMode.value,
+    }, '', hash)
+    detailHistoryPushed = true
+    G.window._currentParam = num
+  } catch (e) {}
+}
+function syncDetailUrlOnClose() {
+  const cur = G.window.history && G.window.history.state
+  const inDetailEntry = !!(cur && cur.view === 'tasks' && cur.param && /^\d+$/.test(String(cur.param)))
+  if (!inDetailEntry) return
+  if (detailHistoryPushed) {
+    detailHistoryPushed = false
+    G.window.history.back()
+    return
+  }
+  try {
+    G.window.history.replaceState({
+      view: 'tasks',
+      param: null,
+      seq: null,
+      repo: cur.repo || null,
+      trail: Array.isArray(cur.trail) ? cur.trail.slice(0, -1) : [],
+    }, '', '#tasks')
+    G.window._currentParam = null
+  } catch (e) {}
+}
+function closeDetail(opts) {
   detailView.value = null
   prQaHtml.value = ''
   descLoadFailed.value = false
+  if (!(opts && opts.silent === true)) syncDetailUrlOnClose()
+}
+function applyTasksRouteFromHistory(param) {
+  const pin = param !== undefined && param !== null && /^\d+$/.test(String(param)) ? String(param) : ''
+  detailHistoryPushed = false
+  if (!pin) {
+    if (detailView.value) closeDetail({ silent: true })
+    return
+  }
+  const cur = detailView.value
+  if (cur && !cur.is_pr_event && String(cur.issue_number) === pin) return
+  const match = tasks.value.find(function (tk) { return String(tk.issue_number) === pin })
+  if (match) {
+    G.window._deeplinkIssueNumber = null
+    openDetailFromBoard(match, null, true)
+    return
+  }
+  const repo = repoOf()
+  if (!repo) return
+  G.window._taskDetailFromScene = null
+  G.window._deeplinkIssueNumber = null
+  openDeeplinkDetailViaApi(repo, pin)
 }
 function backFromDetail() {
   const fromScene = G.window._taskDetailFromScene
@@ -4954,13 +5052,16 @@ G.window._startScenePoll = startPoll
 G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
   G.window._eventFromTask = null
   G.window._eventNavFromTask = false
-  const restore = G.window._taskReturnView || null
+  const restore =
+    G.window._taskReturnView ||
+    taskViewRestoreFromState(G.window.history && G.window.history.state) ||
+    null
   G.window._taskReturnView = null
   const target = resolveBackTarget(issueNum, repoKey, !!tasksById.value[taskId])
   if (target.action === 'issue') {
     G.window._pendingTaskViewRestore = restore
     setRepoFromKey(repoKey)
-    app().nav('tasks', target.num)
+    app().nav('tasks', target.num, restore && (restore.taskView || restore.viewMode) ? { taskView: restore.taskView, viewMode: restore.viewMode } : undefined)
     return
   }
   if (target.action === 'task') {
@@ -5014,28 +5115,33 @@ onMounted(function () {
     props.initialParam !== undefined &&
     props.initialParam !== null &&
     /^\d+$/.test(String(props.initialParam))
+  const hs = G.window.history && G.window.history.state
+  const stateCtx = numericParam && hs && hs.view === 'tasks' && hs.param && String(hs.param) === String(props.initialParam) &&
+    (hs.taskView === 'board' || hs.taskView === 'list' || hs.viewMode === 'mine' || hs.viewMode === 'repo_all')
+    ? { taskView: hs.taskView, viewMode: hs.viewMode } : null
   if (numericParam) {
     const pin = String(props.initialParam)
-    const restore = G.window._pendingTaskViewRestore
+    const restore = G.window._pendingTaskViewRestore || stateCtx
     G.window._pendingTaskViewRestore = null
     G.window._taskReturnView = null
-    const restoreBoard = restore && restore.taskView === 'board' && !!repoOf()
+    const restoreView =
+      restore && (restore.taskView === 'board' || restore.taskView === 'list')
+        ? restore.taskView
+        : 'board'
+    const restoreVm =
+      restore && (restore.viewMode === 'mine' || restore.viewMode === 'repo_all')
+        ? restore.viewMode
+        : ''
     G.window._deeplinkIssueNumber = pin
-    if (restore && (restore.taskView === 'list' || restoreBoard)) {
-      taskView.value = restore.taskView
-      if (restore.viewMode === 'mine' || restore.viewMode === 'repo_all') {
-        viewMode.value = restore.viewMode
-      }
-      if (restoreBoard) openDeeplinkDetailViaApi(repoOf(), pin)
-      else G.window._pendingIssueNumber = pin
+    if (restoreVm) viewMode.value = restoreVm
+    if (restore && restoreView === 'list') {
+      taskView.value = 'list'
+      G.window._pendingIssueNumber = pin
+    } else if (repoOf()) {
+      taskView.value = 'board'
+      openDeeplinkDetailViaApi(repoOf(), pin)
     } else {
       G.window._pendingIssueNumber = pin
-      // 深链直达需求详情：两处视图前提（Issue #341 补齐）——
-      // ① viewMode=repo_all：默认 mine 只看用户级活跃卡，种子/他人需求的卡片
-      //   不在列表里，pending 匹配会 miss；
-      // ② taskView=list：pending 匹配段在 loadTasks 的 .then 里，而 board 模式
-      //   loadBoardAll() 直接 return（列分页），.then 根本不执行——看板下深链
-      //   永远打不开详情。列表模式（serverPagedView）才走匹配段 + API 兜底。
       viewMode.value = 'repo_all'
       taskView.value = 'list'
       try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) { /* 存储失败不阻断 */ }
@@ -5047,6 +5153,7 @@ onMounted(function () {
     G.window._taskReturnView = null
   }
   G.window._pendingTaskDetailId = null
+  G.window._applyTasksRoute = applyTasksRouteFromHistory
   // Issue #6832：首屏请求前恢复上次筛选，保证 statuses=/creators= 口径与上次一致
   loadFilters()
   loadTasks()
@@ -5059,6 +5166,7 @@ onBeforeUnmount(function () {
   G.window.removeEventListener('grape:session-expired', onSessionExpired)
   G.window.removeEventListener('grape:repo-context-changed', onRepoContextChanged)
   G.window.removeEventListener('resize', syncDescOverflow)
+  if (G.window._applyTasksRoute === applyTasksRouteFromHistory) G.window._applyTasksRoute = null
   disarmLoadWatchdog()
   stopPoll()
   if (deployLongPressTimer) clearTimeout(deployLongPressTimer)

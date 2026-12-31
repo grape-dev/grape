@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '595',
+        'all-views.css': '601',
         'api.js': '47',
         'app.css': '33',
-        'app.js': '416',
+        'app.js': '418',
         'auth.css': '4',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -173,7 +173,12 @@ def test_register_and_forgot_agree():
 # 2026-12-31（issue #7941 并集到 dev）：RuntimesView 增加 runtime-tab-url 导入与 tab URL 同步，源指纹变化，587→588，重算指纹。
 # 2026-12-31（QA r1 CS8-03 整改）：RuntimesView 改用 runtime-tab-url 的纯函数行为接缝，源指纹变化，588→589，重算指纹。
 # 2026-12-31（同步 gitcode/dev ef90184e93 并集）：dev 周合并与 PR 侧 view 样式并集并重算指纹，594→595。
-ALL_VIEWS = ('595', 'a32b39d06154d3dd')
+# 2026-12-31（需求列表/详情/事件 URL 路由化）：IssuesView/EventView 改动使源指纹变化，595→596，重算指纹。
+# 2026-12-31（事件页 URL 携带需求上下文 ?issue=N；事件返回需求恢复视图）：IssuesView/EventView/event-issue-nav 改动，597→598，重算指纹。
+# 2026-12-31（单独打开的旧事件链接按事件所属需求兜底面包屑）：EventView 再改动，598→599，重算指纹。
+# 2026-12-31（单独打开/刷新需求详情深链默认回落需求看板）：IssuesView 改动，599→600，重算指纹。
+# 2026-12-31（单独打开事件详情页点面包屑需求默认回看板）：EventView 改动，600→601，重算指纹。
+ALL_VIEWS = ('601', 'acd63e9dff74fa66')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -205,7 +210,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('416', '08bbb6c69281cc84')
+APP_JS = ('418', '2cebce7f02a96b83')
 
 def _app_js_fingerprint() -> str:
     import hashlib

@@ -22,6 +22,15 @@ export function eventIssueNumber(data) {
   return d.nav_scope === 'issue' ? parseIssueNumber(d.nav_issue_id) : ''
 }
 
+// 事件页带回来的需求视图上下文（看板/表格、我的/仓库全部）：观测 event 条目 state，
+// 命中时供返回需求详情/需求列表恢复原视图；旧条目无字段时返回 null。
+export function taskViewRestoreFromState(state) {
+  if (!state || state.view !== 'event') return null
+  const tv = state.taskView === 'board' || state.taskView === 'list' ? state.taskView : null
+  const vm = state.viewMode === 'mine' || state.viewMode === 'repo_all' ? state.viewMode : null
+  return tv || vm ? { taskView: tv, viewMode: vm } : null
+}
+
 // 返回落点：issue=直达该仓需求详情；task=任务在当前列表→打开任务详情；
 // list=无法定位（无 Issue 号 / 无 repo_key / 任务不在列表），调用方须给出可见提示。
 export function resolveBackTarget(issueNum, repoKey, taskPresent) {

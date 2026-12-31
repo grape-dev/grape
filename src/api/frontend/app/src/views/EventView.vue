@@ -447,7 +447,7 @@ import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller } from '../lib/pollGuard.js'
 // Issue #6693：事件所属需求号解析（PR 订阅伪 id / #0 不当作 Issue）
-import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
+import { eventIssueNumber, parseIssueNumber, taskViewRestoreFromState } from '../lib/event-issue-nav.js'
 // Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
 import { normalizeStage, stageLabel, STAGE_ORDER } from '../lib/stage-meta.js'
 import { ROLES, toRole, toLegacy, agentText } from '../lib/roles.js'
@@ -671,11 +671,71 @@ const backToTask = computed(() => G.window._eventFromTask && G.window._eventFrom
 // 「返回需求详情」打开事件所属 Issue 的具体详情，而不是回落需求列表。
 // PR 等非 Issue 事件解析为空号，保留原返回任务详情行为。
 const eventIssueNum = computed(() => eventIssueNumber(data.value))
+// 路由上带入的需求上下文（详情进入时写进 state/hash 的 ?issue=N），刷新或单独打开事件页仍可回需求。
+function readRouteIssueNum() {
+  const st = G.window.history && G.window.history.state
+  if (st && st.view === 'event' && /^\d+$/.test(String(st.issue || ''))) return String(st.issue)
+  const hash = String((G.window.location && G.window.location.hash) || '')
+  const qi = hash.indexOf('?')
+  if (qi >= 0) {
+    const m = hash.slice(qi + 1).match(/(?:^|&)issue=(\d+)(?:&|$)/)
+    if (m) return m[1]
+  }
+  return ''
+}
+const hasTrailCtx = computed(() => {
+  const _d = data.value
+  void _d
+  const st = G.window.history && G.window.history.state
+  if (!st || !Array.isArray(st.trail)) return false
+  return st.trail.some((entry) => entry && entry.view && entry.view !== 'event')
+})
+const crumbIssueNum = computed(() => {
+  const _d = data.value
+  void _d
+  const route = readRouteIssueNum()
+  if (route) return route
+  // 单独打开的旧链接/外部链接（无来源链路）用事件自身所属需求兜底；从流水线等带链路进入的仍按来源展示。
+  if (hasTrailCtx.value) return ''
+  return eventIssueNumber(data.value)
+})
+const crumbRepoKey = computed(() => {
+  const direct = String((data.value && data.value.repo_key) || '').trim()
+  if (direct) return direct
+  const st = G.window.history && G.window.history.state
+  return st && st.repo && st.repo.repoKey ? String(st.repo.repoKey) : ''
+})
+const showTaskCrumbs = computed(() => !!backToTask.value || !!(crumbIssueNum.value && crumbRepoKey.value))
+function currentEventTaskRestore() {
+  return taskViewRestoreFromState(G.window.history && G.window.history.state)
+}
+// 事件数据所属仓库可能与当前选中仓库不同（裸链接/共享链接直达），回需求前把仓库上下文对齐。
+function syncEventRepoContext(repoKey) {
+  const raw = String(repoKey || '').trim()
+  if (!raw || !G.app || typeof G.app.setRepoContext !== 'function') return
+  const bare = raw.indexOf(':') > 0 ? raw.slice(raw.indexOf(':') + 1) : raw
+  if (!bare || bare.indexOf('/') < 0) return
+  const cur = typeof G.app.currentRepo === 'function' ? G.app.currentRepo() : null
+  if (cur && cur.fullName === bare) return
+  G.app.setRepoContext({ fullName: bare, repoKey: raw })
+}
 function goBackToTask() {
   const taskId = G.window._eventFromTask && G.window._eventFromTask.taskId
-  const issueNum = eventIssueNum.value
+  const issueNum = crumbIssueNum.value
+  const repoKey = crumbRepoKey.value
   if (issueNum && G.window._backToTaskDetail) {
-    G.window._backToTaskDetail(taskId, issueNum, String(data.value.repo_key || ''))
+    G.window._backToTaskDetail(taskId, issueNum, repoKey)
+    return
+  }
+  // 单独打开事件页（IssuesView 未挂载 → 桥接函数不存在）时直接走需求详情深链。
+  if (issueNum && G.app && typeof G.app.nav === 'function') {
+    syncEventRepoContext(repoKey)
+    const restore = currentEventTaskRestore()
+    G.window._eventFromTask = null
+    G.window._eventNavFromTask = false
+    G.window._taskReturnView = null
+    G.window._pendingTaskViewRestore = restore
+    G.app.nav('tasks', issueNum, restore && (restore.taskView || restore.viewMode) ? { taskView: restore.taskView, viewMode: restore.viewMode } : undefined)
     return
   }
   if (taskId && G.window._backToTaskDetail) G.window._backToTaskDetail(taskId)
@@ -692,13 +752,18 @@ const PREV_VIEW_CRUMB_KEYS = {
 }
 function goTaskBoard() {
   G.window._eventFromTask = null
-  G.window._pendingTaskViewRestore = G.window._taskReturnView || null
+  G.window._eventNavFromTask = false
+  const restore = G.window._taskReturnView || null
+  G.window._pendingTaskViewRestore = restore || null
   G.window._taskReturnView = null
-  if (G.app && typeof G.app.nav === 'function') G.app.nav('tasks')
+  syncEventRepoContext(crumbRepoKey.value)
+  if (G.app && typeof G.app.nav === 'function') {
+    G.app.nav('tasks', undefined, restore && (restore.taskView || restore.viewMode) ? { taskView: restore.taskView, viewMode: restore.viewMode } : undefined)
+  }
 }
 const eventCrumbs = computed(function () {
   const items = []
-  if (backToTask.value) {
+  if (showTaskCrumbs.value) {
     items.push({ label: G.I18N.t('app.crumb.requirements'), onClick: goTaskBoard })
     items.push({ label: G.I18N.t('tasks.detail_title'), onClick: goBackToTask })
   } else {
@@ -1902,7 +1967,16 @@ function navEvent(seq) {
       loadConversation()
       startPoll(d)
       try {
-        G.window.history.replaceState(null, '', '#event/' + seq)
+        const issueCtx = readRouteIssueNum()
+        const nextHash = '#event/' + seq + (issueCtx ? '?issue=' + encodeURIComponent(issueCtx) : '')
+        const st = G.window.history && G.window.history.state
+        if (st && st.view === 'event') {
+          G.window.history.replaceState(Object.assign({}, st, { param: String(seq), seq: null, issue: issueCtx || null }), '', nextHash)
+        } else if (issueCtx) {
+          G.window.history.replaceState(null, '', nextHash)
+        } else {
+          G.window.history.replaceState(null, '', '#event/' + seq)
+        }
       } catch (e) {
         /* ignore */
       }

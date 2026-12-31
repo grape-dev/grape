@@ -882,18 +882,26 @@ var I18N = (function () {
   function _rerenderCurrentPage() {
     // Recover current view from history state or hash
     var state = window.history.state;
-    var view = null, param = null, seq = null;
+    var view = null, param = null, seq = null, issue = null;
     if (state && state.view) {
       view = state.view;
       param = state.param;
       seq = state.seq;
+      issue = state.issue || null;
     } else {
       var hash = window.location.hash;
       if (hash && hash.length > 1) {
-        var parts = hash.substring(1).split('/');
+        var qi = hash.indexOf('?');
+        var hashIssue = '';
+        if (qi >= 0) {
+          var im = hash.slice(qi + 1).match(/(?:^|&)issue=(\d+)(?:&|$)/);
+          hashIssue = im ? im[1] : '';
+        }
+        var parts = (qi >= 0 ? hash.slice(0, qi) : hash).substring(1).split('/');
         view = parts[0];
         param = parts[1] ? decodeURIComponent(parts[1]) : null;
         seq = parts[2] ? decodeURIComponent(parts[2]) : null;
+        issue = hashIssue || null;
       }
     }
     if (!view || typeof app === 'undefined' || !app.nav) return true;  // 无视图不算失败
@@ -939,7 +947,7 @@ var I18N = (function () {
       }
     }
 
-    try { app.nav(view, param, seq ? { seq: seq } : undefined); return true; }
+    try { app.nav(view, param, seq || issue ? { seq: seq || undefined, issue: issue || undefined } : undefined); return true; }
     catch (e) {
       console.warn('[i18n] _rerenderCurrentPage app.nav failed:', e.message);
       return false;
