@@ -9,12 +9,13 @@ class _Lock:
         return False
 
 
-def test_host_repo_github_personal_reuses_owner_type_and_invites_admin(monkeypatch):
-    """端点级：GitHub 个人仓预检已带 owner.type=User 时直接以 admin 邀请，不再重查 owner.type。"""
+def test_host_repo_github_personal_reuses_owner_type_and_invites_push(monkeypatch):
+    """端点级：GitHub 个人仓预检已带 owner.type=User 时直接以 push 邀请，不再重查 owner.type。"""
     import src.domains.mgmt.routes.repos as repos_mod
     from src.domains.mgmt.user import repo_manager as rm
 
-    seen = {"find": [], "setup": [], "invites": [], "owner_type_lookups": 0}
+    seen = {"find": [], "setup": [], "invites": [], "owner_type_lookups": 0,
+            "probe_owner_types": []}
 
     monkeypatch.setattr(
         "src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
@@ -59,6 +60,7 @@ def test_host_repo_github_personal_reuses_owner_type_and_invites_admin(monkeypat
     monkeypatch.setattr(rm, "accept_bot_invite", lambda *a, **kw: True)
 
     def _vcs_user_permission(*a, **kw):
+        seen["probe_owner_types"].append(kw.get("owner_type", ""))
         ok = bool(seen["invites"])
         return {"is_maintainer": ok, "access_level": 50 if ok else 0}
 
@@ -127,7 +129,8 @@ def test_host_repo_github_personal_reuses_owner_type_and_invites_admin(monkeypat
     assert "托管" in out.get("message", ""), out
     assert seen["owner_type_lookups"] == 0, "预检已拿到 owner.type，不应重复 GET /repos"
     assert seen["invites"], "个人仓应发出机器人邀请"
-    assert seen["invites"][0][4] == "admin", seen["invites"]
+    assert seen["invites"][0][4] == "push", seen["invites"]
+    assert set(seen["probe_owner_types"]) == {"User"}, seen["probe_owner_types"]
     assert seen["setup"], "托管成功必须创建 webhook"
     assert fake_db.added, "托管成功必须落库 managed_repos"
 
@@ -216,6 +219,21 @@ def test_global_bot_token_swap_uses_old_bot_credential_for_github_owner_type(mon
         f"应先用旧 bot 凭据（已在仓库内）读 owner.type，实际 {seen['owner_lookups']}")
     assert seen["adds"], "应邀请新 bot 为协作者"
     assert seen["adds"][0][3] == "new_bot"
-    assert seen["adds"][0][4] == "admin", (
-        f"私有个人仓新 bot 需 admin 权限，实际 {seen['adds'][0][4]}")
+    assert seen["adds"][0][4] == "push", (
+        f"私有个人仓新 bot 需 push（Write）权限，实际 {seen['adds'][0][4]}")
     assert seen["setups"], "应创建新 webhook"
+
+
+def test_resolve_invite_permission_per_owner_type(monkeypatch):
+    from src.domains.mgmt.user import repo_manager as rm
+
+    assert rm.resolve_invite_permission(
+        "github", "OWNER", "alice", "personal", "User") == ("push", None)
+    assert rm.resolve_invite_permission(
+        "github", "OWNER", "acme", "orgrepo", "Organization") == ("maintain", None)
+    assert rm.resolve_invite_permission(
+        "gitee", "OWNER", "acme", "demo", "") == ("admin", None)
+    assert rm.resolve_invite_permission(
+        "gitlab", "OWNER", "acme", "demo", "") == ("maintainer", None)
+    assert rm.resolve_invite_permission(
+        "gitcode", "OWNER", "acme", "demo", "") == ("admin", None)

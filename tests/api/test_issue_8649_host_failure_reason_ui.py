@@ -113,6 +113,8 @@ def test_host_failure_reason_mapping_and_toast_behavior(probe):
 
     assert "维护者" in probe["zh_conflict"]
     assert "Maintainer" in probe["en_conflict"]
+    assert "Write/Push" in probe["zh_conflict"]
+    assert "Maintainer/Admin" in probe["zh_conflict"]
     assert "GitHub" in probe["zh_rate"]
     assert "grape-bot" in probe["en_perm"]
     assert "平台全局机器人" in probe["zh_missing"]

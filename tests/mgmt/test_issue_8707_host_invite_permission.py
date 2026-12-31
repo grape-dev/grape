@@ -8,29 +8,73 @@ def test_invite_permission_dialects_and_thresholds():
     assert rm.invite_permission_for("gitee", "Organization") == "admin"
     assert rm.invite_permission_for("gitlab") == "maintainer"
     assert rm.invite_permission_for("github", "Organization") == "maintain"
-    assert rm.invite_permission_for("github", "User") == "admin"
+    assert rm.invite_permission_for("github", "User") == "push"
     with pytest.raises(ValueError):
         rm.invite_permission_for("github")
     with pytest.raises(ValueError):
         rm.invite_permission_for("github", "")
-    assert rm._BOT_MAINTAINER_ROLES == ("admin", "maintain")
     assert rm._BOT_MAINTAINER_ACCESS_LEVEL == 40
+    assert rm.maintainer_roles_for("github", "User") == ("admin", "write", "push")
+    assert rm.maintainer_roles_for("github", "Organization") == ("admin", "maintain")
+    assert rm.maintainer_roles_for("github", "") == ("admin", "maintain")
+    assert rm.maintainer_roles_for("gitee", "") == ("admin", "maintain", "maintainer")
+    assert rm.maintainer_roles_for("gitlab", "") == ("admin", "maintain", "maintainer")
+    assert rm.maintainer_roles_for("gitcode", "") == ("admin", "maintain", "maintainer")
+    from src.domains.runtime.public import get_platform_card as _get_card
+    _gh = _get_card("github")
+    assert _gh is not None
+    assert _gh.invite_permission_by_owner_type == {
+        "User": "push", "Organization": "maintain"}
+    assert _gh.maintainer_roles_by_owner_type == {
+        "User": ("admin", "write", "push"),
+        "Organization": ("admin", "maintain"),
+    }
 
 
-def test_github_maintainer_check_not_relaxed_to_push_or_write(monkeypatch):
+def test_maintainer_roles_unknown_owner_type_fail_closed(monkeypatch):
+    from src.domains.mgmt.user import repo_manager as rm
+    from src.domains.runtime import public as _runtime_public
+
+    class _Card:
+        name = "Custom"
+        maintainer_roles = ("admin", "maintain")
+        maintainer_roles_by_owner_type = {"User": ("write", "push")}
+
+    monkeypatch.setattr(_runtime_public, "get_platform_card",
+                        lambda _provider: _Card())
+    assert rm.maintainer_roles_for("custom", "User") == ("write", "push")
+    assert rm.maintainer_roles_for("custom", "Team") == ()
+
+
+def test_github_maintainer_check_is_owner_type_aware(monkeypatch):
     from src.domains.mgmt.user import repo_manager as rm
 
     monkeypatch.setattr(rm, "get_github_repo_permissions",
                         lambda *a, **k: {"push": True, "admin": False,
                                          "maintain": False})
+    # 个人仓：push/write 是正常维护门槛
+    assert rm._gh_bot_is_maintainer("BOT", "alice", "personal",
+                                    owner_type="User") is True
+    # 组织仓：push 不算维护者，仍要求 admin/maintain
+    assert rm._gh_bot_is_maintainer("BOT", "acme", "demo",
+                                    owner_type="Organization") is False
     assert rm._gh_bot_is_maintainer("BOT", "acme", "demo") is False
     monkeypatch.setattr(rm, "get_github_repo_permissions",
                         lambda *a, **k: {"push": True, "triage": True,
                                          "admin": False, "maintain": False})
-    assert rm._gh_bot_is_maintainer("BOT", "acme", "demo") is False
+    assert rm._gh_bot_is_maintainer("BOT", "alice", "personal",
+                                    owner_type="User") is True
+    # 仅 triage/read 不算维护者
+    monkeypatch.setattr(rm, "get_github_repo_permissions",
+                        lambda *a, **k: {"triage": True, "pull": True,
+                                         "push": False, "admin": False,
+                                         "maintain": False})
+    assert rm._gh_bot_is_maintainer("BOT", "alice", "personal",
+                                    owner_type="User") is False
     monkeypatch.setattr(rm, "get_github_repo_permissions",
                         lambda *a, **k: {"maintain": True})
-    assert rm._gh_bot_is_maintainer("BOT", "acme", "demo") is True
+    assert rm._gh_bot_is_maintainer("BOT", "acme", "demo",
+                                    owner_type="Organization") is True
 
 
 def test_gitcode_permission_mapping_unchanged(monkeypatch):
@@ -78,10 +122,11 @@ def _run_ensure(monkeypatch, provider, owner_type, perms, add_result,
 
 
 @pytest.mark.parametrize("provider,owner_type,permission", [
-    ("github", "User", "admin"),
+    ("github", "User", "push"),
     ("github", "Organization", "maintain"),
     ("gitee", "", "admin"),
     ("gitlab", "", "maintainer"),
+    ("gitcode", "", "admin"),
 ])
 def test_ensure_bot_maintainer_dispatches_permission(
         monkeypatch, provider, owner_type, permission):
@@ -121,18 +166,44 @@ def test_existing_maintainer_returns_early_without_invite(monkeypatch):
     assert calls["add"] == []
 
 
+def test_github_personal_write_permission_meets_maintainer_gate(monkeypatch):
+    """个人仓邀请后复核得到角色 write（不是 Admin/Maintainer），也必须判定已满足门槛。"""
+    out, calls = _run_ensure(
+        monkeypatch, "github", "User",
+        perms=[{"is_maintainer": False, "role": "", "access_level": 0},
+               {"is_maintainer": False, "role": "write", "access_level": 0}],
+        add_result=(True, ""))
+    assert out["ok"] is True
+    assert out["bot_status"] == "ok"
+    assert calls["add"][0][4] == "push"
+
+
+def test_github_org_write_permission_does_not_meet_maintainer_gate(monkeypatch):
+    """组织仓复核只有 write 时不能放宽门槛，必须仍判权限不足。"""
+    out, calls = _run_ensure(
+        monkeypatch, "github", "Organization",
+        perms=[{"is_maintainer": False, "role": "", "access_level": 0},
+               {"is_maintainer": False, "role": "", "access_level": 0},
+               {"is_maintainer": False, "role": "write", "access_level": 0},
+               {"is_maintainer": False, "role": "write", "access_level": 0}],
+        add_result=(True, ""))
+    assert out["ok"] is False
+    assert out["reason"] == "insufficient_permission"
+    assert calls["add"][0][4] == "maintain"
+
+
 def test_github_personal_invite_failure_propagates_upstream_reason(monkeypatch):
     out, calls = _run_ensure(
         monkeypatch, "github", "User",
         perms=[{"is_maintainer": False, "access_level": 0}],
         add_result=(False,
-                    "Validation Failed: Cannot assign bot permission of maintain (HTTP 422)"),
+                    "Validation Failed: Cannot assign bot permission of push (HTTP 422)"),
         accept_pending=False)
     assert out["ok"] is False
     assert out["reason"] == "invite_invalid"
     assert out["upstream_status"] == 422
     assert "422" in out["detail"]
-    assert calls["add"][0][4] == "admin"
+    assert calls["add"][0][4] == "push"
 
 
 def test_gitlab_conflict_is_classified_with_upstream_detail(monkeypatch):

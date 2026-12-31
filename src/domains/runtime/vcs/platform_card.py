@@ -63,6 +63,11 @@ class PlatformCard:
     # 选择 permission，并要求调用方先解析 owner_type（缺失按可重试失败处理）。
     invite_permission: str = "maintain"
     invite_permission_by_owner_type: dict = field(default_factory=dict)
+    # 维护者门槛能力位：平台/归属类型决定哪些权限值可视为「维护者」。
+    # maintainer_roles 是默认角色集合；maintainer_roles_by_owner_type 非空时按
+    # owner_type（User/Organization）覆盖，调用方不写平台或归属类型分支。
+    maintainer_roles: tuple = ("admin", "maintain", "maintainer")
+    maintainer_roles_by_owner_type: dict = field(default_factory=dict)
     # D105-19：平台默认 workflows 写权限（三态回退位，替代 provider=="github" 硬分派）。
     # github=False（App token 无 workflow scope，push 前删 .github/workflows）；其余平台 True。
     workflows_write: bool = True
@@ -602,6 +607,26 @@ def apply_card_overrides(base_raws: dict, overrides: dict) -> None:
     _CardOverrides.from_mapping(overrides).apply_to(base_raws)
 
 
+def _card_role_list(provider: str, field: str, raw_value, *,
+                    default: tuple = ()) -> tuple:
+    if raw_value is None:
+        return tuple(default)
+    if not isinstance(raw_value, (list, tuple, set)):
+        raise PlatformCardError(f"{provider}: {field} 必须是字符串数组")
+    out: list[str] = []
+    for item in raw_value:
+        role = str(item or "").strip().lower()
+        if role and role not in out:
+            out.append(role)
+    return tuple(out)
+
+
+def _card_owner_type_key(raw_key) -> str:
+    return {"user": "User", "organization": "Organization",
+            "org": "Organization"}.get(str(raw_key).strip().lower(),
+                                       str(raw_key).strip())
+
+
 def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     if not isinstance(provider, str):
         raise PlatformCardError(f"provider 名非法: {provider!r}")
@@ -609,7 +634,9 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     if not isinstance(raw, dict):
         raise PlatformCardError(f"{provider}: 配置必须是对象")
     _builtin_raw = _DEFAULT_CARDS_RAW.get(provider) or {}
-    for _field in ("webhook_path_b", "webhook_secret_mode"):
+    for _field in ("webhook_path_b", "webhook_secret_mode",
+                   "invite_permission", "invite_permission_by_owner_type",
+                   "maintainer_roles", "maintainer_roles_by_owner_type"):
         if _field not in raw and _field in _builtin_raw:
             raw = {**raw, _field: _builtin_raw[_field]}
     dialect = raw.get("dialect", "github")
@@ -699,12 +726,24 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         raise PlatformCardError(f"{provider}: invite_permission_by_owner_type 必须是对象")
     _invite_by_type: dict = {}
     for _ot_key, _ot_perm in _raw_invite_by_type.items():
-        _ot_norm = {"user": "User", "organization": "Organization",
-                    "org": "Organization"}.get(str(_ot_key).strip().lower(),
-                                               str(_ot_key).strip())
+        _ot_norm = _card_owner_type_key(_ot_key)
         _ot_val = str(_ot_perm or "").strip()
         if _ot_norm and _ot_val:
             _invite_by_type[_ot_norm] = _ot_val
+    maintainer_roles = _card_role_list(
+        provider, "maintainer_roles", raw.get("maintainer_roles"),
+        default=("admin", "maintain", "maintainer"))
+    _raw_maintainer_by_type = raw.get("maintainer_roles_by_owner_type") or {}
+    if not isinstance(_raw_maintainer_by_type, dict):
+        raise PlatformCardError(
+            f"{provider}: maintainer_roles_by_owner_type 必须是对象")
+    _maintainer_by_type: dict = {}
+    for _ot_key, _ot_roles in _raw_maintainer_by_type.items():
+        _ot_norm = _card_owner_type_key(_ot_key)
+        if not _ot_norm:
+            continue
+        _maintainer_by_type[_ot_norm] = _card_role_list(
+            provider, f"maintainer_roles_by_owner_type[{_ot_norm}]", _ot_roles)
     clone_auth = (raw.get("clone_auth") or _dialect_default(dialect, "clone_auth", host)
                   or "x_access_token")
     if clone_auth not in _VALID_CLONE_AUTH:
@@ -757,6 +796,8 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         webhook_ping_selfheal=webhook_ping_selfheal,
         invite_permission=invite_permission,
         invite_permission_by_owner_type=_invite_by_type,
+        maintainer_roles=maintainer_roles,
+        maintainer_roles_by_owner_type=_maintainer_by_type,
         workflows_write=bool(raw.get("workflows_write", True)),
         create_repo_options=bool(raw.get("create_repo_options", False)),
         clone_auth=clone_auth,
@@ -854,6 +895,7 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "user_images_base": "https://raw.gitcode.com/user-images",
         "download_base": "https://raw.gitcode.com",
         "invite_permission": "admin",
+        "maintainer_roles": ("admin", "maintain", "maintainer"),
     },
     "github": {
         "name": "GitHub", "dialect": "github", "host": "github.com",
@@ -868,7 +910,12 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "pr_comment_endpoint": "issues", "pr_labels_via_issues": True,
         "git_tree_family": "github_api",
         "invite_permission": "maintain",
-        "invite_permission_by_owner_type": {"User": "admin", "Organization": "maintain"},
+        "invite_permission_by_owner_type": {"User": "push", "Organization": "maintain"},
+        "maintainer_roles": ("admin", "maintain"),
+        "maintainer_roles_by_owner_type": {
+            "User": ("admin", "write", "push"),
+            "Organization": ("admin", "maintain"),
+        },
     },
     "gitlab": {
         "name": "GitLab", "dialect": "gitlab", "host": "gitlab.com",
@@ -880,6 +927,7 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "token_storage_field": "", "webhook_token_field": "",
         "webhook_secret_mode": "random_secret",
         "invite_permission": "maintainer",
+        "maintainer_roles": ("admin", "maintain", "maintainer"),
     },
 }
 
@@ -956,6 +1004,7 @@ _DEFAULT_CARDS_RAW.setdefault("gitee", {
     "token_storage_field": "", "webhook_token_field": "",
     "webhook_secret_mode": "token_compare",
     "invite_permission": "admin",
+    "maintainer_roles": ("admin", "maintain", "maintainer"),
 })
 for _p, _raw in _DEFAULT_CARDS_RAW.items():
     _raw.setdefault("webhook_action_map",
