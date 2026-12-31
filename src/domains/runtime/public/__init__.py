@@ -2355,6 +2355,34 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
             _uid_ready = True
         except Exception:
             _uid_ready = False
+        # Issue #6651: excluded engines never appear in the probe snapshot, so
+        # pruning on absence would physically delete their rows (and rebind
+        # references via reconcile). Keep them and mark offline/installed=0.
+        try:
+            from src.domains.runtime.engine.engine_exclude import (excluded_engines,
+                                                                 is_engine_excluded)
+            _excluded_names = []
+            if excluded_engines():
+                _existing_names = [r[0] for r in c.execute(
+                    "SELECT DISTINCT name FROM agent_runtimes WHERE scope=? AND owner_id=? "
+                    "AND credential_id=0 AND host_name=?",
+                    (scope, owner_id, host_name)).fetchall()]
+                for _ename in _existing_names:
+                    _low = (_ename or "").strip().lower()
+                    if _low and is_engine_excluded(_low, entry="local_upsert"):
+                        _excluded_names.append(_low)
+            if _excluded_names:
+                _ph_ex = ",".join(["?"] * len(_excluded_names))
+                c.execute(
+                    f"UPDATE agent_runtimes SET status='offline', installed=0, healthy=0, "
+                    f"probe_status='failed', probe_error=?, updated_at=? "
+                    f"WHERE scope=? AND owner_id=? AND credential_id=0 AND host_name=? "
+                    f"AND lower(name) IN ({_ph_ex})",
+                    ("engine excluded by RUNTIME_EXCLUDE_ENGINES", now_iso,
+                     scope, owner_id, host_name, *_excluded_names))
+                names.extend(_excluded_names)
+        except Exception as _ee:
+            log.warning(f"upsert_local_runtimes excluded-engine keep skipped: {_ee}")
         for a in agents or []:
             name = (a.get("name") or "").strip().lower()
             if not name:
@@ -3093,7 +3121,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "inflight_task_count_any",
            "runtime_heartbeat_alive_any",
            "cancel_issue_core", "cancel_task", "cancel_direct_task", "run_pipeline",
-           "run_git", "clone_auth_scheme_for", "storage_save_bytes", "storage_delete_object","local_engine_recognition_disabled", "readonly_sandbox_audit_events", "readonly_external_api_audit_events", "AuditQueryError",]
+           "run_git", "clone_auth_scheme_for", "storage_save_bytes", "storage_delete_object","local_engine_recognition_disabled", "local_engine_exclusion_active", "readonly_sandbox_audit_events", "readonly_external_api_audit_events", "AuditQueryError",]
 
 
 
@@ -11865,6 +11893,12 @@ def machine_health_capacity_reader(specs: list) -> dict:
 def local_engine_recognition_disabled() -> bool:
     from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
     return bool(disable_recognize_local_engine())
+
+
+def local_engine_exclusion_active() -> bool:
+    """A local exclusion list is active (``RUNTIME_EXCLUDE_ENGINES`` non-empty)."""
+    from src.domains.runtime.engine.engine_exclude import excluded_engines
+    return bool(excluded_engines())
 
 
 def wechat_installation_unbound(channel_type, config) -> bool:

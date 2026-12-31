@@ -123,12 +123,21 @@ def _probe_one(eng: dict) -> dict:
 
 
 def probe_local_engines(engines: list | None = None) -> list[dict]:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.engine.probe_local", {"entry": "probe_local"}), \
+            feature_profile({"feature": "runtime.engine", "operation": "probe_local"}):
+        return _probe_local_engines_impl(engines)
+
+
+def _probe_local_engines_impl(engines: list | None = None) -> list[dict]:
     if engines is None:
         from src.domains.runtime.engine.executor import discover_backends
         engines = discover_backends()
     from src.domains.runtime.engine.engine_exclude import is_engine_excluded
     engines = [e for e in (engines or [])
-               if isinstance(e, dict) and not is_engine_excluded(e.get("name"))]
+               if isinstance(e, dict)
+               and not is_engine_excluded(e.get("name"), entry="probe_local")]
     from src.domains.runtime.engine.descriptor import get_registry as _reg
     engines = [
         {**e, "acp_probe": True}

@@ -204,8 +204,17 @@ def _codearts_wrapper_target_missing_error(cmd: list[str]) -> str:
 
 
 def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.engine.probe_deep", {"entry": "probe_deep",
+                                                    "engine": engine_name}), \
+            feature_profile({"feature": "runtime.engine", "operation": "probe_deep"}):
+        return _probe_deep_impl(engine_name, cli_path, deadline)
+
+
+def _probe_deep_impl(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     from src.domains.runtime.engine.engine_exclude import is_engine_excluded
-    if is_engine_excluded(engine_name):
+    if is_engine_excluded(engine_name, entry="probe_deep"):
         return {"status": "skip", "latency": 0,
                 "error": "engine excluded by RUNTIME_EXCLUDE_ENGINES"}
     from src.domains.runtime.engine.descriptor import get_registry

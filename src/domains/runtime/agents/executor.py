@@ -1049,6 +1049,19 @@ def local_discovery_bypass():
 
 
 def discover_backends() -> list[dict]:
+    """Discover local agent engines; wrapped with A13 span/profile.
+
+    Issue #6651: excluded engines are skipped before any candidate/capability
+    probe runs, so an excluded CLI never spawns.
+    """
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.engine.discover", {"entry": "discover"}), \
+            feature_profile({"feature": "runtime.engine", "operation": "discover"}):
+        return _discover_backends_impl()
+
+
+def _discover_backends_impl() -> list[dict]:
     if not _LOCAL_DISCOVERY_BYPASS.get():
         from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
         if disable_recognize_local_engine():
@@ -1059,7 +1072,7 @@ def discover_backends() -> list[dict]:
     known = get_registry().discover_map()
     results = []
     for name, info in known.items():
-        if is_engine_excluded(name):
+        if is_engine_excluded(name, entry="discover"):
             continue
         candidates = find_cli_candidates(info["cli"])
         cli_path = candidates[0] if candidates else ""

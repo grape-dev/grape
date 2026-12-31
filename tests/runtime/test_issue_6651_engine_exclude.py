@@ -41,8 +41,31 @@ def test_composite_runtime_name_matches_first_segment(monkeypatch):
     assert is_engine_excluded("cursor:tpl:prov:1") is True
     assert is_engine_excluded("codearts:any") is True
     assert is_engine_excluded("opencode:tpl:prov:1") is False
-    assert is_engine_excluded("codearts-acp") is False
-    assert is_engine_excluded("codearts-acp:tpl:prov:1") is False
+    # Shared CLI closure: codearts and codearts-acp both discover cli=codearts.
+    assert is_engine_excluded("codearts-acp") is True
+    assert is_engine_excluded("codearts-acp:tpl:prov:1") is True
+
+
+def test_shared_cli_sibling_descriptor_excluded(monkeypatch):
+    from src.domains.runtime.engine.engine_exclude import excluded_engines, is_engine_excluded
+    _set_env(monkeypatch, "codearts-acp")
+    assert is_engine_excluded("codearts") is True
+    assert "codearts" in excluded_engines()
+    assert is_engine_excluded("cursor") is False
+
+
+def test_exclusion_logs_and_increments_counter(monkeypatch, caplog):
+    from src.domains.runtime.engine import engine_exclude as ee
+    _set_env(monkeypatch, "cursor")
+    caplog.clear()
+    with caplog.at_level("DEBUG"):
+        assert ee.is_engine_excluded("cursor", entry="discover") is True
+        assert ee.is_engine_excluded("cursor", entry="discover") is True
+    assert any("RUNTIME_EXCLUDE_ENGINES active" in r.message for r in caplog.records)
+    assert any("entry=discover" in r.message for r in caplog.records)
+    if ee._exclude_total is not None:
+        c = ee._exclude_total.labels(entry="discover", engine="cursor")
+        assert c._value.get() >= 2
 
 
 def test_unknown_token_still_exact_matches(monkeypatch):
@@ -297,6 +320,18 @@ def test_install_worker_ps1_template_and_preservation():
     assert not re.search(managed_re, "RUNTIME_EXCLUDE_ENGINES=cursor,codearts")
     assert not re.search(managed_re, "HERMES_CUSTOM_API_DEEPSEEK_COM_API_KEY=xxx")
     assert re.search(managed_re, "RUNTIME_TOKEN=abc")
+    # Managed keys must be exactly the keys ps1 rewrites: keys the template never
+    # writes (CLOUD_WORKER_*, sandbox/root switches) must survive reinstall.
+    m2 = re.search(r"\^\(([^)]+)\)=", managed_re)
+    assert m2, "managedKeyPattern 缺少分组"
+    keys = set(m2.group(1).split("|"))
+    env_block = re.search(r'\$envContent = @"(.*?)"@', text, re.S)
+    assert env_block, "install-worker.ps1 缺少 runtime.env 模板"
+    written = {m.group(1) for m in re.finditer(r"([A-Z][A-Z0-9_]*)=", env_block.group(1))}
+    assert {"RUNTIME_TOKEN", "GRAPE_WORKER_CONFIG_DIR"} <= written
+    assert keys <= written, f"managed but never rewritten: {sorted(keys - written)}"
+    assert {"CLOUD_WORKER_TOKEN", "GRAPESANDBOX_DISABLED_PLATFORMS",
+            "GRAPE_ALLOW_ROOT_ENGINE"}.isdisjoint(keys)
 
 
 def test_start_worker_ps1_env_regex_accepts_exclude_key():
@@ -307,3 +342,89 @@ def test_start_worker_ps1_env_regex_accepts_exclude_key():
     assert m, "start-worker.ps1 缺少 runtime.env 解析正则"
     hit = re.match(m.group(1), "RUNTIME_EXCLUDE_ENGINES=cursor,codearts")
     assert hit and hit.group(1) == "RUNTIME_EXCLUDE_ENGINES"
+
+
+@pytest.fixture()
+def local_db(monkeypatch):
+    import sqlite3
+    import threading
+
+    c = sqlite3.connect(":memory:", check_same_thread=False)
+    c.executescript("""
+    CREATE TABLE agent_runtimes (
+        id INTEGER PRIMARY KEY, name TEXT DEFAULT '', display_name TEXT DEFAULT '',
+        credential_id INTEGER DEFAULT 0, scope TEXT DEFAULT 'global',
+        owner_id TEXT DEFAULT '', owner_name TEXT DEFAULT '', status TEXT DEFAULT 'offline',
+        healthy INTEGER DEFAULT 1, installed INTEGER DEFAULT 1, last_seen_at TEXT,
+        updated_at TEXT DEFAULT '', cli_path TEXT DEFAULT '', version TEXT DEFAULT '',
+        pip_package TEXT DEFAULT '', local_skills TEXT DEFAULT '[]',
+        skill_scan_result TEXT DEFAULT '', host_name TEXT DEFAULT '',
+        probe_status TEXT DEFAULT 'ok', probe_latency INTEGER DEFAULT 0,
+        probe_error TEXT DEFAULT '', probe_last TEXT DEFAULT '',
+        probe_ok_streak INTEGER DEFAULT 0, probe_fail_count INTEGER DEFAULT 0,
+        probe_last_ok_at TEXT DEFAULT '', engine_uid VARCHAR(36) DEFAULT NULL,
+        scene_tags TEXT DEFAULT '["default"]', runtime_info TEXT DEFAULT '',
+        role_tags TEXT DEFAULT '', agent_tags TEXT DEFAULT '[]', org_id INTEGER DEFAULT 0
+    );
+    CREATE TABLE runtime_credentials (
+        id INTEGER PRIMARY KEY, scope TEXT DEFAULT 'global', owner_id TEXT DEFAULT '',
+        owner_name TEXT DEFAULT '', device_name TEXT DEFAULT '', status TEXT DEFAULT 'active'
+    );
+    CREATE TABLE engine_capabilities (
+        runtime_id INTEGER, tag TEXT, max_concurrent INTEGER DEFAULT 4,
+        priority INTEGER DEFAULT 50, enabled INTEGER DEFAULT 1,
+        created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '',
+        engine_uid VARCHAR(36) DEFAULT NULL
+    );
+    """)
+    import src.kernel.session_manager as sm
+    monkeypatch.setattr(sm, "db", c)
+    monkeypatch.setattr(sm, "db_lock", threading.RLock())
+    monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
+    monkeypatch.delenv("GRAPE_DISABLE_LOCAL_ENGINE", raising=False)
+    yield c
+    c.close()
+
+
+def test_upsert_keeps_excluded_engine_row_offline(local_db, monkeypatch):
+    """Issue #6651 QA F1：排除引擎不进快照时保留行并标 offline，不 prune/不改绑。"""
+    from src.domains.runtime import public as rt
+    import datetime as _dt
+
+    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    c = local_db
+    c.execute(
+        "INSERT INTO agent_runtimes (name, display_name, credential_id, scope, owner_id, "
+        "status, healthy, installed, host_name, last_seen_at, updated_at) "
+        "VALUES ('cursor','Cursor',0,'global','','online',1,1,'host-a',?,?)",
+        (now, now))
+    rid = c.execute("SELECT id FROM agent_runtimes WHERE name='cursor'").fetchone()[0]
+    c.commit()
+    _set_env(monkeypatch, "cursor")
+
+    out = rt.upsert_local_runtimes([], "global", "", "host-a", now)
+
+    row = c.execute(
+        "SELECT id, status, healthy, installed, probe_status, probe_error "
+        "FROM agent_runtimes WHERE name='cursor'").fetchone()
+    assert row is not None, "excluded row must not be physically pruned"
+    assert row[0] == rid
+    assert (row[1], row[2], row[3]) == ("offline", 0, 0)
+    assert out.get("pruned", 0) == 0
+
+    # All-excluded snapshot still keeps other excluded rows when a non-excluded
+    # engine is present in the same probe round.
+    c.execute(
+        "INSERT INTO agent_runtimes (name, display_name, credential_id, scope, owner_id, "
+        "status, healthy, installed, host_name, last_seen_at, updated_at) "
+        "VALUES ('codex','Codex',0,'global','','online',1,1,'host-a',?,?)",
+        (now, now))
+    c.commit()
+    _set_env(monkeypatch, "cursor,codex")
+    rt.upsert_local_runtimes(
+        [{"name": "opencode", "installed": True, "healthy": True, "probe_status": "ok",
+          "display_name": "OpenCode", "cli_path": "/x/opencode"}],
+        "global", "", "host-a", now)
+    names = {r[0] for r in c.execute(
+        "SELECT name FROM agent_runtimes WHERE host_name='host-a'").fetchall()}
+    assert {"cursor", "codex", "opencode"} <= names
