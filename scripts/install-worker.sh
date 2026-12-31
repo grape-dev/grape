@@ -2271,8 +2271,9 @@ install_bwrap() {
   else
     # Issue #6503：bwrap（bubblewrap）只有 Linux 版。在 macOS 上照样输出 apt/dpkg 命令，
     # 等于让用户去执行一条本机不存在的命令——按平台分支，非 Linux 直接说明该锁不适用。
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-      Linux)
+    _bwrap_os="$(uname -s 2>/dev/null || /bin/uname -s 2>/dev/null || /usr/bin/uname -s 2>/dev/null || true)"
+    case "$_bwrap_os" in
+      Linux|"")
         log "Hint: no usable bwrap detected (needed by agent filesystem isolation). To enable, re-run this script as root (add --root), or manually run:"
         log "  sudo apt-get install -y bubblewrap && sudo dpkg-statoverride --add root root 4755 ${_BWRAP_BIN:-/usr/bin/bwrap}"
         log "  (without bwrap the worker still runs, only the filesystem isolation lock is off)"
