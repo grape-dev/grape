@@ -383,7 +383,9 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 | `due_on` | string | 截止时间 ISO 时间戳 |
 | `state` | string | `open`/`closed` |
 
-**返回（200）**：更新后的里程碑对象（`state` 归一化为 `open`/`closed`，上游 `active` 映射为 `open`）。**错误**：400 / 401 / 403 / 404。
+> **省略 state 保持现状（Issue #8708）**：非空更新未传 `state` 时，GitCode 先读回当前里程碑并把归一化后的 `state`（`active`/`opened` → `open`）显式回填再 PATCH，避免上游把 closed 里程碑重置为 open；读回 state 缺失/非法返回 400（fail-closed），空 body 透传且不新增读回，显式 `state` 行为不变。写后读回校验持久化 state（与 due_on 校验复用同一次读回），不一致返回 422。GitHub/Gitee 未声明该能力，保持原行为。
+
+**返回（200）**：更新后的里程碑对象（`state` 归一化为 `open`/`closed`，上游 `active` 映射为 `open`；省略 `state` 时写后读回校验是否保持）。**错误**：400（GitCode 无法回填或读回 state 缺失/非法）/ 422（写后回读 state 未保持）/ 401 / 403 / 404。
 
 ---
 
@@ -723,14 +725,16 @@ provider 差异（Issue #2996 修订 #632「GitHub/GitCode 字段一致」的表
 | `title` | string | 里程碑标题（GitCode 缺失时服务端先读回自动回填；Gitee 未实证不补齐） |
 | `description` | string | 描述 |
 | `due_on` | string | 截止日期：`YYYY-MM-DD` 或 ISO8601 日期时间（取输入串日期部分归一，不做时区换算；GitCode 缺失时读回自动回填） |
-| `state` | string | `open`/`closed` |
+| `state` | string | `open`/`closed`（GitCode 缺失时读回自动回填当前状态并写后校验） |
 
 > **部分更新（Issue #2996）**：GitCode 上游 PATCH 必填 `title` + `due_on`（实弹证据：仅传 due_on 返回 400 `title must not be empty`），
 > 代理层在缺失字段时先读回当前里程碑自动回填，仅传 `due_on`（或任意字段子集）不再触发上述 400；
 > 当前里程碑本身无 due_on 时无法回填，返回可读 400 要求显式提供。
 > Gitee 侧同款约束未实证，provider 不声明 → 缺失字段保持原样透传（不回填、不读回校验）。
 
-**返回（200）**：更新后的里程碑对象（`state` 归一化为 `open`/`closed`，上游 `active` 映射为 `open`；写后读回确认并回显 `due_on`——GitCode/GitHub 实证启用）。
-**错误**：400（due_on 格式非法 / 无法回填必填字段）/ 422（写后回读 due_on 未落库——上游静默忽略）/ 502（回读上游不可用，写可能已成功，结果未知）/ 401 / 403 / 404。
+> **省略 state 保持现状（Issue #8708）**：非空更新未传 `state` 时，GitCode 复用同一次回填读回获取当前状态，归一化为 `open`/`closed`（`active`/`opened` → `open`）后显式回填再 PATCH，避免上游把 closed 里程碑重置为 open；读回 state 缺失/非法返回 400（fail-closed），空 body 透传且不新增读回，显式 `state` 行为不变。写后读回校验持久化 state（与 due_on 校验复用同一次读回），不一致返回 422。GitHub/Gitee 未声明该能力（未实证），保持原行为。
+
+**返回（200）**：更新后的里程碑对象（`state` 归一化为 `open`/`closed`，上游 `active` 映射为 `open`；写后读回确认并回显 `due_on`——GitCode/GitHub 实证启用；省略 `state` 时同一次读回校验是否保持）。
+**错误**：400（due_on 格式非法 / GitCode 无法回填必填字段或读回 state 缺失/非法）/ 422（写后回读 due_on 未落库——上游静默忽略；写后回读 state 未保持）/ 502（回读上游不可用，写可能已成功，结果未知）/ 401 / 403 / 404。
 
 ---

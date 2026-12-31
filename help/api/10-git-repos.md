@@ -754,8 +754,10 @@ GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解
 **入参**：`title`/`description`/`due_on`/`state` 均可选，**可只传变动字段**。GitCode 上游 PATCH 必填 `title`+`due_on`（实弹证据），
 缺失时服务端先读回当前里程碑自动回填（当前无 due_on 则 400 要求显式提供）；Gitee 未实证同款约束，缺失字段保持原样透传（不回填）。
 
-**返回（200）**：更新后的里程碑对象（写后读回确认并回显 `due_on`；读回校验 GitCode/GitHub 实证启用）。
-**错误**：400（due_on 格式非法 / 无法回填必填字段）/ 422（回读 due_on 未落库）/ 502（回读上游不可用，写可能已成功）/ 401 / 403 / 404。
+> **省略 state 保持现状（Issue #8708）**：非空更新未传 `state` 时，GitCode 复用同一次回填读回获取当前状态，归一化为 `open`/`closed`（`active`/`opened` → `open`）后显式回填再 PATCH，避免上游把 closed 里程碑重置为 open；读回 state 缺失/非法返回 400（fail-closed），空 body 透传且不新增读回，显式 `state` 行为不变。写后读回校验持久化 state（与 due_on 校验复用同一次读回），不一致返回 422。GitHub/Gitee 未声明该能力（未实证），保持原行为。
+
+**返回（200）**：更新后的里程碑对象（写后读回确认并回显 `due_on`；省略 `state` 时同一次读回校验是否保持；读回校验 GitCode/GitHub 实证启用）。
+**错误**：400（due_on 格式非法 / GitCode 无法回填必填字段或读回 state 缺失/非法）/ 422（回读 due_on 未落库 / 回读 state 未保持）/ 502（回读上游不可用，写可能已成功）/ 401 / 403 / 404。
 
 ---
 
