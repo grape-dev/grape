@@ -1,6 +1,5 @@
 import asyncio
 import json
-from urllib.parse import urlsplit
 
 import pytest
 
@@ -83,8 +82,8 @@ def test_obs_upload_retry_exhaustion_raises_independent_code_with_redacted_reaso
     sink = _RetrySink(failures=[
         RuntimeError(
             "upload_skill failed url=https://obs.example/a.zip (exit=22): "
-            "http_code=403 curl_rc=22 token=topsecret signature=sigvalue "
-            + "access_key" + "=AK123"),
+            "http_code=503 curl_rc=22 token=topsecret signature=sigvalue "
+            "access_key=AK123"),
     ] * 6)
     mat = SkillMaterializer(
         sink,
@@ -99,13 +98,36 @@ def test_obs_upload_retry_exhaustion_raises_independent_code_with_redacted_reaso
     assert exc.value.error_code == SKILL_MATERIALIZE_FAILED
     assert len(sink.uploads) == 3
     assert delays == [0.2, 0.4]
-    assert "403" in reason
-    assert "curl_rc=22" in reason.lower() or "rc=22" in reason.lower()
+    assert "503" in reason
+    assert "curl_rc=22" in reason.lower()
     assert "topsecret" not in reason
     assert "sigvalue" not in reason
     assert "AK123" not in reason
     assert "https://obs.example/a.zip" in reason
     assert "?token" not in reason
+
+
+def test_obs_upload_permanent_4xx_switches_candidate_without_retry(monkeypatch):
+    delays = _no_sleep(monkeypatch)
+    sink = _RetrySink(failures=[
+        RuntimeError(
+            "upload_skill failed url=https://obs.example/primary.zip (exit=22): "
+            "http_code=403 curl_rc=22"),
+    ])
+    env = {
+        "SKILL_OBS_URL": "https://obs.example/primary.zip",
+        "SKILL_OBS_URL_CANDIDATES": "https://obs.example/backup.zip",
+    }
+    mat = SkillMaterializer(sink, env=env)
+
+    out = _run(mat, {"skill": "demo"})
+
+    assert sink.uploads == [
+        "https://obs.example/primary.zip",
+        "https://obs.example/backup.zip",
+    ]
+    assert delays == []
+    assert "dir=/home/user/.grape-assets/skills" == out
 
 
 def test_obs_upload_retries_and_candidate_count_are_clamped(monkeypatch):
@@ -186,6 +208,22 @@ def test_obs_upload_backoff_is_bounded(monkeypatch):
     assert delays == [1.0, 1.5, 1.5]
 
 
+def test_obs_upload_retry_config_rejects_non_finite_values(monkeypatch):
+    delays = _no_sleep(monkeypatch)
+    sink = _RetrySink(failures=[RuntimeError("curl_rc=28 timeout")] * 10)
+    env = {
+        "SKILL_OBS_URL": "https://obs.example/a.zip",
+        "SKILL_OBS_UPLOAD_RETRY_BASE_S": "inf",
+        "SKILL_OBS_UPLOAD_RETRY_MAX_S": "nan",
+    }
+    mat = SkillMaterializer(sink, env=env)
+
+    with pytest.raises(SkillMaterializeError):
+        _run(mat, {"skill": "demo"})
+
+    assert delays == [0.2, 0.4]
+
+
 def test_obs_upload_zero_retries_tries_once(monkeypatch):
     _no_sleep(monkeypatch)
     sink = _RetrySink(failures=[RuntimeError("curl_rc=7")])
@@ -200,16 +238,69 @@ def test_obs_upload_zero_retries_tries_once(monkeypatch):
     assert len(sink.uploads) == 1
 
 
+def test_obs_upload_rejects_disallowed_candidate_schemes(monkeypatch):
+    _no_sleep(monkeypatch)
+    sink = _RetrySink()
+    env = {
+        "SKILL_OBS_URL": "https://obs.example/a.zip",
+        "SKILL_OBS_URL_CANDIDATES": (
+            "file:///etc/passwd,http://obs.example/b.zip,ftp://obs.example/c.zip"),
+    }
+    mat = SkillMaterializer(sink, env=env)
+
+    _run(mat, {"skill": "demo"})
+
+    assert sink.uploads == ["https://obs.example/a.zip"]
+
+    sink_primary = _RetrySink()
+    mat_primary = SkillMaterializer(
+        sink_primary, env={"SKILL_OBS_URL": "file:///etc/passwd"})
+    with pytest.raises(SkillMaterializeError):
+        _run(mat_primary, {"skill": "demo"})
+    assert sink_primary.uploads == []
+
+
+def test_obs_upload_reason_is_kept_when_inline_skill_files_incomplete(monkeypatch):
+    _no_sleep(monkeypatch)
+    sink = _RetrySink(failures=[
+        RuntimeError("curl_rc=28 timeout http_code=503 token=secret")] * 6)
+    mat = SkillMaterializer(
+        sink, env={"SKILL_OBS_URL": "https://obs.example/a.zip?token=secret"})
+    task = {
+        "skill": "demo",
+        "skill_files": json.dumps({
+            "demo": {"SKILL.md": "# demo\n\nSee references/missing.md"},
+        }),
+    }
+
+    with pytest.raises(SkillMaterializeError) as exc:
+        _run(mat, task)
+
+    reason = str(exc.value)
+    assert "OBS upload failed" in reason
+    assert "http_code=503" in reason
+    assert "curl_rc=28" in reason
+    assert "secret" not in reason
+    assert "references/missing.md" in reason
+
+
 def test_cloud_worker_skill_materialize_failure_result_is_structured_and_redacted():
     from src.domains.runtime.engine import cloud_worker as cw
     from src.domains.runtime.agents.failure_info import finalize_failure_info
 
     exc = SkillMaterializeError(
         "skill materialize failed: OBS upload failed: "
-        "https://obs.example/a.zip?token=secret&signature=sig curl_rc=22 http_code=403",
+        "https://obs.example/a.zip?token=secret&signature=sig curl_rc=22 http_code=503",
         error_code=SKILL_MATERIALIZE_FAILED,
     )
+    task = {}
     result = cw._build_skill_materialize_failure_result(exc)
+    task["_skill_materialize"] = {
+        "status": "failed",
+        "error_code": result["_error_code"],
+        "detail": result["diagnostics"][0]["message"],
+    }
+    result = cw.merge_skill_materialize_status(result, task)
     body = json.dumps(result, ensure_ascii=False)
 
     assert result["_error_code"] == SKILL_MATERIALIZE_FAILED
@@ -219,10 +310,11 @@ def test_cloud_worker_skill_materialize_failure_result_is_structured_and_redacte
     assert result["error_frames"][0]["phase"] == "workspace"
     assert result["error_frames"][0]["error_kind"] == "skill_materialize_failed"
     assert result["diagnostics"][0]["error_code"] == SKILL_MATERIALIZE_FAILED
+    assert result["skill_materialize_status"] == "failed"
+    assert result["skill_materialize"]["error_code"] == SKILL_MATERIALIZE_FAILED
     assert "secret" not in body
     assert "sig" not in body.split("https://obs.example/a.zip")[-1]
     assert "token=" not in body
-    assert cw._normalize_error_code("SKILL_MATERIALIZE_FAILED") == "skill_materialize_failed"
 
     info = finalize_failure_info(
         {}, result=result["_error"],
@@ -272,7 +364,7 @@ def _attach_cube_sandbox(inst):
     return sdk
 
 
-def test_cubesandbox_upload_skill_uses_failing_curl_zip_check_and_cleanup():
+def test_cubesandbox_upload_skill_validates_zip_safely_and_redacts_failure():
     from unittest.mock import MagicMock
     from src.domains.runtime.agents.sandbox.backends.cubesandbox import CubeSandboxInstance
 
@@ -287,11 +379,9 @@ def test_cubesandbox_upload_skill_uses_failing_curl_zip_check_and_cleanup():
 
     cmd = sdk.commands.run.call_args.args[0]
     assert "curl -fsSL" in cmd
-    assert "http_code=" in cmd
-    assert "PK" in cmd
+    assert "unzip -Z1" in cmd
     assert "not_a_zip" in cmd
-    assert "rm -f" in cmd
-    assert "unzip" in cmd
+    assert "grape-upload-tmp" in cmd
 
     sdk.commands.run = MagicMock(return_value=_MockResult(
         22, "http_code=403\ncurl_rc=22\ncurl: (22) response code 403"))
@@ -303,11 +393,9 @@ def test_cubesandbox_upload_skill_uses_failing_curl_zip_check_and_cleanup():
     assert "secret" not in msg
     assert "signature" not in msg
     assert "https://obs.example/a.zip" in msg
-    fail_cmd = sdk.commands.run.call_args.args[0]
-    assert "rm -f /tmp/skill.zip" in fail_cmd
 
 
-def test_devbox_upload_skill_uses_failing_curl_zip_check_and_cleanup():
+def test_devbox_upload_skill_validates_zip_safely_and_redacts_failure():
     from src.domains.runtime.agents.sandbox.backends.devbox import DevBoxSandbox
 
     inst = DevBoxSandbox(issue_id="1", repo_key="gitcode:o/r", devbox_client=object())
@@ -330,7 +418,27 @@ def test_devbox_upload_skill_uses_failing_curl_zip_check_and_cleanup():
     assert "signature" not in msg
     assert "https://obs.example/a.zip" in msg
     upload_cmd = next(c for c in calls if "curl -fsSL" in c)
-    assert "http_code=" in upload_cmd
-    assert "PK" in upload_cmd
-    assert "not_a_zip" in upload_cmd
-    assert "rm -f /tmp/skill.zip" in upload_cmd
+    assert "unzip -Z1" in upload_cmd
+    assert "grape-upload-tmp" in upload_cmd
+
+
+def test_skill_upload_error_sanitizer_fails_closed_when_redact_unavailable(monkeypatch):
+    import src.domains.runtime.engine.payload_guard as pg
+    from src.domains.runtime.agents.sandbox.backends._skill_upload import (
+        sanitize_skill_upload_error,
+    )
+
+    def _boom(_text):
+        raise RuntimeError("redactor unavailable")
+
+    monkeypatch.setattr(pg, "redact", _boom)
+    msg = sanitize_skill_upload_error(
+        "https://obs.example/a.zip?token=urlsecret",
+        22,
+        'password="hunter2" Authorization: Bearer bearer123 token=aaa',
+    )
+    assert "urlsecret" not in msg
+    assert "hunter2" not in msg
+    assert "bearer123" not in msg
+    assert "token=aaa" not in msg
+    assert "https://obs.example/a.zip" in msg
