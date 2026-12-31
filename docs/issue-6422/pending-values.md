@@ -21,6 +21,7 @@ requirements). Values remain as safety/compatibility defaults until measured.
 
 | Variable | Current default | Location | Env override | Measurement needed | Status |
 |---|---:|---|---|---|---|
+| `GRAPE_CLI_PROBE_TIMEOUT_S` (install/start/guard CLI probe) | 10 s | `src/domains/runtime/engine/cli_env_guard.py`, `scripts/install-worker.sh`, `scripts/start-worker.sh`, `scripts/install-worker.ps1`, `scripts/start-worker.ps1` | `GRAPE_CLI_PROBE_TIMEOUT_S` | P99 duration of `grape --version` and `import grape_cli` probes on target worker images plus the worker startup probe budget | INSUFFICIENT DATA TO VERIFY |
 | `DEFAULT_PROBE_TIMEOUT` | 5.0 s | `src/domains/runtime/engine/jq_guard.py` | `GRAPE_JQ_PROBE_TIMEOUT_S` | P99 duration of `jq --version` and `jq -r .a` on target worker images | INSUFFICIENT DATA TO VERIFY |
 | `DEFAULT_PROBE_TTL` | 300.0 s | `src/domains/runtime/engine/jq_guard.py` | `GRAPE_JQ_PROBE_TTL` | Worker runtime jq availability change rate / probe frequency | INSUFFICIENT DATA TO VERIFY |
 | `PKG_INSTALL_TIMEOUT` | 90 s | `scripts/install-worker.sh` | `GRAPE_PKG_INSTALL_TIMEOUT` | Per-package install duration distribution per package manager and upgrade total latency budget under slow/unreachable mirrors | INSUFFICIENT DATA TO VERIFY |

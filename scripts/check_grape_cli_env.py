@@ -35,6 +35,16 @@ def _is_wrapper(path: str) -> bool:
 def diagnose(probe: bool = False) -> dict:
     grape = shutil.which("grape") or ""
     reasons = guard.mismatch_reasons(os.environ)
+    probe_info = None
+    entry_reasons = []
+    if grape:
+        if probe:
+            ok, detail = guard.probe_cli(grape)
+            probe_info = {"ok": ok, "detail": detail}
+            entry_reasons = guard.entry_mismatch_reasons(
+                grape, probe_result=(ok, detail))
+        else:
+            entry_reasons = guard.entry_mismatch_reasons(grape)
     info = {
         "grape": grape,
         "python": sys.executable,
@@ -44,18 +54,25 @@ def diagnose(probe: bool = False) -> dict:
         "PYTHONHOME": os.environ.get("PYTHONHOME", ""),
         "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
         "reasons": reasons,
+        "entry_reasons": entry_reasons,
         "wrapper": bool(grape) and _is_wrapper(grape),
-        "status": "degraded" if reasons else "ok",
-        "hint": guard.repair_hint(reasons) if reasons else "",
+        "status": "degraded" if (reasons or entry_reasons) else "ok",
+        "hint": (guard.repair_hint(reasons) if reasons
+                 else (guard.entry_repair_hint(entry_reasons) if entry_reasons else "")),
     }
-    if probe and grape:
-        ok, detail = guard.probe_cli(grape)
-        info["probe"] = {"ok": ok, "detail": detail}
-        if not ok:
-            info["status"] = "degraded" if any(
-                m in detail for m in guard.MISMATCH_MARKERS) else "unknown"
+    if probe_info is not None:
+        info["probe"] = probe_info
+        ok, detail = probe_info["ok"], probe_info["detail"]
+        if not ok and any(m in detail for m in guard.MISMATCH_MARKERS):
+            info["status"] = "degraded"
             if not info["hint"]:
                 info["hint"] = guard.repair_hint([])
+        elif not ok and any(m in detail for m in guard.CLI_MODULE_MISMATCH_MARKERS):
+            info["status"] = "degraded"
+            if not info["hint"]:
+                info["hint"] = guard.entry_repair_hint([detail])
+        elif not ok:
+            info["status"] = "unknown"
     return info
 
 

@@ -41,6 +41,13 @@ if (Test-Path Env:PYTHONHOME) { Remove-Item Env:PYTHONHOME }
 # 在 Stop 模式下经 2>$null/2>&1 重定向会被包装成错误记录并终止脚本。从源头禁用该提示；
 # 各 pip 调用点另有 EAP 防御层（Invoke-PipQuiet），双保险。
 $env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
+$GrapeCliProbeTimeoutMs = 10000
+if ($env:GRAPE_CLI_PROBE_TIMEOUT_S) {
+    try {
+        $sec = [double]$env:GRAPE_CLI_PROBE_TIMEOUT_S
+        if ($sec -gt 0) { $GrapeCliProbeTimeoutMs = [int]($sec * 1000) }
+    } catch { }
+}
 
 # 2026-11-07 Windows GBK incident: pip's auto_decode parses requirements files
 # with the locale preferred encoding; on Chinese Windows (GBK locale) it dies on
@@ -51,6 +58,80 @@ $env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
 
 function Log([string]$msg) { Write-Host "[install-worker] $msg" }
 function Fail([string]$msg) { Write-Error "[install-worker] ERROR: $msg"; exit 1 }
+function Select-GrapeWheel {
+    param([string]$WheelsDir)
+    if (-not $WheelsDir) { return $null }
+    $candidates = @(Get-ChildItem -Path (Join-Path $WheelsDir "grape*.whl") -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($candidates.Count -eq 0) { return $null }
+    $named = @($candidates | Where-Object { $_.Name -like "grape_cli-*" })
+    if ($named.Count -gt 0) { return $named[0] }
+    $pure = @($candidates | Where-Object { $_.Name -like "*py3-none-any*" })
+    if ($pure.Count -gt 0) { return $pure[0] }
+    return $candidates[0]
+}
+
+function Invoke-GrapeCliProbe {
+    param([string]$Binary, [int]$TimeoutMs = 0)
+    if ($TimeoutMs -le 0) { $TimeoutMs = $GrapeCliProbeTimeoutMs }
+    if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) {
+        return @{ Ok = $false; Detail = "binary missing" }
+    }
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $proc = $null
+    try {
+        $proc = Start-Process -FilePath $Binary -ArgumentList "--version" -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch { }
+            return @{ Ok = $false; Detail = "timeout" }
+        }
+        $out = Get-Content -Raw -LiteralPath $outFile -ErrorAction SilentlyContinue
+        $err = Get-Content -Raw -LiteralPath $errFile -ErrorAction SilentlyContinue
+        $text = ("$out`n$err").Trim()
+        if ($text -match "No module named ['`"]?grape_cli") {
+            return @{ Ok = $false; Detail = $text }
+        }
+        if ($proc.ExitCode -ne 0) {
+            return @{ Ok = $false; Detail = $text }
+        }
+        return @{ Ok = $true; Detail = $text }
+    } catch {
+        return @{ Ok = $false; Detail = $_.Exception.Message }
+    } finally {
+        if ($proc) {
+            try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+        }
+        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-GrapeCliModule {
+    param([string]$VenvDir)
+    $py = Join-Path $VenvDir "Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $py)) { return $true }
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $py -c "import grape_cli" 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
+function Test-GrapeCliEntryReady {
+    param([string]$VenvDir, [string]$Binary)
+    if (-not $Binary) { $Binary = Join-Path $VenvDir "Scripts\grape.exe" }
+    $probe = Invoke-GrapeCliProbe $Binary
+    if (-not $probe.Ok) { return $probe }
+    if (-not (Test-GrapeCliModule $VenvDir)) {
+        return @{ Ok = $false; Detail = "grape_cli module missing in $VenvDir" }
+    }
+    return @{ Ok = $true; Detail = $probe.Detail }
+}
 
 # Issue #429: 在 $ErrorActionPreference="Stop" 下，PowerShell 对原生命令做 2>$null 重定向
 # 会把 stderr 行包装成错误记录，配合 Stop 变成终止性错误（pip "new release available"
@@ -977,6 +1058,7 @@ if ($smokeCodeExit -ne 0) {
 Log "New code import smoke check passed"
 
 # ===== 4.5 安装 grape CLI（离线 wheel 优先——grape wheel 为纯 Python 平台无关，回退在线）=====
+$VenvGrape = Join-Path $Venv "Scripts\grape.exe"
 $grapeWheel = $null
 $pyTag = ""
 try {
@@ -1015,6 +1097,15 @@ if ($grapeWheel) {
     } else {
         Log "Warning: grape-cli online install failed, worker will run without grape CLI"
     }
+}
+
+$cliCheck = Test-GrapeCliEntryReady $Venv $VenvGrape
+if ($cliCheck.Ok) {
+    Log "grape CLI self-check passed: $($cliCheck.Detail)"
+} elseif (Test-Path -LiteralPath $VenvGrape) {
+    Log "Warning: grape CLI self-check failed (entry/module mismatch) at ${VenvGrape}: $($cliCheck.Detail); no auto-repair performed (worker keeps running without grape CLI)"
+} else {
+    Log "Warning: no '$VenvGrape' installed; grape CLI self-check skipped (worker keeps running)."
 }
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址）=====
