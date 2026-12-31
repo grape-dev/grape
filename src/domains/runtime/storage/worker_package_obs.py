@@ -589,7 +589,7 @@ def get_current_release(*, force: bool = False, verify_object: bool = True) -> d
             head_object(cfg, client, object_key)
     except WorkerPackageUnavailable as err:
         lkg = _read_lkg(cfg)
-        if lkg is not None and err.reason != REASON_OBJECT_MISSING:
+        if lkg is not None and err.reason == REASON_OBS_UNAVAILABLE:
             entry = _manifest_entry(cfg, lkg, "last_known_good")
             with _cache_lock:
                 _cache.update(key=key, manifest=lkg, source="last_known_good",
