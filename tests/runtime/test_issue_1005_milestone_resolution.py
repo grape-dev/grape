@@ -116,6 +116,9 @@ def test_milestones_list_adds_id_from_url(api_client, monkeypatch):
 
 
 def test_milestones_update_adds_id_from_url(api_client, monkeypatch):
+    from src.api import git_repo_api as _gra
+    from src.api.main import app
+    app.dependency_overrides[_gra._deny_takeover_mutations] = lambda: None
     raw = {"number": 850012, "title": "weekly-03", "state": "active",
            "due_on": "2026-12-31",
            "url": "https://api.gitcode.com/api/v5/repos/o/hello/milestones/3"}
