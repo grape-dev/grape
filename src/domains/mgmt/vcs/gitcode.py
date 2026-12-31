@@ -95,8 +95,9 @@ class GitCodeProvider(GenericVcsProvider):
         from .base import admin_probe_status_result, structured_http_status
         try:
             res = _rm.get_member_permission_status(api_token, owner, repo, username)
-        except _rm._RateLimitedError:
-            return admin_probe_status_result(429)
+        except _rm._RateLimitedError as exc:
+            _rate = str(getattr(exc, "reason", "rate_limited") or "rate_limited") == "rate_limited"
+            return admin_probe_status_result(429 if _rate else 503)
         except Exception as exc:
             return admin_probe_status_result(structured_http_status(exc))
         status = int((res or {}).get("status") or 0)

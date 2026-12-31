@@ -43,12 +43,13 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
 
         try:
             _login = vcs_user_login(provider, token)
-        except _RateLimitedError:
-            res["reason"] = "rate_limited"
+        except _RateLimitedError as _rl:
+            res["reason"] = str(getattr(_rl, "reason", "rate_limited") or "rate_limited")
             return _done()
         except HTTPException as _he:
             res["reason"] = ("no_credential" if _he.status_code in (401, 403)
-                             else "upstream_error")
+                             else ("rate_limited" if _he.status_code == 429
+                                   else "upstream_error"))
             res["exc"] = _he
             return _done()
         except Exception as _e:
@@ -65,12 +66,13 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
             return _done()
         try:
             _perm = vcs_user_permission(provider, token, owner, repo_name, _login)
-        except _RateLimitedError:
-            res["reason"] = "rate_limited"
+        except _RateLimitedError as _rl:
+            res["reason"] = str(getattr(_rl, "reason", "rate_limited") or "rate_limited")
             return _done()
         except HTTPException as _he:
             res["reason"] = ("no_credential" if _he.status_code in (401, 403)
-                             else "upstream_error")
+                             else ("rate_limited" if _he.status_code == 429
+                                   else "upstream_error"))
             res["exc"] = _he
             return _done()
         except Exception as _e:
@@ -107,8 +109,8 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
 
     try:
         _r = with_oauth_token(user, provider, _attempt)
-    except _RateLimitedError:
-        out["reason"] = "rate_limited"
+    except _RateLimitedError as _rl:
+        out["reason"] = str(getattr(_rl, "reason", "rate_limited") or "rate_limited")
         _log_probe()
         return out
     except HTTPException as _he:
