@@ -251,7 +251,6 @@ grape issues review-reject --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"target":
 grape tasks complete --json '{
   "result_text": "结论：PR #N 审查完成。",
   "next_step": "done",
-  "verdict": "{pass|pass_with_mustfix|fail|blocked|infra_error|policy_blocked}",
   "actions": ["代码审查 + 工作流审查", "发布问题评论 + 汇总评论", "A2A 交办 coding Agent 修复"],
   "conclusion": "PR #N 审查结论：{通过 / 需修改}；发现问题 {n} 项；A2A 交办 coding",
   "artifacts": ["PR #N 审查评论（comment id=XXXXXX）", "A2A event seq=XXXX"],

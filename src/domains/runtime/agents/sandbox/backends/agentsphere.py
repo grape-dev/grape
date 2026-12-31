@@ -1560,7 +1560,9 @@ class AgentSphereAdapter(E2BAdapterBase):
             task_id=f"probe-{tid[:8]}", template_id=tid, purpose="probe")
         try:
             with inst:
-                return self._probe_engines_shell(inst)
+                from src.domains.runtime.agents.sandbox.backends.cloud_base import (
+                    probe_engines_or_raise)
+                return probe_engines_or_raise(self, inst)
         finally:
             if not getattr(inst, "_killed", False):
                 try:

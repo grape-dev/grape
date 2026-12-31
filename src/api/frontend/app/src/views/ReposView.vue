@@ -1,11 +1,11 @@
 <template>
   <div class="lobby">
     <header class="lobby-head">
-      <div class="lobby-brand">
+      <a class="lobby-brand" href="https://www.grapedev.cn/">
         <img class="lobby-logo" :src="logoSrc" alt="Grape" />
         <span class="lobby-brand-name">Grape</span>
         <span class="lobby-brand-sub">{{ t('repos.brand_sub') }}</span>
-      </div>
+      </a>
       <nav class="lobby-tabs">
         <a :class="tabCls('projects')" @click="switchTab('projects')">{{
           t('repos.tab.projects')
@@ -28,7 +28,7 @@
             {{ lg === 'zh' ? '中' : 'EN' }}
           </button>
         </div>
-        <div class="rv-dd">
+        <div id="lobbyOrgDropdown" class="rv-dd">
           <button class="rv-dd-btn" :title="spaceLabel" @click="toggleOrgMenu">
             <span class="rv-org-ic">{{ spaceInitials }}</span>
             <span class="lobby-org-name">{{ spaceLabel }}</span>
@@ -45,11 +45,11 @@
               <polyline points="6 9 12 15 18 9" />
             </svg>
           </button>
-          <div v-show="orgMenu.open" id="lobbyOrgMenu" class="rv-dd-menu">
+          <div id="lobbyOrgMenu" class="rv-dd-menu" style="display: none">
             <div class="rv-dd-empty">…</div>
           </div>
         </div>
-        <div class="rv-dd">
+        <div id="lobbyUserDropdown" class="rv-dd">
           <button class="rv-dd-btn rv-user-btn" :title="userName" @click="toggleUserMenu">
             <span class="lobby-avatar">{{ avatar }}</span>
             <span class="lobby-user-name">{{ userName }}</span>
@@ -66,7 +66,7 @@
               <polyline points="6 9 12 15 18 9" />
             </svg>
           </button>
-          <div v-show="userMenu.open" id="lobbyUserMenu" class="rv-dd-menu">
+          <div id="lobbyUserMenu" class="rv-dd-menu" style="display: none">
             <div class="rv-dd-empty">…</div>
           </div>
         </div>
@@ -550,7 +550,6 @@ const crNameRef = ref(null)
 
 // 需为 .project-list 栅格列数的整数倍，否则每页末行留孤卡半行空位。
 const REPO_PAGE_SIZE = 10
-const orgMenu = reactive({ open: false })
 // 仓库大厅是个人空间入口：头部只显示个人空间名，不挂上一个团队组织的名字。
 // 词条未就绪（缓存旧包/首帧）时留空，不把原始 key 直接画到标题上。
 function _spaceLabelText() {
@@ -594,7 +593,6 @@ function _refreshSpaceLabel() {
   }
   spaceLabel.value = _spaceLabelText()
 }
-const userMenu = reactive({ open: false })
 const createModal = reactive({
   open: false,
   name: '',
@@ -851,25 +849,17 @@ function langCls(lg) {
   return 'lang-btn' + (G.I18N.getLang() === lg ? ' active' : '')
 }
 function toggleOrgMenu() {
-  orgMenu.open = !orgMenu.open
-  if (orgMenu.open) {
-    userMenu.open = false
-    try {
-      G.app._toggleLobbyOrgDropdown()
-    } catch (e) {
-      /* ignore */
-    }
+  try {
+    G.app._toggleLobbyOrgDropdown()
+  } catch (e) {
+    /* ignore */
   }
 }
 function toggleUserMenu() {
-  userMenu.open = !userMenu.open
-  if (userMenu.open) {
-    orgMenu.open = false
-    try {
-      G.app._toggleLobbyUserMenu()
-    } catch (e) {
-      /* ignore */
-    }
+  try {
+    G.app._toggleLobbyUserMenu()
+  } catch (e) {
+    /* ignore */
   }
 }
 
@@ -1598,10 +1588,16 @@ defineExpose({
   backdrop-filter: none;
 }
 .lobby-head > .lobby-brand {
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-width: 0;
   gap: 8px;
   overflow: hidden;
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+.lobby-head > .rv-head-right {
+  flex: 0 0 auto;
 }
 .lobby-logo {
   width: 24px;

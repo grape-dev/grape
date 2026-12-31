@@ -80,7 +80,7 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" -
 ```
 
 ### Step 5 · 任务完成流程（必做）
-按 SKILL「任务完成流程」调用 `grape tasks complete`（next_step=`a2a_coding` 或 `reply_comment`，`verdict` 必须显式为 `pass` / `pass_with_mustfix` / `blocked` / `fail`；阻塞/未通过未传 `next_hop` 时需带 `blocked_reason` 与 `resume_entry`）。`already:true` 忽略，结束任务。
+按 SKILL「任务完成流程」调用 `grape tasks complete`（next_step=`a2a_coding` 或 `reply_comment`）。`already:true` 忽略，结束任务。
 
 ---
 

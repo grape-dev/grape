@@ -95,7 +95,6 @@ plugin-dev 流水线的 **qa 环节**（vod → issue → coding → qa → sre�
 grape tasks complete --json '{
   "result_text": "结论：插件 {name} 四层测试 {通过/失败}，已 A2A {sre 发布 / coding 修复}。",
   "next_step": "a2a_sre",
-  "verdict": "{pass|fail}",
   "actions": ["取被测插件包", "L0 静态校验", "契约校验", "免凭据自检", "引擎路由实测", "报告+分流"],
   "conclusion": "四层矩阵 {x/y 通过}，{失败项摘要}，分流 {sre/coding}",
   "artifacts": ["测试报告（Issue+PR 评论）"],
@@ -103,7 +102,7 @@ grape tasks complete --json '{
 }'
 ```
 
-> ✅ 结构化字段必填；QA 节点必须显式传 `verdict`，`blocked`/`fail` 未传 `next_hop` 时落阻塞态并阻断自动进入 `pending_review`，需同时带 `blocked_reason` 与 `resume_entry`；`already:true` 忽略，结束任务。
+> ✅ 结构化字段必填；`already:true` 忽略，结束任务。
 
 ## 参考
 

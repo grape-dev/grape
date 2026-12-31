@@ -30,7 +30,7 @@ def _adapter(monkeypatch, engine="probe-engine"):
 def test_version_probe_timeout_is_30s(monkeypatch):
     cloud_base, adapter = _adapter(monkeypatch)
     sb = _StubSandbox()
-    out = adapter._probe_engines_shell(sb)
+    out = adapter._probe_engines_shell(sb, {})
     assert sb.version_timeouts == [30], f"expected 30s probe, got {sb.version_timeouts}"
     assert out and out[0]["engine"] == "probe-engine"
 
@@ -44,12 +44,12 @@ def test_version_timeout_raises_probe_engine_timeout_with_warning(monkeypatch, c
     sb = _StubSandbox(on_version=_timed_out)
     with caplog.at_level(logging.WARNING):
         with pytest.raises(cloud_base.ProbeEngineTimeout):
-            adapter._probe_engines_shell(sb)
+            adapter._probe_engines_shell(sb, {})
     msg = caplog.text.lower()
     assert "probe-engine" in msg
     assert "timeout" in msg or "timed out" in msg
     assert "cold start" in msg
-    assert "re-probe next round" in msg
+    assert "retry with a fresh sandbox" in msg
 
 
 def test_non_timeout_exception_warns_and_skips_engine(monkeypatch, caplog):
@@ -60,7 +60,7 @@ def test_non_timeout_exception_warns_and_skips_engine(monkeypatch, caplog):
 
     sb = _StubSandbox(on_version=_broken)
     with caplog.at_level(logging.WARNING):
-        out = adapter._probe_engines_shell(sb)
+        out = adapter._probe_engines_shell(sb, {})
     assert out == []
     assert "broken pipe" in caplog.text
 
@@ -73,7 +73,7 @@ def test_acp_deep_check_failure_warns_and_omits_engine(monkeypatch, caplog):
     adapter = cloud_base.E2BAdapterBase()
     sb = _StubSandbox(on_handshake=lambda cmd: (0, "0"))
     with caplog.at_level(logging.WARNING):
-        out = adapter._probe_engines_shell(sb)
+        out = adapter._probe_engines_shell(sb, {})
     assert out == [], "ACP-unusable engine must not be registered"
     assert "ACP deep check failed" in caplog.text
     assert "hermes" in caplog.text
@@ -101,7 +101,7 @@ def test_timeout_classification_not_by_message_substring():
 def test_normal_empty_probe_still_returns_empty_list(monkeypatch):
     cloud_base, adapter = _adapter(monkeypatch)
     sb = _StubSandbox(on_version=lambda cmd: (1, "command not found"))
-    assert adapter._probe_engines_shell(sb) == []
+    assert adapter._probe_engines_shell(sb, {}) == []
 
 
 
@@ -112,3 +112,43 @@ def test_probe_timeout_is_a_failure_not_an_empty_success():
     exc = cloud_base.ProbeEngineTimeout("hermes version probe timed out")
     assert isinstance(exc, Exception)
     assert "130597" not in str(exc)
+
+
+def test_acp_deep_check_failure_marks_meta_inconclusive(monkeypatch):
+    from src.domains.runtime.agents.sandbox.backends import cloud_base
+    monkeypatch.setattr(cloud_base.E2BAdapterBase, "_PROBE_WHITELIST", ("hermes",))
+    monkeypatch.setattr(cloud_base.E2BAdapterBase, "_box_acp_deep_check",
+                        staticmethod(lambda name: True))
+    adapter = cloud_base.E2BAdapterBase()
+    sb = _StubSandbox(on_handshake=lambda cmd: (0, "0"))
+    meta = {}
+    out = adapter._probe_engines_shell(sb, meta=meta)
+    assert out == []
+    assert meta["inconclusive"] is True
+    assert any("ACP deep check failed" in e for e in meta["errors"])
+
+
+def test_version_transport_error_marks_meta_inconclusive(monkeypatch):
+    cloud_base, adapter = _adapter(monkeypatch, engine="hermes")
+
+    def _broken(cmd):
+        raise RuntimeError(
+            "peer closed connection without sending complete message body "
+            "(incomplete chunked read)")
+
+    sb = _StubSandbox(on_version=_broken)
+    meta = {}
+    out = adapter._probe_engines_shell(sb, meta=meta)
+    assert out == []
+    assert meta["inconclusive"] is True
+    assert any("peer closed connection" in e for e in meta["errors"])
+
+
+def test_definitive_missing_engine_is_not_inconclusive(monkeypatch):
+    cloud_base, adapter = _adapter(monkeypatch, engine="hermes")
+    sb = _StubSandbox(on_version=lambda cmd: (1, "command not found"))
+    meta = {}
+    out = adapter._probe_engines_shell(sb, meta=meta)
+    assert out == []
+    assert meta["inconclusive"] is False
+    assert meta["errors"] == []

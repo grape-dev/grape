@@ -183,8 +183,7 @@ grape tasks complete --json '{
   "conclusion": "测试通过已自动合并 / 测试失败 / 自动合并失败",
   "artifacts": ["产生的产物：测试报告评论 / PR 评论 / 合并状态"],
   "issue_summary": "Issue 最新聚合结论（紧凑文本，用 | 分隔）",
-  "next_step": "a2a_sre",
-  "verdict": "{pass|fail}"
+  "next_step": "a2a_sre"
 }'
 # next_step 取单一合法枚举：done / reply_comment / a2a_{agent} / cross_scene_handoff（禁止自由文本）
 # 最终答复末尾输出结构化 JSON 块（actions/conclusion/artifacts/next_step/issue_summary must 真实填充）

@@ -99,7 +99,6 @@ tools:
 grape tasks complete --json '{
   "result_text": "结论：PR #'"$PR_NUMBER"' 两轴审查完成（Standards {n} 项 / Spec {m} 项）。",
   "next_step": "a2a_coding",
-  "verdict": "{pass|pass_with_mustfix|blocked|fail}",
   "actions": ["读 PR/Spec/standards", "两轴并行子代理审查", "分轴报告 + merge-danger", "A2A coding 修复 / 评论合入提示"],
   "conclusion": "Standards: {通过/发现 n}, Spec: {通过/发现 m}；merge-danger: {door/blast}",
   "artifacts": ["审查报告评论（comment id=XXXXXX）", "A2A event seq=XXXX（如有）"],
@@ -107,7 +106,7 @@ grape tasks complete --json '{
 }'
 ```
 
-> ✅ 结构化字段必填；`verdict` 取 `pass` / `pass_with_mustfix` / `blocked` / `fail`（`blocked`/`fail` 未传 `next_hop` 时落阻塞态并阻断自动进入 `pending_review`，需同时带 `blocked_reason` 与 `resume_entry`）；`already:true` 忽略，结束任务。
+> ✅ 结构化字段必填；`already:true` 忽略，结束任务。
 
 ## 参考
 

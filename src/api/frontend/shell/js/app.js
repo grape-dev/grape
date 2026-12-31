@@ -1199,8 +1199,12 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var panel = $('repoPickerPanel');
     var btn = $('repoPickerBtn');
     if (!panel || panel.hidden) return;
-    if ((panel.contains && panel.contains(ev.target))
-      || (btn && btn.contains && btn.contains(ev.target))) return;
+    var path = typeof ev.composedPath === 'function' ? ev.composedPath() : null;
+    var inside = path
+      ? path.indexOf(panel) >= 0 || (btn && path.indexOf(btn) >= 0)
+      : (panel.contains && panel.contains(ev.target))
+        || (btn && btn.contains && btn.contains(ev.target));
+    if (inside) return;
     closeRepoPicker();
   }
 
@@ -1225,7 +1229,6 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   }
 
   function toggleRepoPicker(ev) {
-    if (ev) ev.stopPropagation();
     var panel = $('repoPickerPanel');
     if (!panel) return;
     if (_repoPickerOpen) { closeRepoPicker(); return; }

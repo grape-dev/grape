@@ -38,6 +38,7 @@ def _engine_frame_semantics():
         "silent_timeout": ("SilentTimeout", "timeout", TASK_FAILURE),
         "no_progress": ("NoProgressHang", "stalled", TASK_FAILURE),
         "egress_blocked": ("EgressBlocked", "workspace", TASK_FAILURE),
+        "skill_materialize_failed": ("SkillMaterializeError", "workspace", TASK_FAILURE),
     }
 
 

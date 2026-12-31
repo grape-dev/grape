@@ -38,7 +38,7 @@ grape git-repo pulls comments create --owner {owner} --repo {repo} --number {pr}
   --json '{"body":"[QA Agent] ..."}'
 
 # 收尾 / 交接
-grape tasks complete --json '{"result_text":"...","next_step":"done","verdict":"{pass|fail}","actions":[],"conclusion":"","issue_summary":""}'
+grape tasks complete --json '{"result_text":"...","next_step":"...","actions":[],"conclusion":"","issue_summary":""}'
 # 本技能不发起跨场景交棒（单节点场景，handoff=complete）
 grape tasks wait --task-id {id}                       # 异步任务轮询
 grape feedback submit --json '{"category":"suggestion","feedback_kind":"skill_quality","title":"[Agent feedback] ...","description":"source_agent=qa; skill=open-source-compliance-review; location={file:line}; repro={steps}; expected={...}; actual={...}"}' --json-out   # Agent feedback 审视用（runbook Step 5b；只接受 --json，无独立 flag）

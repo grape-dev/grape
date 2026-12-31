@@ -187,7 +187,7 @@ rest-api-skill-creator 通过 grape A2A 链路触发，生成的 skill 默认为
 1. **先调 `grape tasks complete` 关闭当前任务**（任务中心闭环）：
 
 ```bash
-grape tasks complete --json '{"result_text": "处理结论", "actions": ["做了什么"], "conclusion": "处理结论", "artifacts": ["产生的产物"], "issue_summary": "Issue 最新聚合结论", "next_step": "a2a_sre", "verdict": "pass"}'
+grape tasks complete --json '{"result_text": "处理结论", "actions": ["做了什么"], "conclusion": "处理结论", "artifacts": ["产生的产物"], "issue_summary": "Issue 最新聚合结论", "next_step": "a2a_sre"}'
 # next_step 取单一合法枚举：done / reply_comment / a2a_{agent} / cross_scene_handoff
 ```
 

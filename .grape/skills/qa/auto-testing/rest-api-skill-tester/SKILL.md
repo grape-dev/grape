@@ -179,7 +179,7 @@ grape tasks complete --json '{...}'
 
 1. **先调 `grape tasks complete` 关闭当前任务**（任务中心闭环，actions/conclusion/artifacts/issue_summary 四字段必填非空，next_step 合法枚举）：
 ```bash
-grape tasks complete --json '{"result_text": "{处理结论}", "actions": ["tested:xxx / merged:PR#N / a2a:sre"], "conclusion": "测试通过已自动合并", "artifacts": ["测试报告评论 / PR 评论 / 合并状态"], "issue_summary": "测试通过已自动合并 | 待 SRE 发布", "next_step": "a2a_sre", "verdict": "pass"}'
+grape tasks complete --json '{"result_text": "{处理结论}", "actions": ["tested:xxx / merged:PR#N / a2a:sre"], "conclusion": "测试通过已自动合并", "artifacts": ["测试报告评论 / PR 评论 / 合并状态"], "issue_summary": "测试通过已自动合并 | 待 SRE 发布", "next_step": "a2a_sre"}'
 ```
 2. **再在最终答复末尾输出结构化 JSON 块**（4.6 格式——actions/conclusion/artifacts/issue_summary 真实填充）；结束信号：complete 后立即结束任务。
 
