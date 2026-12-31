@@ -237,7 +237,7 @@ def collect_cgroup_evidence(oom_kill_baseline=None) -> dict:
 
 def worker_code_version() -> str:
     try:
-        from src.kernel.worker_package import worker_code_version as _wcv
+        from src.kernel.worker_package import published_worker_version as _wcv
         return str(_wcv() or "")
     except Exception:
         return str(os.environ.get("GRAPE_WORKER_VERSION", "") or "")
