@@ -18,6 +18,8 @@ from src.api.contract_versioning import CONTRACT_VERSION
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from src.kernel.config import log
+    from src.domains.runtime.storage.worker_package_obs import validate_startup_config
+    validate_startup_config()
 
     try:
         from src.api.diagnostics import install as _diag_install

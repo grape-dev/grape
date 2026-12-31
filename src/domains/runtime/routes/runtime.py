@@ -2051,8 +2051,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             log.warning(f"runtime_heartbeat: capability persist skipped "
                         f"credential={credential_id}: {_cap_e}")
 
-    from src.kernel.worker_package import worker_code_version
-    _latest_ver = worker_code_version()
+    from src.kernel.worker_package import published_worker_version
+    _latest_ver = published_worker_version()
 
     _wake_claims: list[dict] = []
     try:
@@ -4345,8 +4345,8 @@ def runtime_start_worker_script_ps1():
 
 @router.get("/install/latest")
 def runtime_install_latest(credential_id: int = Depends(_require_credential)):
-    from src.kernel.worker_package import worker_code_version
-    return {"version": worker_code_version()}
+    from src.kernel.worker_package import published_worker_version
+    return {"version": published_worker_version()}
 
 
 def _package_sha256(path: str) -> str:
@@ -4378,6 +4378,81 @@ def _log_worker_package(route: str, pkg: str, *, phase: str) -> None:
     log.info("worker package download end route=%s bytes=%s", route, size)
 
 
+def _obs_package_source_enabled() -> bool:
+    try:
+        from src.domains.runtime.storage.worker_package_obs import is_obs_source
+        return is_obs_source()
+    except Exception:
+        return False
+
+
+def _serve_obs_worker_package(route: str):
+    from src.domains.runtime.storage import worker_package_obs as wpo
+    try:
+        entry = wpo.get_current_release()
+        cfg = wpo.load_config(role="runtime")
+        client = wpo.make_client(cfg)
+        url = wpo.signed_get_url(cfg, client, entry["key"])
+    except wpo.WorkerPackageUnavailable as err:
+        wpo.record_download(503, route=route, reason=err.reason)
+        raise HTTPException(
+            status_code=503,
+            detail={"code": 503, "message": err.message, "reason": err.reason},
+            headers={"Retry-After": "60"},
+        )
+    except wpo.WorkerPackageConfigError as err:
+        wpo.record_download(503, route=route, reason=wpo.REASON_OBS_UNAVAILABLE)
+        raise HTTPException(
+            status_code=503,
+            detail={"code": 503, "message": str(err),
+                    "reason": wpo.REASON_OBS_UNAVAILABLE},
+            headers={"Retry-After": "60"},
+        )
+    if wpo.proxy_fallback_enabled():
+        try:
+            stream = wpo.open_object_stream(url)
+        except wpo.WorkerPackageUnavailable as err:
+            wpo.record_download(503, route=route, reason=err.reason)
+            raise HTTPException(
+                status_code=503,
+                detail={"code": 503, "message": err.message, "reason": err.reason},
+                headers={"Retry-After": "60"},
+            )
+        wpo.record_proxy_download(
+            route=route, version=entry["version"], sha256=entry["sha256"],
+            size=entry["size"], source=entry["source"])
+        headers = {"Content-Disposition": 'attachment; filename="grape-worker.tar.gz"'}
+        if entry["size"]:
+            headers["Content-Length"] = str(entry["size"])
+
+        def _iter_chunks():
+            try:
+                while True:
+                    chunk = stream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        from fastapi.responses import StreamingResponse
+        return StreamingResponse(_iter_chunks(), media_type="application/gzip",
+                                 headers=headers)
+    wpo.record_download(
+        302, route=route, version=entry["version"],
+        normalized_version=entry["normalized_version"], sha256=entry["sha256"],
+        size=entry["size"], source=entry["source"], key=entry["key"])
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(
+        url=url,
+        status_code=302,
+        headers={"Content-Disposition": 'attachment; filename="grape-worker.tar.gz"'},
+    )
+
+
 def _serve_cached_worker_package(*, nginx_redirect: bool):
     """只读下发缓存中的 worker 安装包（Issue #6923），不在请求内构建。
 
@@ -4386,6 +4461,8 @@ def _serve_cached_worker_package(*, nginx_redirect: bool):
     - 无任何可用包（冷启动）：登记后台单飞构建后返回 503 + Retry-After，
       错误体按后台构建状态区分「构建中/上次构建失败」。
     """
+    if _obs_package_source_enabled():
+        return _serve_obs_worker_package("cached")
     from fastapi.responses import FileResponse, Response
     from src.kernel import worker_package as wp
     pkg = wp.PKG_PATH
@@ -4438,6 +4515,8 @@ def runtime_worker_package_public():
     _log_worker_package("public", "", phase="start")
     from src.kernel import worker_package as wp
     try:
+        if _obs_package_source_enabled():
+            return _serve_obs_worker_package("public")
         from fastapi.responses import FileResponse, Response
         from src.kernel.worker_package import build_package
         try:
@@ -4471,6 +4550,8 @@ def runtime_worker_package_public():
 
 @router.get("/install/package")
 def runtime_install_package(credential_id: int = Depends(_require_credential)):
+    if _obs_package_source_enabled():
+        return _serve_obs_worker_package("install-package")
     from fastapi.responses import FileResponse
     from src.kernel.worker_package import build_package
     try:

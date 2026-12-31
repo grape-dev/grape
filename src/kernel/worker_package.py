@@ -1318,7 +1318,28 @@ def _current_stamp_value() -> str:
     return _fresh_stamp_value()
 
 
+def _obs_distribution_enabled() -> bool:
+    try:
+        from src.domains.runtime.storage.worker_package_obs import is_obs_source
+        return is_obs_source()
+    except Exception:
+        return False
+
+
+def published_worker_version() -> str:
+    if not _obs_distribution_enabled():
+        return worker_code_version()
+    try:
+        from src.domains.runtime.storage import worker_package_obs as wpo
+        return wpo.published_version_or_code(worker_code_version, normalize_worker_version)
+    except Exception as exc:
+        log.warning(f"worker_package: 已发布版本读取失败，回落本机代码版本: {exc}")
+        return worker_code_version()
+
+
 def cache_stamp_stale(variant: str = _VARIANT_DEFAULT) -> bool:
+    if _obs_distribution_enabled():
+        return False
     pkg_path, _ = _variant_artifact(variant)
     if not os.path.isfile(pkg_path):
         return True
@@ -1364,6 +1385,9 @@ def _bg_build_worker(gen: int) -> None:
 
 def start_background_build() -> dict:
     import time as _time
+    if _obs_distribution_enabled():
+        with _bg_build_lock:
+            return dict(_bg_build_state)
     with _bg_build_lock:
         if _bg_build_state["state"] == "building":
             age = _time.monotonic() - float(_bg_build_state.get("since") or 0.0)
@@ -1381,6 +1405,8 @@ def start_background_build() -> dict:
 
 
 def ensure_package_ready():
+    if _obs_distribution_enabled():
+        return
     if os.path.isfile(PKG_PATH) and not cache_stamp_stale():
         return
     start_background_build()

@@ -1535,7 +1535,7 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
     _sb_engine_names = _engine_reg().sandbox_engine_names()
     try:
         from src.kernel.worker_package import (
-            worker_code_version as _worker_code_version,
+            published_worker_version as _worker_code_version,
             normalize_worker_version as _norm_worker_version,
         )
         _latest_wv = _worker_code_version()
@@ -2188,7 +2188,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
     _dev_norm_wv = None
     try:
         from src.kernel.worker_package import (
-            worker_code_version as _wcv, normalize_worker_version as _nwv)
+            published_worker_version as _wcv, normalize_worker_version as _nwv)
         _dev_latest_wv = _wcv()
         _dev_norm_wv = _nwv
     except Exception as _e_wv:
