@@ -602,6 +602,10 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     _validate_provider_name(provider)
     if not isinstance(raw, dict):
         raise PlatformCardError(f"{provider}: 配置必须是对象")
+    _builtin_raw = _DEFAULT_CARDS_RAW.get(provider) or {}
+    for _field in ("webhook_path_b", "webhook_secret_mode"):
+        if _field not in raw and _field in _builtin_raw:
+            raw = {**raw, _field: _builtin_raw[_field]}
     dialect = raw.get("dialect", "github")
     if dialect not in _VALID_DIALECTS:
         raise PlatformCardError(f"{provider}: dialect 必须是 {'/'.join(_VALID_DIALECTS)}，得到 {dialect!r}")
@@ -985,6 +989,7 @@ _TABLE_SKIP = {"id", "provider", "source", "config_hash", "created_at", "updated
 _PLATFORM_CARD_COLUMNS = (
     "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
     "event_header", "webhook_verify", "webhook_dialect",
+    "webhook_secret_mode", "webhook_path_b",
     "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
