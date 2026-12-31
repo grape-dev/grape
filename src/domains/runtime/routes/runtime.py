@@ -4345,8 +4345,8 @@ def runtime_start_worker_script_ps1():
 
 @router.get("/install/latest")
 def runtime_install_latest(credential_id: int = Depends(_require_credential)):
-    from src.kernel.worker_package import published_worker_version
-    return {"version": published_worker_version()}
+    from src.kernel.worker_package import published_worker_version, worker_code_version
+    return {"version": published_worker_version(), "code_version": worker_code_version()}
 
 
 def _package_sha256(path: str) -> str:
