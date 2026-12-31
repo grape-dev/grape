@@ -2085,20 +2085,28 @@ def _bound_repo_bot_username(repo_key: str, bot_token: str,
 def _try_github_bot_collaborator(user_token: str, bot_token: str, bot_username: str,
                                  owner: str, repo: str, provider: str = "github") -> dict:
     if not bot_token or not bot_username:
-        return {"bot_collaborator_needed": True, "bot_username": "", "bot_status": "not_configured"}
+        return {"bot_collaborator_needed": True, "bot_username": "", "bot_status": "not_configured",
+                "reason": "missing_credentials", "retryable": False}
     try:
         from src.domains.mgmt.user.repo_manager import ensure_bot_maintainer
         out = ensure_bot_maintainer(provider, owner, repo, bot_token, bot_username, user_token)
         if out.get("ok"):
             return {"bot_collaborator_needed": False, "bot_username": bot_username,
                     "bot_status": "ok"}
+        _status = str(out.get("bot_status") or "insufficient_permission")
         return {"bot_collaborator_needed": True, "bot_username": bot_username,
-                "bot_status": str(out.get("bot_status") or "insufficient_permission"),
-                "access_level": int(out.get("access_level") or 0)}
+                "bot_status": _status,
+                "access_level": int(out.get("access_level") or 0),
+                "reason": str(out.get("reason") or _status),
+                "retryable": bool(out.get("retryable")),
+                "upstream_status": int(out.get("upstream_status") or 0),
+                "detail": str(out.get("detail") or "")}
     except Exception as e:
         log.warning(f"_try_github_bot_collaborator: error "
                     f"({type(e).__name__})")
-        return {"bot_collaborator_needed": True, "bot_username": bot_username, "bot_status": "error"}
+        return {"bot_collaborator_needed": True, "bot_username": bot_username,
+                "bot_status": "error", "reason": "invite_upstream_error",
+                "retryable": True, "upstream_status": 0, "detail": str(e)}
 
 
 
@@ -3086,16 +3094,54 @@ def _persist_repo_bot_binding(repo_key: str, bot_username: str, bot_token: str) 
     return True
 
 
+_BOT_FAILURE_ACTIONS = {
+    "invite_permission_denied": "请使用该仓库管理员账号重新托管，或先在仓库成员中授予平台机器人维护者权限后重试",
+    "invite_not_found": "请确认仓库归属与托管账号所属平台一致后重试",
+    "invite_invalid": "请检查平台机器人配置与仓库状态后重试",
+    "invite_rate_limited": "上游平台调用频繁，请稍后重试",
+    "invite_upstream_error": "上游平台暂时异常，请稍后重试；若已创建 webhook 可使用“修复托管”",
+    "invite_failed": "请检查仓库管理员权限与平台机器人配置后重试",
+    "accept_failed": "请前往仓库成员或邀请页面确认并接受机器人邀请，或手动将机器人设为维护者后重试",
+    "insufficient_permission": "请将平台机器人权限提升为维护者（Maintainer）后重新托管",
+    "missing_credentials": "请先配置平台全局机器人凭据后重试",
+    "credentials_unavailable": "请先配置平台全局机器人凭据后重试",
+    "owner_token": "请重新登录或绑定仓库所有者凭据后重试",
+    "host_token_missing": "请重新登录仓库所有者账号后重试",
+}
+
+
+def _suggested_action_for_bot_reason(reason: str) -> str:
+    reason = str(reason or "")
+    if reason.startswith("permission_probe_failed"):
+        return "上游平台权限校验暂时失败，请稍后重试"
+    return _BOT_FAILURE_ACTIONS.get(
+        reason, "请检查仓库权限与平台机器人配置后重试，或使用“修复托管”")
+
+
 def _raise_bot_permission_required(repo_key: str, provider: str, step: str, *,
                                    access_level: int = 0,
                                    credential_level: str = "global_bot",
+                                   reason: str = "",
+                                   bot_username: str = "",
+                                   retryable: bool = False,
+                                   upstream_status: int = 0,
+                                   suggested_action: str = "",
+                                   detail: str = "",
                                    mark=None) -> None:
     from fastapi import HTTPException
     from src.domains.mgmt.auth.audit import log_audit
+    reason = str(reason or step or "bot_permission_required")
+    if not retryable and (reason in ("invite_rate_limited", "invite_upstream_error")
+                          or reason.startswith("permission_probe_failed")):
+        retryable = True
+    action = str(suggested_action or _suggested_action_for_bot_reason(reason))
     try:
         log_audit("bot_permission_required", detail={
             "repo_key": repo_key, "provider": provider,
-            "step": step,
+            "step": step, "reason": reason,
+            "bot_username": str(bot_username or ""),
+            "retryable": bool(retryable),
+            "upstream_status": int(upstream_status or 0),
             "access_level": int(access_level or 0),
             "credential_level": credential_level,
             "agent_identity": "blocked"})
@@ -3106,12 +3152,19 @@ def _raise_bot_permission_required(repo_key: str, provider: str, step: str, *,
                      if credential_level in ("rc_bot", "repo_bot")
                      else "全局机器人已配置但凭据不可用")
         mark("bot_missing", "check_bot", _bot_text)
-    raise HTTPException(
-        status_code=409,
-        detail={"error_code": "bot_permission_required",
-                "host_status": "bot_missing",
-                "missing": ["bot"],
-                "step": step})
+    payload = {"error_code": "bot_permission_required",
+               "host_status": "bot_missing",
+               "missing": ["bot"],
+               "step": step,
+               "reason": reason,
+               "provider": provider,
+               "bot_username": str(bot_username or ""),
+               "retryable": bool(retryable),
+               "upstream_status": int(upstream_status or 0),
+               "suggested_action": action}
+    if detail:
+        payload["detail"] = str(detail)[:300]
+    raise HTTPException(status_code=409, detail=payload)
 
 
 def _ensure_bot_identity_for_hosting(repo_key: str, owner: str, repo_name: str,
@@ -3130,7 +3183,12 @@ def _ensure_bot_identity_for_hosting(repo_key: str, owner: str, repo_name: str,
         _raise_bot_permission_required(
             repo_key, provider, _step,
             access_level=int(out.get("access_level") or 0),
-            credential_level=credential_level)
+            credential_level=credential_level,
+            reason=str(out.get("reason") or _step),
+            bot_username=global_bot_username,
+            retryable=bool(out.get("retryable")),
+            upstream_status=int(out.get("upstream_status") or 0),
+            detail=str(out.get("detail") or ""))
     if persist:
         _persist_repo_bot_binding(repo_key, global_bot_username, global_bot_token)
     return {"bot_username": global_bot_username,
@@ -3447,7 +3505,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                             repo_key, provider,
                             str(_gh_bot_result.get("bot_status") or "verify"),
                             access_level=int(_gh_bot_result.get("access_level") or 0),
-                            credential_level="rc_bot")
+                            credential_level="rc_bot",
+                            reason=str(_gh_bot_result.get("reason") or _gh_bot_result.get("bot_status") or ""),
+                            bot_username=_gh_bot_username,
+                            retryable=bool(_gh_bot_result.get("retryable")),
+                            upstream_status=int(_gh_bot_result.get("upstream_status") or 0),
+                            detail=str(_gh_bot_result.get("detail") or ""))
             else:
                 _gh_state = str(_gh_rc_val.get("state") or "")
                 log.warning(f"host_repo GitHub: repo-level bot credential not usable "
@@ -3472,7 +3535,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         if _gh_bot_required and not (_gh_bot_token and _gh_bot_username):
             _raise_bot_permission_required(
                 repo_key, provider, "credentials_unavailable",
-                credential_level="global_bot", mark=_gh_mark)
+                credential_level="global_bot", mark=_gh_mark,
+                reason="credentials_unavailable",
+                bot_username=_gh_bot_username)
 
         _gh_use_path_b = not _gh_bot_token
         from src.domains.mgmt.user.db import (
@@ -3559,7 +3624,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                             repo_key, provider,
                             str(_bot_result.get("bot_status") or "verify"),
                             access_level=int(_bot_result.get("access_level") or 0),
-                            credential_level="global_bot")
+                            credential_level="global_bot",
+                            reason=str(_bot_result.get("reason") or _bot_result.get("bot_status") or ""),
+                            bot_username=_gh_bot_username,
+                            retryable=bool(_bot_result.get("retryable")),
+                            upstream_status=int(_bot_result.get("upstream_status") or 0),
+                            detail=str(_bot_result.get("detail") or ""))
                     _persist_repo_bot_binding(
                         repo_key, _gh_bot_username, _gh_bot_token)
                     _bot_result = {"bot_collaborator_needed": False,
@@ -3800,7 +3870,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                         repo_key, provider,
                         str(_wh_out.get("bot_status") or _wh_out.get("reason") or "verify"),
                         access_level=int(_wh_out.get("access_level") or 0),
-                        credential_level="global_bot")
+                        credential_level="global_bot",
+                        reason=str(_wh_out.get("reason") or _wh_out.get("bot_status") or ""),
+                        bot_username=global_bot_username,
+                        retryable=bool(_wh_out.get("retryable")),
+                        upstream_status=int(_wh_out.get("upstream_status") or 0),
+                        detail=str(_wh_out.get("detail") or ""))
 
     
     
@@ -3866,7 +3941,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         if not _bot_usable and _global_bot_required and not _global_bot_ready:
             _raise_bot_permission_required(
                 repo_key, provider, "credentials_unavailable",
-                credential_level="global_bot")
+                credential_level="global_bot",
+                reason="credentials_unavailable",
+                bot_username=global_bot_username)
         if not _bot_usable and _global_bot_ready and _owner_token:
             _mark("partial", "invite_bot", "")
             try:
@@ -3892,7 +3969,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _bot_usable = True
         if not _bot_usable and _global_bot_ready:
             _raise_bot_permission_required(
-                repo_key, provider, "owner_token", credential_level="global_bot")
+                repo_key, provider, "owner_token", credential_level="global_bot",
+                reason="owner_token", bot_username=global_bot_username)
         elif not _bot_usable:
             log.info(f"host: no global bot configured for {provider}; "
                      f"allow explicit owner identity for {owner}/{repo_name}")
@@ -4469,6 +4547,11 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                             str(_out.get("bot_status") or _out.get("reason") or "verify"),
                             access_level=int(_out.get("access_level") or 0),
                             credential_level="rc_bot",
+                            reason=str(_out.get("reason") or _out.get("bot_status") or ""),
+                            bot_username=_rc_user,
+                            retryable=bool(_out.get("retryable")),
+                            upstream_status=int(_out.get("upstream_status") or 0),
+                            detail=str(_out.get("detail") or ""),
                             mark=lambda *a, **k: _mark(
                                 "bot_missing", "check_rc_bot",
                                 "仓库机器人已配置但凭据不可用"))
@@ -4536,7 +4619,9 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     elif _global_bot_required and not _global_bot_ready:
         _raise_bot_permission_required(
             repo_key, _provider, "credentials_unavailable",
-            credential_level="global_bot", mark=_repair_mark)
+            credential_level="global_bot", mark=_repair_mark,
+            reason="credentials_unavailable",
+            bot_username=bot_username)
     elif _global_bot_ready:
         try:
             _ensure_bot_identity_for_hosting(

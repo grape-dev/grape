@@ -621,15 +621,15 @@ def add_collaborator(api_token: str, owner: str, repo: str, username: str,
         
         code = _extract_http_code(e)
         if code == 401:
-            err = "GitCode Token 已过期，请重新登录后再试"
+            err = "GitCode Token 已过期，请重新登录后再试（HTTP 401）"
         elif code == 403:
-            err = "无权限操作，请确认你是仓库管理员"
+            err = "无权限操作，请确认你是仓库管理员（HTTP 403）"
         elif code == 404:
-            err = f"仓库 {owner}/{repo} 不存在"
+            err = f"仓库 {owner}/{repo} 不存在（HTTP 404）"
         elif code in (500, 502, 503, 504):
-            err = "GitCode 服务暂时不可用，请稍后重试"
+            err = f"GitCode 服务暂时不可用，请稍后重试（HTTP {code}）"
         elif code == 429:
-            err = "GitCode API 调用过于频繁，请稍后重试"
+            err = "GitCode API 调用过于频繁，请稍后重试（HTTP 429）"
         else:
             err = f"邀请失败（HTTP {code}）" if code else f"邀请失败: {e}"
         log.warning(f"add_collaborator failed: {e}")
@@ -733,6 +733,67 @@ def _extract_http_code(err: Exception) -> int:
     import re
     m = re.search(r"\((\d{3})\)", str(err))
     return int(m.group(1)) if m else 0
+
+
+def _invite_http_status(err_or_text) -> int:
+    if isinstance(err_or_text, Exception):
+        code = _extract_http_code(err_or_text)
+        if code:
+            return code
+        text = str(err_or_text)
+        if type(err_or_text).__name__ == "_RateLimitedError":
+            return 429
+    else:
+        text = str(err_or_text or "")
+    import re
+    m = re.search(r"(?:HTTP\s*|\(\s*|（\s*)(\d{3})", text)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\b([45]\d{2})\b", text)
+    if m:
+        return int(m.group(1))
+    low = text.lower()
+    if ("无权限" in text or "请确认你是仓库管理员" in text
+            or "permission denied" in low or "forbidden" in low
+            or "not allowed" in low):
+        return 403
+    if "不存在" in text or "not found" in low or "does not exist" in low:
+        return 404
+    if ("频繁" in text or "rate limit" in low
+            or "too many" in low or "rate_limited" in low):
+        return 429
+    if ("暂时不可用" in text or "temporarily unavailable" in low
+            or "service unavailable" in low):
+        return 503
+    if isinstance(err_or_text, (TimeoutError, ConnectionError)):
+        return 503
+    return 0
+
+
+_NETWORK_FAILURE_MARKERS = (
+    "cannot reach", "timed out", "timeout", "connection", "network",
+    "name or service not known", "temporary failure in name resolution",
+    "连接",
+)
+
+
+def _classify_invite_failure(status: int, detail: str, exc=None):
+    text = str(detail or "")
+    low = text.lower()
+    if (status == 403 or "无权限" in text or "permission denied" in low
+            or "forbidden" in low or "not allowed" in low):
+        return "invite_permission_denied", False
+    if status == 404 or "不存在" in text or "not found" in low or "does not exist" in low:
+        return "invite_not_found", False
+    if status == 422:
+        return "invite_invalid", False
+    if (status == 429 or "频繁" in text or "rate limit" in low
+            or "too many" in low or "rate_limited" in low):
+        return "invite_rate_limited", True
+    if (status >= 500 or isinstance(exc, (TimeoutError, ConnectionError))
+            or any(marker in low for marker in _NETWORK_FAILURE_MARKERS)):
+        return "invite_upstream_error", True
+    return "invite_failed", False
 
 
 _RETRYABLE_CODES = {429, 500, 502, 503, 504}
@@ -4095,15 +4156,20 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
                                 owner_token: str, accept_fn=None) -> dict:
     """owner 令牌邀请 bot → 接受邀请 → 复核 Maintainer（>=40 或 GitHub maintain/admin）。"""
     out = {"ok": False, "bot_status": "not_configured",
-           "access_level": 0, "reason": ""}
+           "access_level": 0, "reason": "", "upstream_status": 0,
+           "retryable": False, "detail": ""}
     if not bot_token or not bot_username or not owner_token:
         out["reason"] = "missing_credentials"
         return out
 
+    _probe_error = {"status": 0, "detail": ""}
+
     def _has_maintainer() -> tuple[bool, int, str]:
+        _probe_error.update(status=0, detail="")
         try:
             perm = vcs_user_permission(provider, bot_token, owner, repo, bot_username)
         except Exception as e:
+            _probe_error.update(status=_invite_http_status(e), detail=str(e))
             return False, 0, f"permission_probe_failed:{type(e).__name__}"
         if not isinstance(perm, dict):
             return False, 0, "permission_unverifiable"
@@ -4116,12 +4182,18 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
             or role in ("admin", "maintain", "maintainer")
         return ok, level, ""
 
+    def _set_probe_failure(level: int, probe_reason: str) -> None:
+        out.update(bot_status="error", reason=probe_reason, access_level=level,
+                   retryable=True,
+                   upstream_status=int(_probe_error.get("status") or 0),
+                   detail=str(_probe_error.get("detail") or ""))
+
     ok, level, probe_reason = _has_maintainer()
     if ok:
         out.update(ok=True, bot_status="ok", access_level=level)
         return out
     if probe_reason.startswith("permission_probe_failed:"):
-        out.update(bot_status="error", reason=probe_reason)
+        _set_probe_failure(level, probe_reason)
         return out
 
     _add = None
@@ -4130,6 +4202,9 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
     except Exception:
         _add = None
     _perm = invite_permission_for(provider)
+    invite_exc = None
+    invite_detail = ""
+    invite_status = 0
     try:
         if _add is not None:
             _res = _add(owner_token, owner, repo, bot_username, _perm)
@@ -4143,10 +4218,23 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
         except Exception as e:
             log.warning(f"ensure_bot_maintainer: invite failed ({provider}): {type(e).__name__}")
             _res = False
+            invite_exc = e
     except Exception as e:
         log.warning(f"ensure_bot_maintainer: invite failed ({provider}): {type(e).__name__}")
         _res = False
-    invite_ok = _res[0] if isinstance(_res, tuple) else bool(_res)
+        invite_exc = e
+    if isinstance(_res, tuple):
+        invite_ok = bool(_res[0]) if _res else False
+        if len(_res) > 1 and not invite_ok:
+            invite_detail = str(_res[1] or "")
+    else:
+        invite_ok = bool(_res)
+    if invite_exc is not None:
+        invite_status = _invite_http_status(invite_exc)
+        if not invite_detail:
+            invite_detail = str(invite_exc)
+    elif not invite_ok:
+        invite_status = _invite_http_status(invite_detail)
     if invite_ok:
         if callable(accept_fn):
             try:
@@ -4156,22 +4244,51 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
         else:
             _accepted = accept_bot_invite(provider, bot_token, owner, repo)
         if not _accepted:
-            ok, level, _ = _has_maintainer()
-            if not ok:
-                out.update(bot_status="accept_failed", reason="accept_failed",
-                           access_level=level)
+            ok, level, probe_reason = _has_maintainer()
+            if ok:
+                out.update(ok=True, bot_status="ok", access_level=level)
                 return out
-            out.update(ok=True, bot_status="ok", access_level=level)
+            if probe_reason.startswith("permission_probe_failed:"):
+                _set_probe_failure(level, probe_reason)
+                return out
+            out.update(bot_status="accept_failed", reason="accept_failed",
+                       access_level=level)
             return out
+    else:
+        _accepted_pending = False
+        try:
+            _accepted_pending = bool(
+                accept_invite_for_repo(bot_token, owner, repo, provider))
+        except Exception:
+            _accepted_pending = False
+        if _accepted_pending:
+            ok, level, probe_reason = _has_maintainer()
+            if ok:
+                out.update(ok=True, bot_status="ok", access_level=level)
+                return out
+            if probe_reason.startswith("permission_probe_failed:"):
+                _set_probe_failure(level, probe_reason)
+                return out
+        reason, retryable = _classify_invite_failure(
+            invite_status, invite_detail, invite_exc)
+        out.update(bot_status="invite_failed", access_level=level,
+                   reason=reason, retryable=retryable,
+                   upstream_status=invite_status or 0, detail=invite_detail)
+        return out
     ok, level, probe_reason = _has_maintainer()
     if ok:
         out.update(ok=True, bot_status="ok", access_level=level)
+    elif probe_reason.startswith("permission_probe_failed:"):
+        _set_probe_failure(level, probe_reason)
     elif invite_ok:
         out.update(bot_status="insufficient_permission",
                    access_level=level, reason="insufficient_permission")
     else:
+        reason, retryable = _classify_invite_failure(
+            invite_status, invite_detail, invite_exc)
         out.update(bot_status="invite_failed", access_level=level,
-                   reason="invite_failed")
+                   reason=reason, retryable=retryable,
+                   upstream_status=invite_status or 0, detail=invite_detail)
     return out
 
 
@@ -4200,9 +4317,13 @@ def repair_path_b_repo_identity(provider: str, repo_row: dict, bot_token: str,
                                 bot_username, host_token)
     if not out.get("ok"):
         reason = str(out.get("reason") or out.get("bot_status") or "bot_permission_required")
-        if reason not in ("host_token_missing",):
-            reason = "bot_permission_required"
-        return {"ok": False, "reason": reason}
+        if reason == "host_token_missing":
+            return {"ok": False, "reason": "host_token_missing"}
+        return {"ok": False, "reason": reason,
+                "bot_status": str(out.get("bot_status") or ""),
+                "retryable": bool(out.get("retryable")),
+                "upstream_status": int(out.get("upstream_status") or 0),
+                "detail": str(out.get("detail") or "")}
     if callable(persist_cb):
         persisted = persist_cb(provider, repo_row, host_token)
         if isinstance(persisted, str) and persisted:
