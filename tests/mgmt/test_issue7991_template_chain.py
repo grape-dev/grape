@@ -546,3 +546,31 @@ def test_probe_sweep_schedules_pending_ready_template():
             assert int(c.fetchone()[0] or 0) == 1
     finally:
         _cleanup(pid, cid)
+
+
+def test_probe_sweep_schedules_partial_ready_template():
+    """partial probe results trigger follow-up probe scheduling."""
+    from src.domains.mgmt import public
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (new_row_uid(), "tpl-partial", pid, "ref-partial", 1, "worker-report",
+                 "published", "user", "partial", "ready", NOW, NOW))
+            db.commit()
+        res = public.schedule_sandbox_template_probe_jobs(pid)
+        assert res["scheduled"] == 1, res
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
+                      "WHERE provider_id=? AND job_type='probe'", (pid,))
+            assert int(c.fetchone()[0] or 0) == 1
+    finally:
+        _cleanup(pid, cid)

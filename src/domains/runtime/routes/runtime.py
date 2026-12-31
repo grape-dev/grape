@@ -7013,6 +7013,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
         _tpl_updated = 0
         _now_tpl = datetime.now(timezone.utc).isoformat()
         _eng_map: dict = {}
+        _eng_inconclusive_map: dict = {}
         for te in (body.template_engines or []):
             if not isinstance(te, dict):
                 continue
@@ -7020,12 +7021,16 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             if not _te_tid:
                 continue
             _names = []
+            _inc_names = []
             for eng in (te.get("engines") or []):
                 if isinstance(eng, dict):
                     _en = str(eng.get("engine") or "").strip()
                     if _en:
                         _names.append(_en)
+                        if eng.get("inconclusive") is True:
+                            _inc_names.append(_en)
             _eng_map[_te_tid] = _names
+            _eng_inconclusive_map[_te_tid] = _inc_names
         for t in (body.templates or []):
             if not isinstance(t, dict):
                 continue
@@ -7053,22 +7058,30 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             else:
                 _tpl_updated += 1
             _probe_done = _tid in _eng_map
+            _probe_inc = _eng_inconclusive_map.get(_tid) or []
+            _probe_partial = bool(_probe_inc)
             _mg_pub_tpl.update_sandbox_template_scan(
                 pid, _tid, name=t.get("alias") or "",
                 description=t.get("description") or "", now=_now_tpl,
-                probe_done=_probe_done, probe_ok=_probe_done,
+                probe_done=_probe_done,
+                probe_ok=bool(_probe_done and not _probe_partial),
+                probe_status=("partial" if _probe_partial
+                              else ("ok" if _probe_done else "failed")),
                 engines=_eng_map.get(_tid) or [],
+                probe_error=(f"probe partial: inconclusive engines {', '.join(_probe_inc)}"
+                             if _probe_partial else ""),
                 source=_tpl_source, visibility=_tpl_visibility)
             _tpl_upserted += 1
         _now_iso = datetime.now(timezone.utc).isoformat()
         _probe_engines_seen: set[str] = set()
+        _probe_any_partial = any(bool(v) for v in _eng_inconclusive_map.values())
         for te in (body.template_engines or []):
             if not isinstance(te, dict):
                 continue
             for eng in (te.get("engines") or []):
                 if isinstance(eng, dict):
                     _et_seen = (eng.get("engine") or "").strip()
-                    if _et_seen:
+                    if _et_seen and eng.get("inconclusive") is not True:
                         _probe_engines_seen.add(_et_seen)
         if _probe_engines_seen:
             _ph = ",".join(["?"] * len(_probe_engines_seen))
@@ -7079,7 +7092,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 f"AND engine_type IN ({_ph})",
                 (_now_iso, str(pid), *sorted(_probe_engines_seen)))
         _engines_bound = 0
-        if _user_provisioning and _probe_engines_seen:
+        if _user_provisioning and _probe_engines_seen and not _probe_any_partial:
             c.execute(
                 "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
                 "probe_ok_streak=COALESCE(probe_ok_streak,0)+1 "
