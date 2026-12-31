@@ -237,9 +237,9 @@ def test_gitcode_checks_upstream_403_passthrough(monkeypatch, _client):
 
 
 def test_gitcode_checks_scan_pagination(monkeypatch, _client):
-    page1 = {"total_count": 120, "workflow_runs": [_run(i, "wf", "RUNNING", head_sha=OTHER_SHA)
+    page1 = {"total_count": 101, "workflow_runs": [_run(i, "wf", "RUNNING", head_sha=OTHER_SHA)
                                                    for i in range(1, 101)]}
-    page2 = {"total_count": 120, "workflow_runs": [_run(101, "CI", "COMPLETED")]}
+    page2 = {"total_count": 101, "workflow_runs": [_run(101, "CI", "COMPLETED")]}
     runs = {1: page1, 2: page2}
     jobs = {101: {"total_count": 1, "jobs": [{"id": "j1", "name": "build", "status": "COMPLETED"}]}}
     calls = _gitcode_actions_mock(monkeypatch, runs, jobs)
