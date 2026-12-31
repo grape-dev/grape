@@ -269,9 +269,9 @@ def _fetch_peer_version(url: str, token: str = "") -> str:
             payload = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         raise PublishError(f"peer version fetch failed url={url}: {exc}") from exc
-    if not isinstance(payload, dict) or not str(payload.get("version") or "").strip():
-        raise PublishError(f"peer version missing url={url}")
-    return wp.normalize_worker_version(str(payload.get("version")))
+    if not isinstance(payload, dict) or not str(payload.get("code_version") or "").strip():
+        raise PublishError(f"peer code_version missing url={url}")
+    return wp.normalize_worker_version(str(payload.get("code_version")))
 
 
 def _verify_peers(local_normalized: str) -> list[str]:
@@ -405,7 +405,6 @@ def _publish_obs(args, source_version: str, normalized_version: str,
         wpo.put_file(cfg, client, key, pkg)
         readback_sha, readback_size = _download_hash(cfg, client, key)
         if readback_sha != sha or readback_size != size:
-            wpo.delete_object(cfg, client, key)
             raise PublishError(
                 f"upload verification failed key={key} local_sha={sha} "
                 f"remote_sha={readback_sha} local_size={size} remote_size={readback_size}")
