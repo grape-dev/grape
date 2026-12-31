@@ -93,7 +93,7 @@ def test_update_due_on_only_backfills_title_and_keeps_other_fields(monkeypatch):
     patches = [c for c in calls if c["method"] == "PATCH"]
     assert len(patches) == 1
     payload = patches[0]["payload"]
-    assert payload == {"title": "weekly-11", "due_on": "2026-11-30"}, payload
+    assert payload == {"title": "weekly-11", "due_on": "2026-11-30", "state": "open"}, payload
     assert out["title"] == "weekly-11"
     assert out["description"] == "keep me"
     assert out["due_on"] == "2026-11-30"
@@ -109,7 +109,7 @@ def test_update_title_only_backfills_required_due_on(monkeypatch):
         gra.MilestoneUpdateBody(title="weekly-11-renamed"),
         user=_USER, p="gitcode")
     payload = [c for c in calls if c["method"] == "PATCH"][0]["payload"]
-    assert payload == {"title": "weekly-11-renamed", "due_on": "2026-11-01"}
+    assert payload == {"title": "weekly-11-renamed", "due_on": "2026-11-01", "state": "open"}
 
 
 def test_update_title_backfill_empty_fails_readable_without_patch(monkeypatch):
