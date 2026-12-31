@@ -441,3 +441,30 @@ def test_upsert_keeps_excluded_engine_row_offline(local_db, monkeypatch):
     names = {r[0] for r in c.execute(
         "SELECT name FROM agent_runtimes WHERE host_name='host-a'").fetchall()}
     assert {"cursor", "codex", "opencode"} <= names
+
+
+def test_upsert_empty_snapshot_keeps_non_excluded_rows(local_db, monkeypatch):
+    from src.domains.runtime import public as rt
+    import datetime as _dt
+
+    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    c = local_db
+    c.execute(
+        "INSERT INTO agent_runtimes (name, display_name, credential_id, scope, owner_id, "
+        "status, healthy, installed, host_name, last_seen_at, updated_at) "
+        "VALUES ('cursor','Cursor',0,'global','','online',1,1,'host-a',?,?)",
+        (now, now))
+    c.execute(
+        "INSERT INTO agent_runtimes (name, display_name, credential_id, scope, owner_id, "
+        "status, healthy, installed, host_name, last_seen_at, updated_at) "
+        "VALUES ('opencode','OpenCode',0,'global','','online',1,1,'host-a',?,?)",
+        (now, now))
+    c.commit()
+    _set_env(monkeypatch, "cursor")
+
+    out = rt.upsert_local_runtimes([], "global", "", "host-a", now)
+
+    remaining = {r[0] for r in c.execute(
+        "SELECT name FROM agent_runtimes WHERE host_name='host-a'").fetchall()}
+    assert remaining == {"cursor", "opencode"}
+    assert out.get("pruned", 0) == 0

@@ -2379,7 +2379,6 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                 f"AND lower(name) IN ({_ph_ex})",
                 ("engine excluded by RUNTIME_EXCLUDE_ENGINES", now_iso,
                  scope, owner_id, host_name, *_excluded_names))
-            names.extend(_excluded_names)
         for a in agents or []:
             name = (a.get("name") or "").strip().lower()
             if not name:
@@ -2526,12 +2525,13 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
             out["ids"][name] = rid
 
         if names:
-            ph = ",".join(["?"] * len(names))
+            keep_names = list(dict.fromkeys([*names, *_excluded_names]))
+            ph = ",".join(["?"] * len(keep_names))
             try:
                 _stale_ids = [r[0] for r in c.execute(
                     f"SELECT id FROM agent_runtimes WHERE scope=? AND owner_id=? AND credential_id=0 "
                     f"AND host_name=? AND lower(name) NOT IN ({ph})",
-                    (scope, owner_id, host_name, *names)).fetchall()]
+                    (scope, owner_id, host_name, *keep_names)).fetchall()]
                 if _stale_ids:
                     reconcile_for_caller(c, _stale_ids, 0, reason="refresh stale engines",
                                          commit=False)
@@ -2539,7 +2539,7 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                 log.warning(f"upsert_local_runtimes stale-cleanup rebind skipped: {_se}")
             c.execute(f"DELETE FROM agent_runtimes WHERE scope=? AND owner_id=? AND credential_id=0 "
                       f"AND host_name=? AND lower(name) NOT IN ({ph})",
-                      (scope, owner_id, host_name, *names))
+                      (scope, owner_id, host_name, *keep_names))
             out["pruned"] = int(c.rowcount or 0)
         try:
             _dup_rows = c.execute(

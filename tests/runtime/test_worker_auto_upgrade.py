@@ -637,17 +637,35 @@ class TestUpgradeInstallTimeout:
         append = text.find("$preservedKeys += $line", start)
         assert append != -1, "$preservedKeys loop should collect matched lines"
         block = text[start:append]
-        patterns = re.findall(r"-match\s+'([^']+)'", block)
-        assert patterns, "$preservedKeys filter should use -match patterns"
-        compiled = [re.compile(p, re.IGNORECASE) for p in patterns]
+        var_defs = dict(re.findall(r"\$(\w+)\s*=\s*'([^']+)'", block))
+        cond = re.search(r"if\s*\(([^)]*-match[^)]*)\)\s*\{", block)
+        assert cond, "$preservedKeys filter should be a -match condition"
+        rules = []
+        for raw_clause in cond.group(1).split("-and"):
+            clause = raw_clause.strip()
+            m = re.match(r"^\$line\s+-(not)?match\s+(?:'([^']+)'|\$(\w+))$", clause)
+            assert m, f"unexpected clause in $preservedKeys filter: {clause}"
+            negate, literal, var = m.groups()
+            pattern = literal if literal is not None else var_defs.get(var)
+            assert pattern, f"unresolved pattern variable in $preservedKeys filter: {var}"
+            rules.append((bool(negate), re.compile(pattern, re.IGNORECASE)))
 
         def preserved(line):
-            return any(p.search(line) for p in compiled)
+            for negate, pattern in rules:
+                if (pattern.search(line) is not None) == negate:
+                    return False
+            return True
 
         assert preserved("RUNTIME_UPGRADE_INSTALL_TIMEOUT=1800")
         assert preserved("RUNTIME_UPGRADE_INSTALL_TIMEOUT=60")
         assert preserved("HERMES_CUSTOM_API_TOKEN=abc")
-        # managed / unrelated keys must still be rewritten by the installer
-        assert not preserved("RUNTIME_UPGRADE_BACKOFF_BASE=60")
-        assert not preserved("RUNTIME_UPGRADE_INSTALL_TIMEOUT_EXTRA=1")
+        assert preserved("RUNTIME_UPGRADE_BACKOFF_BASE=60")
+        assert preserved("RUNTIME_UPGRADE_INSTALL_TIMEOUT_EXTRA=1")
+        assert preserved("RUNTIME_EXCLUDE_ENGINES=cursor")
         assert not preserved("GRAPE_WORKER_CONFIG_DIR=/opt/worker")
+        assert not preserved("RUNTIME_TOKEN=rta_abc")
+        assert not preserved("RUNTIME_MAX_CONCURRENT_SOURCE=derived")
+        assert not preserved("JWT_SECRET=topsecret")
+        assert not preserved("export JWT_SECRET=topsecret")
+        assert not preserved("# comment line")
+        assert not preserved("RUNTIME_EXCLUDE_ENGINES cursor")
