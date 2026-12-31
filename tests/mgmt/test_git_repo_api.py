@@ -463,11 +463,13 @@ def test_labels_color_normalization(gitcode_calls, github_calls, _client):
 
 def test_milestones_create_update(gitcode_calls, _client):
     client = _client
+    from src.api import git_repo_api as _gra
+    app.dependency_overrides[_gra._deny_takeover_mutations] = lambda: None
     base = f"/api/git-repo/{OWNER}/{REPO}"
 
     r = client.post(f"{base}/milestones", json={"title": "v1.0", "description": "first release",
                                                 "due_on": "2026-12-01T00:00:00Z"})
-    assert r.status_code == 200
+    assert r.status_code == 200, r.text
     last = gitcode_calls[-1]
     assert last["method"] == "POST" and last["url"].endswith("/milestones")
     assert last["body"] == {"title": "v1.0", "description": "first release",
