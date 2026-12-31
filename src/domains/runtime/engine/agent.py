@@ -782,7 +782,7 @@ def _format_no_done_event_message(result) -> str:
 def _failure_stderr_hint(result) -> str:
     if not isinstance(result, dict):
         return ""
-    _text = str(result.get("stderr") or "").strip()
+    _text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(result.get("stderr") or "")).strip()
     if not _text:
         return ""
     try:
@@ -7098,7 +7098,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             elif _exit != 0 and not _text:
                                 _stderr_hint = _failure_stderr_hint(_result)
                                 _msg = f"engine exit_code={_exit}, errors: {'; '.join(_errs[:3])}"
-                                if not _errs and _stderr_hint:
+                                if _stderr_hint and _stderr_hint not in _msg:
                                     _msg += f" | stderr: {_stderr_hint}"
                                 elif not _errs:
                                     _msg += " (engine reported no error details; check worker logs)"
