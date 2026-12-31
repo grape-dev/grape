@@ -1655,10 +1655,8 @@ def _probe_first_window_plan(window: float | None = None, base: float | None = N
 
 def _probe_engines_first_window(engines, reason: str = "install", window: float | None = None,
                                 probe_fn=None, sleep_fn=None, now_fn=None) -> dict:
-    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
-    engines = [e for e in (engines or [])
-               if isinstance(e, dict)
-               and not is_engine_excluded(e.get("name"), entry="worker_first_window")]
+    from src.domains.runtime.engine.engine_exclude import filter_excluded
+    engines = filter_excluded(engines, entry="worker_first_window")
     _w = _PROBE_FIRST_WINDOW if window is None else window
     _probe = probe_fn or (lambda eng: _probe_engine_worker(eng["name"], eng.get("cli_path", "")))
     _sleep = sleep_fn or _time_mod.sleep
@@ -1736,11 +1734,10 @@ def _start_first_probe_window(engines, reason: str = "install"):
 
 
 def _new_engines(prev_installed, installed) -> list:
-    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
+    from src.domains.runtime.engine.engine_exclude import filter_excluded
     _prev = {e.get("name") for e in (prev_installed or []) if e.get("name")}
-    return [e for e in (installed or []) if e.get("name") and e.get("installed")
-            and not is_engine_excluded(e.get("name"), entry="worker_new_engines")
-            and e.get("name") not in _prev]
+    return [e for e in filter_excluded(installed, entry="worker_new_engines")
+            if e.get("name") and e.get("installed") and e.get("name") not in _prev]
 
 
 def _probe_after_reregister(prev_installed, installed):
@@ -1760,13 +1757,12 @@ def _probe_after_reregister(prev_installed, installed):
 def _scan_installed_cheap() -> list:
     from src.domains.runtime.engine.registry import discover_runtimes
     from src.domains.runtime.agents.executor import local_discovery_bypass
-    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
+    from src.domains.runtime.engine.engine_exclude import filter_excluded
     with local_discovery_bypass():
         rows = discover_runtimes() or []
     return [{"name": r.get("name"), "installed": bool(r.get("installed")),
              "cli_path": r.get("cli_path") or ""}
-            for r in rows if r.get("name")
-            and not is_engine_excluded(r.get("name"), entry="worker_cheap_scan")]
+            for r in filter_excluded(rows, entry="worker_cheap_scan") if r.get("name")]
 
 
 def _is_cloud_worker_mode() -> bool:
@@ -2111,9 +2107,8 @@ def _handle_tags_probe_result(reporter, rid, reason: str, engine_name: str = "")
 
 def _worker_probe_once(deadline=None):
     try:
-        from src.domains.runtime.engine.engine_exclude import is_engine_excluded
-        engines = [e for e in (_discover_local_runtimes() or [])
-                   if not is_engine_excluded(e.get("name"), entry="worker_probe_once")]
+        from src.domains.runtime.engine.engine_exclude import filter_excluded
+        engines = filter_excluded(_discover_local_runtimes(), entry="worker_probe_once")
         for eng in engines:
             if not eng.get("installed"):
                 _skip = {"status": "skip", "latency": 0,
@@ -2154,10 +2149,8 @@ def _worker_probe_once(deadline=None):
 
 
 def _probe_after_registration(installed, deadline=None) -> list:
-    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
-    installed = [e for e in (installed or [])
-                 if isinstance(e, dict)
-                 and not is_engine_excluded(e.get("name"), entry="worker_after_registration")]
+    from src.domains.runtime.engine.engine_exclude import filter_excluded
+    installed = filter_excluded(installed, entry="worker_after_registration")
     try:
         if deadline is None:
             _worker_probe_once()
@@ -2195,12 +2188,11 @@ def _iso_epoch_seconds(value) -> float | None:
 
 
 def _mark_unprobed_engines_failed(installed, round_started_iso: str) -> None:
-    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
+    from src.domains.runtime.engine.engine_exclude import filter_excluded
     _now = _datetime.datetime.now(_datetime.timezone.utc).isoformat() + "Z"
     _round_epoch = _iso_epoch_seconds(round_started_iso)
-    for eng in (installed or []):
-        if not eng.get("installed") or is_engine_excluded(
-                eng.get("name"), entry="worker_unprobed"):
+    for eng in filter_excluded(installed, entry="worker_unprobed"):
+        if not eng.get("installed"):
             continue
         _name = eng.get("name")
         with _worker_probe_lock:
@@ -2243,12 +2235,11 @@ async def _run_registration_probe(installed, budget: float | None = None) -> Non
 
 def _worker_probe_loop():
     global _worker_probe_started
-    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
+    from src.domains.runtime.engine.engine_exclude import filter_excluded
     while True:
         _time_mod.sleep(_PROBE_INTERVAL)
         try:
-            engines = [e for e in (_discover_local_runtimes() or [])
-                       if not is_engine_excluded(e.get("name"), entry="worker_probe_loop")]
+            engines = filter_excluded(_discover_local_runtimes(), entry="worker_probe_loop")
             for eng in engines:
                 if not eng.get("installed"):
                     _skip = {"status": "skip", "latency": 0,
@@ -2962,13 +2953,11 @@ def _discover_local_runtimes_impl() -> list[dict]:
     from src.domains.runtime.agents.executor import local_discovery_bypass
     from src.domains.runtime.engine.acp_bootstrap import _ensure_hermes_acp
     from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
-    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
+    from src.domains.runtime.engine.engine_exclude import filter_excluded
     out = []
     with local_discovery_bypass():
         rows = discover_runtimes() or []
-    for r in rows:
-        if is_engine_excluded(r.get("name"), entry="worker_discover"):
-            continue
+    for r in filter_excluded(rows, entry="worker_discover"):
         version = ""
         healthy = False
         cli = r.get("cli_path") or ""
@@ -6261,11 +6250,10 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
             installed = [r for r in _discovered if r.get("installed")]
             _register_payload = _discovered
         _installed_now = [r for r in (installed or []) if r.get("installed")]
-        from src.domains.runtime.engine.engine_exclude import is_engine_excluded
+        from src.domains.runtime.engine.engine_exclude import filter_excluded
         _prev_installed_count = sum(
-            1 for r in (prev_installed or [])
-            if r.get("installed")
-            and not is_engine_excluded(r.get("name"), entry="reregister_snapshot"))
+            1 for r in filter_excluded(prev_installed, entry="reregister_snapshot")
+            if r.get("installed"))
         if _discovered is not None and not _discovered and _prev_installed_count >= 1:
             log.warning("re-scan returned nothing while snapshot had "
                         f"{_prev_installed_count} installed engine(s); keeping snapshot "

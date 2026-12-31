@@ -1100,16 +1100,18 @@ if ($cliCheck.Ok) {
 # [配置目录实例化] 不做共享→实例的迁移（错误配置也会被
 # 带过来）；保证的是「重写不丢键」：自定义键（HERMES_CUSTOM_* 等）由下方
 # $preservedKeys 从实例 EnvFile 保留；全新首装（实例文件不存在）本就无键可保。
-# 保留已有 HERMES_CUSTOM_* 等 API key；脚本自管键（GRAPE_WORKER_CONFIG_DIR 等
-# RUNTIME_*/CLOUD_WORKER_*/自管开关）不保留——受管块重写，旧值不反向覆盖。
+# 保留已有 HERMES_CUSTOM_* 等自定义键；受管键（$managedKeyPattern 列出、由
+# 模板重写的键）不保留——受管块重写，旧值不反向覆盖；旧文件里的 JWT_SECRET
+# 属服务器密钥，按与 install-worker.sh 同口径剔除，不留在 worker 配置副本中。
 $preservedKeys = @()
+$refusedKeyPattern = '^(export\s+)?JWT_SECRET='
 if (Test-Path $EnvFile) {
     $lines = Get-Content $EnvFile -ErrorAction SilentlyContinue
-    $managedKeyPattern = '^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|GRAPE_WORKER_CONFIG_DIR)='
+    $managedKeyPattern = '^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_MAX_CONCURRENT_SOURCE|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|GRAPE_WORKER_CONFIG_DIR)='
     foreach ($line in $lines) {
         # Issue #8285：RUNTIME_UPGRADE_INSTALL_TIMEOUT 是运维调参键（不在受管块内），
         # 升级时必须随文件保留——否则大包升级会退回默认 600s，下次升级再次被 kill。
-        if ($line -match '^[A-Za-z_][A-Za-z0-9_]*=' -and $line -notmatch $managedKeyPattern) {
+        if ($line -match '^[A-Za-z_][A-Za-z0-9_]*=' -and $line -notmatch $managedKeyPattern -and $line -notmatch $refusedKeyPattern) {
             $preservedKeys += $line
         }
     }

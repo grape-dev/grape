@@ -35,6 +35,9 @@ except Exception as _e:  # noqa: BLE001
 _last_logged_raw: str | None = None
 
 
+_DESCRIPTOR_LOAD_ERRORS = (ImportError, AttributeError, KeyError, OSError, TypeError, ValueError)
+
+
 def _norm_token(token: str) -> str:
     raw = (token or "").strip().lower()
     if not raw:
@@ -42,7 +45,9 @@ def _norm_token(token: str) -> str:
     try:
         from src.domains.runtime.engine.instances import canonical_engine_exact
         canonical = canonical_engine_exact(raw)
-    except Exception:
+    except _DESCRIPTOR_LOAD_ERRORS as _e:
+        log.warning("engine exclude canonical normalization failed, using raw token: %s: %s",
+                    type(_e).__name__, _e)
         canonical = ""
     return canonical or raw
 
@@ -53,7 +58,9 @@ def _expand_cli_closure(tokens: set[str]) -> frozenset[str]:
     try:
         from src.domains.runtime.engine.descriptor import get_registry
         dmap = get_registry().discover_map()
-    except Exception:
+    except _DESCRIPTOR_LOAD_ERRORS as _e:
+        log.warning("engine exclude CLI closure unavailable, using explicit tokens: %s: %s",
+                    type(_e).__name__, _e)
         return frozenset(names)
     cli_of: dict[str, str] = {}
     for canonical, info in (dmap or {}).items():
@@ -98,6 +105,11 @@ def _record_exclusion(entry: str, engine_name: str) -> None:
               entry, engine_name)
     _obs_counter_mod.increment(
         _exclude_total, entry=entry or "unknown", engine=engine_name or "unknown")
+
+
+def filter_excluded(rows, entry: str = "check", key: str = "name") -> list:
+    return [r for r in (rows or [])
+            if isinstance(r, dict) and not is_engine_excluded(r.get(key), entry=entry)]
 
 
 def is_engine_excluded(engine_name: str | None, entry: str = "check") -> bool:

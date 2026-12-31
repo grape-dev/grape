@@ -320,18 +320,31 @@ def test_install_worker_ps1_template_and_preservation():
     assert not re.search(managed_re, "RUNTIME_EXCLUDE_ENGINES=cursor,codearts")
     assert not re.search(managed_re, "HERMES_CUSTOM_API_DEEPSEEK_COM_API_KEY=xxx")
     assert re.search(managed_re, "RUNTIME_TOKEN=abc")
-    # Managed keys must be exactly the keys ps1 rewrites: keys the template never
-    # writes (CLOUD_WORKER_*, sandbox/root switches) must survive reinstall.
     m2 = re.search(r"\^\(([^)]+)\)=", managed_re)
     assert m2, "managedKeyPattern 缺少分组"
     keys = set(m2.group(1).split("|"))
     env_block = re.search(r'\$envContent = @"(.*?)"@', text, re.S)
     assert env_block, "install-worker.ps1 缺少 runtime.env 模板"
-    written = {m.group(1) for m in re.finditer(r"([A-Z][A-Z0-9_]*)=", env_block.group(1))}
+    template_lines = [ln for ln in env_block.group(1).splitlines()
+                      if not ln.strip().startswith("#")]
+    written = {m.group(1) for m in re.finditer(r"([A-Z][A-Z0-9_]*)=", "\n".join(template_lines))}
     assert {"RUNTIME_TOKEN", "GRAPE_WORKER_CONFIG_DIR"} <= written
-    assert keys <= written, f"managed but never rewritten: {sorted(keys - written)}"
+    assert keys == written, f"managed/written drift: managed-only={sorted(keys - written)} written-only={sorted(written - keys)}"
     assert {"CLOUD_WORKER_TOKEN", "GRAPESANDBOX_DISABLED_PLATFORMS",
             "GRAPE_ALLOW_ROOT_ENGINE"}.isdisjoint(keys)
+    refused = re.search(r"\$refusedKeyPattern = '([^']+)'", text)
+    assert refused, "install-worker.ps1 缺少 $refusedKeyPattern"
+    refused_re = refused.group(1)
+    assert re.search(refused_re, "JWT_SECRET=abc")
+    assert re.search(refused_re, "export JWT_SECRET=abc")
+    assert not re.search(refused_re, "RUNTIME_TOKEN=abc")
+    sh_text = (Path(__file__).resolve().parents[2] / "scripts" / "install-worker.sh").read_text(
+        encoding="utf-8")
+    sh_m = re.search(r"_MANAGED_KEYS_RE='\^\(([^)]+)\)='", sh_text)
+    assert sh_m, "install-worker.sh 缺少 _MANAGED_KEYS_RE 分组"
+    sh_keys = set(sh_m.group(1).split("|"))
+    assert keys <= sh_keys, f"ps1 managed keys missing from sh: {sorted(keys - sh_keys)}"
+    assert "JWT_SECRET=" in sh_text
 
 
 def test_start_worker_ps1_env_regex_accepts_exclude_key():

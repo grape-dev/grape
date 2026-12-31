@@ -2358,31 +2358,28 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
         # Issue #6651: excluded engines never appear in the probe snapshot, so
         # pruning on absence would physically delete their rows (and rebind
         # references via reconcile). Keep them and mark offline/installed=0.
-        try:
-            from src.domains.runtime.engine.engine_exclude import (excluded_engines,
-                                                                 is_engine_excluded)
-            _excluded_names = []
-            if excluded_engines():
-                _existing_names = [r[0] for r in c.execute(
-                    "SELECT DISTINCT name FROM agent_runtimes WHERE scope=? AND owner_id=? "
-                    "AND credential_id=0 AND host_name=?",
-                    (scope, owner_id, host_name)).fetchall()]
-                for _ename in _existing_names:
-                    _low = (_ename or "").strip().lower()
-                    if _low and is_engine_excluded(_low, entry="local_upsert"):
-                        _excluded_names.append(_low)
-            if _excluded_names:
-                _ph_ex = ",".join(["?"] * len(_excluded_names))
-                c.execute(
-                    f"UPDATE agent_runtimes SET status='offline', installed=0, healthy=0, "
-                    f"probe_status='failed', probe_error=?, updated_at=? "
-                    f"WHERE scope=? AND owner_id=? AND credential_id=0 AND host_name=? "
-                    f"AND lower(name) IN ({_ph_ex})",
-                    ("engine excluded by RUNTIME_EXCLUDE_ENGINES", now_iso,
-                     scope, owner_id, host_name, *_excluded_names))
-                names.extend(_excluded_names)
-        except Exception as _ee:
-            log.warning(f"upsert_local_runtimes excluded-engine keep skipped: {_ee}")
+        from src.domains.runtime.engine.engine_exclude import (excluded_engines,
+                                                              is_engine_excluded)
+        _excluded_names = []
+        if excluded_engines():
+            _existing_names = [r[0] for r in c.execute(
+                "SELECT DISTINCT name FROM agent_runtimes WHERE scope=? AND owner_id=? "
+                "AND credential_id=0 AND host_name=?",
+                (scope, owner_id, host_name)).fetchall()]
+            for _ename in _existing_names:
+                _low = (_ename or "").strip().lower()
+                if _low and is_engine_excluded(_low, entry="local_upsert"):
+                    _excluded_names.append(_low)
+        if _excluded_names:
+            _ph_ex = ",".join(["?"] * len(_excluded_names))
+            c.execute(
+                f"UPDATE agent_runtimes SET status='offline', installed=0, healthy=0, "
+                f"probe_status='failed', probe_error=?, updated_at=? "
+                f"WHERE scope=? AND owner_id=? AND credential_id=0 AND host_name=? "
+                f"AND lower(name) IN ({_ph_ex})",
+                ("engine excluded by RUNTIME_EXCLUDE_ENGINES", now_iso,
+                 scope, owner_id, host_name, *_excluded_names))
+            names.extend(_excluded_names)
         for a in agents or []:
             name = (a.get("name") or "").strip().lower()
             if not name:
