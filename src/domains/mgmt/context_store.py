@@ -701,51 +701,43 @@ class DbContextStore:
                        *, exclude_hashes: list[str], limit: int,
                        stats: SearchStatsCache | None = None,
                        visibilities=None) -> list[Artifact]:
-        wanted = [str(t) for t in terms if t]
-        excluded = sorted({str(h) for h in exclude_hashes if h})
+        wanted = list(dict.fromkeys(str(t) for t in terms if t))
         if not wanted or limit <= 0:
             return []
         total_docs, avgdl = self._search_corpus_stats(c, scope, version, stats)
         if total_docs <= 0:
             return []
         df_map = self._search_term_df(c, scope, version, wanted, stats)
-        marks = ",".join("?" for _ in wanted)
+        filter_sql, filter_values = self._search_filters(
+            visibilities=visibilities, exclude_hashes=exclude_hashes)
         candidate_limit = max(
             limit * self.search_candidate_multiplier, self.search_candidate_floor)
-        sql = (
+        marks = ",".join("?" for _ in wanted)
+        c.execute(
             "SELECT a.unit_key, a.view, a.visibility, a.status, a.content_hash, "
-            "SUM(t.tf) AS total_tf, COALESCE(MAX(d.doc_len), 0) AS doc_len "
+            "COUNT(DISTINCT t.term) AS matched_terms, SUM(t.tf) AS total_tf "
             "FROM t_context_search_term t "
             "JOIN t_context_manifest_artifact a ON a.content_hash=t.content_hash "
-            "LEFT JOIN t_context_search_doc d ON d.content_hash=a.content_hash "
             "WHERE a.scope=? AND a.status='active' "
             "AND a.valid_from_version<=? "
             "AND (a.valid_to_version IS NULL OR a.valid_to_version>=?) "
-            f"AND t.term IN ({marks}) "
+            f"AND t.term IN ({marks})" + filter_sql +
+            " GROUP BY a.unit_key, a.view, a.visibility, a.status, a.content_hash "
+            "ORDER BY matched_terms DESC, total_tf DESC, a.unit_key ASC, a.view ASC LIMIT ?",
+            (scope, version, version, *wanted, *filter_values, candidate_limit),
         )
-        params: list = [scope, version, version, *wanted]
-        if visibilities is not None:
-            vmarks = ",".join("?" for _ in visibilities)
-            if visibilities:
-                sql += f"AND a.visibility IN ({vmarks}) "
-                params.extend(Visibility(v).value for v in visibilities)
-            else:
-                sql += "AND 1=0 "
-        if excluded:
-            emarks = ",".join("?" for _ in excluded)
-            sql += f"AND a.content_hash NOT IN ({emarks}) "
-            params.extend(excluded)
-        sql += (
-            "GROUP BY a.unit_key, a.view, a.visibility, a.status, a.content_hash "
-            "ORDER BY total_tf DESC, a.unit_key ASC, a.view ASC LIMIT ?"
-        )
-        params.append(candidate_limit)
-        c.execute(sql, tuple(params))
-        candidates = c.fetchall() or []
-        if not candidates:
+        artifacts: dict[str, Artifact] = {}
+        for row in c.fetchall() or []:
+            content_hash = str(row[4])
+            key = f"{row[0]}\x00{row[1]}\x00{content_hash}"
+            if key not in artifacts:
+                artifacts[key] = self._artifact_from_row(
+                    (row[0], row[1], row[2], row[3], row[4]))
+        if not artifacts:
             return []
-        candidate_hashes = sorted({str(row[4]) for row in candidates})
+        candidate_hashes = sorted({artifact.content_hash for artifact in artifacts.values()})
         term_rows: dict[str, dict[str, int]] = {}
+        doc_lengths: dict[str, int] = {}
         for i in range(0, len(candidate_hashes), self.sql_chunk_size):
             chunk = candidate_hashes[i:i + self.sql_chunk_size]
             hmarks = ",".join("?" for _ in chunk)
@@ -756,29 +748,31 @@ class DbContextStore:
             )
             for row in c.fetchall() or []:
                 term_rows.setdefault(str(row[0]), {})[str(row[1])] = int(row[2] or 0)
-        scores: dict[tuple[str, str, str], dict] = {}
-        for row in candidates:
-            artifact_key = (str(row[0]), str(row[1]), str(row[4]))
-            info = scores.setdefault(
-                artifact_key,
-                {
-                    "artifact": self._artifact_from_row((row[0], row[1], row[2], row[3], row[4])),
-                    "score": 0.0,
-                    "hits": set(),
-                },
+            c.execute(
+                "SELECT content_hash, doc_len FROM t_context_search_doc "
+                f"WHERE content_hash IN ({hmarks})",
+                tuple(chunk),
             )
-            doc_len = int(row[6] or 0)
-            for term, tf in term_rows.get(str(row[4]), {}).items():
+            for row in c.fetchall() or []:
+                doc_lengths[str(row[0])] = int(row[1] or 0)
+        ranked = []
+        for artifact in artifacts.values():
+            terms_for_doc = term_rows.get(artifact.content_hash, {})
+            matched = len(terms_for_doc)
+            if matched <= 0:
+                continue
+            doc_len = doc_lengths.get(artifact.content_hash, 0)
+            score = 0.0
+            for term, tf in terms_for_doc.items():
                 df = df_map.get(term, 0)
                 if tf > 0 and df > 0 and avgdl > 0:
-                    info["score"] += self._bm25_score(tf, doc_len, avgdl, df, total_docs)
-                info["hits"].add(term)
-        ranked = sorted(
-            scores.values(),
-            key=lambda item: (-item["score"], -len(item["hits"]),
-                              item["artifact"].unit_key, item["artifact"].view.value),
+                    score += self._bm25_score(tf, doc_len, avgdl, df, total_docs)
+            ranked.append((matched, score, artifact))
+        ranked.sort(
+            key=lambda item: (-item[0], -item[1],
+                              item[2].unit_key, item[2].view.value),
         )
-        return [item["artifact"] for item in ranked[:limit]]
+        return [artifact for _matched, _score, artifact in ranked[:limit]]
 
     def search_artifacts_by_terms(self, scope: str, version: int, terms: list[str],
                                   limit: int, *,

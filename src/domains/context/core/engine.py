@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import replace
 
@@ -85,7 +86,7 @@ class ContextEngine:
         max_search_limit: int = 64,
         search_key_overfetch: int = 2,
         search_content_overfetch: int = 4,
-        search_expand_hops: int = 1,
+        search_expand_hops: int = 0,
         search_expand_terms: int = 8,
         search_term_limit: int = 16,
         search_expand_seed_artifacts: int = 4,
@@ -447,6 +448,34 @@ class ContextEngine:
                      version=version, unit_key=start, result_count=len(out))
         return out
 
+    def _evidence_statements(self, env: Envelope, version: int, unit_key: str) -> dict[str, str]:
+        evidence = self._read_artifact(env, version, unit_key, View.EVIDENCE.value)
+        if evidence is None:
+            return {}
+        data = self._content(evidence.content_hash)
+        if data is None or content_hash(data) != evidence.content_hash:
+            return {}
+        try:
+            document = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return {}
+        if not isinstance(document, dict):
+            return {}
+        items = document.get("claims")
+        if not isinstance(items, list):
+            items = document.get("knowledge")
+        if not isinstance(items, list):
+            return {}
+        statements: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            claim_id = str(item.get("id") or "")
+            statement = item.get("statement")
+            if claim_id and isinstance(statement, str) and statement.strip():
+                statements[claim_id] = statement.strip()
+        return statements
+
     def cite(self, env: Envelope, version: int, unit_key: str, view: str) -> list[CitedClaim] | None:
         artifact = self._read_artifact(env, version, unit_key, view)
         if artifact is None:
@@ -454,11 +483,12 @@ class ContextEngine:
                          unit_key=unit_key, view=view)
             return None
         claims = self.store.claims_for_unit(env.scope, version, unit_key)
+        statements = self._evidence_statements(env, version, unit_key)
         evidence_ids = {ev for claim in claims for ev in claim.evidence}
         citations = {c.id: c for c in self.store.citations_by_ids(env.scope, version, evidence_ids)}
         result = [
             CitedClaim(
-                claim=claim,
+                claim=replace(claim, statement=statements.get(claim.id, "")),
                 citations=tuple(citations[eid] for eid in claim.evidence if eid in citations),
             )
             for claim in claims

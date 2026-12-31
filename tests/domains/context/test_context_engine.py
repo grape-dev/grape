@@ -138,6 +138,39 @@ def test_retire_makes_unit_unreadable_and_search_by_content_finds_unit(tmp_path)
     assert service.search(env, retired.version, "needle", 10) == []
 
 
+def test_search_ranks_all_query_terms_above_frequent_partial_matches(tmp_path):
+    from src.domains.context.aci import (
+        Artifact, Claim, ClaimState, Citation, Lifecycle, ProductionContribution, View,
+    )
+
+    service = _service(tmp_path)
+    scope = _scope("searchrank")
+    env = _env(scope)
+    docs = {
+        "u-long": ("上下文 " * 20) + ("引擎 " * 3),
+        "u-exact": "本文介绍上下文引擎的设计。",
+        "u-separate": ("上下文 " * 5) + "无关内容 " + ("引擎 " * 5),
+        "u-engine": "引擎 " * 20,
+    }
+    staged = service.engine.stage_contents(env, [d.encode() for d in docs.values()])
+    for index, (unit_key, _doc) in enumerate(docs.items()):
+        result = service.produce(
+            env,
+            ProductionContribution(
+                artifacts=(Artifact(unit_key, View.EVIDENCE, Visibility.TEAM,
+                                    Lifecycle.ACTIVE, staged[index].content_hash),),
+                claims=(Claim(f"claim:{unit_key}:c1", ClaimState.ACTIVE, ("cite:c",), unit_key),),
+                citations=(Citation("cite:c", "u", "h", True),),
+            ),
+            idem_key=f"rank-{index}",
+        )
+        assert result.outcome == WriteOutcome.OK, result
+        version = result.version
+    assert [a.unit_key for a in service.search(env, version, "上下文引擎", 10)] == [
+        "u-exact", "u-long", "u-separate", "u-engine"]
+    assert [a.unit_key for a in service.search(env, version, "u-exact", 10)] == ["u-exact"]
+
+
 def test_ceiling_rejects_upload_above_scope_ceiling(tmp_path):
     service = _service(tmp_path)
     scope = _scope("ceiling")

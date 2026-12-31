@@ -90,7 +90,7 @@
 > scope：dual
 
 | 入参 | 查询参数：`scope`、`unit_key`、`view`、`version?`、`purpose?`、`clearance?` |
-| 出参 | `{version, items: [{claim: {id, state, evidence}, citations: [{id, source_ref, source_hash, verified}]}]}` |
+| 出参 | `{version, items: [{claim: {id, state, statement, evidence}}], citations: [{id, source_ref, source_hash, verified}]}`；`items[].claim.evidence` 列出该 claim 引用的 citation id，顶层 `citations` 是这些引用的去重合集；`statement` 取自同 unit 的 `evidence` view（不可读或缺失时为空串） |
 | 返回 | 200；404 `CONTEXT_NOT_FOUND`（未知 unit/view 或不可读）；可读但无 claim 时返回 200 且 `items=[]` |
 
 ## GET /api/context/materialize — 物化制品字节（operation_id=context_materialize）

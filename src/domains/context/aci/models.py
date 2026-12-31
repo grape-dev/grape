@@ -127,6 +127,7 @@ class Claim:
     state: ClaimState = ClaimState.ACTIVE
     evidence: tuple[str, ...] = ()
     unit_key: str = ""
+    statement: str = ""
 
 
 @dataclass(frozen=True)

@@ -73,7 +73,7 @@ def build_service(*, store=None, policy=None, source=None, extractor=None, blobs
         search_content_overfetch=int(
             os.environ.get("GRAPE_CONTEXT_SEARCH_CONTENT_OVERFETCH", "4") or 4),
         search_expand_hops=int(
-            os.environ.get("GRAPE_CONTEXT_SEARCH_EXPAND_HOPS", "1") or 1),
+            os.environ.get("GRAPE_CONTEXT_SEARCH_EXPAND_HOPS", "0") or 0),
         search_expand_terms=int(
             os.environ.get("GRAPE_CONTEXT_SEARCH_EXPAND_TERMS", "8") or 8),
         search_term_limit=_env_int("GRAPE_CONTEXT_SEARCH_TERM_LIMIT", 16),
