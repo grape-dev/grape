@@ -187,6 +187,22 @@ def _pick_platform_token(user: dict) -> tuple[str, str]:
         log.warning(f"pick_platform_token fallback failed: {type(_e).__name__}: {_e}")
         return "", ""
 
+def _template_persisted_host_step(full_name: str, provider: str) -> str:
+    try:
+        from src.kernel.repo_key import to_repo_key as _tk_rk
+        from src.domains.mgmt.user.db import get_host_detail as _gd
+        from src.domains.mgmt.user.db import get_host_failure as _ghf
+        _rk = _tk_rk(full_name, provider=provider) if provider else ""
+        if not _rk:
+            return ""
+        _step = str((_gd(_rk) or {}).get("step") or "").strip()
+        if not _step:
+            _step = str((_ghf(_rk) or {}).get("step") or "").strip()
+        return _step
+    except Exception:
+        return ""
+
+
 def _template_host_error_code(status_code: int, detail) -> str:
     _mapping = {
         400: "HOST_REQUEST_INVALID",
@@ -340,13 +356,13 @@ async def create_from_template(body: CreateTemplateRequest,
         if not host_error_code:
             host_error_code = _template_host_error_code(e.status_code, _detail_raw)
         if not host_step:
-            host_step = "host_repo"
+            host_step = _template_persisted_host_step(full_name, provider) or "host_repo"
         log.warning(f"template host failed (non-fatal): {detail or host_error_code}")
         host_warning = detail
     except Exception as e:
         log.warning(f"template host failed (non-fatal): {e}")
         host_error_code = "HOST_FAILED"
-        host_step = "host_repo"
+        host_step = _template_persisted_host_step(full_name, provider) or "host_repo"
         host_warning = str(e)
 
     if webhook_id and host_warning:

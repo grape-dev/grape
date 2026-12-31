@@ -1854,19 +1854,19 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
             
             
             
+            _webhook_missing_warning = _host_error_text("webhook_url_missing")
             try:
                 _repo_key = to_repo_key(full_name, provider=provider)
                 user_db.add_managed_repo(_repo_key, owner, repo_name, webhook_id=None,
                                          dev_scene=None, bot_username=None)
                 user_db.mark_user_repo_join(user["id"], _repo_key, is_join=True, is_admin=True)
-                user_db.set_host_status(_repo_key, "webhook_missing", "configure_webhook_url", _host_error_text("webhook_url_missing"))
+                user_db.set_host_status(_repo_key, "webhook_missing", "configure_webhook_url", _webhook_missing_warning)
             except Exception as _reg_e:
                 log.warning(f"create_new_repo: fallback registration failed: {_reg_e}")
             try:
                 _fetch_and_cache(user["id"], api_token, provider)
             except Exception:
                 pass
-            _webhook_missing_warning = _host_error_text("webhook_url_missing")
             return {
                 "repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name,
                 "provider": provider, "hosted": False, "host_status": "webhook_missing",
@@ -2178,7 +2178,8 @@ def _host_owner_conflict(repo_key: str, user: dict, org_id: str = "") -> None:
 
 
 def _raise_unless_host_probe_allowed(res, *, deny_message: str,
-                                     fail_message: str, error_code: str) -> None:
+                                     fail_message: str, error_code: str,
+                                     step: str = "precheck_permission") -> None:
     if not isinstance(res, dict):
         res = {}
     state = str(res.get("state") or "").lower()
@@ -2187,7 +2188,7 @@ def _raise_unless_host_probe_allowed(res, *, deny_message: str,
     if state in ("denied", "deny"):
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "PERMISSION_DENIED",
-            "message": deny_message})
+            "message": deny_message, "step": step})
     if int(res.get("upstream_status") or 0) == 429:
         retry_after = _vcs_error_map.default_retry_after_seconds()
         raise HTTPException(
@@ -2198,7 +2199,8 @@ def _raise_unless_host_probe_allowed(res, *, deny_message: str,
                 retry_after=retry_after, step="precheck_permission"),
             headers={"Retry-After": str(retry_after)})
     raise HTTPException(status_code=502, detail={
-        "code": 502, "error_code": error_code, "message": fail_message})
+        "code": 502, "error_code": error_code, "message": fail_message,
+        "step": step})
 
 
 def _gitlab_host_precheck(provider: str, owner: str, repo_name: str, api_token: str) -> None:
@@ -2260,7 +2262,8 @@ def _gitlab_host_precheck(provider: str, owner: str, repo_name: str, api_token: 
     if level < 40:
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "PERMISSION_DENIED",
-            "message": "无权限托管该仓库：需要 Maintainer 及以上权限"})
+            "message": "无权限托管该仓库：需要 Maintainer 及以上权限",
+            "step": "precheck_permission"})
 
 
 def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
@@ -2324,7 +2327,7 @@ def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
             is_admin = with_oauth_token(user, provider, _check_admin)
 
         if not is_admin:
-            raise HTTPException(status_code=403, detail={"code": 403, "error_code": "PERMISSION_DENIED", "message": "无权限托管该仓库：请使用该仓库所有者的凭据，或授予机器人管理员权限后再试"})
+            raise HTTPException(status_code=403, detail={"code": 403, "error_code": "PERMISSION_DENIED", "message": "无权限托管该仓库：请使用该仓库所有者的凭据，或授予机器人管理员权限后再试", "step": "precheck_permission"})
     except HTTPException as _he:
         
         if fail_record is not None:
@@ -2341,14 +2344,15 @@ def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
             
             if fail_record is not None:
                 fail_record("precheck_permission", "repo_not_found", "partial")
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "仓库不存在或无权访问"})
+            raise HTTPException(status_code=404, detail={"code": 404, "error_code": "REPO_NOT_FOUND", "message": "仓库不存在或无权访问", "step": "precheck_permission"})
         if _class == "permission_denied":
             
             
             if fail_record is not None:
                 fail_record("precheck_permission", "permission_denied", "partial")
             raise HTTPException(status_code=403, detail={"code": 403, "error_code": "TOKEN_PERMISSION_INSUFFICIENT",
-                "message": "Token 权限不足或已过期，请更新后重试或改用 OAuth"})
+                "message": "Token 权限不足或已过期，请更新后重试或改用 OAuth",
+                "step": "precheck_permission"})
         if _class == "rate_limited":
             
             _retry_after = _upstream_retry_after(e)
@@ -2366,13 +2370,13 @@ def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
                 headers={"Retry-After": str(_retry_after)})
         if fail_record is not None:
             fail_record("precheck_permission", "upstream_unavailable", "partial")
-        raise HTTPException(status_code=502, detail=_host_502_detail("gitcode_user_permission", e))
+        raise HTTPException(status_code=502, detail=_host_502_detail("gitcode_user_permission", e, step="precheck_permission"))
     except Exception as e:
         
         log.warning(f"host_repo upstream failed: {e}")
         if fail_record is not None:
             fail_record("precheck_permission", "upstream_unavailable", "partial")
-        raise HTTPException(status_code=502, detail=_host_502_detail("gitcode_user", e))
+        raise HTTPException(status_code=502, detail=_host_502_detail("gitcode_user", e, step="precheck_permission"))
 
 
 def _credential_subject_for(token, *, use_path_b: bool = False,
@@ -3516,11 +3520,13 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     raise HTTPException(status_code=404, detail={
                         "code": 404, "error_code": "REPO_NOT_FOUND",
                         "message": f"仓库 {owner}/{repo_name} 不存在于 GitHub 或无权访问，请确认仓库归属与授权",
+                        "step": "precheck_permission",
                     })
                 if _gh_pre_code in (401, 403):
                     raise HTTPException(status_code=403, detail={
                         "code": 403, "error_code": "PERMISSION_DENIED",
                         "message": "无法访问该 GitHub 仓库（权限不足）：请使用该仓库所有者的凭据，或授予机器人管理员权限后再试",
+                        "step": "precheck_permission",
                     })
                 
                 log.warning(f"host_repo GitHub: permission pre-check skipped (network/unknown: {_gh_pre_err})")
@@ -3535,6 +3541,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                         "code": 403,
                         "error_code": "PERMISSION_DENIED",
                         "message": "无权限托管该 GitHub 仓库：请使用该仓库所有者的凭据，或授予机器人管理员权限后再试",
+                        "step": "precheck_permission",
                     })
 
             _bot_result = {"bot_collaborator_needed": False}
