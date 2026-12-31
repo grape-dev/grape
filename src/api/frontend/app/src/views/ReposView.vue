@@ -513,6 +513,7 @@
 import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { captureFavoriteOrder, compareReposForDisplay } from '../lib/repo-order.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
+import { hostFailureReasonKey, hostFailureToast } from '../lib/hostFailure.js'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { consumeReposBind, stashCurrentRepo } from '../lib/repos-bind-handoff.js'
@@ -1077,45 +1078,6 @@ function showBotCollaboratorPrompt(resp, fullName, owner, name, repoKey) {
   }
 }
 
-const HOST_FAILURE_REASONS = [
-  'invite_permission_denied',
-  'invite_not_found',
-  'invite_invalid',
-  'invite_member_conflict',
-  'invite_rate_limited',
-  'invite_upstream_error',
-  'invite_failed',
-  'accept_failed',
-  'insufficient_permission',
-  'missing_credentials',
-  'credentials_unavailable',
-  'owner_token',
-  'host_token_missing',
-]
-
-function hostFailureReasonKey(det) {
-  const reason = String((det && det.reason) || '')
-  if (!reason) return ''
-  if (reason.indexOf('permission_probe_failed') === 0) {
-    return 'repos.host.reason.permission_probe_failed'
-  }
-  if (HOST_FAILURE_REASONS.indexOf(reason) >= 0) {
-    return 'repos.host.reason.' + reason
-  }
-  return 'repos.host.reason.default'
-}
-
-function hostFailureToast(det, reasonKey) {
-  const _det = det || {}
-  const prov = String(_det.provider || '')
-  const provider = prov && typeof window.platformLabel === 'function' ? window.platformLabel(prov) : prov
-  const bot = _det.bot_username || t('repos.host.reason.bot_default')
-  if (reasonKey === 'repos.host.reason.default' && _det.retryable) {
-    return t('repos.host.reason.default_retryable', { provider, bot })
-  }
-  return t(reasonKey, { provider, bot })
-}
-
 function hostAndSelect(r, event) {
   const fullName = r.full_name
   const owner = r.owner
@@ -1147,7 +1109,7 @@ function hostAndSelect(r, event) {
         const _reasonKey = hostFailureReasonKey(_det)
         let toastMsg
         if (_reasonKey) {
-          toastMsg = hostFailureToast(_det, _reasonKey)
+          toastMsg = hostFailureToast(_det, _reasonKey, { t, platformLabel: window.platformLabel })
         } else if (code === 'PERMISSION_DENIED' || code === 'TOKEN_PERMISSION_INSUFFICIENT') {
           toastMsg = t('repos.host.permission_denied')
         } else if (code === 'REPO_NOT_FOUND') {
@@ -1295,7 +1257,7 @@ function repairHostFor(r) {
       const det = (e && (e.detail || {})) || {}
       const reasonKey = hostFailureReasonKey(det)
       if (reasonKey) {
-        G.app.showToast(hostFailureToast(det, reasonKey))
+        G.app.showToast(hostFailureToast(det, reasonKey, { t, platformLabel: window.platformLabel }))
       } else {
         G.app.showToast(t('repos.card.repair_host_failed') + ' ' + (det.message || (e && e.message) || ''))
       }

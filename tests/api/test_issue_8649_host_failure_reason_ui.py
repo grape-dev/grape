@@ -1,36 +1,124 @@
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
-VIEW = ROOT / "src" / "api" / "frontend" / "app" / "src" / "views" / "ReposView.vue"
+MODULE = ROOT / "src" / "api" / "frontend" / "app" / "src" / "lib" / "hostFailure.js"
 LOCALES = ROOT / "src" / "api" / "frontend" / "shell" / "locales"
 
 
-def test_repos_view_maps_structured_host_failure_reasons():
-    src = VIEW.read_text(encoding="utf-8")
-    for needle in (
-        "reason", "invite_permission_denied", "invite_rate_limited",
-        "invite_upstream_error", "accept_failed", "bot_username",
-        "retryable", "provider",
-    ):
-        assert needle in src, f"ReposView 未消费 409 detail.{needle}"
-    assert "repos.host.reason." in src
-    assert "repos.card.repair_host_failed" in src
-    for reason in ("invite_member_conflict", "missing_credentials", "host_token_missing"):
-        assert reason in src, f"ReposView reason 白名单缺 {reason}"
+_NODE_PROBE = r"""
+import { pathToFileURL } from 'node:url'
+import fs from 'node:fs'
+const modulePath = process.env.HOST_FAILURE_MODULE
+const localesDir = process.env.HOST_FAILURE_LOCALES
+const mod = await import(pathToFileURL(modulePath).href)
+const zh = JSON.parse(fs.readFileSync(localesDir + '/zh/repos.json', 'utf8'))
+const en = JSON.parse(fs.readFileSync(localesDir + '/en/repos.json', 'utf8'))
+function makeT(locale) {
+  return (key, vars = {}) => {
+    let cur = locale
+    for (const part of key.replace(/^repos\./, '').split('.')) cur = cur && cur[part]
+    if (typeof cur !== 'string') return ''
+    return cur.replace(/\{\{(\w+)\}\}/g, (_m, k) => String(vars[k] || ''))
+  }
+}
+const label = (p) => (p === 'github' ? 'GitHub' : p)
+const tzh = makeT(zh)
+const ten = makeT(en)
+const det = { reason: 'invite_member_conflict', provider: 'github', bot_username: 'grape-bot' }
+const key = mod.hostFailureReasonKey(det)
+const out = {
+  reasons: mod.HOST_FAILURE_REASONS,
+  keys: {
+    known: key,
+    unknown: mod.hostFailureReasonKey({ reason: 'totally_unknown' }),
+    empty: mod.hostFailureReasonKey({}),
+    probe: mod.hostFailureReasonKey({ reason: 'permission_probe_failed:429' }),
+  },
+  zh_conflict: mod.hostFailureToast(det, key, { t: tzh, platformLabel: label }),
+  en_conflict: mod.hostFailureToast(det, key, { t: ten, platformLabel: label }),
+  zh_rate: mod.hostFailureToast(
+    { reason: 'invite_rate_limited', provider: 'github' },
+    mod.hostFailureReasonKey({ reason: 'invite_rate_limited' }), { t: tzh, platformLabel: label }),
+  en_perm: mod.hostFailureToast(
+    { reason: 'invite_permission_denied', provider: 'github', bot_username: 'grape-bot' },
+    mod.hostFailureReasonKey({ reason: 'invite_permission_denied' }), { t: ten, platformLabel: label }),
+  zh_missing: mod.hostFailureToast(
+    { reason: 'missing_credentials', provider: 'github' },
+    mod.hostFailureReasonKey({ reason: 'missing_credentials' }), { t: tzh, platformLabel: label }),
+  en_host_token: mod.hostFailureToast(
+    { reason: 'host_token_missing', provider: 'github' },
+    mod.hostFailureReasonKey({ reason: 'host_token_missing' }), { t: ten, platformLabel: label }),
+  retryable: mod.hostFailureToast(
+    { reason: 'unknown_x', retryable: true, provider: 'github' },
+    mod.hostFailureReasonKey({ reason: 'unknown_x' }), { t: tzh }),
+  non_retryable: mod.hostFailureToast(
+    { reason: 'unknown_x', retryable: false, provider: 'github' },
+    mod.hostFailureReasonKey({ reason: 'unknown_x' }), { t: tzh }),
+}
+console.log(JSON.stringify(out))
+"""
 
 
-def test_host_failure_reason_locales_have_zh_en_parity():
-    keys = (
-        "invite_permission_denied", "invite_not_found", "invite_invalid",
-        "invite_member_conflict", "invite_rate_limited", "invite_upstream_error",
-        "invite_failed", "accept_failed", "insufficient_permission",
-        "permission_probe_failed", "missing_credentials",
-        "credentials_unavailable", "owner_token", "host_token_missing",
-        "default", "default_retryable",
+def _probe():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    env = {"HOST_FAILURE_MODULE": str(MODULE),
+           "HOST_FAILURE_LOCALES": str(LOCALES)}
+    r = subprocess.run(
+        [node, "--input-type=module", "-e", _NODE_PROBE],
+        capture_output=True, text=True, timeout=30,
+        env={**__import__("os").environ, **env},
     )
+    assert r.returncode == 0, f"node probe failed: {r.stderr[:1000]}"
+    return json.loads(r.stdout)
+
+
+@pytest.fixture(scope="module")
+def probe():
+    return _probe()
+
+
+def test_repos_view_consumes_structured_host_failure_reasons():
+    src = (ROOT / "src" / "api" / "frontend" / "app" / "src" / "views" / "ReposView.vue").read_text(encoding="utf-8")
+    assert "hostFailureReasonKey" in src
+    assert "hostFailureToast" in src
+    assert "../lib/hostFailure.js" in src
+
+
+def test_host_failure_reason_mapping_and_toast_behavior(probe):
+    keys = probe["keys"]
+    assert keys["known"] == "repos.host.reason.invite_member_conflict"
+    assert keys["unknown"] == "repos.host.reason.default"
+    assert keys["empty"] == ""
+    assert keys["probe"] == "repos.host.reason.permission_probe_failed"
+
+    assert "维护者" in probe["zh_conflict"]
+    assert "Maintainer" in probe["en_conflict"]
+    assert "GitHub" in probe["zh_rate"]
+    assert "grape-bot" in probe["en_perm"]
+    assert "平台全局机器人" in probe["zh_missing"]
+    assert "owner" in probe["en_host_token"].lower() or "account" in probe["en_host_token"].lower()
+    assert probe["retryable"] == "托管服务暂时异常，请稍后重试；若已创建 webhook，可使用「修复托管」"
+    assert probe["non_retryable"] == "托管失败，请检查仓库管理员权限与平台机器人配置后重试"
+
+
+def test_host_failure_reason_contract_matches_backend_and_locales(probe):
+    from src.domains.mgmt.routes import repos as routes
+
+    frontend_reasons = set(probe["reasons"])
+    assert frontend_reasons == set(routes._BOT_FAILURE_ACTIONS)
+    expected_locale_keys = frontend_reasons | {
+        "permission_probe_failed", "bot_default", "default", "default_retryable"}
+    seen = {}
     for lang in ("zh", "en"):
         data = json.loads((LOCALES / lang / "repos.json").read_text(encoding="utf-8"))
         reason_map = data.get("host", {}).get("reason", {})
-        missing = [k for k in keys if not reason_map.get(k)]
-        assert not missing, f"{lang} repos.host.reason 缺词条: {missing}"
+        seen[lang] = set(reason_map)
+        assert seen[lang] == expected_locale_keys, f"{lang} repos.host.reason 键与契约不一致"
+    assert seen["zh"] == seen["en"]

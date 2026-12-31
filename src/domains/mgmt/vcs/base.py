@@ -387,12 +387,14 @@ class GenericVcsProvider(VCSProvider):
 
     def add_collaborator(self, api_token, owner, repo, username, permission="maintainer"):
         self.last_add_error = ""
+        self.last_add_status = 0
         try:
             self._http("PUT", f"/repos/{owner}/{repo}/collaborators/{username}", api_token,
                        {"permission": permission})
             return True
         except Exception as exc:
             self.last_add_error = str(exc)
+            self.last_add_status = structured_http_status(exc)
             return False
 
     def remove_collaborator(self, api_token, owner, repo, username):

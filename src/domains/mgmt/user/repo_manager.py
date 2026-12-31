@@ -633,7 +633,7 @@ def add_collaborator(api_token: str, owner: str, repo: str, username: str,
         else:
             err = f"邀请失败（HTTP {code}）" if code else f"邀请失败: {e}"
         log.warning(f"add_collaborator failed: {e}")
-        return False, err
+        return False, InviteFailureDetail(err, status_code=code)
 
 def remove_collaborator(api_token: str, owner: str, repo: str, username: str) -> bool:
     if not username or not api_token:
@@ -726,13 +726,48 @@ def accept_invite_for_repo(token: str, owner: str, repo: str, provider: str = ""
     log.info(f"accept_invite_for_repo: no matching invite for {target} (total={len(invites)})")
     return False
 
+class InviteFailureDetail(str):
+    """邀请失败详情：保留字符串展示，同时携带适配器层提取的结构化 HTTP 状态码。"""
+
+    def __new__(cls, text: str = "", status_code: int = 0):
+        obj = super().__new__(cls, text or "")
+        try:
+            obj.status_code = int(status_code or 0)
+        except (TypeError, ValueError):
+            obj.status_code = 0
+        return obj
+
+
 def _extract_http_code(err: Exception) -> int:
-    code = getattr(err, "status_code", 0)
-    if code:
-        return int(code)
+    for attr in ("status_code", "upstream_status"):
+        raw = getattr(err, attr, 0)
+        try:
+            code = int(raw or 0)
+        except (TypeError, ValueError):
+            code = 0
+        if code:
+            return code
     import re
     m = re.search(r"\((\d{3})\)", str(err))
     return int(m.group(1)) if m else 0
+
+
+_INVITE_FAILURE_TEXT_MARKERS = (
+    (403, ("无权限", "请确认你是仓库管理员", "permission denied", "forbidden", "not allowed")),
+    (404, ("不存在", "not found", "does not exist")),
+    (429, ("频繁", "rate limit", "too many", "rate_limited")),
+    (503, ("暂时不可用", "temporarily unavailable", "service unavailable")),
+)
+
+
+def _invite_text_status(text: str) -> int:
+    low = str(text or "").lower()
+    if "user not found" in low:
+        return 0
+    for status, markers in _INVITE_FAILURE_TEXT_MARKERS:
+        if any(marker in text or marker in low for marker in markers):
+            return status
+    return 0
 
 
 def _invite_http_status(err_or_text) -> int:
@@ -745,6 +780,12 @@ def _invite_http_status(err_or_text) -> int:
             return 429
     else:
         text = str(err_or_text or "")
+        try:
+            structured_code = int(getattr(err_or_text, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            structured_code = 0
+        if structured_code:
+            return structured_code
     import re
     m = re.search(r"(?:HTTP\s*|\(\s*|（\s*)(\d{3})", text)
     if m:
@@ -755,18 +796,9 @@ def _invite_http_status(err_or_text) -> int:
     low = text.lower()
     if "user not found" in low:
         return 0
-    if ("无权限" in text or "请确认你是仓库管理员" in text
-            or "permission denied" in low or "forbidden" in low
-            or "not allowed" in low):
-        return 403
-    if "不存在" in text or "not found" in low or "does not exist" in low:
-        return 404
-    if ("频繁" in text or "rate limit" in low
-            or "too many" in low or "rate_limited" in low):
-        return 429
-    if ("暂时不可用" in text or "temporarily unavailable" in low
-            or "service unavailable" in low):
-        return 503
+    text_status = _invite_text_status(text)
+    if text_status:
+        return text_status
     if isinstance(err_or_text, (TimeoutError, ConnectionError)):
         return 503
     return 0
@@ -784,17 +816,16 @@ def _classify_invite_failure(status: int, detail: str, exc=None):
     low = text.lower()
     if "user not found" in low:
         return "invite_invalid", False
-    if (status == 403 or "无权限" in text or "permission denied" in low
-            or "forbidden" in low or "not allowed" in low):
+    status = int(status or 0) or _invite_text_status(text)
+    if status == 403:
         return "invite_permission_denied", False
-    if status == 404 or "不存在" in text or "not found" in low or "does not exist" in low:
+    if status == 404:
         return "invite_not_found", False
     if status == 422:
         return "invite_invalid", False
     if status == 409:
         return "invite_member_conflict", False
-    if (status == 429 or "频繁" in text or "rate limit" in low
-            or "too many" in low or "rate_limited" in low):
+    if status == 429:
         return "invite_rate_limited", True
     if (status >= 500 or isinstance(exc, (TimeoutError, ConnectionError))
             or any(marker in low for marker in _NETWORK_FAILURE_MARKERS)):
@@ -3251,7 +3282,7 @@ def get_github_repo_owner_type(api_token: str, owner: str, repo: str) -> str:
         return ""
     return str((data.get("owner") or {}).get("type") or "")
 
-def add_github_collaborator(api_token: str, owner: str, repo: str, username: str, permission: str = "maintain") -> "bool | tuple[bool, str]":
+def add_github_collaborator(api_token: str, owner: str, repo: str, username: str, permission: str = "maintain") -> tuple[bool, str]:
     """将用户添加为 GitHub 仓库协作者；Agent 身份要求 maintain 及以上。"""
 
     if not username or not api_token:
@@ -3266,7 +3297,7 @@ def add_github_collaborator(api_token: str, owner: str, repo: str, username: str
         detail = (f"GitHub API 邀请失败（HTTP {code}）: {upstream}" if code
                   else f"GitHub API 邀请失败: {upstream}")
         log.warning(f"add_github_collaborator failed (HTTP {code or 0}): {type(e).__name__}")
-        return False, detail
+        return False, InviteFailureDetail(detail, status_code=code)
 
 def accept_github_invite(api_token: str, owner: str, repo: str) -> bool:
     if not api_token:
@@ -3618,13 +3649,15 @@ _ACCEPT_NAMES = {
 }
 
 
-def add_gitee_collaborator(api_token, owner, repo, username, permission="maintainer"):
+def add_gitee_collaborator(api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
     from src.domains.mgmt.vcs import create_provider
     _prov = create_provider("gitee")
     ok = _prov.add_collaborator(api_token, owner, repo, username, permission)
     if ok:
-        return True
-    return False, str(getattr(_prov, "last_add_error", "") or "")
+        return True, ""
+    return False, InviteFailureDetail(
+        str(getattr(_prov, "last_add_error", "") or ""),
+        status_code=int(getattr(_prov, "last_add_status", 0) or 0))
 
 
 def remove_gitee_collaborator(api_token, owner, repo, username):
@@ -3638,14 +3671,16 @@ def accept_gitee_invite(bot_token, owner, repo):
         bot_token, owner, repo)
 
 
-def add_gitlab_collaborator(api_token, owner, repo, username, permission="maintainer"):
+def add_gitlab_collaborator(api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
     from src.domains.mgmt.vcs import create_provider
     _prov = create_provider("gitlab")
     ok = _prov.add_collaborator(
         api_token, owner, repo, username, permission)
     if ok:
-        return True
-    return False, str(getattr(_prov, "last_add_error", "") or "")
+        return True, ""
+    return False, InviteFailureDetail(
+        str(getattr(_prov, "last_add_error", "") or ""),
+        status_code=int(getattr(_prov, "last_add_status", 0) or 0))
 
 
 def remove_gitlab_collaborator(api_token, owner, repo, username):
@@ -3666,6 +3701,11 @@ def _dialect_of(provider: str) -> str:
         raise ValueError(
             f"未知 VCS 平台 '{provider}'：未配置平台卡，无法派生协作者能力。")
     return getattr(_pc, "webhook_dialect", "") or ""
+
+
+def resolve_dialect(provider: str) -> str:
+    """公开查询平台卡派生的 webhook dialect；跨模块调用请走此入口。"""
+    return _dialect_of(provider)
 
 
 def repo_token_getters(provider: str) -> dict:
@@ -4182,6 +4222,19 @@ def ensure_bot_maintainer(provider: str, owner: str, repo: str,
                 elapsed=time.monotonic() - _start)
 
 
+def _mark_invite_failure(provider: str, invite_status: int, invite_detail: str,
+                         invite_exc, out: dict, level: int) -> None:
+    reason, retryable = _classify_invite_failure(
+        invite_status, invite_detail, invite_exc)
+    from src.api.oauth_token import sanitize_upstream_error as _san
+    log.warning(f"ensure_bot_maintainer: invite failed ({provider}) "
+                f"status={invite_status or 0} reason={reason} "
+                f"detail={_san(invite_detail)[:200]}")
+    out.update(bot_status="invite_failed", access_level=level,
+               reason=reason, retryable=retryable,
+               upstream_status=invite_status or 0, detail=invite_detail)
+
+
 def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
                                 bot_token: str, bot_username: str,
                                 owner_token: str, accept_fn=None,
@@ -4255,23 +4308,28 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
         log.warning(f"ensure_bot_maintainer: invite failed ({provider}): {type(e).__name__}")
         _res = False
         invite_exc = e
+    invite_detail_obj = ""
     if isinstance(_res, tuple):
         invite_ok = bool(_res[0]) if _res else False
         if len(_res) > 1 and not invite_ok:
-            invite_detail = str(_res[1] or "")
+            invite_detail_obj = _res[1]
+            invite_detail = str(invite_detail_obj or "")
     else:
         invite_ok = bool(_res)
     if invite_exc is not None:
-        invite_status = _invite_http_status(invite_exc)
+        invite_status = (_invite_http_status(invite_exc)
+                         or _invite_http_status(invite_detail_obj))
         if not invite_detail:
             invite_detail = str(invite_exc)
     elif not invite_ok:
-        invite_status = _invite_http_status(invite_detail)
+        invite_status = _invite_http_status(invite_detail_obj or invite_detail)
     if invite_ok:
         if callable(accept_fn):
             try:
                 _accepted = bool(accept_fn(bot_token, owner, repo))
-            except Exception:
+            except Exception as _accept_exc:
+                log.warning(f"ensure_bot_maintainer: accept invite failed "
+                            f"({provider}): {type(_accept_exc).__name__}")
                 _accepted = False
         else:
             _accepted = accept_bot_invite(provider, bot_token, owner, repo)
@@ -4291,7 +4349,9 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
         try:
             _accepted_pending = bool(
                 accept_invite_for_repo(bot_token, owner, repo, provider))
-        except Exception:
+        except Exception as _pending_exc:
+            log.warning(f"ensure_bot_maintainer: pending invite accept failed "
+                        f"({provider}): {type(_pending_exc).__name__}")
             _accepted_pending = False
         if _accepted_pending:
             ok, level, probe_reason = _has_maintainer()
@@ -4301,15 +4361,8 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
             if probe_reason.startswith("permission_probe_failed:"):
                 _set_probe_failure(level, probe_reason)
                 return out
-        reason, retryable = _classify_invite_failure(
-            invite_status, invite_detail, invite_exc)
-        from src.api.oauth_token import sanitize_upstream_error as _san
-        log.warning(f"ensure_bot_maintainer: invite failed ({provider}) "
-                    f"status={invite_status or 0} reason={reason} "
-                    f"detail={_san(invite_detail)[:200]}")
-        out.update(bot_status="invite_failed", access_level=level,
-                   reason=reason, retryable=retryable,
-                   upstream_status=invite_status or 0, detail=invite_detail)
+        _mark_invite_failure(provider, invite_status, invite_detail,
+                             invite_exc, out, level)
         return out
     ok, level, probe_reason = _has_maintainer()
     if ok:
@@ -4320,15 +4373,8 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
         out.update(bot_status="insufficient_permission",
                    access_level=level, reason="insufficient_permission")
     else:
-        reason, retryable = _classify_invite_failure(
-            invite_status, invite_detail, invite_exc)
-        from src.api.oauth_token import sanitize_upstream_error as _san
-        log.warning(f"ensure_bot_maintainer: invite failed ({provider}) "
-                    f"status={invite_status or 0} reason={reason} "
-                    f"detail={_san(invite_detail)[:200]}")
-        out.update(bot_status="invite_failed", access_level=level,
-                   reason=reason, retryable=retryable,
-                   upstream_status=invite_status or 0, detail=invite_detail)
+        _mark_invite_failure(provider, invite_status, invite_detail,
+                             invite_exc, out, level)
     return out
 
 
@@ -4357,7 +4403,9 @@ def repair_path_b_repo_identity(provider: str, repo_row: dict, bot_token: str,
     try:
         if _dialect_of(provider) == "github_web":
             owner_type = get_github_repo_owner_type(host_token, owner, repo)
-    except Exception:
+    except Exception as _owner_type_exc:
+        log.warning(f"repair_path_b_repo_identity: owner_type probe failed "
+                    f"({provider}): {type(_owner_type_exc).__name__}")
         owner_type = ""
     out = ensure_bot_maintainer(provider, owner, repo, bot_token,
                                 bot_username, host_token, owner_type=owner_type)

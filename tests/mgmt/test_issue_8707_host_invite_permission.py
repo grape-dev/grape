@@ -128,10 +128,12 @@ def test_gitlab_conflict_is_classified_with_upstream_detail(monkeypatch):
     class _Provider:
         def __init__(self):
             self.last_add_error = ""
+            self.last_add_status = 0
         def add_collaborator(self, api_token, owner, repo, username,
                              permission="maintainer"):
             self.last_add_error = (
                 "POST /projects/acme%2Fdemo/members failed (409): member already exists")
+            self.last_add_status = 409
             return False
 
     monkeypatch.setattr(vcs, "create_provider", lambda _p: _Provider())
@@ -139,6 +141,7 @@ def test_gitlab_conflict_is_classified_with_upstream_detail(monkeypatch):
         "OWNER", "acme", "demo", "bot", "maintainer")
     assert isinstance(res, tuple) and res[0] is False
     assert "409" in res[1]
+    assert res[1].status_code == 409
 
 
 def test_bot_permission_409_includes_upstream_message_and_action(monkeypatch):
@@ -258,9 +261,11 @@ def test_gitee_adapter_returns_upstream_error_detail(monkeypatch):
     assert "403" in prov.last_add_error and "forbidden" in prov.last_add_error
 
     from src.domains.mgmt.user import repo_manager as rm
+    assert prov.last_add_status == 403
     res = rm.add_gitee_collaborator("OWNER", "acme", "demo", "bot", "admin")
     assert isinstance(res, tuple) and res[0] is False
     assert "403" in res[1]
+    assert res[1].status_code == 403
 
 
 def test_gitlab_conflict_upgrades_member_via_put(monkeypatch):
@@ -293,3 +298,29 @@ def test_user_not_found_is_invite_invalid_not_repo_not_found():
 
     assert rm._invite_http_status("user not found: bot") == 0
     assert rm._classify_invite_failure(0, "user not found: bot") == ("invite_invalid", False)
+
+
+def test_invite_failure_detail_carries_structured_status():
+    from src.domains.mgmt.user import repo_manager as rm
+
+    detail = rm.InviteFailureDetail("opaque upstream failure without keywords", status_code=503)
+    status = rm._invite_http_status(detail)
+    assert status == 503
+    assert rm._classify_invite_failure(status, str(detail)) == ("invite_upstream_error", True)
+
+
+def test_gitee_and_gitlab_adapters_unify_ok_detail_contract(monkeypatch):
+    from src.domains.mgmt.user import repo_manager as rm
+    import src.domains.mgmt.vcs as vcs
+
+    class _OkProvider:
+        last_add_error = ""
+        last_add_status = 0
+
+        def add_collaborator(self, api_token, owner, repo, username,
+                             permission="maintainer"):
+            return True
+
+    monkeypatch.setattr(vcs, "create_provider", lambda _p: _OkProvider())
+    assert rm.add_gitee_collaborator("OWNER", "acme", "demo", "bot", "admin") == (True, "")
+    assert rm.add_gitlab_collaborator("OWNER", "acme", "demo", "bot", "maintainer") == (True, "")

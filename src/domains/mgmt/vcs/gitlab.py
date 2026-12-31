@@ -5,7 +5,7 @@ from src.kernel.ports import im as _im
 from src.kernel.ports import repos as _repos
 from src.kernel.ports import tokens as _tokens
 
-from .base import GenericVcsProvider, VCSProvider, _require_card
+from .base import GenericVcsProvider, VCSProvider, _require_card, structured_http_status
 
 
 class GitLabProvider(GenericVcsProvider):
@@ -55,6 +55,7 @@ class GitLabProvider(GenericVcsProvider):
 
     def add_collaborator(self, api_token, owner, repo, username, permission="maintainer"):
         self.last_add_error = ""
+        self.last_add_status = 0
         try:
             users = self._http("GET", f"/users?username={username}", api_token)
             uid = 0
@@ -74,6 +75,7 @@ class GitLabProvider(GenericVcsProvider):
             return True
         except Exception as exc:
             self.last_add_error = str(exc)
+            self.last_add_status = structured_http_status(exc)
             return False
 
     def remove_collaborator(self, api_token, owner, repo, username):

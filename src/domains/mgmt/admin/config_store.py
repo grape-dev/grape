@@ -626,9 +626,9 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
         if new_bot_username != old_bot_username:
             try:
                 from src.domains.mgmt.user.repo_manager import (
-                    _dialect_of, get_github_repo_owner_type, invite_permission_for)
+                    resolve_dialect, get_github_repo_owner_type, invite_permission_for)
                 _swap_owner_type = ""
-                _swap_dialect = _dialect_of(provider)
+                _swap_dialect = resolve_dialect(provider)
                 if _swap_dialect == "github_web":
                     _swap_owner_type = get_github_repo_owner_type(
                         new_token, owner, repo_name)
