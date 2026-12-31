@@ -222,12 +222,8 @@ def _result_is_error(result) -> bool:
 
 
 def _sanitize_skill_materialize_detail(text) -> str:
-    import re as _re_sm
-    from src.domains.runtime.engine.payload_guard import redact as _redact
-    from src.domains.runtime.storage import sanitize_error_text as _sanitize
-    raw = str(text or "").strip()
-    raw = _re_sm.sub(r"(?i)(https?://[^\s?#]+)\?[^\s]*", r"\1", raw)
-    return _sanitize(_redact(raw), limit=500)
+    from src.domains.runtime.agents.common.skill_obs import sanitize_obs_error_text
+    return sanitize_obs_error_text(text)
 
 
 def _build_skill_materialize_failure_result(exc) -> dict:
@@ -2281,7 +2277,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 "detail": _detail,
             }
             await _log("skill_fail", f"err={_detail} code={_code}")
-            return _failure
+            return merge_skill_materialize_status(_failure, task)
         finally:
             _repo_state = await _cloud_repo_state(_sandbox)
             try:

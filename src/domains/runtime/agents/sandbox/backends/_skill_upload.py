@@ -1,37 +1,14 @@
-from urllib.parse import urlsplit
-import re
+from src.domains.runtime.agents.common.skill_obs import (
+    SKILL_OBS_ERROR_TEXT_LIMIT,
+    obs_url_display,
+    sanitize_obs_error_text,
+)
 
 
-def skill_upload_url_display(url: str) -> str:
-    raw = str(url or "").strip()
-    try:
-        parsed = urlsplit(raw)
-        host = parsed.hostname or ""
-        if host:
-            port = f":{parsed.port}" if parsed.port else ""
-            scheme = f"{parsed.scheme}://" if parsed.scheme else ""
-            return f"{scheme}{host}{port}{parsed.path or ''}"
-    except Exception:
-        pass
-    return "<url>"
-
-
-def sanitize_skill_upload_error(url: str, exit_code, output, limit: int = 200) -> str:
-    raw = str(output or "")
-    if url:
-        raw = raw.replace(str(url), skill_upload_url_display(url))
-    raw = re.sub(r"(?i)(https?://[^\s?#]+)\?[^\s]*", r"\1", raw)
-    raw = re.sub(
-        r"(?i)\b(token|signature|sig|access_key|secret_key|x-amz-[a-z-]+)"
-        r"(\s*[=:]\s*)(?!\*\*\*)[^\s,;&\"'<>]+",
-        r"\1\2***", raw)
-    try:
-        from src.domains.runtime.engine.payload_guard import redact
-        raw = redact(raw)
-    except Exception:
-        pass
-    detail = raw.strip()[:limit]
-    return f"url={skill_upload_url_display(url)} (exit={exit_code}): {detail}"
+def sanitize_skill_upload_error(url: str, exit_code, output,
+                                limit: int = SKILL_OBS_ERROR_TEXT_LIMIT) -> str:
+    detail = sanitize_obs_error_text(output, url, limit=limit)
+    return f"url={obs_url_display(url)} (exit={exit_code}): {detail}"
 
 
 def skill_upload_shell_command(*, obs_url: str, tmp_zip: str, skill_dir: str) -> str:
@@ -39,13 +16,23 @@ def skill_upload_shell_command(*, obs_url: str, tmp_zip: str, skill_dir: str) ->
     qurl = _shlex.quote(obs_url)
     qtmp = _shlex.quote(tmp_zip)
     qdir = _shlex.quote(skill_dir)
+    _tmp_dir = f"{(skill_dir or '').rstrip('/')}.grape-upload-tmp"
+    qtmdir = _shlex.quote(_tmp_dir)
+    unsafe_entries = (
+        f"if unzip -Z1 {qtmp} | grep -Eq '(^/|\\.\\.)'; "
+        f"then echo 'unsafe_zip_path'; rm -f {qtmp}; exit 6; fi; "
+    )
     return (
-        f"rm -f {qtmp}; "
+        f"rm -f {qtmp}; rm -rf {qtmdir}; "
         f"curl -fsSL -w '\\nhttp_code=%{{http_code}}' --max-time 60 {qurl} -o {qtmp} 2>&1; "
         f"rc=$?; echo \"curl_rc=$rc\"; "
         f"if [ $rc -ne 0 ]; then rm -f {qtmp}; exit $rc; fi; "
         f"if [ ! -s {qtmp} ]; then echo 'empty_archive'; rm -f {qtmp}; exit 4; fi; "
         f"if ! head -c2 {qtmp} | grep -q PK; then echo 'not_a_zip'; rm -f {qtmp}; exit 3; fi; "
-        f"mkdir -p {qdir}; "
-        f"unzip -q {qtmp} -d {qdir}; urc=$?; rm -f {qtmp}; exit $urc"
+        f"if ! unzip -Z1 {qtmp} >/dev/null 2>&1; then echo 'invalid_zip'; rm -f {qtmp}; exit 5; fi; "
+        + unsafe_entries +
+        f"mkdir -p {qtmdir}; "
+        f"unzip -q {qtmp} -d {qtmdir}; urc=$?; rm -f {qtmp}; "
+        f"if [ $urc -ne 0 ]; then echo 'unzip_failed'; rm -rf {qtmdir}; exit $urc; fi; "
+        f"rm -rf {qdir}; mv {qtmdir} {qdir} || {{ rm -rf {qtmdir}; exit 7; }}"
     )
