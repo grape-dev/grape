@@ -12511,7 +12511,7 @@
           "settings"
         ],
         "summary": "List agent runtimes",
-        "description": "Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.",
+        "description": "Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422. Issue #8165: scope param accepts empty/all (all visible rows), local, global, repo, user; unknown scope values are rejected with 422; the response carries coverage stats (visible_total, matched_total, filtered_out and per-scope hit counts) so callers can verify no rows were silently dropped.",
         "operationId": "settings_agent_runtimes",
         "parameters": [
           {
@@ -12661,7 +12661,7 @@
           "settings"
         ],
         "summary": "List runtime devices (paginated)",
-        "description": "Lists devices grouped by credential_id with hosted engines. Supports pagination via page/page_size and filtering via scope/type/q. total reflects the filtered count so the footer pager stays consistent with the displayed list (Issue #245). Issue #277: repo param filters repo-scoped devices to only the current repo. Issue #473: range param narrows the viewing scope - empty/all (default), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.",
+        "description": "Lists devices grouped by credential_id with hosted engines. Supports pagination via page/page_size and filtering via scope/type/q. total reflects the filtered count so the footer pager stays consistent with the displayed list (Issue #245). Issue #277: repo param filters repo-scoped devices to only the current repo. Issue #473: range param narrows the viewing scope - empty/all (default), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422. Issue #8165: scope param accepts empty/all (all visible rows), local, global, repo, user; unknown scope values are rejected with 422; the response carries coverage stats (visible_total, matched_total, filtered_out and per-scope hit counts).",
         "operationId": "settings_runtime_devices",
         "parameters": [
           {
@@ -41216,6 +41216,70 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/repo-pipeline": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Observability repo pipeline snapshot (delivery / non-delivery / review tables)",
+        "description": "Read-only per-repository pipeline snapshot split into delivery, non-delivery and PR review/guard tables. Visibility follows the observability overview: an empty or out-of-scope ?repo returns 404. Data comes from the background snapshot store; an expired snapshot triggers one asynchronous refresh while returning the previous snapshot, and a VCS failure keeps the last successful snapshot marked stale.",
+        "operationId": "obs_repo_pipeline",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/q/metrics/catalog": {
       "get": {
         "tags": [
@@ -54031,6 +54095,7 @@
       "/api/obs/pr-family/recurrence",
       "/api/obs/q/metrics/catalog",
       "/api/obs/queue-triage",
+      "/api/obs/repo-pipeline",
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
       "/api/obs/tasks/{task_id}/events",
@@ -54424,7 +54489,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 562,
+  "x-endpoint-count": 563,
   "x-groups": [
     "a2a",
     "agents",
@@ -54471,8 +54536,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-30T07:08:46.358847+00:00",
-  "change_reason": "add /api/settings/sandbox-platforms registry-driven platform list and admin-scoped token access for the AgentSphere backend",
-  "updated_at": "2026-12-30T07:09:07.104130+00:00"
+  "x-source-commit": "55a66a4764",
+  "x-generated-at": "2026-12-31T04:02:09.613345+00:00",
+  "change_reason": "sync /api/obs/repo-pipeline route (issue #8323) present in baseline code into contract baseline and regenerate artifacts",
+  "updated_at": "2026-12-31T04:02:40.227051+00:00"
 }
