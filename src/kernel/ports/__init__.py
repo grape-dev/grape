@@ -13,8 +13,10 @@ from . import (
     repos,
     tokens,
     vcs_cards,
+    worker_package,
 )
 
 __all__ += [
     "accounts", "engines", "im", "oauth", "pipeline", "repos", "tokens", "vcs_cards",
+    "worker_package",
 ]

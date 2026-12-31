@@ -6,9 +6,13 @@ import os
 import posixpath
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from src.kernel.config import log
+from src.kernel import obs_metrics
+from src.kernel import worker_package_metrics
+from src.domains.runtime.storage import classify_storage_status, sanitize_error_text
 
 SOURCE_ENV = "GRAPE_WORKER_PACKAGE_SOURCE"
 SOURCE_LOCAL = "local"
@@ -290,183 +294,396 @@ def _exc_missing(exc) -> bool:
     return str(getattr(exc, "errorCode", "") or "") in _MISSING_CODES
 
 
-def get_object_bytes(cfg: WorkerPackageObsConfig, client, key: str):
+def _exc_status(exc) -> int:
     try:
-        resp = client.getObject(cfg.bucket, _full_key(cfg, key), loadStreamInMemory=True)
-    except Exception as exc:
-        if _exc_missing(exc):
+        return int(getattr(exc, "status", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _exc_error_code(exc) -> str:
+    return str(getattr(exc, "errorCode", "") or "")
+
+
+def _exc_request_id(exc) -> str:
+    return str(getattr(exc, "requestId", "") or getattr(exc, "request_id", "") or "")
+
+
+def _resp_request_id(resp) -> str:
+    rid = _field(resp, "requestId")
+    if rid:
+        return str(rid)
+    try:
+        header = getattr(resp, "header", None) or []
+        for key, value in header:
+            if str(key).strip().lower() == "x-obs-request-id" and value:
+                return str(value)
+    except Exception:
+        pass
+    return ""
+
+
+@contextmanager
+def _op_timer(op: str):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        try:
+            obs_metrics.observe_duration(op, time.monotonic() - started)
+        except Exception:
+            pass
+
+
+def _observe_success(op: str, key: str, *, status: int, request_id: str,
+                     elapsed: float, extra: str = "") -> None:
+    suffix = f" {extra}" if extra else ""
+    log.info(
+        f"worker_package_obs op_ok op={op} key={key} status={status or 0} "
+        f"requestId={request_id or '-'} elapsed={elapsed:.3f}s{suffix}")
+
+
+def _observe_failure(op: str, key: str, *, status: int, error_code: str = "",
+                     request_id: str = "", message: str = "", elapsed: float = 0.0,
+                     missing: bool = False) -> None:
+    kind = "missing" if missing else classify_storage_status(status, error_code)
+    safe = sanitize_error_text(message)
+    log.warning(
+        f"worker_package_obs op_failed op={op} key={key} status={status or 0} "
+        f"kind={kind} errorCode={error_code or '-'} requestId={request_id or '-'} "
+        f"elapsed={elapsed:.3f}s error={safe or '-'}")
+    try:
+        obs_metrics.observe_failure(op, status, kind)
+    except Exception:
+        pass
+
+
+def get_object_bytes(cfg: WorkerPackageObsConfig, client, key: str):
+    full = _full_key(cfg, key)
+    op = "get"
+    started = time.monotonic()
+    with _op_timer(op):
+        try:
+            resp = client.getObject(cfg.bucket, full, loadStreamInMemory=True)
+        except Exception as exc:
+            missing = _exc_missing(exc)
+            _observe_failure(op, full, status=_exc_status(exc), error_code=_exc_error_code(exc),
+                             request_id=_exc_request_id(exc), message=str(exc),
+                             elapsed=time.monotonic() - started, missing=missing)
+            if missing:
+                return None, REASON_MANIFEST_MISSING
+            raise WorkerPackageUnavailable(
+                REASON_OBS_UNAVAILABLE, f"OBS 读取异常: {exc}") from exc
+        status = _resp_status(resp)
+        error_code = _resp_error_code(resp)
+        request_id = _resp_request_id(resp)
+        elapsed = time.monotonic() - started
+        if status and 200 <= status < 300:
+            data = _resp_body_bytes(resp)
+            if data is None:
+                _observe_failure(op, full, status=status, error_code=error_code,
+                                 request_id=request_id, message="OBS 返回空响应体",
+                                 elapsed=elapsed)
+                raise WorkerPackageUnavailable(REASON_OBS_UNAVAILABLE, "OBS 返回空响应体")
+            _observe_success(op, full, status=status, request_id=request_id,
+                             elapsed=elapsed, extra=f"bytes={len(data)}")
+            return data, None
+        if _is_missing_resp(resp):
+            _observe_failure(op, full, status=status, error_code=error_code,
+                             request_id=request_id, message="release manifest missing",
+                             elapsed=elapsed, missing=True)
             return None, REASON_MANIFEST_MISSING
+        _observe_failure(op, full, status=status, error_code=error_code,
+                         request_id=request_id, message="OBS 读取失败",
+                         elapsed=elapsed, missing=False)
         raise WorkerPackageUnavailable(
-            REASON_OBS_UNAVAILABLE, f"OBS 读取异常: {exc}") from exc
-    status = _resp_status(resp)
-    if status and 200 <= status < 300:
-        data = _resp_body_bytes(resp)
-        if data is None:
-            raise WorkerPackageUnavailable(REASON_OBS_UNAVAILABLE, "OBS 返回空响应体")
-        return data, None
-    if _is_missing_resp(resp):
-        return None, REASON_MANIFEST_MISSING
-    raise WorkerPackageUnavailable(
-        REASON_OBS_UNAVAILABLE,
-        f"OBS 读取失败 status={status} errorCode={_resp_error_code(resp) or '-'}")
+            REASON_OBS_UNAVAILABLE,
+            f"OBS 读取失败 status={status} errorCode={error_code or '-'}")
 
 
 def head_object(cfg: WorkerPackageObsConfig, client, key: str) -> bool:
-    try:
-        resp = client.headObject(cfg.bucket, _full_key(cfg, key))
-    except Exception as exc:
-        if _exc_missing(exc):
+    full = _full_key(cfg, key)
+    op = "get"
+    started = time.monotonic()
+    with _op_timer(op):
+        try:
+            resp = client.headObject(cfg.bucket, full)
+        except Exception as exc:
+            missing = _exc_missing(exc)
+            _observe_failure(op, full, status=_exc_status(exc), error_code=_exc_error_code(exc),
+                             request_id=_exc_request_id(exc), message=str(exc),
+                             elapsed=time.monotonic() - started, missing=missing)
+            if missing:
+                raise WorkerPackageUnavailable(
+                    REASON_OBJECT_MISSING, f"release object missing: {full}") from exc
             raise WorkerPackageUnavailable(
-                REASON_OBJECT_MISSING, f"release object missing: {_full_key(cfg, key)}") from exc
+                REASON_OBS_UNAVAILABLE, f"OBS head 异常: {exc}") from exc
+        status = _resp_status(resp)
+        error_code = _resp_error_code(resp)
+        request_id = _resp_request_id(resp)
+        elapsed = time.monotonic() - started
+        if status and 200 <= status < 300:
+            _observe_success(op, full, status=status, request_id=request_id,
+                             elapsed=elapsed, extra="method=head")
+            return True
+        if _is_missing_resp(resp):
+            _observe_failure(op, full, status=status, error_code=error_code,
+                             request_id=request_id, message=f"release object missing: {full}",
+                             elapsed=elapsed, missing=True)
+            raise WorkerPackageUnavailable(
+                REASON_OBJECT_MISSING, f"release object missing: {full}")
+        _observe_failure(op, full, status=status, error_code=error_code,
+                         request_id=request_id, message="OBS head 失败",
+                         elapsed=elapsed, missing=False)
         raise WorkerPackageUnavailable(
-            REASON_OBS_UNAVAILABLE, f"OBS head 异常: {exc}") from exc
-    status = _resp_status(resp)
-    if status and 200 <= status < 300:
-        return True
-    if _is_missing_resp(resp):
-        raise WorkerPackageUnavailable(
-            REASON_OBJECT_MISSING, f"release object missing: {_full_key(cfg, key)}")
-    raise WorkerPackageUnavailable(
-        REASON_OBS_UNAVAILABLE,
-        f"OBS head 失败 status={status} errorCode={_resp_error_code(resp) or '-'}")
+            REASON_OBS_UNAVAILABLE,
+            f"OBS head 失败 status={status} errorCode={error_code or '-'}")
 
 
 def put_bytes(cfg: WorkerPackageObsConfig, client, key: str, data: bytes) -> str:
-    try:
-        resp = client.putObject(cfg.bucket, _full_key(cfg, key), data)
-    except Exception as exc:
+    full = _full_key(cfg, key)
+    op = "put"
+    started = time.monotonic()
+    with _op_timer(op):
+        try:
+            resp = client.putObject(cfg.bucket, full, data)
+        except Exception as exc:
+            _observe_failure(op, full, status=_exc_status(exc), error_code=_exc_error_code(exc),
+                             request_id=_exc_request_id(exc), message=str(exc),
+                             elapsed=time.monotonic() - started)
+            raise WorkerPackageUnavailable(
+                REASON_OBS_UNAVAILABLE, f"OBS 写入异常: {exc}") from exc
+        status = _resp_status(resp)
+        error_code = _resp_error_code(resp)
+        request_id = _resp_request_id(resp)
+        elapsed = time.monotonic() - started
+        if status and 200 <= status < 300:
+            _observe_success(op, full, status=status, request_id=request_id,
+                             elapsed=elapsed, extra=f"bytes={len(data)}")
+            return key
+        _observe_failure(op, full, status=status, error_code=error_code,
+                         request_id=request_id, message="OBS 写入失败", elapsed=elapsed)
         raise WorkerPackageUnavailable(
-            REASON_OBS_UNAVAILABLE, f"OBS 写入异常: {exc}") from exc
-    status = _resp_status(resp)
-    if status and 200 <= status < 300:
-        return key
-    raise WorkerPackageUnavailable(
-        REASON_OBS_UNAVAILABLE,
-        f"OBS 写入失败 status={status} errorCode={_resp_error_code(resp) or '-'}")
+            REASON_OBS_UNAVAILABLE,
+            f"OBS 写入失败 status={status} errorCode={error_code or '-'}")
 
 
 def put_file(cfg: WorkerPackageObsConfig, client, key: str, path: str) -> str:
-    try:
-        resp = client.putFile(cfg.bucket, _full_key(cfg, key), path)
-    except Exception as exc:
+    full = _full_key(cfg, key)
+    op = "put_file"
+    started = time.monotonic()
+    with _op_timer(op):
+        try:
+            resp = client.putFile(cfg.bucket, full, path)
+        except Exception as exc:
+            _observe_failure(op, full, status=_exc_status(exc), error_code=_exc_error_code(exc),
+                             request_id=_exc_request_id(exc), message=str(exc),
+                             elapsed=time.monotonic() - started)
+            raise WorkerPackageUnavailable(
+                REASON_OBS_UNAVAILABLE, f"OBS 上传异常: {exc}") from exc
+        status = _resp_status(resp)
+        error_code = _resp_error_code(resp)
+        request_id = _resp_request_id(resp)
+        elapsed = time.monotonic() - started
+        if status and 200 <= status < 300:
+            _observe_success(op, full, status=status, request_id=request_id, elapsed=elapsed)
+            return key
+        _observe_failure(op, full, status=status, error_code=error_code,
+                         request_id=request_id, message="OBS 上传失败", elapsed=elapsed)
         raise WorkerPackageUnavailable(
-            REASON_OBS_UNAVAILABLE, f"OBS 上传异常: {exc}") from exc
-    status = _resp_status(resp)
-    if status and 200 <= status < 300:
-        return key
-    raise WorkerPackageUnavailable(
-        REASON_OBS_UNAVAILABLE,
-        f"OBS 上传失败 status={status} errorCode={_resp_error_code(resp) or '-'}")
+            REASON_OBS_UNAVAILABLE,
+            f"OBS 上传失败 status={status} errorCode={error_code or '-'}")
 
 
 def download_to_file(cfg: WorkerPackageObsConfig, client, key: str, path: str) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    try:
-        resp = client.getObject(cfg.bucket, _full_key(cfg, key),
-                                downloadPath=path)
-    except Exception as exc:
-        if _exc_missing(exc):
+    full = _full_key(cfg, key)
+    op = "get_file"
+    started = time.monotonic()
+    with _op_timer(op):
+        try:
+            resp = client.getObject(cfg.bucket, full, downloadPath=path)
+        except Exception as exc:
+            missing = _exc_missing(exc)
+            _observe_failure(op, full, status=_exc_status(exc), error_code=_exc_error_code(exc),
+                             request_id=_exc_request_id(exc), message=str(exc),
+                             elapsed=time.monotonic() - started, missing=missing)
+            if missing:
+                raise WorkerPackageUnavailable(
+                    REASON_OBJECT_MISSING, f"release object missing: {full}") from exc
             raise WorkerPackageUnavailable(
-                REASON_OBJECT_MISSING, f"release object missing: {_full_key(cfg, key)}") from exc
+                REASON_OBS_UNAVAILABLE, f"OBS 下载异常: {exc}") from exc
+        status = _resp_status(resp)
+        error_code = _resp_error_code(resp)
+        request_id = _resp_request_id(resp)
+        elapsed = time.monotonic() - started
+        if status and 200 <= status < 300 and os.path.isfile(path):
+            _observe_success(op, full, status=status, request_id=request_id, elapsed=elapsed)
+            return
+        if _is_missing_resp(resp):
+            _observe_failure(op, full, status=status, error_code=error_code,
+                             request_id=request_id, message=f"release object missing: {full}",
+                             elapsed=elapsed, missing=True)
+            raise WorkerPackageUnavailable(
+                REASON_OBJECT_MISSING, f"release object missing: {full}")
+        _observe_failure(op, full, status=status, error_code=error_code,
+                         request_id=request_id, message="OBS 下载失败", elapsed=elapsed)
         raise WorkerPackageUnavailable(
-            REASON_OBS_UNAVAILABLE, f"OBS 下载异常: {exc}") from exc
-    status = _resp_status(resp)
-    if status and 200 <= status < 300 and os.path.isfile(path):
-        return
-    if _is_missing_resp(resp):
-        raise WorkerPackageUnavailable(
-            REASON_OBJECT_MISSING, f"release object missing: {_full_key(cfg, key)}")
-    raise WorkerPackageUnavailable(
-        REASON_OBS_UNAVAILABLE,
-        f"OBS 下载失败 status={status} errorCode={_resp_error_code(resp) or '-'}")
+            REASON_OBS_UNAVAILABLE,
+            f"OBS 下载失败 status={status} errorCode={error_code or '-'}")
 
 
 def list_objects(cfg: WorkerPackageObsConfig, client, prefix: str) -> list[dict]:
     items: list[dict] = []
     marker = None
     full_prefix = _full_key(cfg, prefix)
-    while True:
-        kwargs = {"prefix": full_prefix}
-        if marker:
-            kwargs["marker"] = marker
-        try:
-            resp = client.listObjects(cfg.bucket, **kwargs)
-        except Exception as exc:
-            raise WorkerPackageUnavailable(
-                REASON_OBS_UNAVAILABLE, f"OBS list 异常: {exc}") from exc
-        status = _resp_status(resp)
-        if status and not (200 <= status < 300):
-            raise WorkerPackageUnavailable(
-                REASON_OBS_UNAVAILABLE,
-                f"OBS list 失败 status={status} errorCode={_resp_error_code(resp) or '-'}")
-        body = _field(resp, "body")
-        if isinstance(body, dict):
-            contents = body.get("contents") or []
-            truncated = body.get("is_truncated") or body.get("isTruncated")
-        else:
-            contents = []
-            truncated = False
-        for content in contents:
-            if isinstance(content, dict):
-                full = str(content.get("key") or "")
-                last_mod = str(content.get("lastModified") or "")
+    op = "list"
+    started = time.monotonic()
+    with _op_timer(op):
+        while True:
+            kwargs = {"prefix": full_prefix}
+            if marker:
+                kwargs["marker"] = marker
+            try:
+                resp = client.listObjects(cfg.bucket, **kwargs)
+            except Exception as exc:
+                _observe_failure(op, full_prefix, status=_exc_status(exc),
+                                 error_code=_exc_error_code(exc),
+                                 request_id=_exc_request_id(exc), message=str(exc),
+                                 elapsed=time.monotonic() - started)
+                raise WorkerPackageUnavailable(
+                    REASON_OBS_UNAVAILABLE, f"OBS list 异常: {exc}") from exc
+            status = _resp_status(resp)
+            error_code = _resp_error_code(resp)
+            if status and not (200 <= status < 300):
+                _observe_failure(op, full_prefix, status=status, error_code=error_code,
+                                 request_id=_resp_request_id(resp),
+                                 message="OBS list 失败",
+                                 elapsed=time.monotonic() - started,
+                                 missing=_is_missing_resp(resp))
+                raise WorkerPackageUnavailable(
+                    REASON_OBS_UNAVAILABLE,
+                    f"OBS list 失败 status={status} errorCode={error_code or '-'}")
+            body = _field(resp, "body")
+            if isinstance(body, dict):
+                contents = body.get("contents") or []
+                truncated = body.get("is_truncated") or body.get("isTruncated")
             else:
-                full = str(getattr(content, "key", "") or "")
-                last_mod = str(getattr(content, "lastModified", "") or "")
-            if not full:
-                continue
-            rel = full[len(cfg.prefix) + 1:] if cfg.prefix and full.startswith(cfg.prefix + "/") else full
-            items.append({"key": rel, "full_key": full, "last_modified": last_mod})
-        if truncated and items:
-            marker = items[-1]["full_key"]
-        else:
-            break
+                contents = []
+                truncated = False
+            for content in contents:
+                if isinstance(content, dict):
+                    full = str(content.get("key") or "")
+                    last_mod = str(content.get("lastModified") or "")
+                else:
+                    full = str(getattr(content, "key", "") or "")
+                    last_mod = str(getattr(content, "lastModified", "") or "")
+                if not full:
+                    continue
+                rel = full[len(cfg.prefix) + 1:] if cfg.prefix and full.startswith(cfg.prefix + "/") else full
+                items.append({"key": rel, "full_key": full, "last_modified": last_mod})
+            if truncated and items:
+                marker = items[-1]["full_key"]
+            else:
+                break
+    _observe_success(op, full_prefix, status=_resp_status(resp),
+                     request_id=_resp_request_id(resp),
+                     elapsed=time.monotonic() - started, extra=f"items={len(items)}")
     return items
 
 
 def delete_object(cfg: WorkerPackageObsConfig, client, key: str) -> bool:
-    try:
-        resp = client.deleteObject(cfg.bucket, _full_key(cfg, key))
-    except Exception:
+    full = _full_key(cfg, key)
+    op = "delete"
+    started = time.monotonic()
+    with _op_timer(op):
+        try:
+            resp = client.deleteObject(cfg.bucket, full)
+        except Exception as exc:
+            _observe_failure(op, full, status=_exc_status(exc), error_code=_exc_error_code(exc),
+                             request_id=_exc_request_id(exc), message=str(exc),
+                             elapsed=time.monotonic() - started, missing=_exc_missing(exc))
+            return False
+        status = _resp_status(resp)
+        error_code = _resp_error_code(resp)
+        request_id = _resp_request_id(resp)
+        elapsed = time.monotonic() - started
+        if not status or 200 <= status < 300:
+            _observe_success(op, full, status=status, request_id=request_id, elapsed=elapsed)
+            return True
+        _observe_failure(op, full, status=status, error_code=error_code,
+                         request_id=request_id, message="OBS 删除失败",
+                         elapsed=elapsed, missing=_is_missing_resp(resp))
         return False
-    status = _resp_status(resp)
-    return not status or 200 <= status < 300
 
 
-def delete_prefix(cfg: WorkerPackageObsConfig, client, prefix: str) -> int:
+def delete_prefix_stats(cfg: WorkerPackageObsConfig, client, prefix: str) -> dict:
     items = list_objects(cfg, client, prefix)
     deleted = 0
+    failed: list[str] = []
     for item in items:
         if delete_object(cfg, client, item["full_key"]):
             deleted += 1
-    return deleted
+        else:
+            failed.append(str(item.get("key") or item.get("full_key") or ""))
+    return {"total": len(items), "deleted": deleted, "failed": failed}
+
+
+def delete_prefix(cfg: WorkerPackageObsConfig, client, prefix: str) -> int:
+    return int(delete_prefix_stats(cfg, client, prefix)["deleted"])
 
 
 def signed_get_url(cfg: WorkerPackageObsConfig, client, key: str,
                    expires: int | None = None) -> str:
     exp = int(expires or cfg.url_expires)
-    try:
-        resp = client.createSignedUrl("GET", cfg.bucket, _full_key(cfg, key), expires=exp)
-    except WorkerPackageUnavailable:
-        raise
-    except Exception as exc:
-        raise WorkerPackageUnavailable(
-            REASON_OBS_UNAVAILABLE, f"预签名失败: {exc}") from exc
-    url = _field(resp, "signedUrl")
-    if isinstance(url, dict):
-        url = None
-    if not url:
-        raise WorkerPackageUnavailable(REASON_OBS_UNAVAILABLE, "预签名返回空地址")
-    return str(url)
+    full = _full_key(cfg, key)
+    op = "sign"
+    started = time.monotonic()
+    with _op_timer(op):
+        try:
+            resp = client.createSignedUrl("GET", cfg.bucket, full, expires=exp)
+        except WorkerPackageUnavailable:
+            raise
+        except Exception as exc:
+            _observe_failure(op, full, status=_exc_status(exc), error_code=_exc_error_code(exc),
+                             request_id=_exc_request_id(exc), message=str(exc),
+                             elapsed=time.monotonic() - started)
+            raise WorkerPackageUnavailable(
+                REASON_OBS_UNAVAILABLE, f"预签名失败: {exc}") from exc
+        url = _field(resp, "signedUrl")
+        if isinstance(url, dict):
+            url = None
+        if not url:
+            _observe_failure(op, full, status=_resp_status(resp),
+                             error_code=_resp_error_code(resp),
+                             request_id=_resp_request_id(resp),
+                             message="预签名返回空地址",
+                             elapsed=time.monotonic() - started)
+            raise WorkerPackageUnavailable(REASON_OBS_UNAVAILABLE, "预签名返回空地址")
+        _observe_success(op, full, status=_resp_status(resp),
+                         request_id=_resp_request_id(resp),
+                         elapsed=time.monotonic() - started,
+                         extra=f"expires={exp}")
+        return str(url)
 
 
 def open_object_stream(url: str, timeout: float = 60.0):
     import urllib.request
-    try:
-        return urllib.request.urlopen(url, timeout=timeout)
-    except Exception as exc:
-        raise WorkerPackageUnavailable(
-            REASON_OBS_UNAVAILABLE, f"代理拉取失败: {exc}") from exc
+    op = "get_file"
+    started = time.monotonic()
+    with _op_timer(op):
+        try:
+            resp = urllib.request.urlopen(url, timeout=timeout)
+        except Exception as exc:
+            _observe_failure(op, "proxy-url", status=0,
+                             request_id=_exc_request_id(exc), message=str(exc),
+                             elapsed=time.monotonic() - started)
+            raise WorkerPackageUnavailable(
+                REASON_OBS_UNAVAILABLE, f"代理拉取失败: {exc}") from exc
+        _observe_success(op, "proxy-url", status=int(getattr(resp, "status", 0) or 0),
+                         request_id="", elapsed=time.monotonic() - started,
+                         extra="mode=proxy")
+        return resp
 
 
 def _normalize_version(raw: str) -> str:
@@ -658,6 +875,10 @@ def record_download(status: int, *, route: str = "", reason: str = "",
         "normalized_version=%s sha256=%s size=%s source=%s key=%s",
         route, status, reason or "-", version or "-", normalized_version or "-",
         sha256 or "-", size, source or "-", key or "-")
+    try:
+        worker_package_metrics.record_download(status, reason or "")
+    except Exception:
+        pass
     _evaluate_alerts()
 
 
@@ -669,6 +890,10 @@ def record_proxy_download(*, route: str = "", version: str = "", sha256: str = "
         "worker package download obs route=%s status=200 mode=proxy version=%s "
         "sha256=%s size=%s source=%s",
         route, version or "-", sha256 or "-", size, source or "-")
+    try:
+        worker_package_metrics.record_proxy_download()
+    except Exception:
+        pass
 
 
 def download_metrics_snapshot() -> dict:
@@ -692,6 +917,10 @@ def _record_code_ahead(published_norm: str, code_norm: str) -> None:
     log.warning(
         "worker_package_alert kind=code_ahead 代码已前进、worker 包未发布 "
         "code_version=%s published_version=%s", code_norm, published_norm)
+    try:
+        worker_package_metrics.record_code_ahead()
+    except Exception:
+        pass
 
 
 def _evaluate_alerts() -> None:

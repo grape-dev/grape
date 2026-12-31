@@ -238,10 +238,10 @@ def collect_cgroup_evidence(oom_kill_baseline=None) -> dict:
     }
 
 
-def worker_code_version() -> str:
+def published_worker_version() -> str:
     try:
-        from src.kernel.worker_package import published_worker_version as _wcv
-        return str(_wcv() or "")
+        from src.kernel.worker_package import published_worker_version as _published
+        return str(_published() or "")
     except Exception:
         return str(os.environ.get("GRAPE_WORKER_VERSION", "") or "")
 
@@ -252,7 +252,7 @@ def collect_worker_context(pid: "int | None" = None,
     _pid = int(pid or os.getpid())
     _chain = list(chain) if chain is not None else parent_chain(_pid)
     return {
-        "worker_version": worker_code_version(),
+        "worker_version": published_worker_version(),
         "upgrade_window": upgrade_window_active(_chain),
         "oom_score": _read_proc_int(_pid, "oom_score"),
         "parent_chain": _chain,

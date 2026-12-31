@@ -104,7 +104,7 @@ def _verify_built_package(pkg: str, source_version: str) -> None:
         raise PublishError(f"built package integrity check failed: {exc}") from exc
     pkg_version = ""
     try:
-        pkg_version = wp._cached_pkg_code_version(pkg)
+        pkg_version = wp.pkg_code_version(pkg)
     except Exception:
         pkg_version = ""
     if not pkg_version:
@@ -177,7 +177,7 @@ def _is_idempotent(cfg: wpo.WorkerPackageObsConfig, client, manifest: dict | Non
 
 
 def _cleanup_old_versions(cfg: wpo.WorkerPackageObsConfig, client, current_version: str,
-                          retain: int = RETAIN_VERSIONS) -> list[str]:
+                          retain: int = RETAIN_VERSIONS) -> tuple[list[str], list[str]]:
     items = wpo.list_objects(cfg, client, "")
     versions: dict[str, str] = {}
     for item in items:
@@ -199,12 +199,18 @@ def _cleanup_old_versions(cfg: wpo.WorkerPackageObsConfig, client, current_versi
         if len(keep) < retain:
             keep.add(ver)
     deleted: list[str] = []
+    failed: list[str] = []
     for ver in versions:
         if ver in keep:
             continue
-        wpo.delete_prefix(cfg, client, f"{ver}/")
-        deleted.append(ver)
-    return sorted(deleted)
+        stats = wpo.delete_prefix_stats(cfg, client, f"{ver}/")
+        total = int(stats.get("total") or 0)
+        removed = int(stats.get("deleted") or 0)
+        if total > 0 and removed == total:
+            deleted.append(ver)
+        else:
+            failed.append(ver)
+    return sorted(deleted), sorted(failed)
 
 
 def _ensure_kernel_ports() -> None:
@@ -216,10 +222,20 @@ def _ensure_kernel_ports() -> None:
             f"publish lock requires kernel ports/DB: {type(exc).__name__}: {exc}") from exc
 
 
+class _PublishLockHandle:
+    def __init__(self, key: str = "", lost: threading.Event | None = None):
+        self.key = key
+        self._lost = lost
+
+    def ensure_held(self) -> None:
+        if self._lost is not None and self._lost.is_set():
+            raise PublishError(f"publish lock lost key={self.key}")
+
+
 @contextmanager
 def _publish_lock_key(normalized_version: str, enabled: bool):
     if not enabled:
-        yield ""
+        yield _PublishLockHandle()
         return
     _ensure_kernel_ports()
     from src.kernel import lock as kl
@@ -229,19 +245,22 @@ def _publish_lock_key(normalized_version: str, enabled: bool):
     if not acquired:
         raise PublishError(f"publish lock timeout key={key}")
     stop = threading.Event()
+    lost = threading.Event()
 
     def _renew():
         while not stop.wait(max(1.0, LOCK_TTL_SECONDS / 3.0)):
             try:
                 if not kl.renew_lock(key, ttl=LOCK_TTL_SECONDS):
+                    lost.set()
                     log.warning(f"worker_package_publish: lock renew failed key={key}")
             except Exception as exc:
+                lost.set()
                 log.warning(f"worker_package_publish: lock renew error key={key}: {exc}")
 
     thread = threading.Thread(target=_renew, daemon=True, name="worker-pkg-lock-renew")
     thread.start()
     try:
-        yield key
+        yield _PublishLockHandle(key, lost)
     finally:
         stop.set()
         thread.join(timeout=2.0)
@@ -264,14 +283,26 @@ def _fetch_peer_version(url: str, token: str = "") -> str:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(target, headers=headers)
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
+            status = int(getattr(resp, "status", 0) or 0)
             payload = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
+        log.warning(
+            f"worker_package_publish peer_fetch_failed url={url} "
+            f"elapsed={time.monotonic() - started:.3f}s error={exc}")
         raise PublishError(f"peer version fetch failed url={url}: {exc}") from exc
     if not isinstance(payload, dict) or not str(payload.get("code_version") or "").strip():
+        log.warning(
+            f"worker_package_publish peer_fetch_invalid url={url} status={status} "
+            f"elapsed={time.monotonic() - started:.3f}s reason=code_version_missing")
         raise PublishError(f"peer code_version missing url={url}")
-    return wp.normalize_worker_version(str(payload.get("code_version")))
+    normalized = wp.normalize_worker_version(str(payload.get("code_version")))
+    log.info(
+        f"worker_package_publish peer_fetch url={url} status={status} "
+        f"elapsed={time.monotonic() - started:.3f}s code_version={normalized}")
+    return normalized
 
 
 def _verify_peers(local_normalized: str) -> list[str]:
@@ -337,7 +368,7 @@ def _publish_local(args, source_version: str, normalized_version: str) -> dict:
             "size": 0,
         }
     lock_enabled = bool(args.lock)
-    with _publish_lock_key(normalized_version, lock_enabled):
+    with _publish_lock_key(normalized_version, lock_enabled) as lock:
         if already_current:
             return {
                 "status": "skipped",
@@ -349,6 +380,7 @@ def _publish_local(args, source_version: str, normalized_version: str) -> dict:
                 "sha256": _sha256_file(pkg_path),
                 "size": os.path.getsize(pkg_path),
             }
+        lock.ensure_held()
         pkg = wp.build_package()
         _verify_built_package(pkg, source_version)
         full_version = _cached_variant_version()
@@ -362,6 +394,60 @@ def _publish_local(args, source_version: str, normalized_version: str) -> dict:
             "sha256": _sha256_file(pkg),
             "size": os.path.getsize(pkg),
         }
+
+
+def _obs_upload_package(cfg: wpo.WorkerPackageObsConfig, client, source_version: str,
+                        normalized_version: str, lock: _PublishLockHandle) -> dict:
+    lock.ensure_held()
+    pkg = wp.build_package()
+    _verify_built_package(pkg, source_version)
+    full_version = _cached_variant_version()
+    key = wpo.version_object_key(cfg, full_version)
+    sha = _sha256_file(pkg)
+    size = os.path.getsize(pkg)
+    lock.ensure_held()
+    wpo.put_file(cfg, client, key, pkg)
+    readback_sha, readback_size = _download_hash(cfg, client, key)
+    if readback_sha != sha or readback_size != size:
+        raise PublishError(
+            f"upload verification failed key={key} local_sha={sha} "
+            f"remote_sha={readback_sha} local_size={size} remote_size={readback_size}")
+    return {
+        "version": full_version,
+        "normalized_version": normalized_version,
+        "key": key,
+        "sha256": sha,
+        "size": size,
+    }
+
+
+def _obs_manifest_document(source_version: str, uploaded: dict, built_at: str) -> dict:
+    return {
+        "schema": 1,
+        "generated_at": built_at,
+        "build_host": socket.gethostname(),
+        "build_commit": _build_commit(),
+        "source_version": source_version,
+        "variants": {
+            "linux": {
+                "key": uploaded["key"],
+                "version": uploaded["version"],
+                "normalized_version": uploaded["normalized_version"],
+                "size": uploaded["size"],
+                "sha256": uploaded["sha256"],
+                "built_at": built_at,
+            },
+        },
+    }
+
+
+def _obs_write_pointer(cfg: wpo.WorkerPackageObsConfig, client,
+                       lock: _PublishLockHandle, manifest: dict) -> str:
+    lock.ensure_held()
+    pointer_key = wpo.manifest_pointer_key(cfg)
+    wpo.put_bytes(cfg, client, pointer_key,
+                  json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    return pointer_key
 
 
 def _publish_obs(args, source_version: str, normalized_version: str,
@@ -386,7 +472,7 @@ def _publish_obs(args, source_version: str, normalized_version: str,
         return {**base, "status": "skipped"}
     if args.dry_run:
         return {**base, "status": "dry_run", "would_build": True}
-    with _publish_lock_key(normalized_version, True) as lock_key:
+    with _publish_lock_key(normalized_version, True) as lock:
         manifest = _read_manifest(cfg, client)
         skip, skip_info = _is_idempotent(cfg, client, manifest, normalized_version, predicted_key)
         if skip:
@@ -396,54 +482,32 @@ def _publish_obs(args, source_version: str, normalized_version: str,
                 "sha256": skip_info.get("sha256", ""),
                 "size": skip_info.get("size", 0),
             }
-        pkg = wp.build_package()
-        _verify_built_package(pkg, source_version)
-        full_version = _cached_variant_version()
-        key = wpo.version_object_key(cfg, full_version)
-        sha = _sha256_file(pkg)
-        size = os.path.getsize(pkg)
-        wpo.put_file(cfg, client, key, pkg)
-        readback_sha, readback_size = _download_hash(cfg, client, key)
-        if readback_sha != sha or readback_size != size:
-            raise PublishError(
-                f"upload verification failed key={key} local_sha={sha} "
-                f"remote_sha={readback_sha} local_size={size} remote_size={readback_size}")
+        uploaded = _obs_upload_package(cfg, client, source_version,
+                                       normalized_version, lock)
         built_at = _utc_now()
-        new_manifest = {
-            "schema": 1,
-            "generated_at": built_at,
-            "build_host": socket.gethostname(),
-            "build_commit": _build_commit(),
-            "source_version": source_version,
-            "variants": {
-                "linux": {
-                    "key": key,
-                    "version": full_version,
-                    "normalized_version": normalized_version,
-                    "size": size,
-                    "sha256": sha,
-                    "built_at": built_at,
-                },
-            },
-        }
-        pointer_key = wpo.manifest_pointer_key(cfg)
-        wpo.put_bytes(cfg, client, pointer_key,
-                      json.dumps(new_manifest, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-        deleted = _cleanup_old_versions(cfg, client, full_version)
-        return {
+        new_manifest = _obs_manifest_document(source_version, uploaded, built_at)
+        pointer_key = _obs_write_pointer(cfg, client, lock, new_manifest)
+        deleted, cleanup_failed = _cleanup_old_versions(cfg, client, uploaded["version"])
+        result = {
             "status": "published",
             "target": "obs",
-            "version": full_version,
+            "version": uploaded["version"],
             "source_version": source_version,
             "normalized_version": normalized_version,
-            "key": key,
-            "sha256": sha,
-            "size": size,
+            "key": uploaded["key"],
+            "sha256": uploaded["sha256"],
+            "size": uploaded["size"],
             "pointer_key": pointer_key,
             "deleted_versions": deleted,
             "peers": peers,
-            "lock_key": lock_key,
+            "lock_key": lock.key,
         }
+        if cleanup_failed:
+            result["cleanup_failed"] = cleanup_failed
+            log.warning(
+                "worker_package_publish cleanup incomplete deleted=%s failed=%s",
+                ",".join(deleted) or "-", ",".join(cleanup_failed))
+        return result
 
 
 def run(args) -> dict:
@@ -496,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
             f"{result.get('status')}: target={result.get('target')} "
             f"version={result.get('version')} normalized={result.get('normalized_version')} "
             f"sha256={result.get('sha256')} size={result.get('size')}")
+    if result.get("cleanup_failed"):
+        return 1
     return 0
 
 

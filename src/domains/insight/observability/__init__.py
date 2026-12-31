@@ -300,6 +300,10 @@ _install_codearts_metrics(registry)
 _install_scene_skill_scope_metrics(registry)
 _install_runtime_obs_metrics(registry)
 
+from src.kernel.worker_package_metrics import install as _install_worker_package_metrics
+
+_install_worker_package_metrics(registry)
+
 from src.domains.insight.observability.context_engine import (
     install as _install_context_metrics,
     collect_context_metrics,

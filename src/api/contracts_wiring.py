@@ -15,6 +15,7 @@ from src.kernel.ports import (
     tokens,
     vcs_cards,
     vcs_provider,
+    worker_package,
 )
 
 log = logging.getLogger(__name__)
@@ -153,6 +154,9 @@ PORT_TARGETS: dict[str, tuple[str, ...]] = {
         "src.domains.mgmt.public",
         "src.domains.contracts",
     ),
+    "worker_package": (
+        "src.domains.runtime.storage.worker_package_obs",
+    ),
 }
 
 _PORTS = {
@@ -166,6 +170,7 @@ _PORTS = {
     "im": im,
     "pipeline": pipeline,
     "plugins": plugins,
+    "worker_package": worker_package,
 }
 
 

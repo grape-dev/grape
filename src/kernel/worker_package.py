@@ -1311,8 +1311,10 @@ def _current_stamp_value() -> str:
 
 def _obs_distribution_enabled() -> bool:
     try:
-        from src.domains.runtime.storage.worker_package_obs import is_obs_source
-        return is_obs_source()
+        from src.kernel.ports import worker_package as _worker_package_port
+        if not _worker_package_port.is_bound():
+            return False
+        return bool(_worker_package_port.is_obs_source())
     except Exception:
         return False
 
@@ -1321,8 +1323,9 @@ def published_worker_version() -> str:
     if not _obs_distribution_enabled():
         return worker_code_version()
     try:
-        from src.domains.runtime.storage import worker_package_obs as wpo
-        return wpo.published_version_or_code(worker_code_version, normalize_worker_version)
+        from src.kernel.ports import worker_package as _worker_package_port
+        return _worker_package_port.published_version_or_code(
+            worker_code_version, normalize_worker_version)
     except Exception as exc:
         log.warning(f"worker_package: 已发布版本读取失败，回落本机代码版本: {exc}")
         return worker_code_version()
@@ -1413,6 +1416,11 @@ def _cached_pkg_code_version(pkg_path: str = PKG_PATH) -> str:
             return member.read().decode("utf-8", errors="replace").strip()
     except Exception:
         return ""
+
+
+def pkg_code_version(pkg_path: str = PKG_PATH) -> str:
+    """公开读取构建包内 VERSION 的入口，供发布脚本校验包版本。"""
+    return _cached_pkg_code_version(pkg_path)
 
 
 WORKER_ENTRY_MODULE = "src.domains.runtime.engine.agent"
