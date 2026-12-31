@@ -386,11 +386,13 @@ class GenericVcsProvider(VCSProvider):
         return str(self.verify_token(token).get("login", ""))
 
     def add_collaborator(self, api_token, owner, repo, username, permission="maintainer"):
+        self.last_add_error = ""
         try:
             self._http("PUT", f"/repos/{owner}/{repo}/collaborators/{username}", api_token,
                        {"permission": permission})
             return True
-        except Exception:
+        except Exception as exc:
+            self.last_add_error = str(exc)
             return False
 
     def remove_collaborator(self, api_token, owner, repo, username):

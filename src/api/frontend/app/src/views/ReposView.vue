@@ -1081,13 +1081,16 @@ const HOST_FAILURE_REASONS = [
   'invite_permission_denied',
   'invite_not_found',
   'invite_invalid',
+  'invite_member_conflict',
   'invite_rate_limited',
   'invite_upstream_error',
   'invite_failed',
   'accept_failed',
   'insufficient_permission',
+  'missing_credentials',
   'credentials_unavailable',
   'owner_token',
+  'host_token_missing',
 ]
 
 function hostFailureReasonKey(det) {

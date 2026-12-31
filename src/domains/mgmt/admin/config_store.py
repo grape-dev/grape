@@ -625,7 +625,19 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
 
         if new_bot_username != old_bot_username:
             try:
-                _vcs.add_collaborator(new_token, owner, repo_name, new_bot_username)
+                from src.domains.mgmt.user.repo_manager import (
+                    _dialect_of, get_github_repo_owner_type, invite_permission_for)
+                _swap_owner_type = ""
+                _swap_dialect = _dialect_of(provider)
+                if _swap_dialect == "github_web":
+                    _swap_owner_type = get_github_repo_owner_type(
+                        new_token, owner, repo_name)
+                if _swap_dialect in ("github_web", "gitee_v5", "gitlab_v4"):
+                    _swap_permission = invite_permission_for(provider, _swap_owner_type)
+                    _vcs.add_collaborator(
+                        new_token, owner, repo_name, new_bot_username, _swap_permission)
+                else:
+                    _vcs.add_collaborator(new_token, owner, repo_name, new_bot_username)
             except Exception as e:
                 log.warning(f"global_bot_token_swap: add_collaborator failed for {repo_key} (continuing): {e}")
 

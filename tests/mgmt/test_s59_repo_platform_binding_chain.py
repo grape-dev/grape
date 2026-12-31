@@ -224,7 +224,7 @@ def test_s59_auto_upgrade_gitee_provider_ports(gitee_card):
             patch("src.domains.mgmt.user.db._update_repo_bot_token") as m_upd:
         udb.auto_upgrade_path_b_repos("gitee", "bot_tok", "g_bot")
     m_tok.assert_called_once_with("host_user", 123, provider="gitee")
-    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "maintainer")
+    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "admin")
     m_upd.assert_called_once()
     assert m_upd.call_args.args[2] == "gitee"
 
@@ -248,7 +248,7 @@ def test_s59_auto_upgrade_gitcode_parity():
             patch("src.domains.mgmt.user.db._update_repo_bot_token") as m_upd:
         udb.auto_upgrade_path_b_repos("gitcode", "bot_tok", "g_bot")
     m_tok.assert_called_once_with("host_user", 123, provider="gitcode")
-    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "maintainer")
+    assert invites and invites[0][:5] == ("host_tok", "acme", "web", "g_bot", "admin")
     m_upd.assert_called_once()
 
 

@@ -225,3 +225,71 @@ def test_ensure_bot_identity_for_hosting_forwards_owner_type(monkeypatch):
         owner_type="User")
     assert out["identity"] == "bot"
     assert seen["owner_type"] == "User"
+
+
+def test_github_adapter_preserves_403_and_never_treats_it_as_success(monkeypatch):
+    from src.domains.mgmt.user import repo_manager as rm
+
+    def _deny(*_a, **_k):
+        raise rm.UpstreamAPIError(
+            "PUT", "https://api.github.com/repos/acme/demo/collaborators/bot",
+            403, '{"message":"Resource not accessible by integration"}', provider="GitHub")
+
+    monkeypatch.setattr(rm, "_github_req", _deny)
+    res = rm.add_github_collaborator("OWNER", "acme", "demo", "bot", "admin")
+    assert isinstance(res, tuple) and res[0] is False
+    assert "403" in res[1] and "Resource not accessible" in res[1]
+
+
+def test_gitee_adapter_returns_upstream_error_detail(monkeypatch):
+    from src.domains.mgmt.vcs import gitee as gitee_mod
+    import src.domains.mgmt.vcs as vcs
+
+    class _VCSHTTPError(RuntimeError):
+        status_code = 403
+
+    def _fail(_method, _path, _token, _data=None, form=False):
+        raise _VCSHTTPError("PUT /repos/acme/demo/collaborators/bot failed (403): forbidden")
+
+    prov = gitee_mod.GiteeProvider()
+    monkeypatch.setattr(prov, "_http", _fail)
+    monkeypatch.setattr(vcs, "create_provider", lambda _p: prov)
+    assert prov.add_collaborator("OWNER", "acme", "demo", "bot", "admin") is False
+    assert "403" in prov.last_add_error and "forbidden" in prov.last_add_error
+
+    from src.domains.mgmt.user import repo_manager as rm
+    res = rm.add_gitee_collaborator("OWNER", "acme", "demo", "bot", "admin")
+    assert isinstance(res, tuple) and res[0] is False
+    assert "403" in res[1]
+
+
+def test_gitlab_conflict_upgrades_member_via_put(monkeypatch):
+    from src.domains.mgmt.vcs.gitlab import GitLabProvider
+
+    class _Err(RuntimeError):
+        status_code = 409
+
+    calls = []
+
+    def _http(method, path, token, data=None, form=False):
+        calls.append((method, path, data))
+        if method == "GET":
+            return [{"id": 42}]
+        if method == "POST":
+            raise _Err("POST /projects/acme%2Fdemo/members failed (409): member exists")
+        if method == "PUT":
+            return {}
+        raise AssertionError((method, path))
+
+    prov = GitLabProvider()
+    monkeypatch.setattr(prov, "_http", _http)
+    assert prov.add_collaborator("OWNER", "acme", "demo", "bot", "maintainer") is True
+    assert prov.last_add_error == ""
+    assert ("PUT", "/projects/acme%2Fdemo/members/42", {"access_level": 40}) in calls
+
+
+def test_user_not_found_is_invite_invalid_not_repo_not_found():
+    from src.domains.mgmt.user import repo_manager as rm
+
+    assert rm._invite_http_status("user not found: bot") == 0
+    assert rm._classify_invite_failure(0, "user not found: bot") == ("invite_invalid", False)

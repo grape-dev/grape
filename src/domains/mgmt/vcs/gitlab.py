@@ -63,8 +63,14 @@ class GitLabProvider(GenericVcsProvider):
             if not uid:
                 self.last_add_error = f"user not found: {username}"
                 return False
-            self._http("POST", f"{self._pid(owner, repo)}/members", api_token,
-                       {"user_id": uid, "access_level": self._GL_MAINTAINER})
+            params = {"user_id": uid, "access_level": self._GL_MAINTAINER}
+            _url = f"{self._pid(owner, repo)}/members"
+            try:
+                self._http("POST", _url, api_token, params)
+            except Exception as exc:
+                if int(getattr(exc, "status_code", 0) or 0) != 409:
+                    raise
+                self._http("PUT", f"{_url}/{uid}", api_token, {"access_level": self._GL_MAINTAINER})
             return True
         except Exception as exc:
             self.last_add_error = str(exc)

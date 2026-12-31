@@ -3886,9 +3886,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             except Exception:
                 _wh_maint = False
             if not _wh_maint:
+                _wh_owner_type = _repo_owner_type_for_invite(
+                    provider, _owner_token, owner, repo_name)
                 _wh_out = ensure_bot_maintainer(
                     provider, owner, repo_name, webhook_token,
-                    global_bot_username, _owner_token) or {}
+                    global_bot_username, _owner_token,
+                    owner_type=_wh_owner_type) or {}
                 if not _wh_out.get("ok"):
                     if _token_401_rejected(_owner_token):
                         _mark("partial", "invite_bot",
@@ -5633,7 +5636,9 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
         if _invite_token:
             try:
                 from src.domains.mgmt.user.repo_manager import invite_permission_for as _inv_perm_for
-                _permission = _inv_perm_for(_provider_str)
+                _invite_owner_type = _repo_owner_type_for_invite(
+                    _provider_str, _invite_token, owner, repo_name)
+                _permission = _inv_perm_for(_provider_str, _invite_owner_type)
                 _vcs_provider.add_collaborator(_invite_token, owner, repo_name, repo_bot_username, _permission)
             except Exception as _ae:
                 

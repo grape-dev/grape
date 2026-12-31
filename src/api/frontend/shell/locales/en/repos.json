@@ -130,14 +130,17 @@
       "invite_permission_denied": "The current account has no repository admin permission and cannot invite {{bot}}; re-host with a repository admin account",
       "invite_not_found": "The repository does not exist or the hosting account cannot access it; check repository ownership and platform",
       "invite_invalid": "The bot invitation was rejected by {{provider}}; check the platform bot configuration and retry",
+      "invite_member_conflict": "The bot is already a repository member but lacks permission; raise its permission to Maintainer and retry",
       "invite_rate_limited": "{{provider}} is rate limiting requests; retry later",
       "invite_upstream_error": "{{provider}} is temporarily unavailable; retry later, or use 'Repair Hosting' if the webhook was already created",
       "invite_failed": "Failed to add {{bot}} as a maintainer; check repository admin permission and platform bot configuration",
       "accept_failed": "Invited {{bot}} but automatic acceptance failed; accept the invitation in repository members/invitations or add {{bot}} as a maintainer manually and retry",
       "insufficient_permission": "{{bot}} joined the repository but lacks permission; set {{bot}} to Maintainer and retry",
       "permission_probe_failed": "{{provider}} permission verification is temporarily unavailable; retry later",
+      "missing_credentials": "The platform global bot is not configured or its credential is unavailable; contact the admin and retry",
       "credentials_unavailable": "The platform global bot is not configured or its credential is unavailable; contact the admin and retry",
       "owner_token": "Missing repository owner hosting credential; sign in again or bind the credential and retry",
+      "host_token_missing": "Missing repository owner hosting credential; sign in again or bind the repository owner's credential and retry",
       "default": "Host failed; check repository admin permission and platform bot configuration and retry",
       "default_retryable": "The hosting service is temporarily unavailable; retry later, or use 'Repair Hosting' if the webhook was already created"
     }

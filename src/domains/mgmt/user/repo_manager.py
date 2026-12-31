@@ -753,6 +753,8 @@ def _invite_http_status(err_or_text) -> int:
     if m:
         return int(m.group(1))
     low = text.lower()
+    if "user not found" in low:
+        return 0
     if ("无权限" in text or "请确认你是仓库管理员" in text
             or "permission denied" in low or "forbidden" in low
             or "not allowed" in low):
@@ -780,6 +782,8 @@ _NETWORK_FAILURE_MARKERS = (
 def _classify_invite_failure(status: int, detail: str, exc=None):
     text = str(detail or "")
     low = text.lower()
+    if "user not found" in low:
+        return "invite_invalid", False
     if (status == 403 or "无权限" in text or "permission denied" in low
             or "forbidden" in low or "not allowed" in low):
         return "invite_permission_denied", False
@@ -3247,21 +3251,22 @@ def get_github_repo_owner_type(api_token: str, owner: str, repo: str) -> str:
         return ""
     return str((data.get("owner") or {}).get("type") or "")
 
-def add_github_collaborator(api_token: str, owner: str, repo: str, username: str, permission: str = "maintain") -> bool:
+def add_github_collaborator(api_token: str, owner: str, repo: str, username: str, permission: str = "maintain") -> "bool | tuple[bool, str]":
     """将用户添加为 GitHub 仓库协作者；Agent 身份要求 maintain 及以上。"""
 
     if not username or not api_token:
-        return False
+        return False, "Token 或用户名缺失"
     url = f"{_GITHUB_API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}"
     try:
         _github_req("PUT", url, api_token, {"permission": permission})
-        return True
-    except RuntimeError as e:
-        
-        if "403" in str(e):
-            return True
-        log.warning(f"add_github_collaborator failed: {e}")
-        return False
+        return True, ""
+    except Exception as e:
+        code = _extract_http_code(e)
+        upstream = str(getattr(e, "message", "") or e)
+        detail = (f"GitHub API 邀请失败（HTTP {code}）: {upstream}" if code
+                  else f"GitHub API 邀请失败: {upstream}")
+        log.warning(f"add_github_collaborator failed (HTTP {code or 0}): {type(e).__name__}")
+        return False, detail
 
 def accept_github_invite(api_token: str, owner: str, repo: str) -> bool:
     if not api_token:
@@ -3615,8 +3620,11 @@ _ACCEPT_NAMES = {
 
 def add_gitee_collaborator(api_token, owner, repo, username, permission="maintainer"):
     from src.domains.mgmt.vcs import create_provider
-    return create_provider("gitee").add_collaborator(
-        api_token, owner, repo, username, permission)
+    _prov = create_provider("gitee")
+    ok = _prov.add_collaborator(api_token, owner, repo, username, permission)
+    if ok:
+        return True
+    return False, str(getattr(_prov, "last_add_error", "") or "")
 
 
 def remove_gitee_collaborator(api_token, owner, repo, username):

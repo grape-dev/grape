@@ -130,14 +130,17 @@
       "invite_permission_denied": "当前账号无仓库管理员权限，无法邀请机器人{{bot}}；请使用仓库管理员账号重新托管",
       "invite_not_found": "仓库不存在或托管账号无权访问，请确认仓库归属与托管账号所属平台一致",
       "invite_invalid": "机器人邀请未通过平台校验，请检查{{provider}}平台机器人配置后重试",
+      "invite_member_conflict": "机器人已是仓库成员但权限不足，请将其权限提升为维护者（Maintainer）后重试",
       "invite_rate_limited": "{{provider}}平台调用过于频繁，请稍后重试",
       "invite_upstream_error": "{{provider}}平台暂时不可用，请稍后重试；若已创建 webhook，可使用「修复托管」",
       "invite_failed": "添加机器人{{bot}}为维护者失败，请检查仓库管理员权限与平台机器人配置",
       "accept_failed": "已向机器人{{bot}}发出邀请但自动接受失败，请前往仓库成员或邀请页面确认并接受邀请，或手动设为维护者后重试",
       "insufficient_permission": "机器人{{bot}}已加入仓库但权限不足，请将其权限设为维护者（Maintainer）后重试",
       "permission_probe_failed": "{{provider}}平台权限校验暂时失败，请稍后重试",
+      "missing_credentials": "平台全局机器人未配置或凭据不可用，请联系管理员配置后重试",
       "credentials_unavailable": "平台全局机器人未配置或凭据不可用，请联系管理员配置后重试",
       "owner_token": "缺少仓库所有者托管凭据，请重新登录或绑定后重试",
+      "host_token_missing": "缺少仓库所有者托管凭据，请重新登录或绑定仓库所有者账号后重试",
       "default": "托管失败，请检查仓库管理员权限与平台机器人配置后重试",
       "default_retryable": "托管服务暂时异常，请稍后重试；若已创建 webhook，可使用「修复托管」"
     }
