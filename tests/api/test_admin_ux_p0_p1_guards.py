@@ -122,8 +122,8 @@ def test_p1_7_errors_are_independent_from_empty_state_and_retryable():
     assert 'data-testid="templates-error"' in page
     assert "function retryList()" in page
     assert "function retryTemplates()" in page
-    assert 'v-if="!loadError && !loading && !filteredProviders.length"' in page
-    assert 'v-if="!loadError && !loading && !filteredWorkers.length"' in page
+    assert 'v-if="!loadError && !authError && !loading && !filteredProviders.length"' in page
+    assert 'v-if="!loadError && !authError && !loading && !filteredWorkers.length"' in page
     assert 'v-if="!templatesError && !filteredTemplates.length && !templatesLoading"' in page
     assert "const templatesError = ref('')" in page
 

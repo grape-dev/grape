@@ -15267,7 +15267,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/settings/sandbox-engines": {
@@ -53911,83 +53911,6 @@
         },
         "type": "object",
         "title": "DevBoxRevalidateBody"
-      },
-      "FeedbackBody": {
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "feedback_type": {
-            "type": "string",
-            "title": "Feedback Type",
-            "default": "create_issue"
-          },
-          "comment": {
-            "type": "string",
-            "title": "Comment",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "title": "FeedbackBody"
-      },
-      "ConfigBody": {
-        "properties": {
-          "sandbox_mode": {
-            "type": "string",
-            "title": "Sandbox Mode",
-            "default": "required"
-          },
-          "degrade_policy": {
-            "type": "string",
-            "title": "Degrade Policy",
-            "default": "compatible"
-          }
-        },
-        "type": "object",
-        "title": "ConfigBody"
-      },
-      "WhitelistBody": {
-        "properties": {
-          "backend_name": {
-            "type": "string",
-            "title": "Backend Name"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
-          "method": {
-            "type": "string",
-            "title": "Method"
-          },
-          "path_prefix": {
-            "type": "string",
-            "title": "Path Prefix",
-            "default": "*"
-          },
-          "scheme": {
-            "type": "string",
-            "title": "Scheme",
-            "default": "https"
-          },
-          "port": {
-            "type": "integer",
-            "title": "Port",
-            "default": 443
-          }
-        },
-        "type": "object",
-        "required": [
-          "backend_name",
-          "domain",
-          "method"
-        ],
-        "title": "WhitelistBody"
       }
     },
     "securitySchemes": {
@@ -54548,8 +54471,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "3f3ba3baee",
-  "x-generated-at": "2026-12-30T07:29:43.873781+00:00",
-  "tags": [],
-  "x-contract-complete": true
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-30T07:09:18.320214+00:00"
 }

@@ -642,7 +642,14 @@ def missing_buckets(resolution: str, oldest: datetime, newest: datetime,
 def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
              hour_back_hours: int = 30 * 24, max_minutes: int = 180,
              max_hours: int = 48, max_recompute_minutes: int = RECENT_RECOMPUTE_MINUTES,
-             max_recompute_hours: int = RECENT_RECOMPUTE_HOURS) -> Dict[str, Any]:
+             max_recompute_hours: int = RECENT_RECOMPUTE_HOURS, lock_lost=None) -> Dict[str, Any]:
+    from src.domains.insight.observability.loop_leader import LeaseLostError
+
+    def _check_lease() -> None:
+        if lock_lost is not None and lock_lost():
+            log.warning("obs metric rollup aborted: leader lease lost")
+            raise LeaseLostError("obs metric rollup lost leader lease")
+
     now = now or _now()
     stats = {"minute_done": 0, "minute_recomputed": 0, "hour_done": 0,
              "hour_recomputed": 0, "rows": 0, "lag_minutes": None}
@@ -657,17 +664,22 @@ def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
         zero_m = [b for b in zero_activity_buckets(RES_MINUTE, zero_oldest_m, newest_m,
                                                    max_recompute_minutes) if b not in _missing]
         for win_start, win_end, run in _fetch_runs(RES_MINUTE, list(missing) + zero_m):
+            _check_lease()
             _usage = fetch_usage_rows(win_start, win_end, RES_MINUTE)
             failed = False
             for b in run:
+                _check_lease()
                 try:
                     rows = compute_bucket(b, b + timedelta(minutes=1), _usage)
+                    _check_lease()
                     n = write_bucket(RES_MINUTE, b, rows)
                     if b in _missing:
                         stats["rows"] += n
                         stats["minute_done"] += 1
                     else:
                         stats["minute_recomputed"] += 1
+                except LeaseLostError:
+                    raise
                 except Exception as e:
                     log.warning(f"obs rollup minute {b} failed: {e}")
                     failed = True
@@ -685,17 +697,22 @@ def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
         zero_h = [b for b in zero_activity_buckets(RES_HOUR, zero_oldest_h, newest_h,
                                                    max_recompute_hours) if b not in _missing_h]
         for win_start, win_end, run in _fetch_runs(RES_HOUR, list(missing_h) + zero_h):
+            _check_lease()
             _usage_h = fetch_usage_rows(win_start, win_end, RES_HOUR)
             failed = False
             for b in run:
+                _check_lease()
                 try:
                     rows = compute_bucket(b, b + timedelta(hours=1), _usage_h)
+                    _check_lease()
                     n = write_bucket(RES_HOUR, b, rows)
                     if b in _missing_h:
                         stats["rows"] += n
                         stats["hour_done"] += 1
                     else:
                         stats["hour_recomputed"] += 1
+                except LeaseLostError:
+                    raise
                 except Exception as e:
                     log.warning(f"obs rollup hour {b} failed: {e}")
                     failed = True

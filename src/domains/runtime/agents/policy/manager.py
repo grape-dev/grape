@@ -81,6 +81,52 @@ class PolicyManager:
         }):
             return self._check_command_impl(cmd, task_id=task_id)
 
+    def _record_command_deny(self, task_id: str, reason: str, command: str = "", *,
+                             guard_error: str = "") -> None:
+        record_tool_denied()
+        log.info("policy_decision check=command_guard outcome=deny task_id=%s",
+                 anonymize_task_id(task_id))
+        detail: dict[str, str] = {"check": "command_guard", "reason": guard_error or reason}
+        if command:
+            detail["command"] = command
+        self._audit.log(AuditEvent(
+            ts=now_iso(), task_id=anonymize_task_id(task_id),
+            kind=AuditKind.POLICY_DECISION, outcome="deny",
+            detail=anonymize_detail(detail)))
+
+    def record_command_deny(self, reason: str, command: str = "", task_id: str = "") -> None:
+        self._record_command_deny(task_id, reason, command)
+
+    def check_runtime_action(self, command_text: str, paths: list[str] | None = None,
+                             task_id: str = "") -> GuardResult:
+        from src.kernel.otel import feature_span
+        from src.kernel.profiling import feature_profile
+        with feature_span("policy.check_command", {"check": "command_guard"}), feature_profile({
+            "feature": "untrusted_prompt_policy",
+            "operation": "check_runtime_action",
+            "domain": "runtime",
+        }):
+            return self._check_runtime_action_impl(command_text, paths=paths, task_id=task_id)
+
+    def _check_runtime_action_impl(self, command_text: str, paths, task_id: str) -> GuardResult:
+        from .guard.command_rules import evaluate_action
+        cmd_text = str(command_text or "")
+        try:
+            verdict = evaluate_action(cmd_text, paths or ())
+            if verdict["decision"] == "deny":
+                result = GuardResult(decision=Decision.DENY, cmd=None, reason=verdict["reason"])
+                self._record_command_deny(task_id, verdict["reason"], cmd_text)
+                return result
+        except Exception as e:
+            log.error("command guard error, fail-closed: %s", type(e).__name__)
+            record_policy_error("command_guard")
+            reason = f"guard error (fail-closed): {e}"
+            result = GuardResult(decision=Decision.DENY, cmd=[], reason=reason)
+            self._record_command_deny(task_id, reason, cmd_text,
+                                      guard_error=f"guard error: {type(e).__name__}")
+            return result
+        return GuardResult(decision=Decision.ALLOW, cmd=[cmd_text] if cmd_text else None)
+
     def _check_command_impl(self, cmd: list[str], task_id: str = "") -> GuardResult:
         try:
             result = self._guard.check(cmd)
@@ -88,18 +134,11 @@ class PolicyManager:
             log.error("command guard error, fail-closed: %s", type(e).__name__)
             record_policy_error("command_guard")
             result = GuardResult(decision=Decision.DENY, cmd=[], reason=f"guard error (fail-closed): {e}")
-            self._audit.log(AuditEvent(
-                ts=now_iso(), task_id=anonymize_task_id(task_id),
-                kind=AuditKind.POLICY_DECISION, outcome="deny",
-                detail=anonymize_detail({"check": "command_guard", "reason": f"guard error: {type(e).__name__}"})))
+            self._record_command_deny(task_id, result.reason, "",
+                                      guard_error=f"guard error: {type(e).__name__}")
+            return result
         if result.decision is Decision.DENY:
-            record_tool_denied()
-            log.info("policy_decision check=command_guard outcome=deny task_id=%s",
-                     anonymize_task_id(task_id))
-            self._audit.log(AuditEvent(
-                ts=now_iso(), task_id=anonymize_task_id(task_id),
-                kind=AuditKind.POLICY_DECISION, outcome="deny",
-                detail=anonymize_detail({"check": "command_guard", "reason": result.reason})))
+            self._record_command_deny(task_id, result.reason, " ".join(cmd))
         return result
 
     @property

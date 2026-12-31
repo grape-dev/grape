@@ -75,6 +75,11 @@ obs = [
 im = [
     "lark-oapi>=1.0",
 ]
+# AgentSphere cloud sandbox SDK (optional, lazy import)
+agentsphere = [
+    "e2b==2.42.0",
+    "e2b-code-interpreter==2.9.1",
+]
 # Worker-only dependencies (minimal set for runtime-agent)
 # NOTE: install-worker.sh installs these from bundled wheels (offline);
 #       listed here as the source of truth for wheel bundling.

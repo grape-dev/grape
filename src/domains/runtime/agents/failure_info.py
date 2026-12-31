@@ -1515,6 +1515,13 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         if _cat:
             info["failure_category"] = _cat
         _layer = _clip(failure_layer, MAX_PHASE)
+        if not _layer:
+            try:
+                from src.domains.runtime.engine.failure_layers import (
+                    classify_task_failure_layer as _classify_layer)
+                _layer = _clip(_classify_layer(_ec, _message), MAX_PHASE)
+            except Exception:
+                _layer = ""
         if _layer:
             info["failure_layer"] = _layer
         _rid = _clip(request_id, MAX_ACTOR)

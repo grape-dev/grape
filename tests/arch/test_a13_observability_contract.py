@@ -184,3 +184,44 @@ def test_pr_summary_maintenance_and_read_paths_wire_span_and_profile():
         assert "feature_profile" in _call_names(fn), f"{span_name} not wired to feature_profile"
         assert "pr_summary" in consts, f"{span_name} missing low-cardinality feature profile"
         assert "read" in consts or "maintain" in consts or "rebuild" in consts
+
+
+ALERT = ROOT / "src" / "domains" / "runtime" / "agents" / "sandbox" / "alert.py"
+SECURITY_METRICS = ROOT / "src" / "domains" / "runtime" / "agents" / "sandbox" / "security_metrics.py"
+LLM_PROXY = ROOT / "src" / "domains" / "runtime" / "routes" / "llm_proxy.py"
+LLM_BROKER_CONTROL = ROOT / "src" / "domains" / "runtime" / "routes" / "llm_broker_control.py"
+RESOURCE = ROOT / "src" / "domains" / "runtime" / "agents" / "sandbox" / "isolation" / "resource.py"
+
+
+def test_security_breaker_wires_metrics_traces_and_profiles():
+    tree = _tree(ALERT)
+    process = _function(tree, "process_event")
+    assert "feature_span" in _call_names(process)
+    assert "feature_profile" in _call_names(process)
+    trip = _function(tree, "_execute_trip")
+    assert "feature_span" in _call_names(trip)
+    assert "feature_profile" in _call_names(trip)
+    metrics_tree = _tree(SECURITY_METRICS)
+    consts = {n.value for n in ast.walk(metrics_tree)
+              if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    assert "grape_runtime_security_event_total" in consts
+    assert "grape_runtime_llm_budget_exceeded_total" in consts
+
+
+def test_llm_budget_and_control_paths_wire_span_and_profile():
+    proxy_tree = _tree(LLM_PROXY)
+    for fn_name in ("_budget_admit_request", "_budget_add_stream", "_notify_task_budget_exceeded"):
+        node = _function(proxy_tree, fn_name)
+        assert "feature_span" in _call_names(node), f"{fn_name} missing feature_span"
+        assert "feature_profile" in _call_names(node), f"{fn_name} missing feature_profile"
+    control_tree = _tree(LLM_BROKER_CONTROL)
+    ctrl = _function(control_tree, "ctrl_budget_exceeded")
+    assert "feature_span" in _call_names(ctrl)
+    assert "feature_profile" in _call_names(ctrl)
+
+
+def test_cgroup_limiter_wires_span_and_profile():
+    text = RESOURCE.read_text(encoding="utf-8")
+    assert "feature_span" in text
+    assert "feature_profile" in text
+    assert "cgroup_isolation" in text

@@ -425,7 +425,7 @@
               :search-placeholder="tt('advanced.branch_search_placeholder')"
               :loading="detailBranchState.loading"
               :loading-text="tc('loading')"
-              :empty-text="tt('advanced.branch_no_match')"
+              :empty-text="detailBranchEmptyText"
               :error-text="
                 detailBranchState.error
                   ? tt('advanced.branch_failed', { msg: detailBranchState.error })
@@ -827,7 +827,7 @@
                   :search-placeholder="tt('advanced.branch_search_placeholder')"
                   :loading="dlgBranchState.loading"
                   :loading-text="tc('loading')"
-                  :empty-text="tt('advanced.branch_no_match')"
+                  :empty-text="dlgBranchEmptyText"
                   :error-text="
                     dlgBranchState.error
                       ? tt('advanced.branch_failed', { msg: dlgBranchState.error })
@@ -1274,19 +1274,24 @@ const findingsLoadingFor = ref(null)
 const detailWbOn = ref(false)
 const detailWbBranch = ref('')
 const detailBranches = ref([])
-const detailBranchOptions = computed(function () {
-  const cur = detailWbBranch.value
-  const options = detailBranches.value
+function buildBranchOptions(branches, current) {
+  const options = (branches || [])
     .filter((b) => b && b.name)
     .map((b) => ({
       value: String(b.name),
       name: String(b.name),
       label: String(b.name) + (b.protected ? ' 🔒' : ''),
     }))
-  if (cur && !options.some((o) => o.value === cur)) {
-    options.unshift({ value: cur, name: cur, label: cur })
+  if (current && !options.some((o) => o.value === current)) {
+    options.unshift({ value: current, name: current, label: current })
   }
   return options
+}
+const detailBranchOptions = computed(function () {
+  return buildBranchOptions(detailBranches.value, detailWbBranch.value)
+})
+const detailBranchEmptyText = computed(function () {
+  return detailBranchOptions.value.length ? tt('advanced.branch_no_match') : tt('advanced.branch_empty')
 })
 // 空列表 ≠ 仍在加载：请求失败也要落到可见结果，否则下拉永远停在「加载中」。
 const detailBranchState = reactive({ loading: false, error: '' })
@@ -1321,18 +1326,10 @@ const dlgCustomFields = ref([])
 const dlgBranches = ref([])
 const dlgBranchState = reactive({ loading: false, error: '' })
 const dlgBranchOptions = computed(function () {
-  const cur = dlg.workBranch
-  const options = dlgBranches.value
-    .filter((b) => b && b.name)
-    .map((b) => ({
-      value: String(b.name),
-      name: String(b.name),
-      label: String(b.name) + (b.protected ? ' 🔒' : ''),
-    }))
-  if (cur && !options.some((o) => o.value === cur)) {
-    options.unshift({ value: cur, name: cur, label: cur })
-  }
-  return options
+  return buildBranchOptions(dlgBranches.value, dlg.workBranch)
+})
+const dlgBranchEmptyText = computed(function () {
+  return dlgBranchOptions.value.length ? tt('advanced.branch_no_match') : tt('advanced.branch_empty')
 })
 const selectedEngines = reactive(new Set())
 const engines = ref([])

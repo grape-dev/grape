@@ -6,6 +6,9 @@ import re
 import time
 from typing import Any, Callable, Iterator
 
+from ..alert import SecurityCircuitBreaker, get_alert_stream_hub, wrap_streaming_audit
+from ...common.audit import AuditEvent, AuditKind, now_iso
+
 
 
 class ExecSession:
@@ -188,6 +191,9 @@ class CloudSandboxBase:
         engine_type: str = "",
         state_reporter: Callable | None = None,
         provider_id: "int | str" = 0,
+        task_id: str = "",
+        audit=None,
+        alert_engine=None,
     ):
         self.issue_id = issue_id
         self.repo_key = repo_key
@@ -196,6 +202,16 @@ class CloudSandboxBase:
         self.platform = platform or provider_name
         self.user_id = user_id
         self._engine_type = engine_type
+        self._task_id = task_id or ""
+        self._audit = wrap_streaming_audit(audit)
+        self._alert_engine = alert_engine
+        self._security_breaker = None
+        self._security_registered = False
+        self._security_forced_trip = False
+        if self._task_id and self._alert_engine is not None:
+            self._security_breaker = SecurityCircuitBreaker(
+                self._task_id, self._alert_engine,
+                kill=self.kill, audit=self._audit)
         self._sandbox: Any = None
         self._sandbox_id: str | None = None
         self._credentials: dict[str, str] = {}
@@ -249,7 +265,113 @@ class CloudSandboxBase:
             self._report_state(state="killed")
             raise
         self._report_state(state="running", agent_installed=1)
+        self._register_security_breaker()
         return self
+
+    def _register_security_breaker(self) -> None:
+        if self._security_breaker is not None and self._task_id and not self._security_registered:
+            get_alert_stream_hub().register(self._task_id, self._security_breaker)
+            self._security_registered = True
+
+    def _unregister_security_breaker(self) -> None:
+        if self._security_breaker is not None and self._task_id and self._security_registered:
+            get_alert_stream_hub().unregister(self._task_id, self._security_breaker)
+            self._security_registered = False
+            self._security_breaker.close()
+
+    @property
+    def security_tripped(self) -> bool:
+        breaker = self._security_breaker
+        if self._security_forced_trip:
+            return True
+        return bool(breaker is not None and breaker.tripped)
+
+    def force_security_trip(self, reason: str = "") -> bool:
+        self._security_forced_trip = True
+        breaker = self._security_breaker
+        if breaker is not None:
+            try:
+                breaker.trip_fail_closed(reason)
+            except Exception as e:
+                log.error(f"[{self.provider_name}] fail-closed trip failed: {e}")
+        return self.security_tripped
+
+    def ingest_security_event(self, event: dict) -> bool:
+        if self._security_breaker is None:
+            return False
+        return self._security_breaker.process_event(event)
+
+    def record_sandbox_event(self, kind: str, outcome: str = "allow", *,
+                             host: str = "", method: str = "", path: str = "",
+                             detail: dict | None = None) -> bool:
+        event = {
+            "ts": now_iso(),
+            "task_id": self._task_id,
+            "kind": kind,
+            "outcome": outcome,
+            "host": host,
+            "method": method,
+            "path": path,
+            "detail": dict(detail or {}),
+        }
+        if self._audit is not None:
+            try:
+                try:
+                    audit_kind = AuditKind(kind)
+                except ValueError:
+                    audit_kind = AuditKind.SANDBOX_ACCESS
+                self._audit.log(AuditEvent(
+                    ts=event["ts"], task_id=self._task_id,
+                    kind=audit_kind,
+                    outcome=outcome, host=host, method=method, path=path,
+                    detail=event["detail"]))
+            except Exception as e:
+                log.warning(f"[{self.provider_name}] sandbox event audit failed: {e}")
+        self.ingest_security_event(event)
+        return self.security_tripped
+
+    def apply_security_gate(self, kind: str, outcome: str = "allow", *,
+                            host: str = "", method: str = "", path: str = "",
+                            detail: dict | None = None) -> bool:
+        self.record_sandbox_event(
+            kind, outcome, host=host, method=method, path=path, detail=detail)
+        return self.security_tripped
+
+    def observe_stream_event(self, evt_type: str, data) -> bool:
+        if evt_type != "tool_use" or not isinstance(data, dict):
+            return False
+        command = ""
+        try:
+            from src.domains.runtime.event_store import _extract_tool_command
+            command = _extract_tool_command(data) or ""
+        except Exception as e:
+            log.debug(f"[{self.provider_name}] tool command extract failed: {e}")
+        if command:
+            try:
+                from ..alert import command_security_event
+                event = command_security_event(self._task_id, command)
+            except Exception as e:
+                log.warning(f"[{self.provider_name}] command security check failed: {e}")
+                self.record_sandbox_event(
+                    "policy_decision", "deny",
+                    detail={"check": "command_guard",
+                            "reason": f"command security check failed: {type(e).__name__}"})
+                self.force_security_trip(
+                    f"command_guard_unavailable:{type(e).__name__}")
+                return True
+            if event is not None:
+                self.record_sandbox_event(
+                    "policy_decision", "deny",
+                    detail={"check": "command_guard", "reason": command})
+                return self.security_tripped
+        inp = data.get("input")
+        if isinstance(inp, dict):
+            path = inp.get("path") or inp.get("file_path") or inp.get("filePath") or ""
+            if path:
+                self.record_sandbox_event(
+                    "sandbox_access", "allow", path=str(path),
+                    detail={"op": "tool_use", "tool": data.get("tool") or ""})
+        return self.security_tripped
 
     def __exit__(self, *exc) -> None:
         if self._sandbox_id and not self._killed:
@@ -430,6 +552,7 @@ class CloudSandboxBase:
         result = self._do_kill()
         if result:
             self._killed = True
+            self._unregister_security_breaker()
             self._report_state(state="killed")
             _sid = self._sandbox_id or ""
             if _sid:
@@ -485,7 +608,7 @@ class CloudSandboxBase:
         return ""
 
     def cleanup(self) -> None:
-        pass
+        self._unregister_security_breaker()
 
     def is_active(self) -> bool:
         return self._sandbox_id is not None and self._do_is_running()
@@ -537,12 +660,21 @@ class CloudProviderBase:
                           f"without exception detail")
             self._health_cache = HealthStatus(healthy=healthy, last_check=now, reason=reason)
         except Exception as e:
+            if self._should_reraise(e):
+                raise
             reason = health_failure_reason(e, target_url=self._health_target())
             log.warning(f"[{self.provider_name}] health check failed: {reason}")
             self._health_cache = HealthStatus(healthy=False, last_check=now, reason=reason)
 
         self._health_cache_time = now
         return self._health_cache
+
+    def _should_reraise(self, exc: BaseException) -> bool:
+        """Hook: subclasses may surface contract/programming errors.
+
+        Default keeps the historical behavior (mask into unhealthy / False).
+        """
+        return False
 
     def _health_target(self) -> str:
         return ""
@@ -571,6 +703,8 @@ class CloudProviderBase:
             log.info(f"[{self.provider_name}] kill_sandbox: {sandbox_id} result={result}")
             return result
         except Exception as e:
+            if self._should_reraise(e):
+                raise
             err_str = str(e).lower()
             if "not found" in err_str or "404" in err_str or "does not exist" in err_str:
                 log.info(f"[{self.provider_name}] kill_sandbox: {sandbox_id} already gone (not found), marking as killed")

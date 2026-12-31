@@ -20,6 +20,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
     _OBS_LOG_SIGNATURES_DDL,
+    OBS_REPO_PIPELINE_SNAPSHOT_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_DASHBOARD_LAYOUTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
@@ -618,6 +619,7 @@ _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
     ("grape_t_obs_dashboard_layouts", _OBS_DASHBOARD_LAYOUTS_DDL),
     ("grape_t_obs_log_signatures", _OBS_LOG_SIGNATURES_DDL),
+    ("grape_t_obs_repo_pipeline_snapshot", OBS_REPO_PIPELINE_SNAPSHOT_DDL),
 ])
 
 _NEW_TABLES.extend([
@@ -640,9 +642,10 @@ _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
 from src.domains.mgmt.schema_ddl import _CONTEXT_DDL, _CONTEXT_INDEXES  # noqa: E402
 _CONTEXT_TABLE_NAMES = (
-    "t_context_scope", "t_context_version", "t_context_artifact", "t_context_content",
+    "t_context_scope", "t_context_version", "t_context_manifest_artifact", "t_context_content",
     "t_context_search_term", "t_context_search_doc",
-    "t_context_claim", "t_context_citation", "t_context_edge", "t_context_idem",
+    "t_context_manifest_claim", "t_context_manifest_citation", "t_context_manifest_edge",
+    "t_context_idem",
     "t_context_approval", "t_context_redaction", "t_context_audit", "t_context_access",
     "t_context_staged",
     "t_context_source_hash", "t_context_job", "t_context_delivery",
@@ -12886,6 +12889,11 @@ register_migration(
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
 )
 
+from src.domains.insight.migrations.obs_repo_pipeline_snapshot_table import (
+    MIGRATION as _M_OBS_REPO_PIPELINE_SNAPSHOT_TABLE,
+)
+register_migration(**_M_OBS_REPO_PIPELINE_SNAPSHOT_TABLE)
+
 from src.domains.mgmt.migrations.feedback_voice_columns import (
     add_feedback_voice_columns as _fn_feedback_voice_columns,
     verify_feedback_voice_columns as _postcheck_feedback_voice_columns,
@@ -12920,6 +12928,18 @@ from src.domains.mgmt.migrations.context_scope_indexes import (
     MIGRATION as _M_CONTEXT_SCOPE_INDEXES,
 )
 register_migration(**_M_CONTEXT_SCOPE_INDEXES)
+from src.domains.mgmt.migrations.context_manifest_intervals import (
+    ensure_context_manifest_intervals as _fn_context_manifest_intervals,
+    verify_context_manifest_intervals as _post_context_manifest_intervals,
+)
+register_migration(
+    version="202612300003",
+    name="context-manifest-intervals",
+    kind="backfill",
+    domains=("mgmt",),
+    fn=_fn_context_manifest_intervals,
+    post_check=_post_context_manifest_intervals,
+)
 
 # ===== Issue #7793：关键字搜索 FTS/FULLTEXT 索引（202612230009）=====
 # issues_list / issues_mine 的 q 与 events_search* 的关键字过滤此前走 %kw% LIKE

@@ -223,8 +223,8 @@
             @click="openEngineDetail(rt.id)"
           >
             <img
-              v-if="watermark(rt.page_type)"
-              :src="watermark(rt.page_type)"
+              v-if="engineWatermark(rt.page_type)"
+              :src="engineWatermark(rt.page_type)"
               class="rtv-watermark"
               alt=""
             />
@@ -509,6 +509,10 @@
                     >{{ d.credential_status || '' }}</b
                   >
                 </div>
+                <div v-if="d.credential_id" class="rtv-kv">
+                  <span class="rtv-k">{{ t('credential.max_concurrent') }}</span>
+                  <span :title="t('credential.max_concurrent_desc')">{{ workerMaxLabel(d) }}</span>
+                </div>
                 <div v-if="(d.scope || 'global') === 'repo'" class="rtv-kv rtv-kv-repos">
                   <span class="rtv-k">{{ t('label.repo_keys') }}</span>
                   <span class="rtv-repo-chips">
@@ -598,6 +602,12 @@
                 </template>
                 <template v-else>—</template>
               </span>
+              <details v-if="deviceSourceRows(d).length > 1" class="rtv-cli-offline" @click.stop>
+                <summary class="rtv-cli rtv-cli-off">{{ t('label.merged_sources', { n: deviceSourceRows(d).length }) }}</summary>
+                <span v-for="s in deviceSourceRows(d)" :key="'ds' + d.credential_id + '-' + s.id" class="rtv-cli rtv-cli-off">
+                  {{ sourceItemText(s) }}
+                </span>
+              </details>
             </div>
           </div>
         </div>
@@ -1458,18 +1468,18 @@
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_key_desc') }}</div>
                     <!-- [DevBox 对接] 平台差异字段按所选平台 ui_schema 渲染（注册表驱动，不硬编码）：
                          必填项/字段集随各平台 schema 声明（cubesandbox → SSL 证书；devbox → 网关/TLS 组） -->
-                    <template v-for="grp in sbSchemaGroups" :key="grp.title">
-                      <div v-if="grp.title" class="rtv-cred-desc" style="margin-top: 8px; font-weight: 600; color: var(--t2)">{{ grp.title }}</div>
+                    <template v-for="grp in sbSchemaGroups" :key="grp.title_key || grp.title">
+                      <div v-if="grp.title_key || grp.title" class="rtv-cred-desc" style="margin-top: 8px; font-weight: 600; color: var(--t2)">{{ resolveGroupTitle(grp) }}</div>
                       <template v-for="f in grp.fields" :key="f.name">
                         <template v-if="f.type === 'bool'">
                           <label class="rtv-cred-lbl2" style="display: flex; align-items: center; gap: 6px; font-weight: normal; cursor: pointer">
                             <input type="checkbox" v-model="sbCredForm.extra[f.name]" />
-                            {{ f.label }}
+                            {{ resolveFieldLabel(f) }}
                           </label>
                         </template>
                         <template v-else>
                           <label class="rtv-cred-lbl2"
-                            >{{ f.label }}
+                            >{{ resolveFieldLabel(f) }}
                             <span class="rtv-req">{{ f.required ? t('credential.sandbox_conn_required') : t('credential.sandbox_conn_optional') }}</span>
                           </label>
                           <textarea
@@ -1477,11 +1487,11 @@
                             v-model="sbCredForm.extra[f.name]"
                             class="rtv-cred-input"
                             style="font-size: 11px; min-height: 56px; resize: vertical; font-family: inherit"
-                            :placeholder="f.placeholder || ''"
+                            :placeholder="resolveFieldPlaceholder(f)"
                           ></textarea>
-                          <input v-else v-model="sbCredForm.extra[f.name]" class="rtv-cred-input" :placeholder="f.placeholder || ''" />
+                          <input v-else v-model="sbCredForm.extra[f.name]" class="rtv-cred-input" :placeholder="resolveFieldPlaceholder(f)" />
                         </template>
-                        <div v-if="f.help" class="rtv-cred-desc">{{ f.help }}</div>
+                        <div v-if="f.help_key || f.help" class="rtv-cred-desc">{{ resolveFieldHelp(f) }}</div>
                       </template>
                     </template>
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_conn_desc') }}</div>
@@ -1899,6 +1909,12 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import DevboxValidationBadge from './components/DevboxValidationBadge.vue'
 import RepoPicker from '@/components/RepoPicker.vue'
 import { useDevboxCredentials } from '../composables/useDevboxCredentials.js'
+import {
+  schemaFieldHelp as resolveFieldHelp,
+  schemaFieldLabel as resolveFieldLabel,
+  schemaFieldPlaceholder as resolveFieldPlaceholder,
+  schemaGroupTitle as resolveGroupTitle,
+} from '../composables/adminPlatformFields.js'
 
 const G = globalThis
 const showSunsetBanner = Date.now() < Date.parse('2026-12-31T00:00:00+08:00')
@@ -2301,9 +2317,6 @@ function copyText(txt) {
     document.body.removeChild(ta)
     app().showToast(t('credential.toast_copied'))
   }
-}
-function watermark(pageType) {
-  return engineWatermark(pageType)
 }
 function healthScoreHtml(rt) {
   const s = rt.health_score
@@ -2792,6 +2805,18 @@ function hostedOnlineEngines(d) {
 function hostedOfflineEngines(d) {
   const list = (d && d.runtimes) || []
   return list.filter((rt) => !_runtimeEffective(rt))
+}
+function deviceSourceRows(d) {
+  const out = []
+  const seen = new Set()
+  ;((d && d.runtimes) || []).forEach((rt) => {
+    ;(rt.sources || []).forEach((s) => {
+      if (s.id === undefined || seen.has(s.id)) return
+      seen.add(s.id)
+      out.push(s)
+    })
+  })
+  return out
 }
 function sourceItemText(s) {
   const parts = []
@@ -3525,6 +3550,11 @@ function renameCredential(cid) {
     },
   })
 }
+// Issue #6734：卡片展示凭据当前总并发上限；0 = 不限额。
+function workerMaxLabel(d) {
+  const n = d && d.max_concurrent != null ? Number(d.max_concurrent) : 0
+  return n > 0 ? String(n) : '∞'
+}
 // Issue #6734：设置 worker（凭据）维度总并发上限（0=不限额），独立于改名。
 function setWorkerMaxConcurrent(d) {
   const cur = d && d.max_concurrent != null ? d.max_concurrent : 0
@@ -3726,7 +3756,7 @@ function doCreateSandboxCredential() {
       const s = String(v || '').trim()
       if (s) extra[f.name] = s
       if (f.required && !s) {
-        app().showToast(t('credential.sandbox_toast_extra_required', { field: f.label || f.name }))
+        app().showToast(t('credential.sandbox_toast_extra_required', { field: resolveFieldLabel(f) }))
         return
       }
     }

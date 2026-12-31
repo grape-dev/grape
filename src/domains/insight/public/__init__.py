@@ -532,6 +532,12 @@ def record_no_progress_scan_failure() -> None:
     return _impl()
 
 
+def record_task_failure_layer(failure_layer: str = "other", anomaly: str = "none") -> None:
+    from src.domains.insight.observability import (
+        record_task_failure_layer as _impl)
+    return _impl(failure_layer, anomaly)
+
+
 def record_no_progress_redispatch(engine_switched: bool = False) -> None:
     from src.domains.insight.observability import (
         record_no_progress_redispatch as _impl,
@@ -607,7 +613,8 @@ def new_run_id(prefix: str) -> str:
 
 __all__ += ["redact_issue_text", "normalize_tokens", "pipeline_trace_id",
             "record_task_enqueued", "record_task_dispatched", "record_task_terminal",
-            "record_task_failed", "record_no_progress_scan_failure",
+            "record_task_failed", "record_task_failure_layer",
+            "record_no_progress_scan_failure",
             "record_no_progress_redispatch",
             "set_no_progress_redispatch_success_ratio",
             "record_llm_usage", "record_usage",

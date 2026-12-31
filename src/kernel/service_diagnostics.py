@@ -7,6 +7,16 @@ SERVICE_BASE_ENV_KEYS = {
     "a2a": "GRAPE_A2A_BASE_URL",
 }
 
+# Which Grape base each service follows when a local worker rewrites env.
+# Business services stay on the effective business base; A2A is the runtime
+# plane and follows the local runtime base. Keeping this policy beside the
+# env-key registry avoids duplicating the service vocabulary in engine/agent.
+SERVICE_BASE_FOLLOW = {
+    "vcs": "business",
+    "issue": "business",
+    "a2a": "runtime",
+}
+
 SERVICE_ENDPOINT_PREFIXES = (
     ("/api/a2a", "a2a"),
     ("/api/git-repo", "vcs"),

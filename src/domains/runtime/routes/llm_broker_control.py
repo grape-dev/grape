@@ -205,3 +205,56 @@ async def ctrl_usage(request: Request):
     from src.domains.insight.public import record_broker_usage
     written = await _asyncio.to_thread(record_broker_usage, task_id, events)
     return {"ok": True, "written": written}
+
+
+@control_router.post("/budget-exceeded")
+@audited
+async def ctrl_budget_exceeded(request: Request):
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("llm_budget.exceeded_control"), feature_profile({
+        "feature": "llm_budget",
+        "operation": "exceeded_control",
+        "domain": "runtime",
+    }):
+        return await _ctrl_budget_exceeded_impl(request)
+
+
+async def _ctrl_budget_exceeded_impl(request: Request):
+    ok, reason = await _asyncio.to_thread(_node_auth, request)
+    if not ok:
+        _fp_reason = reason in ("fingerprint_mismatch", "fingerprint_pending")
+        await _audit_async(request, "", "denied", "", status=403 if _fp_reason else 401)
+        if _fp_reason:
+            return JSONResponse(status_code=403, content={
+                "detail": "node fingerprint mismatch — confirm binding in admin console",
+                "error_code": "NODE_FINGERPRINT_MISMATCH"})
+        return JSONResponse(status_code=401, content={"detail": "node auth failed"})
+    if not request.headers.get("x-broker-node-id", "").strip():
+        return JSONResponse(status_code=401, content={
+            "detail": "node credentials required: X-Broker-Node-Id + Bearer secret"})
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    task_id = str((body or {}).get("task_id") or "").strip() if isinstance(body, dict) else ""
+    if not task_id:
+        return JSONResponse(status_code=422, content={"detail": "task_id required"})
+    dimension = str((body or {}).get("dimension") or "") if isinstance(body, dict) else ""
+    await _audit_async(request, task_id, "budget_exceeded", "", status=200)
+    revoked = False
+    cancelled = False
+    try:
+        from src.domains.runtime.agents.sandbox.token import revoke_proxy_token
+        await _asyncio.to_thread(revoke_proxy_token, task_id)
+        revoked = True
+    except Exception as e:
+        log.warning(f"llm-broker ctrl budget-exceeded revoke failed task={task_id}: {e}")
+    try:
+        from src.domains.runtime.engine.service import cancel_task
+        await _asyncio.to_thread(cancel_task, task_id)
+        cancelled = True
+    except Exception as e:
+        log.warning(f"llm-broker ctrl budget-exceeded cancel failed task={task_id}: {e}")
+    return {"ok": True, "task_id": task_id, "dimension": dimension,
+            "revoked": revoked, "cancelled": cancelled}

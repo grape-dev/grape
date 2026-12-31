@@ -296,6 +296,32 @@ class TestCloudWorkerInnerLimit:
         from src.domains.runtime.engine.cloud_worker import _resolve_max_exec_seconds
         assert _resolve_max_exec_seconds(policy, base) == expected
 
+    @pytest.mark.parametrize("max_exec,remaining,expected", [
+        (7200, 0.5, 1),
+        (7200, -5.0, 1),
+        (7200, 0.0, 1),
+        (7200, 100.9, 100),
+        (300, 1000, 300),
+        (7200, "bad", 7200),
+    ])
+    def test_cap_max_exec_by_remaining_budget(self, max_exec, remaining, expected):
+        from src.domains.runtime.engine.cloud_worker import (
+            _cap_max_exec_by_remaining_budget)
+        assert _cap_max_exec_by_remaining_budget(max_exec, remaining) == expected
+
+    def test_cloud_worker_sandbox_status_error_summary_redacts_and_keeps_code(self):
+        from src.domains.runtime.engine import cloud_worker as cw
+        assert cw._sandbox_status_error_summary(
+            {"_error_code": "LLM_WAF_BLOCKED", "_error": "waf blocked"}) == \
+            "error_code=LLM_WAF_BLOCKED waf blocked"
+        silent = cw._sandbox_status_error_summary(
+            {"_error_code": "SILENT_TIMEOUT", "_error": "silent timeout after 600s"})
+        assert "SILENT_TIMEOUT" in silent and "600s" in silent
+        redacted = cw._sandbox_status_error_summary(
+            {"_error_code": "NO_PROGRESS", "_error": "connect 192.168.0.59"})
+        assert "192.168.0.59" not in redacted
+        assert "NO_PROGRESS" in redacted
+
     def test_cloud_execute_task_wires_total_budget_and_activity(self):
         import inspect
         from src.domains.runtime.engine import cloud_worker as cw

@@ -181,4 +181,5 @@ def test_enum_keys_still_forwarded_for_worker_and_opencode_paths():
 def test_source_guard_build_acp_envs_signature():
     import inspect
     src = inspect.getsource(ex)
-    assert "_build_acp_envs(_sandbox_envs, proc_env, label)" in src
+    assert "_build_acp_envs(_sandbox_envs, proc_env, label" in src
+    assert "credential=_proxy_credential" in src

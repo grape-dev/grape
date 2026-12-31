@@ -1306,6 +1306,12 @@ def health() -> dict[str, Any]:
         return {"ok": False, "error": str(exc)[:160], "dsn_configured": bool(db_registry.dsn_of("mgmt"))}
 
 
+def issue_git_credential(*args, **kwargs):
+    """Cross-domain public entrypoint for runtime domains issuing git credentials."""
+    from src.domains.mgmt.git_credential_grant import issue_git_credential as _impl
+    return _impl(*args, **kwargs)
+
+
 __all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by_app', 'installation_activate', 'installation_revoke', 'installation_active_configs', 'installation_set_config', 'installation_active_installs', "unified_user_mapping_ddl", "available", "fetch_rows", "fetch_one", "get_repo_field", "get_repo_org_id",
            "list_user_ids_by_open_id", "get_feishu_open_id", "list_all_user_ids",
            "find_repo_key_in", "get_user_id_by_mapping_column",
@@ -1338,8 +1344,8 @@ __all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by
            "add_user_feedback", "save_inbound_message", "upsert_outbound_card",
            
            "read_one_any", "read_all_any", "exec_any",
-           
-           "audit_recent_rows",
+
+           "audit_recent_rows", "issue_git_credential",
            "mapping_user_id_by_column", "account_id_by_platform_login",
            "repo_user_id_by_platform_login", "first_join_user_id_by_repo",
            "user_repo_keys_by_username",

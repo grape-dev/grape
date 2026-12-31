@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "8142 voice feedback baseline; sync dev 0475bf5cfe; Issue #7130/#904: autopilot user endpoints user_scope authz",
-  "source_commit": "22064b47a5"
+  "change_reason": "add /api/settings/sandbox-platforms registry-driven platform list and admin-scoped token access for the AgentSphere backend",
+  "source_commit": "unknown"
 }

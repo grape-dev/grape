@@ -25,7 +25,6 @@ FROZEN: dict[str, str] = {
     "settings_oauth_github_get": "/api/settings/oauth-github",
     "settings_pipeline_mode_get": "/api/settings/pipeline-mode",
     "settings_sandbox_engines": "/api/settings/sandbox-engines",
-    "settings_sandbox_platforms": "/api/settings/sandbox-platforms",
     "settings_provider_configs": "/api/settings/sandbox-provider-configs",
     "settings_sandbox_providers": "/api/settings/sandbox-providers",
     "runtime_cloud_sandboxes": "/api/runtime/cloud-sandboxes",

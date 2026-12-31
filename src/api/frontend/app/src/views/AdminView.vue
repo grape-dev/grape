@@ -1136,14 +1136,23 @@ watch(sidebarOpen, (open) => {
     G.document.body.classList.toggle('admv-sb-lock', open && sidebarNarrow.value)
   }
 })
+function onAdminSessionExpired() {
+  // 401 after a failed refresh: drop the stale session and render the login card
+  // instead of leaving the previous page in a half-broken state.
+  loggedIn.value = false
+  loginErr.value = ''
+}
+
 onMounted(() => {
   syncSidebarViewport()
   G.addEventListener('keydown', onAdminKeydown)
   G.addEventListener('resize', syncSidebarViewport)
+  G.addEventListener('grape:admin-session-expired', onAdminSessionExpired)
 })
 onUnmounted(() => {
   G.removeEventListener('keydown', onAdminKeydown)
   G.removeEventListener('resize', syncSidebarViewport)
+  G.removeEventListener('grape:admin-session-expired', onAdminSessionExpired)
   if (G.document && G.document.body) G.document.body.classList.remove('admv-sb-lock')
 })
 

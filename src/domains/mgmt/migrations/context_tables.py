@@ -8,9 +8,10 @@ MIGRATION = {
     "domains": ("mgmt",),
 }
 TABLES = (
-    "t_context_scope", "t_context_version", "t_context_artifact", "t_context_content",
+    "t_context_scope", "t_context_version", "t_context_manifest_artifact", "t_context_content",
     "t_context_search_term", "t_context_search_doc",
-    "t_context_claim", "t_context_citation", "t_context_edge", "t_context_idem",
+    "t_context_manifest_claim", "t_context_manifest_citation", "t_context_manifest_edge",
+    "t_context_idem",
     "t_context_approval", "t_context_redaction", "t_context_audit", "t_context_access",
     "t_context_staged", "t_context_source_hash", "t_context_job", "t_context_delivery",
 )

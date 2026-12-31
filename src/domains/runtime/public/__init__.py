@@ -1469,7 +1469,7 @@ _EVENT_COLS = {
     "seq", "repo_key", "issue_id", "event_type", "agent_type", "title", "summary", "actor",
     "status", "created_at", "started_at", "completed_at", "runtime", "skill", "exit_code",
     "duration", "entity_type", "org_id", "source", "result", "scene_id", "payload",
-    "agent_logs", "structured_output", "idempotency_key", "failure_info",
+    "agent_logs", "structured_output", "idempotency_key", "failure_info", "pr_number",
 }
 
 
@@ -4517,6 +4517,8 @@ _ANY_QUERIES: dict[str, str] = {
     "issue_scene_set_cas": "UPDATE issue SET scene_id=? WHERE id=? AND scene_id=?",
     "issue_vcs_index_rows": (
         "SELECT id, issue_number, vcs_exists, vcs_checked_at FROM issue WHERE repo_key=?"),
+    "repo_issue_pool_rows": (
+        "SELECT issue_number, created_at, status, scene_id FROM issue WHERE repo_key=?"),
     "issue_vcs_backfill_repos": (
         "SELECT DISTINCT repo_key FROM issue "
         "WHERE vcs_checked_at IS NULL OR vcs_checked_at=''"),
@@ -5083,6 +5085,10 @@ def _issue_vcs_in_stmt(name: str, ids: list) -> tuple[str, tuple]:
 
 def issue_vcs_index_rows_any(repo_key: str) -> list[tuple]:
     return [tuple(r) for r in read_all_any("issue_vcs_index_rows", (repo_key,))]
+
+
+def repo_issue_pool_rows(repo_key: str) -> list[tuple]:
+    return [tuple(r) for r in read_all_any("repo_issue_pool_rows", (repo_key,))]
 
 
 def issue_vcs_backfill_repo_keys_any() -> list[str]:
@@ -8503,19 +8509,33 @@ def alerts_task_model_config_alert(
 SANDBOX_SETUP_STATS_CODE = "SANDBOX_SETUP_STATS"
 
 
+def _sandbox_alert_error_rows(signature: str, cutoff: str) -> list[tuple]:
+    needle = str(signature or "").lower()
+    like = f"%{needle}%"
+    seen: set = set()
+    out: list[tuple] = []
+    with _any_cursor() as c:
+        for column in ("completed_at", "created_at"):
+            c.execute(
+                f"SELECT id, repo_key, errors FROM agent_tasks"
+                f" WHERE repo_key IS NOT NULL AND repo_key != ''"
+                f"   AND errors IS NOT NULL AND errors != ''"
+                f"   AND {column} IS NOT NULL AND {column} != '' AND {column} >= ?"
+                f"   AND LOWER(errors) LIKE ?",
+                (cutoff, like))
+            for task_id, repo_key, errors in (c.fetchall() or []):
+                if task_id in seen:
+                    continue
+                seen.add(task_id)
+                if needle not in str(errors).lower():
+                    continue
+                out.append((repo_key, errors))
+    return out
+
+
 def alerts_sandbox_setup_metrics(cutoff: str,
                                  signature: str = SANDBOX_SETUP_STATS_CODE) -> list[tuple]:
-    like = f"%{signature}%"
-    rows: list[tuple] = []
-    with _any_cursor() as c:
-        c.execute(
-            "SELECT repo_key, errors FROM agent_tasks"
-            " WHERE repo_key IS NOT NULL AND repo_key != ''"
-            "   AND errors IS NOT NULL AND errors != '' AND errors LIKE ?"
-            "   AND ((completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?)"
-            "        OR (created_at IS NOT NULL AND created_at != '' AND created_at >= ?))",
-            (like, cutoff, cutoff))
-        rows = [tuple(r) for r in (c.fetchall() or [])]
+    rows = _sandbox_alert_error_rows(signature, cutoff)
     out: dict[tuple, list[int]] = {}
     for repo_key, raw in rows:
         try:
@@ -8543,16 +8563,7 @@ SANDBOX_RESOURCE_STATS_CODE = "SANDBOX_RESOURCE_STATS"
 
 def alerts_sandbox_resource_metrics(cutoff: str,
                                     signature: str = SANDBOX_RESOURCE_STATS_CODE) -> list[tuple]:
-    like = f"%{signature}%"
-    with _any_cursor() as c:
-        c.execute(
-            "SELECT repo_key, errors FROM agent_tasks"
-            " WHERE repo_key IS NOT NULL AND repo_key != ''"
-            "   AND errors IS NOT NULL AND errors != '' AND errors LIKE ?"
-            "   AND ((completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?)"
-            "        OR (created_at IS NOT NULL AND created_at != '' AND created_at >= ?))",
-            (like, cutoff, cutoff))
-        rows = [tuple(r) for r in (c.fetchall() or [])]
+    rows = _sandbox_alert_error_rows(signature, cutoff)
     out: dict[tuple, list[int]] = {}
     for repo_key, raw in rows:
         try:
@@ -8581,16 +8592,7 @@ SANDBOX_CAPACITY_INCONSISTENT_CODE = "SANDBOX_CAPACITY_INCONSISTENT"
 def alerts_sandbox_capacity_inconsistent(cutoff: str,
                                          signature: str = SANDBOX_CAPACITY_INCONSISTENT_CODE
                                          ) -> list[tuple]:
-    like = f"%{signature}%"
-    with _any_cursor() as c:
-        c.execute(
-            "SELECT repo_key, errors FROM agent_tasks"
-            " WHERE repo_key IS NOT NULL AND repo_key != ''"
-            "   AND errors IS NOT NULL AND errors != '' AND errors LIKE ?"
-            "   AND ((completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?)"
-            "        OR (created_at IS NOT NULL AND created_at != '' AND created_at >= ?))",
-            (like, cutoff, cutoff))
-        rows = [tuple(r) for r in (c.fetchall() or [])]
+    rows = _sandbox_alert_error_rows(signature, cutoff)
     out: dict[tuple, int] = {}
     for repo_key, raw in rows:
         try:

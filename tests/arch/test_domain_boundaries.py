@@ -103,6 +103,21 @@ def test_top_level_module_shims_still_work():
     assert old_create is new_create
 
 
+def test_runtime_executor_uses_mgmt_public_contract_only():
+    import ast
+
+    path = os.path.join(REPO_ROOT, "src", "domains", "runtime", "agents", "executor.py")
+    tree = ast.parse(open(path, encoding="utf-8").read(), filename=path)
+    offenders = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("src.domains.mgmt") and node.module != "src.domains.mgmt.public":
+                offenders.append(node.module)
+            elif node.module == "src.domains.mgmt":
+                offenders.append(node.module)
+    assert offenders == [], f"runtime executor bypasses mgmt.public: {offenders}"
+
+
 def test_app_loads():
     from src.api.main import app
     assert app is not None

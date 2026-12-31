@@ -332,5 +332,57 @@ function makeActions(apiImpl) {
   assert.equal(authError.value, 'expired')
 }
 
+// 5) Provider 动态字段：切换/打开下一对象必须重置，不能把上一 Provider 的 extra 值带过去
+{
+  const platformsResp = {
+    platforms: [
+      {
+        platform: 'agentsphere',
+        ui_schema: { groups: [{ title: 'Connection', fields: [
+          { name: 'gateway_url', label: 'Gateway URL', default: '', required: true },
+          { name: 'timeout', label: 'Timeout (s)', type: 'number', default: 30 },
+        ] }] },
+      },
+      {
+        platform: 'cubesandbox',
+        ui_schema: { groups: [{ title: 'Runtime', fields: [
+          { name: 'runtime_pool', label: 'Runtime pool', default: 'default' },
+        ] }] },
+      },
+    ],
+  }
+  const { actions } = makeActions(async (path) => {
+    if (path === '/api/settings/sandbox-platforms') return platformsResp
+    return {}
+  })
+  await actions.loadPlatforms()
+  await actions.openEditProvider({
+    provider_id: 'p1', name: 'A', platform: 'agentsphere',
+    extra_config: { gateway_url: 'https://a.example.test', timeout: 99 },
+  })
+  assert.equal(actions.editForm.gateway_url, 'https://a.example.test')
+  assert.equal(actions.editForm.timeout, 99)
+  await actions.openEditProvider({
+    provider_id: 'p2', name: 'B', platform: 'agentsphere', extra_config: {},
+  })
+  assert.equal(actions.editForm.gateway_url, '', '新 Provider 缺 gateway_url 时应回落默认值')
+  assert.equal(actions.editForm.timeout, 30, '新 Provider 缺 timeout 时不能残留上一 Provider 的 99')
+
+  actions.pform.gateway_url = 'https://stale.example.test'
+  actions.pform.timeout = 77
+  actions.pform.platform = 'cubesandbox'
+  actions.onPlatformChange()
+  assert.equal('gateway_url' in actions.pform, false, '切换平台后旧平台动态字段应被清除')
+  assert.equal('timeout' in actions.pform, false)
+  assert.equal(actions.pform.runtime_pool, 'default')
+
+  actions.pform.platform = 'agentsphere'
+  actions.pform.gateway_url = 'https://stale.example.test'
+  actions.platforms.value = platformsResp.platforms
+  actions.resetProviderForm()
+  assert.equal(actions.pform.gateway_url, '', '重置创建表单后动态字段应恢复默认')
+  assert.equal(actions.pform.timeout, 30)
+}
+
 console.log('OK: admin global workers auth behavior')
 process.exit(0)

@@ -1096,106 +1096,49 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     try:
         from src.domains.insight.observability import alerts as _obs_alerts
         from src.domains.insight.observability import slo as _obs_slo
-        from src.domains.insight.observability import loops as _obs_loops
+        from src.domains.insight.observability.loop_leader import (
+            OBS_ALERT_LOCK_KEY,
+            OBS_ALERT_LOCK_TTL,
+            OBS_ALERT_TICK_SEC,
+            obs_alert_enabled,
+        )
+        from src.domains.insight.observability.obs_loop_runner import (
+            obs_alert_tick,
+            run_leader_loop,
+        )
 
-        _obs_seeded = _obs_alerts.seed_rules()
-        _obs_slo_seeded = _obs_slo.seed_defaults()
+        _obs_enabled = obs_alert_enabled()
+        _obs_seeded = _obs_alerts.seed_rules() if _obs_enabled else 0
+        _obs_slo_seeded = _obs_slo.seed_defaults() if _obs_enabled else 0
 
         async def _obs_alert_loop():
-            _tick = 0
-            _slo_next = 0.0
-            _loop = asyncio.get_running_loop()
-            while True:
-                await asyncio.sleep(30)
-                _tick += 1
-                try:
-                    _r = await asyncio.to_thread(_obs_alerts.evaluate_rules)
-                    if _r.get("fired") or _r.get("resolved"):
-                        log.info(f"Observability alerts: "
-                                 f"{ {k: v for k, v in _r.items() if k != 'new_events'} }")
-                    _new = _r.get("new_events") or []
-                    if _new:
-                        _n = await _obs_alerts.notify_fired_events(_new)
-                        log.info(f"Observability alert notifications: {_n}")
-                    _a = await _obs_alerts.flush_aggregates()
-                    if _a.get("summaries"):
-                        log.info(f"Observability alert aggregates: {_a}")
-                    if _tick % 10 == 0:
-                        try:
-                            from src.domains.runtime import public as _rt_public
-                            await asyncio.to_thread(_rt_public.mark_silent_devices)
-                        except Exception as e:
-                            _obs_loops.fail("obs_alert", e)
-                            log.warning(f"Observability device lifecycle migrate failed: {e}")
-                    if _tick % 120 == 0:
-                        _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
-                        if _n2:
-                            log.info(f"Observability alert events cleaned: {_n2} rows")
-                        _sw = await asyncio.to_thread(_obs_alerts.resolve_stale_events)
-                        if _sw.get("total"):
-                            log.info(f"Observability alerts stale sweep: {_sw}")
-                        _obs_loops.beat("obs_alert_retention")
-                    if _loop.time() >= _slo_next:
-                        _slo_next = _loop.time() + _obs_slo.eval_interval_sec()
-                        try:
-                            _s = await asyncio.to_thread(_obs_slo.evaluate_all)
-                            if _s.get("firing") or _s.get("resolved"):
-                                log.info(f"Observability SLO: {_s}")
-                            if _s.get("cleaned"):
-                                log.info(f"Observability SLO snapshots cleaned: {_s['cleaned']} rows")
-                            _obs_loops.beat("obs_slo")
-                        except Exception as e:
-                            log.warning(f"Observability SLO loop failed: {e}")
-                    _obs_loops.beat("obs_alert")
-                except Exception as e:
-                    _obs_loops.fail("obs_alert", e)
-                    log.warning(f"Observability alert evaluation failed: {e}")
+            await run_leader_loop("obs_alert", OBS_ALERT_LOCK_KEY, OBS_ALERT_LOCK_TTL,
+                                  OBS_ALERT_TICK_SEC, obs_alert_enabled, obs_alert_tick)
 
         h["obs_alert_loop_task"] = asyncio.create_task(_obs_alert_loop())
-        log.info(f"Observability alert evaluator started (30s, seeded={_obs_seeded});"
+        log.info(f"Observability alert evaluator started ({OBS_ALERT_TICK_SEC}s, seeded={_obs_seeded});"
                  f" SLO eval interval {_obs_slo.eval_interval_sec()}s (decoupled, Issue #437)")
     except Exception as e:
         log.warning(f"Observability alert evaluator start failed: {e}")
 
     try:
-        from src.domains.insight.observability import metric_rollup as _obs_mrollup
-        from src.domains.insight.observability import broker_ctrl_audit as _broker_audit
-        from src.domains.runtime import llm_broker_revocations as _revocations
-        from src.domains.insight.observability import llm_usage as _obs_llm_usage
-        from src.domains.insight.observability import loops as _obs_loops
+        from src.domains.insight.observability.loop_leader import (
+            OBS_ROLLUP_LOCK_KEY,
+            OBS_ROLLUP_LOCK_TTL,
+            OBS_ROLLUP_TICK_SEC,
+            obs_rollup_enabled,
+        )
+        from src.domains.insight.observability.obs_loop_runner import (
+            obs_rollup_tick,
+            run_leader_loop,
+        )
 
         async def _obs_rollup_loop():
-            _tick = 0
-            while True:
-                await asyncio.sleep(60)
-                _tick += 1
-                try:
-                    _s = await asyncio.to_thread(_obs_mrollup.catch_up)
-                    if _s.get("minute_done") or _s.get("hour_done"):
-                        log.info(f"Observability metric rollup: {_s}")
-                    if _tick % 60 == 0:
-                        await asyncio.to_thread(_obs_mrollup.cleanup)
-                    if _tick % 1440 == 0:
-                        _ar = await asyncio.to_thread(_obs_llm_usage.archive_old_usage)
-                        if _ar.get("archived"):
-                            log.info(f"Observability usage archive: {_ar}")
-                        _obs_loops.beat("obs_usage_archive")
-
-                        try:
-                            await asyncio.to_thread(_broker_audit.purge_old_rows)
-                        except Exception as _pe:
-                            log.warning(f"broker ctrl audit purge failed: {_pe}")
-                        try:
-                            await asyncio.to_thread(_revocations.purge_old_rows)
-                        except Exception as _pe2:
-                            log.warning(f"broker revocations purge failed: {_pe2}")
-                    _obs_loops.beat("obs_rollup")
-                except Exception as e:
-                    _obs_loops.fail("obs_rollup", e)
-                    log.warning(f"Observability metric rollup failed: {e}")
+            await run_leader_loop("obs_rollup", OBS_ROLLUP_LOCK_KEY, OBS_ROLLUP_LOCK_TTL,
+                                  OBS_ROLLUP_TICK_SEC, obs_rollup_enabled, obs_rollup_tick)
 
         h["obs_rollup_task"] = asyncio.create_task(_obs_rollup_loop())
-        log.info("Observability metric rollup started (60s, minute 7d / hour 30d)")
+        log.info(f"Observability metric rollup started ({OBS_ROLLUP_TICK_SEC}s, minute 7d / hour 30d)")
     except Exception as e:
         log.warning(f"Observability metric rollup start failed: {e}")
 
@@ -1303,6 +1246,89 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability trace stamp failed: {e}")
 
+    try:
+        from src.domains.insight.observability import repo_pipeline as _obs_repo_pipeline
+        from src.domains.insight.observability import loops as _obs_loops_rp
+
+        _rp_tick_sec = _obs_repo_pipeline.loop_tick_sec()
+        if _rp_tick_sec is not None and _obs_repo_pipeline.claim_loop_guard():
+            _rp_key = _obs_repo_pipeline.loop_lease_key()
+            _rp_ttl = _obs_repo_pipeline.loop_lease_ttl(_rp_tick_sec)
+            _rp_holder = _obs_repo_pipeline.new_loop_lease_holder()
+
+            async def _obs_repo_pipeline_loop():
+                from src.kernel.lock import acquire_lock, release_lock, renew_lock
+
+                _held = False
+
+                async def _lease_heartbeat(lost, stop):
+                    interval = max(0.2, _rp_ttl / 3.0)
+                    while not stop.is_set():
+                        try:
+                            await asyncio.wait_for(stop.wait(), timeout=interval)
+                            break
+                        except asyncio.TimeoutError:
+                            pass
+                        if stop.is_set():
+                            break
+                        try:
+                            ok = await asyncio.to_thread(
+                                renew_lock, _rp_key, _rp_ttl, _rp_holder)
+                        except Exception as e:
+                            ok = False
+                            log.warning(f"Observability repo pipeline lease renew error: {e}")
+                        if not ok:
+                            lost.set()
+                            log.warning("Observability repo pipeline lease lost")
+                            break
+
+                try:
+                    while True:
+                        if not _held:
+                            _held = await asyncio.to_thread(
+                                acquire_lock, _rp_key, _rp_ttl, _rp_holder)
+                        if _held:
+                            _lost = asyncio.Event()
+                            _stop = asyncio.Event()
+                            _hb = asyncio.create_task(_lease_heartbeat(_lost, _stop))
+                            try:
+                                n = await _obs_repo_pipeline.active_refresh_tick(
+                                    lock_lost=_lost.is_set)
+                                if n:
+                                    log.info(f"Observability repo pipeline refreshed: {n} repo(s)")
+                                if _lost.is_set():
+                                    raise RuntimeError("repo pipeline loop lease lost during tick")
+                                _obs_loops_rp.beat("obs_repo_pipeline")
+                                _held = await asyncio.to_thread(
+                                    renew_lock, _rp_key, _rp_ttl, _rp_holder)
+                            except Exception as e:
+                                _obs_loops_rp.fail("obs_repo_pipeline", e)
+                                log.warning(f"Observability repo pipeline loop failed: {e}")
+                                if _lost.is_set():
+                                    _held = False
+                            finally:
+                                _stop.set()
+                                _hb.cancel()
+                                try:
+                                    await _hb
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                        await asyncio.sleep(_rp_tick_sec)
+                finally:
+                    if _held:
+                        try:
+                            await asyncio.to_thread(release_lock, _rp_key, _rp_holder)
+                        except Exception:
+                            pass
+                    _obs_repo_pipeline.reset_loop_guard()
+
+            h["obs_repo_pipeline_task"] = asyncio.create_task(_obs_repo_pipeline_loop())
+            log.info(f"Observability repo pipeline loop started (tick {_rp_tick_sec}s)")
+        elif _rp_tick_sec is None:
+            log.info("Observability repo pipeline loop disabled (OBS_REPO_PIPELINE_LOOP_TICK_SEC)")
+    except Exception as e:
+        log.warning(f"Observability repo pipeline loop start failed: {e}")
+
     if include_table_maintenance:
         try:
             from src.domains.runtime.engine.table_maintenance import table_maintenance_messages_loop
@@ -1317,6 +1343,7 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
 async def stop_insight_tasks(app, h: dict) -> None:
     for _k in ("obs_alert_loop_task", "obs_rollup_task", "obs_sample_task",
                "obs_trace_stamp_task", "obs_log_patrol_task",
+               "obs_repo_pipeline_task",
                "server_metrics_task", "table_maintenance_task"):
         _t = h.get(_k)
         if _t:
