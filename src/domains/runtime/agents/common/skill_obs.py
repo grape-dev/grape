@@ -48,13 +48,14 @@ def obs_url_display(url) -> str:
 def obs_url_origin(url) -> tuple:
     try:
         parsed = urlsplit(str(url or "").strip())
+        scheme = (parsed.scheme or "").lower()
+        port = parsed.port
+        host = (parsed.hostname or "").strip().lower()
     except Exception:
         return ("", 0, "")
-    return (
-        (parsed.scheme or "").lower(),
-        parsed.port or (443 if parsed.scheme == "https" else 80),
-        (parsed.hostname or "").strip().lower(),
-    )
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, port, host)
 
 
 def is_allowed_primary_obs_url(url) -> bool:

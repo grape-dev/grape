@@ -260,6 +260,35 @@ def test_obs_upload_rejects_disallowed_candidate_schemes(monkeypatch):
     assert sink_primary.uploads == []
 
 
+def test_obs_upload_skips_malformed_candidate_urls(monkeypatch):
+    _no_sleep(monkeypatch)
+    sink = _RetrySink(failures=[RuntimeError("http_code=403 curl_rc=22")])
+    env = {
+        "SKILL_OBS_URL": "https://obs.example/primary.zip",
+        "SKILL_OBS_URL_CANDIDATES": (
+            "https://[::1/bad.zip;https://obs.example:99999/port.zip,"
+            "https://obs.example:abc/host.zip,https://obs.example/backup.zip"),
+    }
+    mat = SkillMaterializer(sink, env=env)
+
+    out = _run(mat, {"skill": "demo"})
+
+    assert sink.uploads == [
+        "https://obs.example/primary.zip",
+        "https://obs.example/backup.zip",
+    ]
+    assert "dir=/home/user/.grape-assets/skills" == out
+
+    sink_bad_primary = _RetrySink()
+    mat_bad_primary = SkillMaterializer(
+        sink_bad_primary,
+        env={"SKILL_OBS_URL": "https://obs.example:99999/bad.zip"},
+    )
+    with pytest.raises(SkillMaterializeError):
+        _run(mat_bad_primary, {"skill": "demo"})
+    assert sink_bad_primary.uploads == []
+
+
 def test_obs_upload_reason_is_kept_when_inline_skill_files_incomplete(monkeypatch):
     _no_sleep(monkeypatch)
     sink = _RetrySink(failures=[
@@ -364,7 +393,7 @@ def _attach_cube_sandbox(inst):
     return sdk
 
 
-def test_cubesandbox_upload_skill_validates_zip_safely_and_redacts_failure():
+def test_cubesandbox_upload_skill_runs_download_and_redacts_failure():
     from unittest.mock import MagicMock
     from src.domains.runtime.agents.sandbox.backends.cubesandbox import CubeSandboxInstance
 
@@ -376,12 +405,7 @@ def test_cubesandbox_upload_skill_validates_zip_safely_and_redacts_failure():
     inst._SKILL_DIR = "/home/user/.grape-assets/skills"
 
     inst.upload_skill("https://obs.example/a.zip?token=secret&signature=sig")
-
-    cmd = sdk.commands.run.call_args.args[0]
-    assert "curl -fsSL" in cmd
-    assert "unzip -Z1" in cmd
-    assert "not_a_zip" in cmd
-    assert "grape-upload-tmp" in cmd
+    assert sdk.commands.run.call_count == 1
 
     sdk.commands.run = MagicMock(return_value=_MockResult(
         22, "http_code=403\ncurl_rc=22\ncurl: (22) response code 403"))
@@ -395,7 +419,7 @@ def test_cubesandbox_upload_skill_validates_zip_safely_and_redacts_failure():
     assert "https://obs.example/a.zip" in msg
 
 
-def test_devbox_upload_skill_validates_zip_safely_and_redacts_failure():
+def test_devbox_upload_skill_redacts_failure():
     from src.domains.runtime.agents.sandbox.backends.devbox import DevBoxSandbox
 
     inst = DevBoxSandbox(issue_id="1", repo_key="gitcode:o/r", devbox_client=object())
@@ -404,7 +428,7 @@ def test_devbox_upload_skill_validates_zip_safely_and_redacts_failure():
 
     def _run_cmd(cmd, timeout=60, envs=None):
         calls.append(cmd)
-        if "curl -fsSL" in cmd:
+        if "obs.example" in cmd:
             return 22, "http_code=403\ncurl_rc=22\ncurl: (22) response code 403"
         return 0, ""
 
@@ -417,9 +441,59 @@ def test_devbox_upload_skill_validates_zip_safely_and_redacts_failure():
     assert "secret" not in msg
     assert "signature" not in msg
     assert "https://obs.example/a.zip" in msg
-    upload_cmd = next(c for c in calls if "curl -fsSL" in c)
-    assert "unzip -Z1" in upload_cmd
-    assert "grape-upload-tmp" in upload_cmd
+    assert calls
+
+
+def test_skill_upload_shell_command_extracts_valid_zip_and_rejects_unsafe_entries(tmp_path):
+    import os
+    import subprocess
+    import zipfile
+    from src.domains.runtime.agents.sandbox.backends._skill_upload import (
+        skill_upload_shell_command,
+    )
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    curl = fake_bin / "curl"
+    curl.write_text(
+        "#!/bin/bash\n"
+        "out=\"\"\n"
+        "while [ \"$#\" -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\n"
+        "done\n"
+        "cp \"$FAKE_ZIP\" \"$out\"\n")
+    curl.chmod(0o755)
+
+    zip_path = tmp_path / "skill.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("SKILL.md", "# demo")
+
+    skill_dir = tmp_path / "skills"
+    tmp_zip = tmp_path / "download.zip"
+    cmd = skill_upload_shell_command(
+        obs_url="https://obs.example/a.zip", tmp_zip=str(tmp_zip),
+        skill_dir=str(skill_dir))
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "FAKE_ZIP": str(zip_path),
+    }
+    done = subprocess.run(
+        ["bash", "-c", cmd], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert (skill_dir / "SKILL.md").read_text() == "# demo"
+    assert not tmp_zip.exists()
+
+    bad_zip = tmp_path / "bad.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../escape.txt", "bad")
+    env["FAKE_ZIP"] = str(bad_zip)
+    bad = subprocess.run(
+        ["bash", "-c", cmd], env=env, capture_output=True, text=True)
+    assert bad.returncode != 0
+    assert not (tmp_path / "escape.txt").exists()
+    assert (skill_dir / "SKILL.md").read_text() == "# demo"
+    assert not tmp_zip.exists()
 
 
 def test_skill_upload_error_sanitizer_fails_closed_when_redact_unavailable(monkeypatch):
