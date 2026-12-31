@@ -8,6 +8,12 @@
 - 总需求数/闭环率/垃圾率为「全部时间」口径（池内全部在 VCS 可见的 issue，不设时间窗）
 - BATCH_PR_THRESHOLD=10
 - REFRESH_LOCK_TTL=600，刷新期间心跳续约，锁丢失时停止写入
+
+数值来源：
+- ACCESS_TRIGGER_SEC 默认 1800s：来源=显式业务需求（访问触发刷新默认 30 分钟）；上下界 30..86400 沿用既有 ACCESS_TRIGGER_SEC 约束；env OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC 可覆盖。
+- FORCE_MIN_INTERVAL_SEC 默认 600s：来源=显式业务需求（手动刷新 10 分钟冷却）；上下界 30..86400 对齐 ACCESS_TRIGGER_SEC；env OBS_REPO_PIPELINE_FORCE_MIN_INTERVAL_SEC 可覆盖。
+
+公开 API 兼容：`thresholds.monthly_window_days` 仅作为已废弃兼容键保留，值固定为 null（全周期口径不再使用月度窗口阈值）。
 """
 from __future__ import annotations
 
@@ -766,7 +772,6 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
             if any(p.get("open") for p in linked):
                 flags.in_flight.add(num)
         if record_monthly:
-            # 全部时间口径：池内所有在 VCS 可见的 issue 都计入总需求数（不再按创建时间取 30 天窗）
             flags.cohort.add(num)
             linked = ctx.prs_by_issue.get(num) or []
             merged_any = any(p.get("merged") for p in linked)
@@ -932,6 +937,7 @@ def _thresholds() -> Dict[str, Any]:
     return {
         "open_ge2d_days": _open_age_ge2_days(),
         "open_ge7d_days": _open_age_ge7_days(),
+        "monthly_window_days": None,
     }
 
 
@@ -1346,7 +1352,6 @@ def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
         raw_tables = payload.get("tables")
         tables: Dict[str, Any] = raw_tables if isinstance(raw_tables, dict) else {}
         if force:
-            # 手动刷新也限频：距上次刷新不足 force_min_interval_sec（默认 10 分钟）时忽略点击，直接返回现有快照
             if _due_for_refresh(row, now, force_min_interval_sec()):
                 triggered = trigger_refresh(repo_key)
         elif _due_for_refresh(row, now):

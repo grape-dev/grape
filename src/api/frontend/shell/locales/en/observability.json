@@ -756,6 +756,7 @@
       "success_rate": "Success rate = succeeded ÷ (succeeded + failed)."
     },
     "failed_stage": {
+      "default": "Refresh failed",
       "scenes": "Scene load failed",
       "review": "Review stats failed",
       "vcs": "Repository data fetch failed",
