@@ -13,12 +13,14 @@ _DENIED_TEXT = "Forbidden: you do not have permission to modify labels of this r
 _MILESTONE_DENIED_TEXT = "Forbidden: you do not have permission to modify milestones of this repository"
 
 
-def _wire_failure(monkeypatch, message, status=403):
+def _wire_failure(monkeypatch, message, status=403, get_resp=None):
     mod = gra._provider_module(_P)
     calls = []
 
     def _req(method, url, token, body=None):
         calls.append({"method": method, "url": url, "body": body})
+        if method == "GET" and get_resp is not None:
+            return get_resp
         raise UpstreamAPIError(method, url, status, message, provider="GitCode")
 
     monkeypatch.setattr(mod, "request", _req)
@@ -71,7 +73,9 @@ def test_create_milestone_403_has_required_permission_and_upgrade_path(monkeypat
 
 
 def test_update_milestone_403_has_required_permission_and_upgrade_path(monkeypatch):
-    _wire_failure(monkeypatch, _MILESTONE_DENIED_TEXT)
+    _wire_failure(monkeypatch, _MILESTONE_DENIED_TEXT,
+                  get_resp={"number": 3, "title": "v1.0",
+                            "due_on": "2026-12-20", "state": "open"})
     with pytest.raises(HTTPException) as ei:
         gra.update_milestone("grape-dev", "grape", 3,
                              gra.MilestoneUpdateBody(title="v1.0", due_on="2026-12-20"),

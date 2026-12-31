@@ -13,20 +13,27 @@ _EXISTING = {"number": 850012, "id": 3, "title": "weekly-33",
 
 
 def _transport(monkeypatch, *, get_existing=None, patch_resp=None,
-                post_resp=None, get_after_post=None, get_error=None):
+                post_resp=None, get_after_post=None, get_error=None,
+                get_after_patch=None):
     calls = []
 
     _applied = {}
+    _patched = False
 
     def fake_req(provider, method, url, token, payload=None):
+        nonlocal _patched
         calls.append({"method": method, "url": url, "payload": payload})
-        if method == "GET" and get_error is not None and "/milestones/" in url:
-            raise get_error
-        if method == "GET" and get_after_post is not None:
-            return get_after_post
         if method == "PATCH":
+            _patched = True
             _applied.update(payload or {})
             return patch_resp if patch_resp is not None else dict(_EXISTING, **_applied)
+        if method == "GET" and get_error is not None and "/milestones" in url:
+            raise get_error
+        if (method == "GET" and get_after_patch is not None and _patched
+                and "/milestones" in url):
+            return get_after_patch
+        if method == "GET" and get_after_post is not None:
+            return get_after_post
         if method == "GET" and "/milestones/" in url:
             _base = dict(_EXISTING) if get_existing is None else dict(get_existing)
             _base.update(_applied)
@@ -60,7 +67,7 @@ def test_update_due_on_only_backfills_title_and_keeps_others(monkeypatch):
     assert patch["payload"]["due_on"] == "2026-12-20"
     assert patch["payload"]["title"] == "weekly-33", "未传 title 用存量补齐"
     assert "description" not in patch["payload"], "未传字段不得清空"
-    assert "state" not in patch["payload"]
+    assert patch["payload"]["state"] == "open", "未传 state 必须回填当前状态"
     assert resp["due_on"] == "2026-12-20"
     assert resp["title"] == "weekly-33"
 
@@ -169,3 +176,83 @@ def test_create_github_no_readback(monkeypatch):
                          gra.MilestoneCreateBody(title="v1"),
                          user=_USER, p="github")
     assert [c["method"] for c in calls] == ["POST"], "github 不得新增回读 GET"
+
+
+def test_update_preserves_closed_state_when_omitting_state(monkeypatch):
+    closed = {**_EXISTING, "state": "closed"}
+    calls = _transport(monkeypatch, get_existing=closed)
+    resp = gra.update_milestone("grape-dev", "grape", 850012,
+                                gra.MilestoneUpdateBody(title="renamed"),
+                                user=_USER, p="gitcode")
+    patch = _patches(calls)[0]
+    assert patch["payload"]["state"] == "closed"
+    assert patch["payload"]["title"] == "renamed"
+    assert resp["state"] == "closed"
+
+
+@pytest.mark.parametrize("raw_state", ["active", "opened", "open"])
+def test_update_preserves_open_state_when_omitting_state(raw_state, monkeypatch):
+    opened = {**_EXISTING, "state": raw_state}
+    calls = _transport(monkeypatch, get_existing=opened)
+    resp = gra.update_milestone("grape-dev", "grape", 850012,
+                                gra.MilestoneUpdateBody(description="new"),
+                                user=_USER, p="gitcode")
+    patch = _patches(calls)[0]
+    assert patch["payload"]["state"] == "open"
+    assert patch["payload"]["title"] == "weekly-33"
+    assert patch["payload"]["due_on"] == "2026-11-30"
+    assert resp["state"] == "open"
+
+
+@pytest.mark.parametrize("bad_state", [None, ""])
+def test_update_readback_missing_state_fails_closed(bad_state, monkeypatch):
+    broken = {k: v for k, v in _EXISTING.items() if k != "state"}
+    if bad_state is not None:
+        broken["state"] = bad_state
+    calls = _transport(monkeypatch, get_existing=broken)
+    with pytest.raises(HTTPException) as ei:
+        gra.update_milestone("grape-dev", "grape", 850012,
+                             gra.MilestoneUpdateBody(title="renamed"),
+                             user=_USER, p="gitcode")
+    assert ei.value.status_code == 400
+    assert "state" in str(ei.value.detail)
+    assert _patches(calls) == []
+
+
+def test_update_readback_unavailable_fails_closed(monkeypatch):
+    calls = _transport(monkeypatch, get_error=RuntimeError("upstream down"))
+    with pytest.raises(HTTPException) as ei:
+        gra.update_milestone("grape-dev", "grape", 850012,
+                             gra.MilestoneUpdateBody(title="renamed"),
+                             user=_USER, p="gitcode")
+    assert ei.value.status_code == 502
+    assert _patches(calls) == []
+
+
+def test_update_state_reset_by_upstream_returns_422(monkeypatch):
+    closed = {**_EXISTING, "state": "closed"}
+    calls = _transport(monkeypatch, get_existing=closed,
+                       patch_resp={**closed, "state": "open"},
+                       get_after_patch={**closed, "state": "open"})
+    with pytest.raises(HTTPException) as ei:
+        gra.update_milestone("grape-dev", "grape", 850012,
+                             gra.MilestoneUpdateBody(title="renamed"),
+                             user=_USER, p="gitcode")
+    assert ei.value.status_code == 422
+    assert "state" in str(ei.value.detail)
+    assert len(_patches(calls)) == 1
+    assert len(_gets(calls)) == 2, "写后回读应只补一次 GET"
+
+
+def test_update_state_and_due_on_verification_shares_readback(monkeypatch):
+    closed = {**_EXISTING, "state": "closed"}
+    calls = _transport(monkeypatch, get_existing=closed,
+                       patch_resp={**closed, "state": "open", "due_on": None},
+                       get_after_patch={**closed, "state": "open", "due_on": None})
+    with pytest.raises(HTTPException) as ei:
+        gra.update_milestone("grape-dev", "grape", 850012,
+                             gra.MilestoneUpdateBody(title="renamed",
+                                                     due_on="2026-12-20"),
+                             user=_USER, p="gitcode")
+    assert ei.value.status_code == 422
+    assert len(_gets(calls)) == 2, "state 与 due_on 写后校验必须复用同一次读回"
