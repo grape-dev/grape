@@ -2368,6 +2368,16 @@ jobs:
       - name: "Issue #8160 settings write failure contract (pytest)"
         run: |
           python -m pytest -q tests/mgmt/test_issue_8160_settings_write_failure_contract.py
+      - name: "Repo invite permission and host failure reason regressions (pytest)"
+        # lint.yml lists pytest files explicitly with no suite fallback; register the new
+        # invite-permission / owner-type / failure-reason suites and provider-neutral guard
+        # so CI cannot silently skip them.
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8707_host_invite_permission.py \
+                            tests/mgmt/test_issue_8707_owner_type_gaps.py \
+                            tests/mgmt/test_issue_8649_bot_invite_reasons.py \
+                            tests/api/test_issue_8649_host_failure_reason_ui.py \
+                            tests/mgmt/test_provider_neutral_callsites.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest
