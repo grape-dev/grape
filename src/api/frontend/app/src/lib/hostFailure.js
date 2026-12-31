@@ -14,7 +14,7 @@ export function hostFailureToast(det, reasonKey, options = {}) {
   const provider = prov && typeof platformLabel === 'function' ? platformLabel(prov) : prov
   if (typeof t !== 'function') return reasonKey || ''
   const bot = _det.bot_username || t('repos.host.reason.bot_default')
-  const action = String(_det.suggested_action || '').trim()
+  const actionKey = String(_det.suggested_action || '').trim()
   const translated = reasonKey ? t(reasonKey, { provider, bot }) : ''
   const known = translated && translated !== reasonKey
   let msg = ''
@@ -25,8 +25,11 @@ export function hostFailureToast(det, reasonKey, options = {}) {
   } else {
     msg = translated
   }
-  if (action && msg && msg.indexOf(action) < 0) {
-    msg = msg + ' ' + action
+  // suggested_action 是语言无关的 i18n key；只翻译 key，绝不拼接服务端文案。
+  // 旧载荷里的中文句子（非 repos.* key）直接忽略，避免英文界面混排中文。
+  if (!known && actionKey.indexOf('repos.host.reason.') === 0) {
+    const localized = t(actionKey, { provider, bot })
+    if (localized && localized !== actionKey) msg = localized
   }
-  return msg || action
+  return msg || actionKey
 }

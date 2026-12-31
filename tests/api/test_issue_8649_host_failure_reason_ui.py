@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -66,6 +67,14 @@ const out = {
     { reason: 'invite_invalid', provider: 'github',
       suggested_action: 'backend actionable guidance' },
     mod.hostFailureReasonKey({ reason: 'invite_invalid' }), { t: ten, platformLabel: label }),
+  en_legacy_zh_action: mod.hostFailureToast(
+    { reason: 'invite_invalid', provider: 'github',
+      suggested_action: '后端操作指引：将机器人授予 Admin 权限' },
+    mod.hostFailureReasonKey({ reason: 'invite_invalid' }), { t: ten, platformLabel: label }),
+  en_action_key: mod.hostFailureToast(
+    { reason: 'unknown_x', provider: 'github',
+      suggested_action: 'repos.host.reason.invite_invalid' },
+    mod.hostFailureReasonKey({ reason: 'unknown_x' }), { t: ten, platformLabel: label }),
   zh_owner_type: mod.hostFailureToast(
     { reason: 'owner_type_unavailable', provider: 'github', retryable: true },
     mod.hostFailureReasonKey({ reason: 'owner_type_unavailable' }), { t: tzh, platformLabel: label }),
@@ -122,8 +131,13 @@ def test_host_failure_reason_mapping_and_toast_behavior(probe):
     assert probe["retryable"] == "托管服务暂时异常，请稍后重试；若已创建 webhook，可使用「修复托管」"
     assert probe["non_retryable"] == "托管失败，请检查仓库管理员权限与平台机器人配置后重试"
     assert "机器人邀请未通过平台校验" in probe["zh_suggested_action"]
-    assert "后端操作指引：将机器人授予 Admin 权限" in probe["zh_suggested_action"]
-    assert "backend actionable guidance" in probe["en_suggested_action"]
+    assert "后端操作指引" not in probe["zh_suggested_action"]
+    assert "backend actionable guidance" not in probe["en_suggested_action"]
+    assert not re.search(r"[\u4e00-\u9fff]", probe["en_suggested_action"])
+    assert not re.search(r"[\u4e00-\u9fff]", probe["en_legacy_zh_action"])
+    assert "Write/Push" in probe["en_legacy_zh_action"]
+    assert probe["en_legacy_zh_action"] == probe["en_suggested_action"]
+    assert probe["en_action_key"] == probe["en_suggested_action"]
     assert "归属类型" in probe["zh_owner_type"]
     assert "personal or an organization" in probe["en_owner_type"]
 
@@ -131,9 +145,15 @@ def test_host_failure_reason_mapping_and_toast_behavior(probe):
 def test_host_failure_reason_contract_matches_backend_and_locales():
     from src.domains.mgmt.routes import repos as routes
 
-    backend_reasons = set(routes._BOT_FAILURE_ACTIONS)
+    backend_reasons = set(routes._BOT_FAILURE_REASONS)
     expected_locale_keys = backend_reasons | {
-        "permission_probe_failed", "bot_default", "default", "default_retryable"}
+        "bot_default", "default", "default_retryable"}
+    for reason in backend_reasons:
+        action_key = routes._suggested_action_for_bot_reason(reason)
+        assert action_key == f"repos.host.reason.{reason}"
+        assert action_key.isascii() and action_key.startswith("repos.host.reason.")
+    assert (routes._suggested_action_for_bot_reason("permission_probe_failed:429")
+            == "repos.host.reason.permission_probe_failed")
     seen = {}
     for lang in ("zh", "en"):
         data = json.loads((LOCALES / lang / "repos.json").read_text(encoding="utf-8"))

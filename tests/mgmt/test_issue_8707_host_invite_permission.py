@@ -258,7 +258,7 @@ def test_bot_permission_409_includes_upstream_message_and_action(monkeypatch):
     assert detail["upstream_status"] == 422
     assert "Cannot assign" in detail["upstream_message"]
     assert "SECRET" not in detail["upstream_message"]
-    assert "Admin" in detail["suggested_action"]
+    assert detail["suggested_action"] == "repos.host.reason.invite_invalid"
 
 
 def test_try_github_bot_collaborator_forwards_owner_type(monkeypatch):

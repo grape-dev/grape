@@ -142,14 +142,18 @@ def test_repair_path_b_preserves_fine_reason(monkeypatch):
     assert missing == {"ok": False, "reason": "host_token_missing"}
 
 
-@pytest.mark.parametrize("reason,step,status,retryable,action_word", [
-    ("invite_permission_denied", "invite_failed", 403, False, "管理员"),
-    ("invite_rate_limited", "invite_failed", 429, True, "重试"),
-    ("invite_upstream_error", "invite_failed", 503, True, "重试"),
-    ("accept_failed", "accept_failed", 0, False, "邀请"),
+@pytest.mark.parametrize("reason,step,status,retryable,action_key", [
+    ("invite_permission_denied", "invite_failed", 403, False,
+     "repos.host.reason.invite_permission_denied"),
+    ("invite_rate_limited", "invite_failed", 429, True,
+     "repos.host.reason.invite_rate_limited"),
+    ("invite_upstream_error", "invite_failed", 503, True,
+     "repos.host.reason.invite_upstream_error"),
+    ("accept_failed", "accept_failed", 0, False,
+     "repos.host.reason.accept_failed"),
 ])
 def test_bot_permission_409_detail_is_structured(
-        monkeypatch, reason, step, status, retryable, action_word):
+        monkeypatch, reason, step, status, retryable, action_key):
     from fastapi import HTTPException
     from src.domains.mgmt.user import repo_manager as rm
     from src.domains.mgmt.routes import repos as routes
@@ -173,4 +177,19 @@ def test_bot_permission_409_detail_is_structured(
     assert detail["bot_username"] == "grape_bot"
     assert detail["retryable"] is retryable
     assert detail["upstream_status"] == status
-    assert action_word in detail["suggested_action"]
+    assert detail["suggested_action"] == action_key
+    assert detail["suggested_action"].isascii()
+
+
+def test_suggested_action_drops_legacy_non_key_text():
+    from fastapi import HTTPException
+    from src.domains.mgmt.routes import repos as routes
+
+    with pytest.raises(HTTPException) as ei:
+        routes._raise_bot_permission_required(
+            "github:acme/demo", "github", "invite_failed",
+            upstream_error={"reason": "invite_invalid",
+                            "suggested_action": "请手动把机器人设为 Admin"})
+    detail = ei.value.detail
+    assert detail["suggested_action"] == "repos.host.reason.invite_invalid"
+    assert "请手动" not in detail["suggested_action"]

@@ -3097,30 +3097,34 @@ def _persist_repo_bot_binding(repo_key: str, bot_username: str, bot_token: str) 
     return True
 
 
-_BOT_FAILURE_ACTIONS = {
-    "invite_permission_denied": "请使用该仓库管理员账号重新托管，或先在仓库成员中授予平台机器人维护者权限后重试",
-    "invite_not_found": "请确认仓库归属与托管账号所属平台一致后重试",
-    "invite_invalid": "请检查平台机器人配置与仓库状态后重试；GitHub 个人仓将机器人设为 Write/Push，组织仓设为 Maintainer/Admin",
-    "invite_member_conflict": "机器人已是仓库成员但权限不足，请提升其维护者权限后重试（GitHub 个人仓 Write/Push，组织仓 Maintainer/Admin）",
-    "invite_rate_limited": "上游平台调用频繁，请稍后重试",
-    "invite_upstream_error": "上游平台暂时异常，请稍后重试；若已创建 webhook 可使用“修复托管”",
-    "invite_failed": "请检查仓库管理员权限与平台机器人配置后重试",
-    "accept_failed": "请前往仓库成员或邀请页面确认并接受机器人邀请，或手动提升权限后重试（GitHub 个人仓 Write/Push，组织仓 Maintainer/Admin）",
-    "insufficient_permission": "请提升平台机器人权限后重新托管（GitHub 个人仓 Write/Push，组织仓 Maintainer/Admin）",
-    "missing_credentials": "请先配置平台全局机器人凭据后重试",
-    "credentials_unavailable": "请先配置平台全局机器人凭据后重试",
-    "owner_token": "请重新登录或绑定仓库所有者凭据后重试",
-    "host_token_missing": "请重新登录仓库所有者账号后重试",
-    "owner_type_unavailable": "仓库归属类型（个人/组织）暂时读取失败，无法确定机器人邀请权限；请稍后重试，若持续失败请确认仓库所有者账号仍可访问该仓库",
-}
+_BOT_FAILURE_REASONS = (
+    "invite_permission_denied",
+    "invite_not_found",
+    "invite_invalid",
+    "invite_member_conflict",
+    "invite_rate_limited",
+    "invite_upstream_error",
+    "invite_failed",
+    "accept_failed",
+    "insufficient_permission",
+    "missing_credentials",
+    "credentials_unavailable",
+    "owner_token",
+    "host_token_missing",
+    "owner_type_unavailable",
+    "permission_probe_failed",
+)
 
 
 def _suggested_action_for_bot_reason(reason: str) -> str:
-    reason = str(reason or "")
+    """返回语言无关的 i18n key，前端用 repos.host.reason.* 词典翻译。
+
+    不在服务端拼接中文操作指引，避免英文界面混排中文。
+    """
+    reason = str(reason or "").strip()
     if reason.startswith("permission_probe_failed"):
-        return "上游平台权限校验暂时失败，请稍后重试"
-    return _BOT_FAILURE_ACTIONS.get(
-        reason, "请检查仓库权限与平台机器人配置后重试，或使用“修复托管”")
+        reason = "permission_probe_failed"
+    return f"repos.host.reason.{reason}"
 
 
 def _upstream_error_from_result(result: dict, *, upstream_message: str | None = None) -> dict:
@@ -3157,7 +3161,9 @@ def _raise_bot_permission_required(repo_key: str, provider: str, step: str, *,
                                      "owner_type_unavailable")
                           or reason.startswith("permission_probe_failed")):
         retryable = True
-    action = str(suggested_action or _suggested_action_for_bot_reason(reason))
+    action = str(suggested_action or "").strip()
+    if not action.startswith("repos.host.reason."):
+        action = _suggested_action_for_bot_reason(reason)
     _upstream_message = sanitize_upstream_error(upstream_message)
     try:
         log_audit("bot_permission_required", detail={
