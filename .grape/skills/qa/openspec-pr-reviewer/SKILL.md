@@ -1,6 +1,6 @@
 ---
 name: openspec-pr-reviewer
-version: 1.4.1
+version: 1.4.2
 description: |
   qa 型 PR 双轨审查技能（增量口径）：①开源合规审查——基于《开源项目正式开源前通用优化方案》§0-§7 对本 PR 增量逐条三态对照；②代码坏味道审查——基于八大类 Code Smells 清单静态识别可维护性/性能/并发风险。
   ①拉取 PR diff/变更文件/PR 范围 commit（base..head）/新增文件 → ②按 §0-§7 + 八大类坏味道逐项三态审查 →
