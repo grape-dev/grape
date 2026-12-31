@@ -87,7 +87,10 @@ def is_retryable_obs_upload_error(exc) -> bool:
             return code in (408, 425, 429)
         if 500 <= code < 600:
             return True
-        return False
+        if code != 0:
+            return False
+        # code == 0（curl 的 http_code=000）表示网络层失败、未拿到响应，
+        # 继续按 curl_rc/exit 分类，不能直接判成不可重试。
     match = _EXIT_CODE_RE.search(text)
     if match:
         return int(match.group(1)) not in _PERMANENT_CURL_RCS

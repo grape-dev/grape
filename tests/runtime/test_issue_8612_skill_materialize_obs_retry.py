@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from src.domains.runtime.agents.common.skill_obs import is_retryable_obs_upload_error
 from src.domains.runtime.agents.materializer import skill as skill_mod
 from src.domains.runtime.agents.materializer.skill import (
     SKILL_MATERIALIZE_FAILED,
@@ -50,6 +51,36 @@ def _no_sleep(monkeypatch):
 
     monkeypatch.setattr(skill_mod.asyncio, "sleep", _sleep)
     return delays
+
+
+@pytest.mark.parametrize("rc", [7, 28])
+def test_obs_upload_retries_network_failure_with_http_code_000(monkeypatch, rc):
+    delays = _no_sleep(monkeypatch)
+    sink = _RetrySink(failures=[
+        RuntimeError(
+            f"upload_skill failed url=https://obs.example/a.zip (exit={rc}): "
+            f"curl: ({rc}) network failure\nhttp_code=000\ncurl_rc={rc}"),
+    ])
+    mat = SkillMaterializer(sink, env={"SKILL_OBS_URL": "https://obs.example/a.zip"})
+    task = {"skill": "demo"}
+
+    out = _run(mat, task)
+
+    assert len(sink.uploads) == 2
+    assert delays == [0.2]
+    assert "dir=/home/user/.grape-assets/skills" == out
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("http_code=000 curl_rc=7", True),
+    ("http_code=000\ncurl_rc=28", True),
+    ("http_code=000\ncurl_rc=22", False),
+    ("http_code=403", False),
+    ("http_code=404", False),
+    ("http_code=503", True),
+])
+def test_is_retryable_obs_upload_error_http_code_classification(text, expected):
+    assert is_retryable_obs_upload_error(RuntimeError(text)) is expected
 
 
 def test_obs_upload_retries_once_and_succeeds(monkeypatch):
