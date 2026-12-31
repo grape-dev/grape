@@ -37,6 +37,7 @@ def _run_merge(monkeypatch, calls, *, pr_detail=None, files=None, complete=True,
     monkeypatch.setattr(gra, "_fetch_pull_detail",
                         lambda *a, **k: pr_detail if pr_detail is not None else _detail())
     monkeypatch.setattr(gra, "_pr_origin_task", lambda *a, **k: _SESSION_KEY)
+    monkeypatch.setattr(gra, "_pr_kind_of", lambda *a, **k: "backfill")
     monkeypatch.setattr(gra, "_dispatch_base_snapshot", lambda *a, **k: "")
     monkeypatch.setattr(gra, "_pre_merge_qa_gate", lambda *a, **k: None)
     monkeypatch.setattr(gra, "_post_merge_verdict_comment",
@@ -110,7 +111,7 @@ def test_base_outside_whitelist_still_denied(monkeypatch):
     assert ei.value.detail["error_code"] == "agent_self_merge_denied"
 
 
-def test_unconfigured_whitelist_denies_without_reading_files_or_auditing(monkeypatch):
+def test_unconfigured_whitelist_denies_without_reading_files_and_audits(monkeypatch):
     monkeypatch.delenv("GRAPE_BACKFILL_MERGE_WHITELIST", raising=False)
     calls = _calls()
     with pytest.raises(HTTPException) as ei:
@@ -118,7 +119,7 @@ def test_unconfigured_whitelist_denies_without_reading_files_or_auditing(monkeyp
     assert ei.value.status_code == 403
     assert ei.value.detail["error_code"] == "agent_self_merge_denied"
     assert calls["files"] == 0
-    assert calls["audit"] == []
+    assert any(a["content_type"] == "pr_merge_backfill_denied" for a in calls["audit"])
 
 
 def test_incomplete_changed_files_fail_closed(monkeypatch):

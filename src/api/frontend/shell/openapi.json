@@ -7045,7 +7045,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CommentBody"
+                "$ref": "#/components/schemas/IssueCommentCreateBody"
               }
             }
           }
@@ -22215,7 +22215,7 @@
           "scenes"
         ],
         "summary": "Upload scene icon",
-        "description": "Uploads a scene icon (temporary file). Allowed jpg/png/webp/gif/svg <= 2MB. Returns {file_id, icon, obs_icon_key}.",
+        "description": "Uploads a scene icon (temporary file). Allowed jpg/png/webp/gif <= 2MB. Returns {file_id, icon, obs_icon_key}.",
         "operationId": "scenes_market_icon_upload",
         "requestBody": {
           "content": {
@@ -33362,7 +33362,7 @@
           "feedback"
         ],
         "summary": "Upload feedback attachment",
-        "description": "Uploads a feedback attachment (image or zip, <=5MB), user-only.",
+        "description": "Uploads a feedback attachment (jpg/png/webp/gif/zip, <=5MB), user-only.",
         "operationId": "feedback_upload",
         "requestBody": {
           "content": {
@@ -41616,7 +41616,7 @@
           "observability"
         ],
         "summary": "Observability repo pipeline snapshot (delivery / non-delivery / review tables)",
-        "description": "Read-only per-repository pipeline snapshot split into delivery, non-delivery and PR review/guard tables. Visibility follows the observability overview: an empty or out-of-scope ?repo returns 404. Data comes from the background snapshot store; an expired snapshot triggers one asynchronous refresh while returning the previous snapshot, and a VCS failure keeps the last successful snapshot marked stale.",
+        "description": "Read-only per-repository pipeline snapshot split into delivery, non-delivery and PR review/guard tables. Visibility follows the observability overview: an empty or out-of-scope ?repo returns 404. Data comes from the background snapshot store; an expired snapshot triggers one asynchronous refresh while returning the previous snapshot, and a VCS failure keeps the last successful snapshot marked stale. Delivery rows and totals return all_time_* metrics (all-time total issues, close rate, junk rate) alongside the legacy 30-day monthly_* fields and the integer thresholds.monthly_window_days, which keep their previous semantics during the compatibility period.",
         "operationId": "obs_repo_pipeline",
         "parameters": [
           {
@@ -54426,6 +54426,82 @@
         },
         "type": "object",
         "title": "DevBoxRevalidateBody"
+      },
+      "IssueCommentCreateBody": {
+        "properties": {
+          "body": {
+            "type": "string",
+            "title": "Body"
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "allow_platform_fallback": {
+            "type": "boolean",
+            "title": "Allow platform event fallback when the VCS issue is missing",
+            "description": "平台台账有 Issue 但 VCS 侧缺号时，true=评论落平台事件流（degraded），false=返回 404 + error_code=VCS_ISSUE_MISSING",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "allow_merged_fallback": {
+            "type": "boolean",
+            "title": "Allow merged-PR comment fallback to the linked Issue",
+            "description": "PR 已合入/关闭导致上游 405 时，true（默认）=改投唯一关联 Issue 评论流并返回 degraded=true；false=返回 422 + error_code=pr_comment_channel_closed（fail-closed opt-in）",
+            "default": true,
+            "examples": [
+              true
+            ]
+          },
+          "cross_link": {
+            "type": "boolean",
+            "title": "Controlled cross-repo link",
+            "description": "Enable the controlled cross-repository entry for this request and auto-embed the source link (`owner/repo#N`, derived from the session token's repo_key + current task Issue) into the written body. Default false.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "source_repo": {
+            "type": "string",
+            "title": "Source repository",
+            "description": "Optional explicit declaration of the source repository (owner/repo or provider:owner/repo). Must equal the session token's repo_key, otherwise the request is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the controlled cross-repository entry.",
+            "default": "",
+            "examples": [
+              "grape-dev/grape-skills"
+            ]
+          },
+          "source_issue": {
+            "type": "string",
+            "title": "Source Issue number",
+            "description": "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED.",
+            "default": "",
+            "examples": [
+              "12042"
+            ]
+          },
+          "comment_source": {
+            "type": "string",
+            "title": "Comment source",
+            "description": "Optional origin of an Issue comment. Default empty keeps the existing behavior (non-chat system replies are recorded for outbound echo suppression). Set `external_review` only for external review input written as a user-level identity; bot-authored comments keep the outbound ledger behavior and are not bypassed.",
+            "default": "",
+            "examples": [
+              "external_review"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "body"
+        ],
+        "title": "IssueCommentCreateBody"
       }
     },
     "securitySchemes": {
@@ -54784,7 +54860,7 @@
         "operationId": "a2a_handoff",
         "field": "duplicated / existing_seq (new keys)",
         "was": "idempotent duplicate hits returned the same ok=false skipped envelope; no way to distinguish created from duplicate",
-        "now": "idempotent duplicate hits return ok=true + duplicated=true + existing_seq=<original seq> (new additive keys; top-level seq keeps the original-event value, skipped stays ok=false-only per schema). active_dispatch / duplicate_key / duplicate_fingerprint are idempotent successes (ok=true, duplicated=true, existing_seq echoed, no skipped key) per #6282/#6531; qa_verdict_duplicate / qa_verdict_head_aligned keep the skip envelope (ok=false + skipped, #6406/#5270/#6909 consumers) and gain the additive duplicated / existing_seq keys for machine distinction",
+        "now": "idempotent duplicate hits return ok=true + duplicated=true + existing_seq=<original seq> (new additive keys; top-level seq keeps the original-event value, skipped stays ok=false-only per schema). active_dispatch / duplicate_key / duplicate_fingerprint are idempotent successes (ok=true, duplicated=true, existing_seq echoed, no skipped key) per #6282/#6531; qa_verdict_duplicate keeps the skip envelope (ok=false + skipped) and gains the additive duplicated / existing_seq keys for machine distinction",
         "reason": "#6282 idempotent duplicate is a distinguishable success - CLI exits 0; contract text (a2a_handoff_response.schema.json) updated with the new keys",
         "migration": "clients polling the original event keep using data.seq (unchanged); success detection may additionally check data.duplicated is true; ok=false remains the only failure signal",
         "since": "2.3.1rc1",

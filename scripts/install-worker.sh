@@ -1314,14 +1314,36 @@ fi
 _smoke_check || fail "New worker package import smoke check failed (bad package); install/upgrade aborted, old code untouched"
 
 # ===== 4.5 安装 grape CLI（独立项目 grape-cli；优先随包离线 wheel，失败回退在线）=====
-_install_grape_online() {
-  "$PIP_CMD" install -q --no-cache-dir \
-      git+https://gitcode.com/grape-dev/grape-cli.git 2>/dev/null \
-    && chmod +x "$VENV/bin/grape" 2>/dev/null || true \
-    && log "grape CLI installed (online): $VENV/bin/grape" \
-    || log "Warning: grape-cli online install failed, no `grape` inside agent yet; worker runs fine without it"; return 0
-}
 GRAPE_CLI_MIN_VERSION="0.3.4"
+GRAPE_CLI_PROBE_TIMEOUT_S="${GRAPE_CLI_PROBE_TIMEOUT_S:-10}"
+_verify_grape_cli_deploy_gate() {
+  _gate_bin="$VENV/bin/grape"
+  if [ ! -x "$_gate_bin" ]; then
+    log "Warning: no '$_gate_bin' installed; deploy gate $GRAPE_CLI_MIN_VERSION not verified (worker keeps running)."
+    return 0
+  fi
+  _gate_out="$("$_gate_bin" --version 2>/dev/null || true)"
+  _gate_line="$(printf '%s\n' "$_gate_out" | awk 'NF { line = $0 } END { if (line != "") print line }')"
+  _gate_actual="$(printf '%s' "$_gate_line" | grep -oE '[0-9]+(\.[0-9]+)*' | head -n 1 || true)"
+  if [ -z "$_gate_actual" ]; then
+    log "Warning: installed grape CLI version is unparsable (${_gate_line}); deploy gate $GRAPE_CLI_MIN_VERSION not verified (worker keeps running)."
+    return 0
+  fi
+  if awk -v have="$_gate_actual" -v want="$GRAPE_CLI_MIN_VERSION" 'BEGIN {
+        n = split(have, a, "."); m = split(want, b, ".")
+        k = (n > m ? n : m)
+        for (i = 1; i <= k; i++) {
+          av = (i <= n ? a[i] + 0 : 0); bv = (i <= m ? b[i] + 0 : 0)
+          if (av < bv) exit 1
+          if (av > bv) exit 0
+        }
+        exit 0
+      }'; then
+    log "grape CLI deploy gate verified: ${_gate_actual} >= $GRAPE_CLI_MIN_VERSION"
+  else
+    fail "grape CLI ${_gate_actual} is below deploy gate $GRAPE_CLI_MIN_VERSION (missing GRAPE_AUTH_FILE fallback); upgrade: pip install --upgrade git+https://gitcode.com/grape-dev/grape-cli.git (or rebuild the worker package so wheels/ carries a newer grape_cli wheel), then re-run install-worker.sh"
+  fi
+}
 _grape_wheel_pick() {
   "$VENV/bin/python" - "$GRAPE_CLI_MIN_VERSION" "$@" <<'PY'
 import re, sys
@@ -1373,19 +1395,73 @@ if [ ${#_grape_wheels[@]} -gt 0 ]; then
     esac
   done <<< "$(_grape_wheel_pick "${_grape_wheels[@]}" 2>/dev/null)"
 fi
-if [ -n "$_GRAPE_WHEEL" ]; then
-  if "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" "$_GRAPE_WHEEL" 2>/dev/null; then
-    if [ ! -x "$VENV/bin/grape" ]; then
-      "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" --force-reinstall --no-deps "$_GRAPE_WHEEL" >/dev/null 2>&1 || true
-    fi
+
+_grape_cli_entry_venv() {
+  local _bin="$1" _dir=""
+  [ -n "$_bin" ] || return 1
+  _dir="$(cd "$(dirname "$_bin")" 2>/dev/null && pwd)" || return 1
+  _dir="$(cd "$_dir/.." 2>/dev/null && pwd)" || return 1
+  printf '%s\n' "$_dir"
+}
+_grape_cli_version_probe() {
+  local _bin="$1" _out="" _rc=0
+  [ -n "$_bin" ] && [ -x "$_bin" ] || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    _out="$(timeout "$GRAPE_CLI_PROBE_TIMEOUT_S" "$_bin" --version 2>&1)" || _rc=$?
+  else
+    _out="$("$_bin" --version 2>&1)" || _rc=$?
+  fi
+  case "$_out" in
+    *"No module named 'grape_cli'"*|*'No module named "grape_cli"'*|*"No module named grape_cli"*) return 1 ;;
+  esac
+  [ "$_rc" -eq 0 ] || return 1
+  printf '%s\n' "$_out"
+  return 0
+}
+_grape_cli_module_ok() {
+  local _venv="$1" _py=""
+  [ -n "$_venv" ] || return 1
+  _py="$_venv/bin/python"
+  [ -x "$_py" ] || return 0
+  (
+    unset PYTHONHOME PYTHONPATH
+    "$_py" -c 'import grape_cli' >/dev/null 2>&1
+  )
+}
+_grape_cli_entry_ok() {
+  local _bin="$1" _venv=""
+  _grape_cli_version_probe "$_bin" >/dev/null 2>&1 || return 1
+  _venv="$(_grape_cli_entry_venv "$_bin")" || return 1
+  _grape_cli_module_ok "$_venv" || return 1
+  return 0
+}
+_grape_cli_install_offline() {
+  [ -n "${_GRAPE_WHEEL:-}" ] && [ -f "$_GRAPE_WHEEL" ] || return 1
+  if "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" \
+      "$_GRAPE_WHEEL" 2>/dev/null; then
     chmod +x "$VENV/bin/grape" 2>/dev/null || true
     log "grape CLI installed (offline wheel, bundled): $VENV/bin/grape"
-  else
-    log "Warning: offline grape wheel install failed, falling back to online..."
-    _install_grape_online
+    return 0
   fi
+  return 1
+}
+_grape_cli_install_online() {
+  if "$PIP_CMD" install -q --no-cache-dir \
+      git+https://gitcode.com/grape-dev/grape-cli.git 2>/dev/null; then
+    chmod +x "$VENV/bin/grape" 2>/dev/null || true
+    log "grape CLI installed (online): $VENV/bin/grape"
+    return 0
+  fi
+  log "Warning: grape-cli online install failed, no 'grape' inside agent yet; worker runs fine without it"
+  return 1
+}
+if _grape_cli_install_offline; then
+  :
 else
-  _install_grape_online
+  if [ -n "${_GRAPE_WHEEL:-}" ]; then
+    log "Warning: offline grape wheel install failed, falling back to online..."
+  fi
+  _grape_cli_install_online || true
 fi
 
 # ===== 4.55 grape CLI 净化包装入口（Issue #4479 / 反馈 15527）=====
@@ -1400,7 +1476,7 @@ GRAPE_ENTRY="$VENV/bin/grape"
 GRAPE_REAL_ENTRY="$VENV/bin/grape-real"
 GRAPE_WRAPPER_MARK="grape-env-wrapper (Issue #4479)"
 _install_grape_env_wrapper() {
-  [ -f "$GRAPE_ENTRY" ] || return 0                       # 没装 grape CLI：无需包装
+  [ -f "$GRAPE_ENTRY" ] || return 0
   if grep -q "$GRAPE_WRAPPER_MARK" "$GRAPE_ENTRY" 2>/dev/null; then
     [ -x "$GRAPE_REAL_ENTRY" ] || { log "Warning: $GRAPE_REAL_ENTRY missing while wrapper present; reinstalling grape CLI entry"; return 1; }
     return 0
@@ -1439,34 +1515,21 @@ if ! _install_grape_env_wrapper; then
 fi
 # #4479 wrapper end
 
-_verify_grape_cli_deploy_gate() {
-  _gate_bin="$VENV/bin/grape"
-  if [ ! -x "$_gate_bin" ]; then
-    log "Warning: no '$_gate_bin' installed; deploy gate $GRAPE_CLI_MIN_VERSION not verified (worker keeps running)."
+_grape_cli_self_check() {
+  local _entry="$VENV/bin/grape" _out=""
+  if [ ! -e "$_entry" ]; then
+    log "Warning: no '$_entry' installed; grape CLI self-check skipped (worker keeps running)."
+    return 1
+  fi
+  if _grape_cli_entry_ok "$_entry"; then
+    _out="$(_grape_cli_version_probe "$_entry" 2>/dev/null | head -n 1 || true)"
+    log "grape CLI self-check passed: ${_out:-unknown}"
     return 0
   fi
-  _gate_out="$("$_gate_bin" --version 2>/dev/null || true)"
-  _gate_line="$(printf '%s\n' "$_gate_out" | awk 'NF { line = $0 } END { if (line != "") print line }')"
-  _gate_actual="$(printf '%s' "$_gate_line" | grep -oE '[0-9]+(\.[0-9]+)*' | head -n 1 || true)"
-  if [ -z "$_gate_actual" ]; then
-    log "Warning: installed grape CLI version is unparsable (${_gate_line}); deploy gate $GRAPE_CLI_MIN_VERSION not verified (worker keeps running)."
-    return 0
-  fi
-  if awk -v have="$_gate_actual" -v want="$GRAPE_CLI_MIN_VERSION" 'BEGIN {
-        n = split(have, a, "."); m = split(want, b, ".")
-        k = (n > m ? n : m)
-        for (i = 1; i <= k; i++) {
-          av = (i <= n ? a[i] + 0 : 0); bv = (i <= m ? b[i] + 0 : 0)
-          if (av < bv) exit 1
-          if (av > bv) exit 0
-        }
-        exit 0
-      }'; then
-    log "grape CLI deploy gate verified: ${_gate_actual} >= $GRAPE_CLI_MIN_VERSION"
-  else
-    fail "grape CLI ${_gate_actual} is below deploy gate $GRAPE_CLI_MIN_VERSION (missing GRAPE_AUTH_FILE fallback); upgrade: pip install --upgrade git+https://gitcode.com/grape-dev/grape-cli.git (or rebuild the worker package so wheels/ carries a newer grape_cli wheel), then re-run install-worker.sh"
-  fi
+  log "Warning: grape CLI self-check failed (entry/module mismatch) at $_entry; no auto-repair performed (worker keeps running without grape CLI)"
+  return 1
 }
+_grape_cli_self_check || true
 _verify_grape_cli_deploy_gate
 
 # ===== 4.6 安装后 CLI smoke（#2789 P0-1，#4479 扩展）=====
@@ -2770,7 +2833,41 @@ cd "$INSTALL_DIR"
 unset PYTHONPATH
 # Issue #4479：异版本 PYTHONHOME 会让 venv 解释器加载错标准库（SRE module mismatch）。
 unset PYTHONHOME
-export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$HOME/.local/share/pnpm:/usr/local/go/bin:\$PATH"
+_GRAPE_CLI_PROBE_TIMEOUT_S="\${GRAPE_CLI_PROBE_TIMEOUT_S:-10}"
+_grape_cli_entry_venv() {
+  local _dir=""
+  [ -n "\$1" ] || return 1
+  _dir="\$(cd "\$(dirname "\$1")" 2>/dev/null && pwd)" || return 1
+  _dir="\$(cd "\$_dir/.." 2>/dev/null && pwd)" || return 1
+  printf '%s\n' "\$_dir"
+}
+_grape_cli_module_ok() {
+  local _py="\$1/bin/python"
+  [ -n "\$1" ] || return 1
+  [ -x "\$_py" ] || return 0
+  ( unset PYTHONHOME PYTHONPATH; "\$_py" -c 'import grape_cli' >/dev/null 2>&1 )
+}
+_grape_cli_entry_ok() {
+  local _bin="\$1" _out="" _rc=0 _venv=""
+  [ -n "\$_bin" ] && [ -x "\$_bin" ] || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    _out="\$(timeout "\$_GRAPE_CLI_PROBE_TIMEOUT_S" "\$_bin" --version 2>&1)" || _rc=\$?
+  else
+    _out="\$("\$_bin" --version 2>&1)" || _rc=\$?
+  fi
+  [ "\$_rc" -eq 0 ] || return 1
+  case "\$_out" in
+    *"No module named 'grape_cli'"*|*'No module named "grape_cli"'*|*"No module named grape_cli"*) return 1 ;;
+  esac
+  _venv="\$(_grape_cli_entry_venv "\$_bin")" || return 1
+  _grape_cli_module_ok "\$_venv"
+}
+_LOCAL_GRAPE_BIN="$INSTALL_DIR/.venv/bin/grape"
+_BASE_PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$HOME/.local/share/pnpm:/usr/local/go/bin"
+if [ -e "\$_LOCAL_GRAPE_BIN" ] && ! _grape_cli_entry_ok "\$_LOCAL_GRAPE_BIN"; then
+  echo "[start-worker] warning: grape CLI self-check failed at \$_LOCAL_GRAPE_BIN (entry/module mismatch); continuing without auto-repair" >&2
+fi
+export PATH="\$_BASE_PATH:\$PATH"
 # 容器/无 systemd 的 root 回退路径同样会撞 agent.py 的 root 引擎守卫（exit 78）：
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi

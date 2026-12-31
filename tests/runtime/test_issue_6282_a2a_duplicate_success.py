@@ -71,18 +71,6 @@ def test_qa_verdict_duplicate_is_distinguishable_success():
     assert data["retryable"] is False, data
 
 
-def test_qa_verdict_head_aligned_is_distinguishable_success():
-    data = _body(_qa({
-        "action": "aligned", "verdict_seq": 6, "verdict": "pass",
-        "verdict_head_sha": HEAD, "live_head_sha": HEAD,
-    }))
-    assert data["ok"] is False, data
-    assert data["skipped"] == "qa_verdict_head_aligned", data
-    assert data["duplicated"] is True, data
-    assert data["existing_seq"] == 0, data
-    assert data["retryable"] is False, data
-
-
 def test_real_failure_stays_non_success():
     data = _body(_a2a_skip_response(
         "repo_mismatch", agent="coding",

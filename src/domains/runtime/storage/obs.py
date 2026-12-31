@@ -243,7 +243,8 @@ class ObsStorage(StorageBackend):
                 self._emit_error("list", prefix, exc=e)
         return keys
 
-    def list_objects_with_meta(self, prefix: str, cursor: str = "", limit: int = 1000) -> tuple[list[dict], str | None]:
+    def list_objects_with_meta(self, prefix: str, cursor: str = "", limit: int = 1000,
+                               raise_on_error: bool = False) -> tuple[list[dict], str | None]:
         items: list[dict] = []
         next_cursor: str | None = None
         with _op_timer("list"):
@@ -255,10 +256,16 @@ class ObsStorage(StorageBackend):
                         kwargs["marker"] = marker
                     resp = self.client.listObjects(self.bucket, **kwargs)
                     if not self._ok(resp):
-                        self._emit_error("list", prefix, resp=resp)
+                        err = self._emit_error("list", prefix, resp=resp)
+                        if raise_on_error:
+                            raise err
                         break
                     body = resp.get("body") if isinstance(resp, dict) else getattr(resp, "body", None)
                     if not isinstance(body, dict):
+                        err = self._emit_error(
+                            "list", prefix, exc=ValueError("invalid list response body"))
+                        if raise_on_error:
+                            raise err
                         break
                     for content in (body.get("contents") or []):
                         if isinstance(content, dict):
@@ -284,8 +291,13 @@ class ObsStorage(StorageBackend):
                     else:
                         next_cursor = None
                         break
+            except StorageError:
+                if raise_on_error:
+                    raise
             except Exception as e:
-                self._emit_error("list", prefix, exc=e)
+                err = self._emit_error("list", prefix, exc=e)
+                if raise_on_error:
+                    raise err from e
         return items, next_cursor
 
     def generate_file_urls(self, filtered_files: dict) -> dict:

@@ -335,8 +335,14 @@ def _parse_chat_file_items(file_data: str) -> list:
             out.append(rec)
             continue
         raw_b64 = str(item.get("data") or item.get("content") or "")
+        content_type = str(item.get("type") or item.get("mime") or "")
         if raw_b64.startswith("data:"):
-            raw_b64 = raw_b64.split(",", 1)[-1]
+            meta, sep, body = raw_b64[5:].partition(",")
+            if sep:
+                raw_b64 = body
+                meta_ct = meta.split(";", 1)[0]
+                if meta_ct:
+                    content_type = meta_ct
         try:
             raw = base64.b64decode(raw_b64, validate=True) if raw_b64 else b""
         except Exception:
@@ -352,6 +358,7 @@ def _parse_chat_file_items(file_data: str) -> list:
                             "message": f"文件超过 {CHAT_FILE_MAX_BYTES // (1024 * 1024)}MB 上限"}
             out.append(rec)
             continue
+        rec["content_type"] = content_type
         rec["raw"] = raw
         out.append(rec)
     return out
@@ -365,6 +372,16 @@ def _save_chat_files(file_data: str, conv_id: str) -> list:
     saved = []
     for i, rec in enumerate(_parse_chat_file_items(file_data)):
         if rec.get("error") or not rec.get("raw"):
+            continue
+        from src.domains.runtime.storage.upload_guard import validate_upload
+        try:
+            validate_upload(rec["name"], rec.get("content_type") or "", rec["raw"],
+                            CHAT_FILE_ALLOWED_EXTS, max_size=CHAT_FILE_MAX_BYTES)
+        except HTTPException as e:
+            detail = e.detail if isinstance(e.detail, dict) else {}
+            saved.append({"name": rec["name"], "ext": rec["ext"],
+                          "error": {"code": "invalid_file_content",
+                                    "message": detail.get("message") or "文件内容不合法"}})
             continue
         ts = int(_time.time() * 1000)
         stem = re.sub(r"[^A-Za-z0-9_\-]", "_", rec["name"][:-len(rec["ext"])] if rec["ext"] else rec["name"])[:40] or "file"
@@ -520,6 +537,9 @@ def serve_chat_file(conv_id: str, filename: str,
     except Exception as e:
         log.warning(f"Chat: file decrypt failed: {e}")
         raise HTTPException(status_code=502, detail={"code": 502, "message": "附件解密失败"})
-    ext = "." + filename.rsplit(".", 1)[-1].lower()
-    return Response(content=data, media_type=_CHAT_FILE_MIME.get(ext, "application/octet-stream"),
+    from src.domains.runtime.storage.upload_guard import apply_upload_security_headers
+    resp = Response(content=data,
+                    media_type=_CHAT_FILE_MIME.get("." + filename.rsplit(".", 1)[-1].lower(),
+                                                    "application/octet-stream"),
                     headers={"Cache-Control": f"private, max-age={CHAT_FILE_CACHE_MAX_AGE}"})
+    return apply_upload_security_headers(resp, filename)

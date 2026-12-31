@@ -21,7 +21,7 @@
       <template v-else>
         <div class="rp-tablebox">
           <div class="rp-thead">
-            <span class="rp-tname">{{ t('table.delivery') }}</span>
+            <span class="rp-tname" :title="t('tip.table_delivery')">{{ t('table.delivery') }}</span>
             <span class="ts t3">{{ t('count', { n: deliveryTotalCount }) }}</span>
           </div>
           <div v-if="deliveryTable.unavailable" class="ts t3 rp-msg">{{ t('table_unavailable') }}</div>
@@ -30,14 +30,15 @@
               <table class="rp-table">
                 <thead>
                   <tr>
-                    <th>{{ t('col.name') }}</th>
-                    <th>{{ t('col.today_assigned') }}</th>
-                    <th>{{ t('col.open_issues') }}</th>
-                    <th v-if="hasGe2">{{ t('col.open_ge2d', { d: thresholds.open_ge2d_days }) }}</th>
-                    <th v-if="hasGe7">{{ t('col.open_ge7d', { d: thresholds.open_ge7d_days }) }}</th>
-                    <th>{{ t('col.in_flight_pr') }}</th>
-                    <th>{{ t('col.today_closed') }}</th>
-                    <th>{{ t('col.close_garbage') }}</th>
+                    <th :title="t('tip.name')">{{ t('col.name') }}</th>
+                    <th :title="t('tip.today_assigned')">{{ t('col.today_assigned') }}</th>
+                    <th :title="t('tip.open_issues')">{{ t('col.open_issues') }}</th>
+                    <th v-if="hasGe2" :title="t('tip.open_ge2d', { d: thresholds.open_ge2d_days })">{{ t('col.open_ge2d', { d: thresholds.open_ge2d_days }) }}</th>
+                    <th v-if="hasGe7" :title="t('tip.open_ge7d', { d: thresholds.open_ge7d_days })">{{ t('col.open_ge7d', { d: thresholds.open_ge7d_days }) }}</th>
+                    <th :title="t('tip.in_flight_pr')">{{ t('col.in_flight_pr') }}</th>
+                    <th :title="t('tip.today_closed')">{{ t('col.today_closed') }}</th>
+                    <th :title="t('tip.monthly_total')">{{ t('col.monthly_total') }}</th>
+                    <th :title="t('tip.close_garbage')">{{ t('col.close_garbage') }}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -49,9 +50,10 @@
                     <td v-if="hasGe7" :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ num(r.open_ge7d) }}</td>
                     <td>{{ r.in_flight_pr }}</td>
                     <td>{{ r.today_closed }}</td>
+                    <td>{{ r.all_time_total }}</td>
                     <td>
-                      <span>{{ pct(r.close_rate) }}</span>
-                      <span :class="garbageClass(r.garbage_rate)"> / {{ pct(r.garbage_rate) }}</span>
+                      <span>{{ pct(r.all_time_close_rate) }}</span>
+                      <span :class="garbageClass(r.all_time_garbage_rate)"> / {{ pct(r.all_time_garbage_rate) }}</span>
                     </td>
                   </tr>
                   <tr v-if="!deliveryMain.length" class="rp-emptyrow">
@@ -65,9 +67,10 @@
                     <td v-if="hasGe7">{{ num(deliveryTotal.open_ge7d) }}</td>
                     <td>{{ deliveryTotal.in_flight_pr }}</td>
                     <td>{{ deliveryTotal.today_closed }}</td>
+                    <td>{{ deliveryTotal.all_time_total }}</td>
                     <td>
-                      <span>{{ pct(deliveryTotal.close_rate) }}</span>
-                      <span :class="garbageClass(deliveryTotal.garbage_rate)"> / {{ pct(deliveryTotal.garbage_rate) }}</span>
+                      <span>{{ pct(deliveryTotal.all_time_close_rate) }}</span>
+                      <span :class="garbageClass(deliveryTotal.all_time_garbage_rate)"> / {{ pct(deliveryTotal.all_time_garbage_rate) }}</span>
                     </td>
                   </tr>
                   <template v-if="deliveryEmpty.length && deliveryEmptyOpen">
@@ -79,9 +82,10 @@
                       <td v-if="hasGe7">{{ num(r.open_ge7d) }}</td>
                       <td>{{ r.in_flight_pr }}</td>
                       <td>{{ r.today_closed }}</td>
+                      <td>{{ r.all_time_total }}</td>
                       <td>
-                        <span>{{ pct(r.close_rate) }}</span>
-                        <span :class="garbageClass(r.garbage_rate)"> / {{ pct(r.garbage_rate) }}</span>
+                        <span>{{ pct(r.all_time_close_rate) }}</span>
+                        <span :class="garbageClass(r.all_time_garbage_rate)"> / {{ pct(r.all_time_garbage_rate) }}</span>
                       </td>
                     </tr>
                   </template>
@@ -96,7 +100,7 @@
 
         <div class="rp-tablebox">
           <div class="rp-thead rp-clickable" @click="nonDeliveryOpen = !nonDeliveryOpen">
-            <span class="rp-tname">{{ t('table.non_delivery') }}</span>
+            <span class="rp-tname" :title="t('tip.table_non_delivery')">{{ t('table.non_delivery') }}</span>
             <span class="ts t3">{{ t('count', { n: nonDeliveryCount }) }}</span>
             <span class="ts t3 rp-toggle">{{ nonDeliveryOpen ? t('collapse') : t('expand') }}</span>
           </div>
@@ -107,12 +111,12 @@
                 <table class="rp-table">
                   <thead>
                     <tr>
-                      <th>{{ t('col.name') }}</th>
-                      <th>{{ t('col.today_assigned') }}</th>
-                      <th>{{ t('col.open_issues') }}</th>
-                      <th v-if="hasGe2">{{ t('col.open_ge2d', { d: thresholds.open_ge2d_days }) }}</th>
-                      <th v-if="hasGe7">{{ t('col.open_ge7d', { d: thresholds.open_ge7d_days }) }}</th>
-                      <th>{{ t('col.today_closed') }}</th>
+                      <th :title="t('tip.name')">{{ t('col.name') }}</th>
+                      <th :title="t('tip.today_assigned')">{{ t('col.today_assigned') }}</th>
+                      <th :title="t('tip.open_issues')">{{ t('col.open_issues') }}</th>
+                      <th v-if="hasGe2" :title="t('tip.open_ge2d', { d: thresholds.open_ge2d_days })">{{ t('col.open_ge2d', { d: thresholds.open_ge2d_days }) }}</th>
+                      <th v-if="hasGe7" :title="t('tip.open_ge7d', { d: thresholds.open_ge7d_days })">{{ t('col.open_ge7d', { d: thresholds.open_ge7d_days }) }}</th>
+                      <th :title="t('tip.today_closed')">{{ t('col.today_closed') }}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -157,7 +161,7 @@
 
         <div class="rp-tablebox">
           <div class="rp-thead rp-clickable" @click="reviewOpen = !reviewOpen">
-            <span class="rp-tname">{{ t('table.review') }}</span>
+            <span class="rp-tname" :title="t('tip.table_review')">{{ t('table.review') }}</span>
             <span class="ts t3">{{ t('count', { n: reviewRows.length }) }}</span>
             <span class="ts t3 rp-toggle">{{ reviewOpen ? t('collapse') : t('expand') }}</span>
           </div>
@@ -168,11 +172,11 @@
                 <table class="rp-table">
                   <thead>
                     <tr>
-                      <th>{{ t('col.name') }}</th>
-                      <th>{{ t('col.today_pr') }}</th>
-                      <th>{{ t('col.today_reviews') }}</th>
-                      <th>{{ t('col.success_failed') }}</th>
-                      <th>{{ t('col.success_rate') }}</th>
+                      <th :title="t('tip.name')">{{ t('col.name') }}</th>
+                      <th :title="t('tip.today_pr')">{{ t('col.today_pr') }}</th>
+                      <th :title="t('tip.today_reviews')">{{ t('col.today_reviews') }}</th>
+                      <th :title="t('tip.success_failed')">{{ t('col.success_failed') }}</th>
+                      <th :title="t('tip.success_rate')">{{ t('col.success_rate') }}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -281,7 +285,7 @@ const tables = computed(() => (data.value && data.value.tables) || {})
 const thresholds = computed(() => (data.value && data.value.thresholds) || {})
 const hasGe2 = computed(() => thresholds.value.open_ge2d_days !== null && thresholds.value.open_ge2d_days !== undefined)
 const hasGe7 = computed(() => thresholds.value.open_ge7d_days !== null && thresholds.value.open_ge7d_days !== undefined)
-const deliveryColspan = computed(() => 6 + (hasGe2.value ? 1 : 0) + (hasGe7.value ? 1 : 0))
+const deliveryColspan = computed(() => 7 + (hasGe2.value ? 1 : 0) + (hasGe7.value ? 1 : 0))
 const nonDeliveryColspan = computed(() => 4 + (hasGe2.value ? 1 : 0) + (hasGe7.value ? 1 : 0))
 
 function failedStageLabel(stage) {
@@ -371,6 +375,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.rp-tname[title], .rp-table th[title] { cursor: help; }
 .rp-wrap {
   margin-top: 14px;
 }

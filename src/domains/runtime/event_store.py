@@ -4350,75 +4350,6 @@ f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
     return {}
 
 
-def find_qa_events_after_seq_by_pr(repo_key: str, pr_number, after_seq: int,
-                                   limit: int = _QA_VERDICT_SCAN_LIMIT) -> list:
-    """同 (repo, PR) 下 seq 晚于 ``after_seq`` 的 qa a2a 事件（按 seq 倒序）。
-
-    Issue #6909：守卫需要判定「旧 pass 之后是否已产生覆盖它的新结论」。
-    ``find_latest_qa_event_by_pr`` 按 issue 维度过滤并只返回最新一条，新一轮结论
-    挂在其它 issue 维度时会被漏掉；这里只按 PR 维度取增量，issue/head/verdict
-    判定交给调用方。返回结构与 ``find_latest_qa_event_by_pr`` 一致；读失败返回
-    空列表，调用方保持原判定（不静默放行）。
-
-    PR 号在 payload JSON 内，SQL 先按 ``payload LIKE %pr%`` 收窄再取
-    ``_QA_VERDICT_SCAN_LIMIT`` 行，避免高活跃仓库在全仓 qa 事件上先 LIMIT 后
-    过滤而漏掉目标 PR 的新结论（与 ``find_completed_qa_events_by_pr`` 同口径）；
-    Python 侧仍按 PR 号精确复核，LIKE 只做收窄不做最终判定。
-    """
-    _pr = str(pr_number or "").strip().lstrip("#")
-    try:
-        _after = int(after_seq or 0)
-    except (TypeError, ValueError):
-        _after = 0
-    if not (repo_key and _pr) or _after <= 0:
-        return []
-    try:
-        with db_lock:
-            c = db.cursor()
-            _has_structured = _events_column_exists(c, "structured_output")
-            _sel_struct = "structured_output" if _has_structured else "NULL AS structured_output"
-            _has_exit = _events_column_exists(c, "exit_code")
-            _sel_exit = "exit_code" if _has_exit else "NULL AS exit_code"
-            _has_duration = _events_column_exists(c, "duration")
-            _sel_duration = "duration" if _has_duration else "NULL AS duration"
-            _has_failure = _events_column_exists(c, "failure_info")
-            _sel_failure = "failure_info" if _has_failure else "NULL AS failure_info"
-            c.execute(
-                "SELECT seq, status, result, summary, payload, created_at, completed_at, "
-                f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
-                "idempotency_key FROM events "
-                "WHERE repo_key=? AND agent_type='qa' AND event_type='a2a_event' "
-                "AND seq>? AND payload LIKE ? ORDER BY seq DESC LIMIT ?",
-                (repo_key, _after, f"%{_pr}%",
-                 max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-        # execute 在锁内完成，fetchall 移出 db_lock（与 #5034 同口径）。
-        rows = c.fetchall() or []
-    except Exception as e:
-        log.warning(f"find_qa_events_after_seq_by_pr failed ({repo_key}/#{_pr}): {e}")
-        return []
-    out = []
-    for row in rows:
-        payload = _load_event_payload(row[4])
-        if _payload_pr_number(payload) != _pr:
-            continue
-        structured = None
-        if len(row) > 7 and row[7]:
-            try:
-                parsed = json.loads(row[7])
-                structured = parsed if isinstance(parsed, dict) else None
-            except Exception:
-                structured = None
-        out.append({"seq": int(row[0] or 0), "status": str(row[1] or ""),
-                    "result": row[2] or "", "summary": row[3] or "",
-                    "payload": payload, "structured": structured,
-                    "idempotency_key": str(row[11] or "").strip() if len(row) > 11 else "",
-                    "created_at": row[5] or "", "completed_at": row[6] or "",
-                    "exit_code": row[8],
-                    "duration": row[9],
-                    "failure_info": parse_failure_info(row[10])})
-    return out
-
-
 def find_completed_qa_events_by_pr(repo_key: str, pr_number,
                                    exclude_seq: int = 0,
                                    limit: int = _QA_VERDICT_SCAN_LIMIT) -> list:
@@ -4514,60 +4445,6 @@ def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: i
             continue
         _row_head = str(payload.get("_qa_verdict_head_sha") or "").strip().lower()
         if _head and _row_head and not (_head.startswith(_row_head) or _row_head.startswith(_head)):
-            continue
-        return {"seq": int(row[0] or 0), "status": status,
-                "created_at": row[2] or ""}
-    return {}
-
-
-def find_coding_dispatch_for_baseline_evidence(
-        repo_key: str, pr_number, head_sha: str, base_sha: str = "",
-        mergeable: bool | None = None, conflict_passed: bool | None = None,
-        limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
-    """Issue #7686：基线证据去重——查找已派发的 coding 事件中具有相同 head+base 证据的记录。
-
-    与 ``find_coding_dispatch_for_qa_verdict`` 共用同一 events 表扫描路径，
-    但匹配键为 (repo, pr, head_sha, base_sha, mergeable, conflict_passed) 而非 verdict seq。
-    """
-    _pr = str(pr_number or "").strip().lstrip("#")
-    if not (repo_key and _pr and head_sha):
-        return {}
-    _head = str(head_sha or "").strip().lower()
-    _base = str(base_sha or "").strip().lower()
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT seq, status, created_at, payload FROM events WHERE repo_key=? "
-                "AND agent_type='coding' AND event_type='a2a_event' "
-                "ORDER BY seq DESC LIMIT ?",
-                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-        rows = c.fetchall() or []
-    except Exception as e:
-        log.warning(f"find_coding_dispatch_for_baseline_evidence failed ({repo_key}/#{_pr}): {e}")
-        return {}
-    for row in rows:
-        status = str(row[1] or "").strip()
-        if status not in _QA_VERDICT_CODING_OK_STATUS:
-            continue
-        payload = _load_event_payload(row[3])
-        if _payload_pr_number(payload) != _pr:
-            continue
-        _row_head = str(payload.get("_qa_dispatch_baseline_head_sha")
-                         or payload.get("_qa_verdict_head_sha")
-                         or payload.get("head_sha") or "").strip().lower()
-        if _head and _row_head and not (_head.startswith(_row_head) or _row_head.startswith(_head)):
-            continue
-        _row_base = str(payload.get("_qa_dispatch_baseline_base_sha")
-                         or payload.get("_qa_verdict_base_sha")
-                         or payload.get("base_sha") or "").strip().lower()
-        if _base and _row_base and _row_base != _base:
-            continue
-        _row_mergeable = payload.get("_qa_dispatch_baseline_mergeable")
-        if mergeable is not None and _row_mergeable is not None and bool(_row_mergeable) != bool(mergeable):
-            continue
-        _row_conflict = payload.get("_qa_dispatch_baseline_conflict_passed")
-        if conflict_passed is not None and _row_conflict is not None and bool(_row_conflict) != bool(conflict_passed):
             continue
         return {"seq": int(row[0] or 0), "status": status,
                 "created_at": row[2] or ""}
@@ -6282,7 +6159,14 @@ ISSUE_DETAIL_VISIBLE_SKIP_REASONS = (
     "user_resume",
     "user_resume_noop",
     "user_resume_dispatch_failed",
+    "outbound_ledger_hit",
+    "system_auto_comment",
+    "duplicate_comment_delivery",
 )
+
+def _skip_detail_comment_id(detail: str) -> str:
+    _m = re.search(r"(?:^|\s)comment_id=([^\s]+)", str(detail or ""))
+    return _m.group(1) if _m else ""
 
 def get_issue_visible_skipped(repo_key: str, issue_id: str, limit: int = 50) -> list[dict]:
     if not repo_key or not issue_id:
@@ -6299,4 +6183,5 @@ def get_issue_visible_skipped(repo_key: str, issue_id: str, limit: int = 50) -> 
             (repo_key, str(issue_id), normalized_issue_id, *reasons, int(limit)))
         rows = c.fetchall()
     return [{"reason": r[0] or "", "event_type": r[1] or "",
-             "detail": r[2] or "", "created_at": r[3] or ""} for r in rows]
+             "detail": r[2] or "", "comment_id": _skip_detail_comment_id(r[2] or ""),
+             "created_at": r[3] or ""} for r in rows]

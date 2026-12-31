@@ -1251,27 +1251,18 @@ def _get_stats(app_id: str = '', origin: str = ''):
 
 
 @router.post('/feedback/upload', operation_id="feedback_upload",
-             summary="Upload feedback attachment", description="Uploads a feedback attachment (image or zip, <=5MB), user-only.",
+             summary="Upload feedback attachment", description="Uploads a feedback attachment (jpg/png/webp/gif/zip, <=5MB), user-only.",
              tags=["feedback"])
 @audited
 async def upload_feedback_attachment(file: UploadFile = File(...),
                                      user: dict = Depends(require_no_session_token)):
-    allowed_types = {
-        "image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml",
-        "application/zip", "application/x-zip-compressed", "application/octet-stream",
-    }
-    allowed_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".zip"}
-    content_type = file.content_type or ""
+    from src.domains.runtime.storage.upload_guard import validate_upload
+    allowed_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".zip"}
     filename = file.filename or ""
-    ext = os.path.splitext(filename)[1].lower()
-    if content_type not in allowed_types and ext not in allowed_exts:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "仅支持 jpg/png/webp/gif/svg/zip 格式"})
-    if not ext:
-        ext = ".png"
 
     content = await file.read()
-    if len(content) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "文件不能超过 5MB"})
+    ext = validate_upload(filename, file.content_type, content, allowed_exts,
+                          max_size=5 * 1024 * 1024)
 
     file_key = f"feedback/{uuid.uuid4().hex[:16]}{ext}"
 
@@ -1282,7 +1273,7 @@ async def upload_feedback_attachment(file: UploadFile = File(...),
         url = storage.temporary_url(file_key, expires=3600 * 24 * 7)
         log.info(f"feedback upload: OBS key={file_key} size={len(content)} by={user.get('username')}")
     else:
-        static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api", "frontend", "shell", "uploads", "feedback")
+        static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "api", "frontend", "shell", "uploads", "feedback")
         os.makedirs(static_dir, exist_ok=True)
         local_name = file_key.replace("feedback/", "")
         local_path = os.path.join(static_dir, local_name)

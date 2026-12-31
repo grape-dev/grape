@@ -233,6 +233,7 @@ class WorkspaceBaselineError(Exception):
 
 
 WORKSPACE_BASELINE_UNAVAILABLE = "WORKSPACE_BASELINE_UNAVAILABLE"
+WORKSPACE_BASELINE_MISMATCH = "WORKSPACE_BASELINE_MISMATCH"
 
 
 class WorkspaceBaselineUnavailableError(Exception):
@@ -2209,6 +2210,19 @@ def _shares_ref_store(base: str, issue_dir: str) -> bool:
         return False
 
 
+def _baseline_validation_snapshot(issue_dir, expected, base_repo: str = "",
+                                   token: str = "", head_sha: str = "",
+                                   valid: bool = True, reason: str = "") -> dict:
+    _base = base_repo or issue_dir
+    return {
+        "head_sha": head_sha or worktree_head_sha(issue_dir, token=token),
+        "base_sha": _repo_ref_sha(_base, f"origin/{expected}", token=token)
+                    or _repo_ref_sha(issue_dir, f"origin/{expected}", token=token),
+        "valid": bool(valid),
+        "reason": reason,
+    }
+
+
 def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              token: str = "", requested: str = "", repo_key: str = "",
                              strict_override=None, expected_branch: str = "",
@@ -2217,37 +2231,38 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              baseline_refreshed: bool = False,
                              task_id: str = "",
                              event_seq=None,
-                             baseline_source: str = "") -> None:
+                             baseline_source: str = "",
+                             base_repo: str = ""):
     if skip_for_author_pr:
         log.info(f"workspace baseline gate skipped for author PR agent={agent_type} "
                  f"issue={issue_num} (head aligned to PR head sha)")
-        return
+        return None
     if not expected:
-        return
+        return None
     if not baseline_source:
         baseline_source = expected_baseline_source(expected, requested)
     if is_local_baseline_sentinel(expected):
         _validate_baseline_sentinel_workspace(
             issue_dir, issue_num, agent_type, expected,
             requested=requested, repo_key=repo_key)
-        return
+        return None
     if empty_repo_baseline_state(repo_key, token=token, worktree_dir=issue_dir):
         log.info(f"workspace.baseline_gate_skipped issue={issue_num} "
                  f"agent={agent_type} reason=empty_repo baseline={expected}")
-        return
+        return None
     if is_inspector_agent(agent_type):
         if baseline_refreshed:
             log.info(f"workspace baseline gate skipped for inspector agent={agent_type} "
                      f"issue={issue_num} baseline={expected} "
                      f"(baseline ref already refreshed after delivery checkout)")
-            return
+            return None
         _origin_sha, _local_updated = _refresh_baseline_ref(
             issue_dir, expected, token=token, repo_key=repo_key)
         log.info(f"workspace baseline gate skipped for inspector agent={agent_type} "
                  f"issue={issue_num} baseline={expected} "
                  f"origin_sha={(_origin_sha or '-')[:12]} "
                  f"local_updated={_local_updated} (head aligned to delivery)")
-        return
+        return None
     if not baseline_refreshed:
         _run_git_retry(["-C", issue_dir, "fetch", "origin", expected], token=token, timeout=120,
                        repo_key=repo_key)
@@ -2261,7 +2276,7 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             log.info(f"workspace.baseline_gate_skipped issue={issue_num} "
                      f"agent={agent_type} reason=empty_repo baseline={expected} "
                      f"(origin ref absent; remote has no refs)")
-            return
+            return None
     r = _run_git(["-C", issue_dir, "rev-list", "--left-right", "--count",
                   f"HEAD...origin/{expected}"], token=token)
     head = "unknown"
@@ -2280,7 +2295,9 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                                None, None, "head_unreachable", strict_override, requested,
                                token=token, tip_info=tip_info,
                                baseline_source=baseline_source)
-        return
+        return _baseline_validation_snapshot(
+            issue_dir, expected, base_repo=base_repo, token=token,
+            head_sha=head_sha_full or head, valid=False, reason="head_unreachable")
     try:
         counts = (r.stdout or "").split()
         ahead, behind = int(counts[0]), int(counts[1])
@@ -2289,9 +2306,13 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                                None, None, "count_parse_failed", strict_override, requested,
                                token=token, tip_info=tip_info,
                                baseline_source=baseline_source)
-        return
+        return _baseline_validation_snapshot(
+            issue_dir, expected, base_repo=base_repo, token=token,
+            head_sha=head_sha_full or head, valid=False, reason="count_parse_failed")
     if ahead == 0 and behind == 0:
-        return
+        return _baseline_validation_snapshot(
+            issue_dir, expected, base_repo=base_repo, token=token,
+            head_sha=head_sha_full or head, valid=True)
     if ahead == 0 and behind > 0:
         ff = _run_git(["-C", issue_dir, "merge", "--ff-only", f"origin/{expected}"],
                       token=token)
@@ -2300,7 +2321,9 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                                    ahead, behind, "ff_failed", strict_override, requested,
                                    token=token, tip_info=tip_info,
                                    baseline_source=baseline_source)
-            return
+            return _baseline_validation_snapshot(
+                issue_dir, expected, base_repo=base_repo, token=token,
+                head_sha=head_sha_full or head, valid=False, reason="ff_failed")
         log.info(f"workspace.baseline_fast_forward issue={issue_num} agent={agent_type} "
                  f"path={issue_dir} baseline={expected} head={head} behind={behind}")
         _ff_after = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
@@ -2313,7 +2336,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                         if _ff_after is not None and _ff_after.returncode == 0 else ""),
             reason="fast_forward", source="gate", task_id=task_id,
             event_seq=event_seq)
-        return
+        return _baseline_validation_snapshot(
+            issue_dir, expected, base_repo=base_repo, token=token, valid=True)
     if ahead > 0 and behind > 0:
         if pre_align_failed:
             _reason = ("diverged_unaligned" if pre_align_failed in (
@@ -2326,7 +2350,9 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                                    ahead, behind, _reason, strict_override, requested,
                                    token=token, tip_info=tip_info,
                                    baseline_source=baseline_source)
-            return
+            return _baseline_validation_snapshot(
+                issue_dir, expected, base_repo=base_repo, token=token,
+                head_sha=head_sha_full or head, valid=False, reason=_reason)
         _align = align_diverged_worktree(issue_dir, issue_num, agent_type, expected,
                                          token=token, repo_key=repo_key, source="gate",
                                          expected_branch=expected_branch,
@@ -2344,7 +2370,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                 f"preserved={_align.get('preserved') or '-'} "
                 f"old_head={head} ahead_after={_align.get('ahead')} behind_after=0 "
                 f"(self-healed before start)")
-            return
+            return _baseline_validation_snapshot(
+                issue_dir, expected, base_repo=base_repo, token=token, valid=True)
         _reason = "diverged_unaligned" if _align.get("reason") in (
             "rebase_conflict", "dirty", "head_not_aligned", "preserve_failed",
             "no_branch") else "diverged"
@@ -2352,6 +2379,9 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                                ahead, behind, _reason, strict_override, requested,
                                token=token, tip_info=tip_info,
                                baseline_source=baseline_source)
+        return _baseline_validation_snapshot(
+            issue_dir, expected, base_repo=base_repo, token=token,
+            head_sha=head_sha_full or head, valid=False, reason=_reason)
 
 _repo_locks = KeyedLockRegistry()
 
@@ -2364,6 +2394,24 @@ def _repo_lock(base: str):
 
 class _RepoLockStateChanged(RuntimeError):
     pass
+
+
+class _BaselineValidationFailed(WorkspaceBaselineError):
+
+    error_code = WORKSPACE_BASELINE_MISMATCH
+
+    def __init__(self, issue_number, path, expected_baseline, actual_head,
+                 ahead=None, behind=None, reason="diverged",
+                 requested_baseline=""):
+        super().__init__(issue_number, path, expected_baseline, actual_head,
+                         ahead, behind, reason=reason,
+                         requested_baseline=requested_baseline)
+        self.args = (f"{self.args[0]} error_code={self.error_code}",)
+
+    def to_dict(self) -> dict:
+        data = super().to_dict()
+        data["error_code"] = self.error_code
+        return data
 
 
 @contextlib.contextmanager
@@ -2481,14 +2529,44 @@ def _baseline_refresh_result_valid(result: tuple, issue_dir: str,
 
 def _baseline_validation_valid(result, issue_dir: str, base: str, branch: str,
                                base_branch: str, token: str = "",
-                               check_baseline: bool = True) -> bool:
+                               check_baseline: bool = True,
+                               issue_number: str = "") -> bool:
     if not _worktree_present(issue_dir, token=token):
         return False
-    if check_baseline and base and branch and base_branch:
-        st = _branch_vs_baseline(base, branch, base_branch, token=token, fetch=False)
-        if (st.get("exists") and st.get("ahead", -1) <= 0
-                and st.get("behind", 0) > 0):
+    if not (check_baseline and base and branch and base_branch):
+        return True
+    current_head = worktree_head_sha(issue_dir, token=token)
+    origin_sha = (_repo_ref_sha(base, f"origin/{base_branch}", token=token)
+                  or _repo_ref_sha(issue_dir, f"origin/{base_branch}", token=token))
+    if isinstance(result, dict) and result:
+        observed_head = str(result.get("head_sha") or "")
+        observed_base = str(result.get("base_sha") or "")
+        if observed_head and current_head and current_head != observed_head:
+            log.warning(f"workspace.baseline_revalidate_head_changed path={issue_dir} "
+                        f"observed={observed_head[:12]} current={current_head[:12]}")
             return False
+        if observed_base and origin_sha and origin_sha != observed_base:
+            log.warning(f"workspace.baseline_revalidate_base_changed path={issue_dir} "
+                        f"baseline={base_branch} observed={observed_base[:12]} "
+                        f"current={origin_sha[:12]}")
+            return False
+        if result.get("valid") is False:
+            raise _BaselineValidationFailed(
+                issue_number or "unknown", issue_dir, base_branch,
+                current_head or observed_head,
+                reason=str(result.get("reason") or "unknown"))
+    if current_head and origin_sha:
+        rel = _run_git(["-C", issue_dir, "rev-list", "--left-right", "--count",
+                        f"{current_head}...{origin_sha}"], token=token)
+        if rel is not None and rel.returncode == 0:
+            try:
+                ahead, behind = (int(x) for x in (rel.stdout or "").split()[:2])
+            except Exception:
+                ahead, behind = 0, 0
+            if ahead > 0 and behind > 0:
+                raise _BaselineValidationFailed(
+                    issue_number or "unknown", issue_dir, base_branch,
+                    current_head, ahead, behind, reason="diverged")
     return True
 
 
@@ -2586,10 +2664,10 @@ def _validate_issue_baseline_locked(base, issue_dir, issue_num, agent_type, base
                 expected_branch=expected_branch, pre_align_failed=pre_align_failed,
                 skip_for_author_pr=skip_for_author_pr,
                 baseline_refreshed=baseline_refreshed, baseline_source=baseline_source,
-                task_id=task_id, event_seq=event_seq),
+                task_id=task_id, event_seq=event_seq, base_repo=base),
         partial(_baseline_validation_valid, issue_dir=issue_dir, base=base,
                 branch=expected_branch, base_branch=base_branch, token=token,
-                check_baseline=check_baseline))
+                check_baseline=check_baseline, issue_number=issue_num))
 
 def issue_num_from(issue_id: str) -> str:
     s = (issue_id or "").strip().lstrip("#")

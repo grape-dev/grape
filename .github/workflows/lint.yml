@@ -100,6 +100,9 @@ jobs:
       - name: "Issue #8113 workspace submodule .gitmodules guard (pytest)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8113_submodule_gitmodules_guard.py
+      - name: "Issue #8116 worker CLI entry guard regression (pytest)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8116_cli_entry_guard.py
       - name: "Security rollup regression suites (issues #8095 #8111)"
         run: |
           python -m pytest -q tests/mgmt/test_issue_8111_idor_authz.py \

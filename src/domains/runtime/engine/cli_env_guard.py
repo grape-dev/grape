@@ -3,9 +3,11 @@ import re
 import subprocess
 import sys
 
-__all__ = ["PYTHON_ENV_VARS", "MISMATCH_MARKERS", "mismatch_reasons", "repair_hint",
+__all__ = ["PYTHON_ENV_VARS", "MISMATCH_MARKERS", "CLI_MODULE_MISMATCH_MARKERS",
+           "CLI_PROBE_TIMEOUT_DEFAULT", "cli_probe_timeout",
+           "mismatch_reasons", "repair_hint",
            "sanitize_engine_env", "sanitize_task_env", "strip_process_env",
-           "probe_cli", "check",
+           "probe_cli", "entry_mismatch_reasons", "entry_repair_hint", "check",
            "GIT_IDENTITY_ENV_VARS", "git_identity_reasons", "git_identity_repair_hint",
            "check_git_identity", "GIT_IDENTITY_FALLBACK_NAME", "GIT_IDENTITY_FALLBACK_EMAIL"]
 
@@ -23,6 +25,24 @@ MISMATCH_MARKERS = (
     "No module named 'encodings'",
     "Python runtime state: core initialized",
 )
+
+CLI_MODULE_MISMATCH_MARKERS = (
+    "No module named 'grape_cli'",
+    'No module named "grape_cli"',
+    "No module named grape_cli",
+)
+
+CLI_PROBE_TIMEOUT_DEFAULT = 10.0
+
+
+def cli_probe_timeout(env=None) -> float:
+    _env = os.environ if env is None else env
+    raw = str(_env.get("GRAPE_CLI_PROBE_TIMEOUT_S") or "").strip()
+    try:
+        value = float(raw) if raw else CLI_PROBE_TIMEOUT_DEFAULT
+    except (TypeError, ValueError):
+        return CLI_PROBE_TIMEOUT_DEFAULT
+    return value if value > 0 else CLI_PROBE_TIMEOUT_DEFAULT
 
 
 def _real(path: str) -> str:
@@ -203,12 +223,13 @@ def check_git_identity(workdir: str = "", env=None, log=None, run=None) -> dict:
     return {"status": "blocked", "reasons": reasons, "detail": hint, "identity": identity}
 
 
+def _one_line(text: str) -> str:
+    return " ".join((text or "").split())
+
+
 def probe_cli(binary: str = "", env=None, timeout: float = 0.0) -> tuple:
     if timeout <= 0:
-        try:
-            timeout = float(os.environ.get("GRAPE_CLI_PROBE_TIMEOUT_S", "10"))
-        except (TypeError, ValueError):
-            timeout = 10.0
+        timeout = cli_probe_timeout(env)
     exe = binary or _which_grape()
     if not exe:
         return False, "grape not found"
@@ -218,7 +239,7 @@ def probe_cli(binary: str = "", env=None, timeout: float = 0.0) -> tuple:
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
     text = f"{out.stdout or ''}\n{out.stderr or ''}"
-    if any(marker in text for marker in MISMATCH_MARKERS):
+    if any(marker in text for marker in MISMATCH_MARKERS + CLI_MODULE_MISMATCH_MARKERS):
         return False, text.strip()
     return out.returncode == 0, (text.strip() or f"exit={out.returncode}")
 
@@ -226,6 +247,121 @@ def probe_cli(binary: str = "", env=None, timeout: float = 0.0) -> tuple:
 def _which_grape() -> str:
     import shutil
     return shutil.which("grape") or ""
+
+
+def _is_python_exe(path: str) -> bool:
+    base = os.path.basename(path or "").lower()
+    return bool(re.match(r"^(pypy|python)(\d+(\.\d+)*)?(\.exe)?$", base))
+
+
+def _read_entry_file(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            return f.read(4096).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _entry_text(binary: str) -> str:
+    for path in (binary, f"{binary}-real"):
+        if os.path.isfile(path):
+            text = _read_entry_file(path)
+            if text:
+                return text
+    return ""
+
+
+def _read_first_line(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            return f.readline(512).decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+
+
+def _entry_python(binary: str) -> str:
+    d = os.path.dirname(os.path.abspath(binary or ""))
+    for name in ("python", "python3", "python.exe"):
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return cand
+    for path in (binary, f"{binary}-real"):
+        line = _read_first_line(path)
+        if line.startswith("#!"):
+            parts = line[2:].strip().split()
+            if parts and _is_python_exe(parts[0]) and os.path.isfile(parts[0]):
+                return parts[0]
+    return ""
+
+
+def _entry_expects_sibling_module(binary: str) -> bool:
+    if (binary or "").lower().endswith(".exe"):
+        return True
+    py = _entry_python(binary)
+    if not py:
+        return False
+    text = _entry_text(binary)
+    if not text:
+        return False
+    if py in text or _real(py) in text:
+        return True
+    lines = text.splitlines()
+    first = lines[0].strip() if lines else ""
+    if first.startswith("#!"):
+        shebang = first[2:].strip().split()
+        if shebang and _real(shebang[0]) == _real(py):
+            return True
+    return False
+
+
+def _module_probe(binary: str, env=None, timeout: float = 0.0) -> tuple:
+    py = _entry_python(binary)
+    if not py:
+        return True, ""
+    _timeout = timeout if timeout > 0 else cli_probe_timeout(env)
+    probe_env = sanitize_engine_env(dict(os.environ if env is None else env))
+    try:
+        out = subprocess.run([py, "-c", "import grape_cli"], capture_output=True,
+                             text=True, timeout=_timeout, env=probe_env)
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    text = f"{out.stdout or ''}\n{out.stderr or ''}".strip()
+    if out.returncode != 0 or any(m in text for m in CLI_MODULE_MISMATCH_MARKERS):
+        return False, text or f"exit={out.returncode}"
+    return True, ""
+
+
+def entry_mismatch_reasons(binary: str = "", env=None, timeout: float = 0.0,
+                           probe_result=None) -> list:
+    binary = binary or _which_grape()
+    if not binary:
+        return []
+    if not os.path.isfile(binary):
+        return [f"grape CLI 入口不存在：{binary}"]
+    ok, detail = probe_result if probe_result is not None else probe_cli(
+        binary, env=env, timeout=timeout)
+    if not ok:
+        return [f"grape CLI 入口 [{binary}] 无法执行：{_one_line(detail)}"]
+    if not _entry_expects_sibling_module(binary):
+        return []
+    mod_ok, mod_detail = _module_probe(binary, env=env, timeout=timeout)
+    if not mod_ok:
+        return [
+            f"grape CLI 入口 [{binary}] 所在 venv 无可导入 grape_cli 模块"
+            f"（入口与模块失配）：{_one_line(mod_detail)}"
+        ]
+    return []
+
+
+def entry_repair_hint(reasons=None) -> str:
+    reasons = list(reasons or [])
+    head = ("grape CLI 入口与 grape_cli 模块失配"
+            "（入口导入 `grape_cli` 但同 venv 无可导入模块）"
+            + ("：" + "；".join(reasons) if reasons else ""))
+    return (
+        f"{head}。告警：不做自动清理/自动重装/自动回退；"
+        f"请人工排查并重装同源 grape CLI 后复验 `grape --version` 返回 0 且无 `ModuleNotFoundError`。"
+    )
 
 
 def check(log=None, env=None, probe=None, binary: str = "",
@@ -244,6 +380,19 @@ def check(log=None, env=None, probe=None, binary: str = "",
         return {"status": "unknown", "reasons": [], "detail": str(e)}
     if ok:
         return {"status": "ok", "reasons": [], "detail": detail}
+    if any(marker in (detail or "") for marker in CLI_MODULE_MISMATCH_MARKERS):
+        reasons = [f"grape CLI 入口 [{binary or _which_grape()}] 无法执行：{_one_line(detail)}"]
+        if binary and os.path.isfile(binary) and _entry_expects_sibling_module(binary):
+            mod_ok, mod_detail = _module_probe(binary, env=env)
+            if not mod_ok:
+                reasons = [
+                    f"grape CLI 入口 [{binary}] 所在 venv 无可导入 grape_cli 模块"
+                    f"（入口与模块失配）：{_one_line(mod_detail)}"
+                ]
+        hint = entry_repair_hint(reasons)
+        say(f"{hint}（实测：{_one_line(detail)}）")
+        return {"status": "degraded", "reasons": reasons, "detail": detail,
+                "hint": hint}
     if any(marker in (detail or "") for marker in MISMATCH_MARKERS):
         hint = repair_hint([])
         say(f"{hint}（实测：{detail}）")

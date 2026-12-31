@@ -37,13 +37,6 @@ if (Test-Path Env:PYTHONPATH) { Remove-Item Env:PYTHONPATH }
 if (Test-Path Env:PYTHONHOME) { Remove-Item Env:PYTHONHOME }
 if (Test-Path Env:JWT_SECRET) { Remove-Item Env:JWT_SECRET }
 
-$envPath = $env:PATH
-$localBin = Join-Path $HOME ".local\bin"
-$npmBin = Join-Path $HOME ".local\npm-global\bin"
-if (Test-Path $localBin) { $envPath = "$localBin;$envPath" }
-if (Test-Path $npmBin) { $envPath = "$npmBin;$envPath" }
-$env:PATH = $envPath
-
 # runtime.env 位置三口径（写侧事实键优先 → 脚本位置派生 → 共享家目录回落）：
 # ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
 #    不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
@@ -68,6 +61,79 @@ if (Test-Path $envFile) {
         }
     }
 }
+
+$GrapeCliProbeTimeoutMs = 10000
+if ($env:GRAPE_CLI_PROBE_TIMEOUT_S) {
+    try {
+        $sec = [double]$env:GRAPE_CLI_PROBE_TIMEOUT_S
+        if ($sec -gt 0) { $GrapeCliProbeTimeoutMs = [int]($sec * 1000) }
+    } catch { }
+}
+
+function Test-GrapeCliModuleReady {
+    param([string]$Binary)
+    $venvDir = Split-Path -Parent (Split-Path -Parent $Binary)
+    if (-not $venvDir) { return $true }
+    $py = Join-Path $venvDir "Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $py)) { return $true }
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $py -c "import grape_cli" 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
+function Test-GrapeCliUsable {
+    param([string]$Binary)
+    if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) { return $false }
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $proc = $null
+    try {
+        $proc = Start-Process -FilePath $Binary -ArgumentList "--version" -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        if (-not $proc.WaitForExit($GrapeCliProbeTimeoutMs)) {
+            try { $proc.Kill() } catch { }
+            return $false
+        }
+        $out = Get-Content -Raw -LiteralPath $outFile -ErrorAction SilentlyContinue
+        $err = Get-Content -Raw -LiteralPath $errFile -ErrorAction SilentlyContinue
+        $text = ("$out`n$err").Trim()
+        if ($text -match "No module named ['`"]?grape_cli") { return $false }
+        if ($proc.ExitCode -ne 0) { return $false }
+        if (-not (Test-GrapeCliModuleReady $Binary)) { return $false }
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($proc) {
+            try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+        }
+        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Set-GrapeCliPath {
+    param([string]$WorkerDir)
+    $envPath = $env:PATH
+    $localVenvBin = Join-Path $WorkerDir ".venv\Scripts"
+    $localGrape = Join-Path $localVenvBin "grape.exe"
+    if ((Test-Path -LiteralPath $localGrape) -and (-not (Test-GrapeCliUsable $localGrape))) {
+        Write-Host "[start-worker] warning: grape CLI self-check failed at $localGrape (entry/module mismatch); continuing without auto-repair"
+    }
+    $envPath = "$localVenvBin;$envPath"
+    $localBin = Join-Path $HOME ".local\bin"
+    $npmBin = Join-Path $HOME ".local\npm-global\bin"
+    if (Test-Path $localBin) { $envPath = "$localBin;$envPath" }
+    if (Test-Path $npmBin) { $envPath = "$npmBin;$envPath" }
+    $env:PATH = $envPath
+}
+Set-GrapeCliPath -WorkerDir $WorkerDir
 if (Test-Path Env:JWT_SECRET) { Remove-Item Env:JWT_SECRET }
 
 # ===== 单实例守卫：按安装目录隔离 =====

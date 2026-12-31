@@ -431,6 +431,14 @@ _SOURCE_ISSUE_FIELD_DESC = (
     "equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED."
 )
 
+_EXTERNAL_REVIEW_COMMENT_SOURCE = "external_review"
+_COMMENT_SOURCE_FIELD_DESC = (
+    "Optional origin of an Issue comment. Default empty keeps the existing behavior (non-chat "
+    "system replies are recorded for outbound echo suppression). Set `external_review` only "
+    "for external review input written as a user-level identity; bot-authored comments keep "
+    "the outbound ledger behavior and are not bypassed."
+)
+
 
 class PRCreateBody(BaseModel):
     title: str = ""
@@ -660,6 +668,12 @@ class CommentBody(BaseModel):
                              examples=["grape-dev/grape-skills"])
     source_issue: str = Field("", title="Source Issue number",
                               description=_SOURCE_ISSUE_FIELD_DESC, examples=["12042"])
+
+
+class IssueCommentCreateBody(CommentBody):
+    comment_source: str = Field("", title="Comment source",
+                                description=_COMMENT_SOURCE_FIELD_DESC,
+                                examples=["external_review"])
 
 
 def _normalize_labels(value: str | list[str] | None) -> list[str] | str:
@@ -1749,11 +1763,35 @@ def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
             degradation="把新增内容追加到正文尾部；重排/删改请人工执行。")
 
 
-def _agent_self_merge_denied(number) -> HTTPException:
+def _agent_self_merge_denied(number, *, pr_kind: str = "normal",
+                             reason: str = "self_merge_denied",
+                             base_ref: str = "", owner: str = "",
+                             repo: str = "") -> HTTPException:
+    _pr_kind = str(pr_kind or "normal")
+    _reason = str(reason or "self_merge_denied")
+    _repo = f"{owner}/{repo}" if owner and repo else ""
+    _flow = {
+        "mode": "independent_slot",
+        "action": "independent_slot_merge",
+        "pr_number": number,
+        "repository": _repo,
+        "target_branch": str(base_ref or ""),
+        "pr_kind": _pr_kind,
+        "reason": _reason,
+        "steps": [
+            "将合并动作交给同一 Issue 链路上未创建该 PR 的独立棒位任务（qa/sre 或维护者）",
+            f"独立棒位任务核验 PR #{number} 的归属、目标分支与变更后执行 pulls merge",
+            "维护者兜底：在仓库 PR 页面人工确认并合并",
+        ],
+    }
     return _agent_write_error(
         "agent_self_merge_denied",
         f"PR #{number} 由当前任务创建，同一任务不得合并自己产出的 PR（禁止自审自合）。"
         f"合并应由链上的独立棒位（qa/sre）或维护者执行。",
+        pr_kind=_pr_kind,
+        reason=_reason,
+        allowed_fallback="independent_slot",
+        fallback_flow=_flow,
         degradation="把合并动作交给独立棒位或维护者；本任务继续做实现/修复。")
 
 
@@ -1830,9 +1868,82 @@ def _pr_origin_task(provider: str, owner: str, repo: str, number) -> str:
         return ""
 
 
+_PR_KIND_NORMAL = "normal"
+_PR_KIND_BACKFILL = "backfill"
+_PR_KIND_MERGE_GATE_SOURCE = "merge_gate_source"
+_ARTICLE_SRE_SKILL = "article-sre"
 _BACKFILL_MERGE_WHITELIST_ENV = "GRAPE_BACKFILL_MERGE_WHITELIST"
 _BACKFILL_MERGE_ALLOWED = "pr_merge_backfill_allowed"
 _BACKFILL_MERGE_DENIED = "pr_merge_backfill_denied"
+
+
+def _task_pr_kind_context(session_key: str) -> tuple[str, str]:
+    if not session_key:
+        return "", ""
+    try:
+        from src.domains.runtime.public import read_one_any
+        _row = read_one_any("task_brief_row", (str(session_key),))
+    except Exception as _e:
+        log.warning(f"pr_kind task context lookup failed task={session_key}: {_e}")
+        return "", ""
+    if not _row:
+        return "", ""
+    if isinstance(_row, dict):
+        return str(_row.get("agent_type") or ""), str(_row.get("skill") or "")
+    _agent_type = str(_row[1] or "") if len(_row) > 1 else ""
+    _skill = str(_row[2] or "") if len(_row) > 2 else ""
+    return _agent_type, _skill
+
+
+def _is_article_sre_identity(user: dict | None) -> bool:
+    _sk = str((user or {}).get("session_key") or "").strip()
+    if not _sk:
+        return False
+    _token_agent = str((user or {}).get("agent_type") or "").strip().lower()
+    if _token_agent and _token_agent != "sre":
+        return False
+    _row_agent, _skill = _task_pr_kind_context(_sk)
+    _agent = (_row_agent or _token_agent).strip().lower()
+    if _agent != "sre":
+        return False
+    return _skill.strip().lower() == _ARTICLE_SRE_SKILL
+
+
+def _merge_gate_source_of(provider: str, owner: str, repo: str,
+                          session_key: str, base_ref: str) -> bool:
+    if not session_key or not base_ref:
+        return False
+    try:
+        from src.kernel.outbound_ledger import merge_gate_source_of
+        return merge_gate_source_of(
+            provider, _repo_key_for(provider, owner, repo),
+            str(session_key), str(base_ref))
+    except Exception as _e:
+        log.warning(f"merge_gate_source ledger lookup failed: {_e}")
+        return False
+
+
+def _server_pr_kind(user: dict | None, *, provider: str = "",
+                    owner: str = "", repo: str = "", base_ref: str = "") -> str:
+    if not _is_article_sre_identity(user):
+        return _PR_KIND_NORMAL
+    _sk = str((user or {}).get("session_key") or "").strip()
+    if not (provider and owner and repo and base_ref):
+        return _PR_KIND_NORMAL
+    if _merge_gate_source_of(provider, owner, repo, _sk, base_ref):
+        return _PR_KIND_BACKFILL
+    return _PR_KIND_NORMAL
+
+
+def _pr_kind_of(provider: str, owner: str, repo: str, number) -> str:
+    try:
+        from src.kernel.outbound_ledger import pr_kind_of
+        return str(pr_kind_of(
+            provider, _repo_key_for(provider, owner, repo), "pr", str(number)) or ""
+        ).strip().lower()
+    except Exception as _e:
+        log.warning(f"pr_kind ledger lookup failed (fail-closed): {_e}")
+        return _PR_KIND_NORMAL
 
 
 def _backfill_merge_rules() -> list[tuple[list[str], list[str]]]:
@@ -1920,11 +2031,27 @@ def _record_backfill_merge_audit(p: str, owner: str, repo: str, number: int,
 def _evaluate_backfill_merge(owner: str, repo: str, number: int, pr_detail,
                              token: str, p: str, session_key: str,
                              user: dict | None) -> dict:
+    _pr_kind = _pr_kind_of(p, owner, repo, number)
+    _base_ref = _backfill_base_ref(pr_detail)
+    if _pr_kind != _PR_KIND_BACKFILL:
+        _reason = "not_merge_gate_source"
+        _audit_ref = _record_backfill_merge_audit(
+            p, owner, repo, number, session_key, _BACKFILL_MERGE_DENIED, user,
+            base_ref=_base_ref, whitelist_hit=[], reason=_reason)
+        return {"allowed": False, "whitelist_hit": [], "base_ref": _base_ref,
+                "audit_ref": _audit_ref, "reason": _reason,
+                "pr_kind": _pr_kind or _PR_KIND_NORMAL, "source": "",
+                "allowed_fallback": "independent_slot"}
     _rules = _backfill_merge_rules()
     if not _rules:
-        return {"allowed": False, "whitelist_hit": [], "audit_ref": "",
-                "reason": "whitelist_unconfigured"}
-    _base_ref = _backfill_base_ref(pr_detail)
+        _reason = "whitelist_unconfigured"
+        _audit_ref = _record_backfill_merge_audit(
+            p, owner, repo, number, session_key, _BACKFILL_MERGE_DENIED, user,
+            base_ref=_base_ref, whitelist_hit=[], reason=_reason)
+        return {"allowed": False, "whitelist_hit": [], "base_ref": _base_ref,
+                "audit_ref": _audit_ref, "reason": _reason,
+                "pr_kind": _PR_KIND_BACKFILL, "source": "",
+                "allowed_fallback": "independent_slot"}
     _hit: list[str] = []
     _file_patterns: list[str] = []
     for _branches, _files in _rules:
@@ -1973,7 +2100,9 @@ def _evaluate_backfill_merge(owner: str, repo: str, number: int, pr_detail,
             p, owner, repo, number, session_key, _BACKFILL_MERGE_DENIED, user,
             base_ref=_base_ref, whitelist_hit=_hit, reason=_reason)
     return {"allowed": _allowed, "whitelist_hit": _hit, "base_ref": _base_ref,
-            "audit_ref": _audit_ref, "reason": _reason}
+            "audit_ref": _audit_ref, "reason": _reason, "pr_kind": _PR_KIND_BACKFILL,
+            "source": "whitelist" if _allowed else "",
+            "allowed_fallback": "independent_slot"}
 
 
 def _bot_fallback_enabled() -> bool:
@@ -4884,7 +5013,7 @@ def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
              description="Creates a comment on an issue (body required). Issue #7497: the response `id` retains its original (hex string) form for backward compatibility; the numeric id is in `note_id` (use it for update/delete); `id_hex` is an alias for the hex id. The issue number must be a positive integer (non-positive/non-numeric returns 400 with a readable message before any upstream call).",
              openapi_extra=_write_idempotency_contract())
 @audited
-def create_issue_comment(owner: str, repo: str, number: int | str, body: CommentBody,
+def create_issue_comment(owner: str, repo: str, number: int | str, body: IssueCommentCreateBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     _validate_comment_number(number, "Issue", p)
     # Issue #2225 P1（QA 裁定 11-16）：评论正文落上游前过一致性断言——目标 Issue 或正文
@@ -4977,7 +5106,23 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
             # A14 B1: keep original id (hex string) — do NOT override with numeric.
     _normalized_resp = normalize_comment_record(_normalized_resp)
     _canonical_id = str(normalize_comment_id(_normalized_resp) or _comment_id)
-    if user.get("agent_type") != "chat":
+    _declared_source = str(getattr(body, "comment_source", "") or "").strip().lower()
+    _token_source = str(getattr(_token, "source", "") or "")
+    _external_review = (_declared_source == _EXTERNAL_REVIEW_COMMENT_SOURCE
+                        and _token_source == "user")
+    _record_outbound = user.get("agent_type") != "chat"
+    _rk_audit = _repo_key_for(p, owner, repo)
+    _actor_audit = user.get("username") or ""
+    if _declared_source == _EXTERNAL_REVIEW_COMMENT_SOURCE and not _external_review:
+        log.warning(f"outbound_ledger.external_review_ignored repo={_rk_audit} "
+                    f"issue=#{number} comment={_canonical_id} token_source={_token_source or 'unknown'} "
+                    f"agent_type={user.get('agent_type') or ''} actor={_actor_audit}")
+    if _external_review:
+        log.info(f"outbound_ledger.external_review_accepted repo={_rk_audit} "
+                 f"issue=#{number} comment={_canonical_id} token_source=user "
+                 f"auth_type={user.get('auth_type') or ''} session={user.get('session_key') or ''} "
+                 f"actor={_actor_audit}")
+    if _record_outbound and not _external_review:
         try:
             from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
             _rk = _repo_key_for(p, owner, repo)
@@ -5194,10 +5339,14 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
                         f"{owner}/{repo}: {_e}")
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
+        _pr_kind = _server_pr_kind(
+            user, provider=p, owner=owner, repo=repo,
+            base_ref=str(body.base or "").strip())
         record_outbound(p, _repo_key_for(p, owner, repo), "pr", extract_content_id(resp, "issue"),
                         issue_number=extract_content_id(resp, "issue"),
                         origin_task=str((user or {}).get("session_key") or ""),
-                        content_hash=content_hash_md5(_body) if _body else "")
+                        content_hash=content_hash_md5(_body) if _body else "",
+                        pr_kind=_pr_kind)
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull) failed: {_e}")
     if _defer_auto_close:
@@ -6127,6 +6276,14 @@ def _post_merge_verdict_comment(p: str, owner: str, repo: str, number: int,
                 f"回退写入失败：{str(getattr(exc2, 'detail', exc2))[:400]}",
                 http_status=getattr(exc2, "status_code", None), fallback=fallback)
     comment_id = _pull_comment_numeric_id(resp)
+    if comment_id is not None:
+        try:
+            from src.kernel.outbound_ledger import record_outbound
+            record_outbound(p, _repo_key_for(p, owner, repo), "issue_comment",
+                            str(comment_id), issue_number=str(target_number),
+                            origin_channel="api")
+        except Exception as _le:
+            log.warning(f"outbound_ledger record (merge verdict comment) failed: {_le}")
     if comment_id is None:
         return _verdict_comment_failure(
             "identity", "unverified_comment_id",
@@ -6177,7 +6334,13 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
             _backfill_info = _evaluate_backfill_merge(
                 owner, repo, number, _pr_detail, _token, p, _session_key, user)
             if not _backfill_info.get("allowed"):
-                raise _agent_self_merge_denied(number)
+                raise _agent_self_merge_denied(
+                    number,
+                    pr_kind=_backfill_info.get("pr_kind") or _PR_KIND_NORMAL,
+                    reason=_backfill_info.get("reason") or "self_merge_denied",
+                    base_ref=(_backfill_info.get("base_ref")
+                              or _backfill_base_ref(_pr_detail)),
+                    owner=owner, repo=repo)
         if not _origin:
             log.warning("agent merge without ledger origin_task (legacy/external PR): "
                         f"repo={owner}/{repo} pr={number} "
@@ -6337,8 +6500,16 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
                     f"hard={_post.get('hard_hits')} soft={_post.get('soft_hits')}")
     try:
         from src.kernel.outbound_ledger import record_outbound
-        record_outbound(p, _repo_key_for(p, owner, repo), "pr_merge", str(number),
-                        issue_number=str(number))
+        _merge_gate_source = bool(
+            _is_agent_caller(user) and _session_key
+            and _is_article_sre_identity(user))
+        record_outbound(
+            p, _repo_key_for(p, owner, repo), "pr_merge", str(number),
+            issue_number=str(number),
+            origin_task=_session_key if _merge_gate_source else "",
+            content_hash=str(_base_info.get("ref") or "")
+            if _merge_gate_source else "",
+            pr_kind=_PR_KIND_MERGE_GATE_SOURCE if _merge_gate_source else "")
     except Exception as _e:
         log.warning(f"outbound_ledger record (merge_pull) failed: {_e}")
     if isinstance(resp, dict):

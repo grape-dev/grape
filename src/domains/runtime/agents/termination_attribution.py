@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 
 ATTRIBUTION_ERROR_CODE = "TERMINATION_ATTRIBUTION"
@@ -22,6 +23,95 @@ _UPGRADE_PARENT_HINTS = ("install-worker", "install.sh", "install.ps1",
                          "grape-upgrade", "upgrade-worker", "auto-upgrade")
 _UPGRADE_MARKER_NAME = "upgrade_in_progress"
 _TRUE_TOKENS = frozenset({"1", "true", "yes", "y", "on"})
+
+_BLOCK_ERROR_CODES = frozenset({
+    "BLOCKED_CREDENTIAL", "BLOCKED_PERMISSION", "BLOCKED_CONFIG",
+    "BLOCKED_WORKSPACE", "ACCOUNT_SECURITY_BLOCKED",
+    "WORKSPACE_BASELINE_MISMATCH", "WORKSPACE_BASELINE_UNAVAILABLE",
+    "CREDENTIAL_UNAVAILABLE", "WORKSPACE_UNAVAILABLE",
+})
+_BLOCK_TEXT_RE = re.compile(
+    r"credential_not_configured|credential_unavailable|"
+    r"workspace baseline mismatch|workspace_unavailable|worktree_failed|"
+    r"\bBLOCKED_(?:CREDENTIAL|PERMISSION|CONFIG|WORKSPACE)\b|"
+    r"ACCOUNT_SECURITY_BLOCKED|WORKSPACE_BASELINE_(?:MISMATCH|UNAVAILABLE)",
+    re.IGNORECASE)
+_BLOCK_CODE_RE = re.compile(r"\berror_code=([A-Za-z0-9_]+)")
+
+
+def has_structured_block_reason(errors=None, result_text: str = "") -> bool:
+    entries = errors
+    if isinstance(entries, str):
+        try:
+            import json as _json
+            parsed = _json.loads(entries)
+            entries = parsed if isinstance(parsed, list) else [parsed]
+        except Exception:
+            entries = [entries]
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            if entry.get("blocked") is True:
+                return True
+            reason = entry.get("blocked_reason")
+            if isinstance(reason, dict) and reason:
+                return True
+            code = str(entry.get("error_code") or "").strip().upper()
+            if code in _BLOCK_ERROR_CODES:
+                return True
+            for key in ("message", "reason"):
+                val = str(entry.get(key) or "")
+                if val and _BLOCK_TEXT_RE.search(val):
+                    return True
+        else:
+            match = _BLOCK_CODE_RE.search(str(entry or ""))
+            if match and match.group(1).strip().upper() in _BLOCK_ERROR_CODES:
+                return True
+    return False
+
+
+BLOCKED_KIND_PHASE_MAP = {
+    "workspace": ("workspace", "WorkspaceSetupError"),
+    "credential": ("workspace", "CredentialUnavailable"),
+    "missing_config": ("workspace", "WorkspaceSetupError"),
+    "permission": ("blocked_permission", "PermissionDenied"),
+    "account_security": ("blocked_permission", "AccountSecurityBlocked"),
+}
+
+
+def extract_block_kind(errors=None, message="") -> tuple[str, str]:
+    kind = ""
+    entries = errors if isinstance(errors, list) else ([errors] if errors else [])
+    block_message = ""
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        br = entry.get("blocked_reason")
+        if isinstance(br, dict) and br:
+            kind = str(br.get("kind") or "").strip().lower()
+            block_message = str(br.get("message") or entry.get("message") or "")
+            if kind:
+                break
+        code = str(entry.get("error_code") or "").strip().upper()
+        if code.startswith("BLOCKED_"):
+            kind = kind or code[len("BLOCKED_"):].lower()
+        if code in ("WORKSPACE_BASELINE_MISMATCH", "WORKSPACE_BASELINE_UNAVAILABLE"):
+            kind = kind or "workspace"
+        if code == "CREDENTIAL_UNAVAILABLE":
+            kind = kind or "credential"
+    if not kind:
+        text = str(message or "").lower()
+        kind = "credential" if ("credential" in text) else "workspace"
+    return kind, block_message
+
+
+def resolve_blocked_kind_phase(errors=None, message="") -> dict:
+    if not has_structured_block_reason(errors):
+        return {}
+    kind, block_message = extract_block_kind(errors, message)
+    phase, error_type = BLOCKED_KIND_PHASE_MAP.get(
+        kind, ("workspace", "WorkspaceSetupError"))
+    return {"kind": kind, "phase": phase, "error_type": error_type,
+            "message": block_message}
 
 
 def _truthy(value) -> bool:
@@ -271,7 +361,8 @@ def _signal_name(returncode) -> str:
 def classify_termination_source(returncode, *, context: "dict | None" = None,
                                 had_output: bool = False,
                                 elapsed_seconds: "float | None" = None,
-                                silent_timeout_seconds: "float | None" = None) -> str:
+                                silent_timeout_seconds: "float | None" = None,
+                                has_structured_reason: bool = False) -> str:
     try:
         code = int(returncode)
     except (TypeError, ValueError):
@@ -281,7 +372,7 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
     ctx = context or {}
     if ctx.get("upgrade_window"):
         return "upgrade_restart"
-    if (not had_output and elapsed_seconds is not None
+    if (not has_structured_reason and not had_output and elapsed_seconds is not None
             and 0 <= float(elapsed_seconds) <= startup_grace_seconds()):
         return "startup_kill"
     if code == -9:
@@ -301,12 +392,14 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
 def build_termination_attribution(returncode, *, context: "dict | None" = None,
                                   had_output: bool = False,
                                   elapsed_seconds: "float | None" = None,
-                                  oom_kill_baseline=None) -> dict:
+                                  oom_kill_baseline=None,
+                                  has_structured_reason: bool = False) -> dict:
     ctx = context if context is not None else collect_worker_context(
         oom_kill_baseline=oom_kill_baseline)
     source = classify_termination_source(
         returncode, context=ctx,
-        had_output=had_output, elapsed_seconds=elapsed_seconds)
+        had_output=had_output, elapsed_seconds=elapsed_seconds,
+        has_structured_reason=has_structured_reason)
     sig = _signal_name(returncode) or f"signal({returncode})"
     return {
         "termination_signal": sig,
@@ -334,7 +427,8 @@ def _elapsed_since_started_at(started_at, now=None) -> "float | None":
 
 def build_server_fallback_attribution(exit_code, *, started_at=None,
                                       had_output: bool = False,
-                                      now=None) -> "dict | None":
+                                      now=None,
+                                      has_structured_reason: bool = False) -> "dict | None":
     try:
         code = int(exit_code)
     except (TypeError, ValueError):
@@ -345,7 +439,7 @@ def build_server_fallback_attribution(exit_code, *, started_at=None,
         return None
     elapsed = _elapsed_since_started_at(started_at, now=now)
     source = "unknown"
-    if (not had_output and elapsed is not None
+    if (not has_structured_reason and not had_output and elapsed is not None
             and 0.0 <= elapsed <= startup_grace_seconds()):
         source = "startup_kill"
     sig = _signal_name(code) or f"signal({code})"

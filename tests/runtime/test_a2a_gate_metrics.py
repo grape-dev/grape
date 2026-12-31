@@ -27,10 +27,10 @@ class TestQaVerdictGuardMetrics:
         from src.domains.runtime.engine import qa_verdict_dispatch_guard as g
         stub = _StubCounter()
         monkeypatch.setattr(g, "_qa_verdict_guard_total", stub)
-        g._metrics_guard_inc("block", "qa_verdict_head_aligned")
+        g._metrics_guard_inc("block", "qa_verdict_duplicate")
         g._metrics_guard_inc("allow", "")
         assert stub.calls == [
-            {"action": "block", "reason": "qa_verdict_head_aligned"},
+            {"action": "block", "reason": "qa_verdict_duplicate"},
             {"action": "allow", "reason": "noop"}]
 
     def test_noop_when_none(self, monkeypatch):

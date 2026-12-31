@@ -108,7 +108,7 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 > CLI：`grape feedback upload --file <path>`（multipart）
 
-| Body | multipart `file`（jpg/png/webp/gif/svg/zip，≤5MB） |
+| Body | multipart `file`（jpg/png/webp/gif/zip，≤5MB，扩展名/Content-Type/文件头魔数三重校验） |
 | 出参 | `{url, file_key, is_zip, original_name}` |
 | 返回 | 200；400 类型/大小不支持；401 未认证 |
 

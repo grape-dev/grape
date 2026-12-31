@@ -179,6 +179,8 @@ def validate_plugin_package(
     """
     _require_probe_admin(probe, user)
     content = _read_upload_limited(file, MAX_PACKAGE_BYTES)
+    from src.domains.runtime.storage.upload_guard import validate_upload
+    validate_upload(file.filename, file.content_type, content, {".zip"})
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
     except zipfile.BadZipFile:

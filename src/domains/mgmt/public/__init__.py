@@ -2759,6 +2759,11 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_insert": (
         "INSERT OR IGNORE INTO outbound_content_ledger "
         "(provider, repo_key, content_type, content_id, issue_number, actor_identity, "
+        " origin_channel, origin_task, content_hash, created_at, pr_kind) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)"),
+    "outbound_ledger_insert_legacy": (
+        "INSERT OR IGNORE INTO outbound_content_ledger "
+        "(provider, repo_key, content_type, content_id, issue_number, actor_identity, "
         " origin_channel, origin_task, content_hash, created_at) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     "outbound_ledger_purge_before": (
@@ -2785,6 +2790,13 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_origin_task": (
         "SELECT origin_task FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? LIMIT 1"),
+    "outbound_ledger_pr_kind": (
+        "SELECT pr_kind FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND content_type=? AND content_id=? LIMIT 1"),
+    "outbound_ledger_merge_gate_source": (
+        "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND content_type='pr_merge' AND origin_task=? AND content_hash=? "
+        "AND pr_kind='merge_gate_source' LIMIT 1"),
     
     
     
@@ -3683,7 +3695,8 @@ OUTBOUND_LEDGER_TABLE_SQL = """
         origin_channel TEXT DEFAULT 'webhook',
         origin_task TEXT DEFAULT '',
         content_hash TEXT DEFAULT '',
-        created_at TEXT DEFAULT ''
+        created_at TEXT DEFAULT '',
+        pr_kind TEXT DEFAULT ''
     )
 """
 
@@ -3692,9 +3705,52 @@ def outbound_ledger_ddl() -> str:
     return OUTBOUND_LEDGER_TABLE_SQL
 
 
+_outbound_pr_kind_cache: bool | None = None
+
+
+def _is_outbound_pr_kind_schema_error(exc: Exception) -> bool:
+    _msg = str(exc).lower()
+    return any(p in _msg for p in (
+        "no such column", "has no column named",
+        "unknown column", "undefined column",
+        "unrecognized token", "syntax error",
+    ))
+
+
+def _outbound_ledger_insert_with_pr_kind(c, values) -> bool:
+    global _outbound_pr_kind_cache
+    try:
+        c.execute(_any_sql("outbound_ledger_insert"), values)
+        return True
+    except Exception as exc:
+        if _is_outbound_pr_kind_schema_error(exc):
+            _outbound_pr_kind_cache = False
+            log.warning(f"outbound ledger pr_kind column not supported; "
+                        f"falling back to legacy: {exc}")
+        else:
+            _outbound_pr_kind_cache = None
+            log.warning(f"outbound ledger insert with pr_kind failed "
+                        f"(transient); will re-probe next write: {exc}")
+        c.execute(_any_sql("outbound_ledger_insert_legacy"), values[:-1])
+        return False
+
+
 def ensure_outbound_ledger_table() -> None:
+    from src.kernel.ddl_safety import ensure_column, table_columns_probe
     with _any_cursor(write=True) as c:
         c.execute(OUTBOUND_LEDGER_TABLE_SQL)
+        _cols, _probe_err = table_columns_probe(c, "outbound_content_ledger")
+        if _probe_err:
+            log.warning(f"outbound ledger column probe failed: {_probe_err}")
+        if "pr_kind" not in _cols:
+            try:
+                ensure_column(c, "outbound_content_ledger", "pr_kind", "TEXT DEFAULT ''")
+            except Exception as exc:
+                log.warning(f"outbound ledger pr_kind column migration failed: {exc}")
+        _cols_after, _ = table_columns_probe(c, "outbound_content_ledger")
+        if "pr_kind" not in _cols_after:
+            log.warning("outbound ledger pr_kind column still missing after migration; "
+                        "legacy-column inserts preserve origin_task")
         try:
             c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_ledger_cid "
                       "ON outbound_content_ledger (provider, repo_key, content_type, content_id)")
@@ -3718,15 +3774,39 @@ def ensure_outbound_ledger_table() -> None:
                       "ON outbound_content_ledger (provider, content_hash)")
         except Exception as exc:  
             log.debug(f"outbound ledger hash index skipped: {exc}")
+    global _outbound_pr_kind_cache
+    _outbound_pr_kind_cache = None
 
 
 def record_outbound_ledger(provider: str, repo_key: str, content_type: str, content_id: str,
                            issue_number: str = "", actor_identity: str = "",
                            origin_channel: str = "webhook", origin_task: str = "",
-                           content_hash: str = "", created_at: str = "") -> None:
-    exec_any("outbound_ledger_insert",
-             (provider, repo_key, content_type, content_id, issue_number, actor_identity,
-              origin_channel, origin_task, content_hash, created_at))
+                           content_hash: str = "", created_at: str = "",
+                           pr_kind: str = "") -> None:
+    global _outbound_pr_kind_cache
+    _values = (provider, repo_key, content_type, content_id, issue_number, actor_identity,
+               origin_channel, origin_task, content_hash, created_at, pr_kind)
+    with _any_cursor(write=True) as c:
+        if _outbound_pr_kind_cache is True:
+            _outbound_ledger_insert_with_pr_kind(c, _values)
+            return
+        if _outbound_pr_kind_cache is False:
+            c.execute(_any_sql("outbound_ledger_insert_legacy"), _values[:-1])
+            return
+        from src.kernel.ddl_safety import table_columns_probe
+        _cols, _err = table_columns_probe(c, "outbound_content_ledger")
+        if not _err and "pr_kind" in _cols:
+            _outbound_pr_kind_cache = True
+            _outbound_ledger_insert_with_pr_kind(c, _values)
+            return
+        _outbound_pr_kind_cache = False
+        if _err:
+            log.warning(f"outbound ledger column probe failed; falling back to "
+                        f"legacy insert to preserve origin_task: {_err}")
+        else:
+            log.warning("outbound ledger pr_kind column missing; "
+                        "falling back to legacy insert to preserve origin_task")
+        c.execute(_any_sql("outbound_ledger_insert_legacy"), _values[:-1])
 
 
 
@@ -4734,6 +4814,22 @@ def outbound_ledger_origin_task(provider: str, repo_key: str, content_type: str,
     if not row:
         return ""
     return str(row[0] or "")
+
+
+def outbound_ledger_pr_kind(provider: str, repo_key: str, content_type: str,
+                            content_id: str) -> str:
+    row = read_one_any("outbound_ledger_pr_kind",
+                       (provider, repo_key, content_type, content_id))
+    if not row:
+        return ""
+    return str(row[0] or "")
+
+
+def outbound_ledger_merge_gate_source(provider: str, repo_key: str,
+                                      origin_task: str, base_ref: str) -> bool:
+    row = read_one_any("outbound_ledger_merge_gate_source",
+                       (provider, repo_key, origin_task, base_ref))
+    return bool(row)
 
 
 def outbound_ledger_session_touched_pr(provider: str, repo_key: str, origin_task: str,
