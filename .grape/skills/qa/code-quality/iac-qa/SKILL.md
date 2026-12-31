@@ -157,8 +157,7 @@ grape tasks complete --json '{
   "conclusion":   "{LGTM/Request Changes}，{已合并并交办 sre / 已交办 coding / 待决策}",
   "artifacts":    ["PR #{pn} 审查报告", "A2A handoff（如有）", "plan 摘要（如执行）"],
   "issue_summary":"{审查结论摘要——结论/问题级别/去向 一句话}",
-  "next_step":    "a2a_sre",
-  "verdict":      "{pass|pass_with_mustfix|blocked|fail}"
+  "next_step":    "a2a_sre"
 }'
 ```
 

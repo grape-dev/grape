@@ -2906,6 +2906,7 @@ function jumpToNodeEvent(seq) {
   const tk = currentDetailTask()
   G.window._eventFromTask = tk && tk.id ? { taskId: tk.id } : null
   G.window._eventNavFromTask = true
+  G.window._taskReturnView = { taskView: taskView.value, viewMode: viewMode.value }
   if (tk && tk.repo_key) setRepoFromKey(tk.repo_key)
   G.window.location.hash = '#event/' + seq
 }
@@ -4953,18 +4954,27 @@ G.window._startScenePoll = startPoll
 G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
   G.window._eventFromTask = null
   G.window._eventNavFromTask = false
+  const restore = G.window._taskReturnView || null
+  G.window._taskReturnView = null
   const target = resolveBackTarget(issueNum, repoKey, !!tasksById.value[taskId])
   if (target.action === 'issue') {
+    G.window._pendingTaskViewRestore = restore
     setRepoFromKey(repoKey)
     app().nav('tasks', target.num)
     return
   }
   if (target.action === 'task') {
     G.window._pendingTaskDetailId = taskId
-    if (G.window._currentView !== 'tasks') app().nav('tasks')
-    else loadTasks()
+    if (G.window._currentView !== 'tasks') {
+      G.window._pendingTaskViewRestore = restore
+      app().nav('tasks')
+    } else {
+      applyTaskReturnView(restore)
+      loadTasks()
+    }
     return
   }
+  G.window._pendingTaskViewRestore = restore
   app().showToast(t('back_target_unavailable'))
   app().nav('tasks')
 }
@@ -4989,30 +4999,52 @@ function onRepoContextChanged() {
     loadTakeovers()
   }
 }
+function applyTaskReturnView(restore) {
+  if (!restore) return
+  if (restore.taskView === 'board' || restore.taskView === 'list') taskView.value = restore.taskView
+  if (restore.viewMode === 'mine' || restore.viewMode === 'repo_all') viewMode.value = restore.viewMode
+}
 onMounted(function () {
   G.window._currentView = 'tasks' // renderTasks 入口契约（app.js 已设，防御性再设）
   G.window.addEventListener('grape:session-expired', onSessionExpired)
   G.window.addEventListener('grape:repo-context-changed', onRepoContextChanged)
   G.window.addEventListener('resize', syncDescOverflow)
   // Issue #341: 纯数字 param 视为深链 issue_number
-  if (
+  const numericParam =
     props.initialParam !== undefined &&
     props.initialParam !== null &&
     /^\d+$/.test(String(props.initialParam))
-  ) {
-    G.window._pendingIssueNumber = String(props.initialParam)
-    G.window._deeplinkIssueNumber = String(props.initialParam)
-    // 深链直达需求详情：两处视图前提（Issue #341 补齐）——
-    // ① viewMode=repo_all：默认 mine 只看用户级活跃卡，种子/他人需求的卡片
-    //   不在列表里，pending 匹配会 miss；
-    // ② taskView=list：pending 匹配段在 loadTasks 的 .then 里，而 board 模式
-    //   loadBoardAll() 直接 return（列分页），.then 根本不执行——看板下深链
-    //   永远打不开详情。列表模式（serverPagedView）才走匹配段 + API 兜底。
-    viewMode.value = 'repo_all'
-    taskView.value = 'list'
-    try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) { /* 存储失败不阻断 */ }
+  if (numericParam) {
+    const pin = String(props.initialParam)
+    const restore = G.window._pendingTaskViewRestore
+    G.window._pendingTaskViewRestore = null
+    G.window._taskReturnView = null
+    const restoreBoard = restore && restore.taskView === 'board' && !!repoOf()
+    G.window._deeplinkIssueNumber = pin
+    if (restore && (restore.taskView === 'list' || restoreBoard)) {
+      taskView.value = restore.taskView
+      if (restore.viewMode === 'mine' || restore.viewMode === 'repo_all') {
+        viewMode.value = restore.viewMode
+      }
+      if (restoreBoard) openDeeplinkDetailViaApi(repoOf(), pin)
+      else G.window._pendingIssueNumber = pin
+    } else {
+      G.window._pendingIssueNumber = pin
+      // 深链直达需求详情：两处视图前提（Issue #341 补齐）——
+      // ① viewMode=repo_all：默认 mine 只看用户级活跃卡，种子/他人需求的卡片
+      //   不在列表里，pending 匹配会 miss；
+      // ② taskView=list：pending 匹配段在 loadTasks 的 .then 里，而 board 模式
+      //   loadBoardAll() 直接 return（列分页），.then 根本不执行——看板下深链
+      //   永远打不开详情。列表模式（serverPagedView）才走匹配段 + API 兜底。
+      viewMode.value = 'repo_all'
+      taskView.value = 'list'
+      try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) { /* 存储失败不阻断 */ }
+    }
   } else {
     G.window._deeplinkIssueNumber = null
+    applyTaskReturnView(G.window._pendingTaskViewRestore)
+    G.window._pendingTaskViewRestore = null
+    G.window._taskReturnView = null
   }
   G.window._pendingTaskDetailId = null
   // Issue #6832：首屏请求前恢复上次筛选，保证 statuses=/creators= 口径与上次一致

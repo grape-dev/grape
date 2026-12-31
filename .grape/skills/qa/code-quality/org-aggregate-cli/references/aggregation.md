@@ -142,8 +142,7 @@ grape tasks complete --json '{
   "conclusion": "仍有 target 未终态，输出 remaining 并等待下一轮聚合",
   "artifacts": ["remaining 列表"],
   "issue_summary": "组织聚合等待中 | remaining=<N>",
-  "next_step": "a2a_qa",
-  "verdict": "pass"
+  "next_step": "a2a_qa"
 }' --json-out
 ```
 

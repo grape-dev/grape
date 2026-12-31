@@ -68,7 +68,7 @@ export REPO_NAME="${REPO_FULL_NAME#*/}"
    - 目标基线为 `weekly-11-zhn`（原 `dev-dzr` 已修正，不回退）。
 4. **A2A 交棒 sre**：交棒前先 `grape scenes detail` 核验当前场景含 `sre` 节点，再携带 `pr_number` 与「请走合并门」上下文，由 sre 合并、上传媒体并发布。
 5. **评论回帖**：以 `[Article QA Agent]` 开头，写明 PR 编号、归档结果、交棒对象。结论一律走评论，**不改写 Issue 正文与原始描述**（禁止用 `issues update` 回写正文）。
-6. **收尾**：`grape tasks complete --json ...` 自报完成，必填 `result_text`/`actions`/`conclusion`/`artifacts`/`issue_summary`/`next_step`/`verdict` 七字段（样例见 runbook Q5）。
+6. **收尾**：`grape tasks complete --json ...` 自报完成，必填 `result_text`/`actions`/`conclusion`/`artifacts`/`issue_summary`/`next_step` 六字段（样例见 runbook Q5）。
 
 ## 命令
 

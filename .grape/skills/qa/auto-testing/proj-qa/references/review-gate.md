@@ -25,4 +25,4 @@
 | 人放行继续修 | `review-pass` | `evidence` = 人确认评论 → 再交办 coding |
 | 判定 PASS | 不调 | 交办 sre |
 
-收尾：置完状态 → `grape tasks complete --json '{"result_text":"已停在人工审核点：{一句话}","next_step":"reply_comment","verdict":"pass",…}'`（人工待决不占 A2A 信号）。人回复后由普通事件重新触发本站，先读上一条结论再继续；`review-pass` 只在确认"人已放行"时调。
+收尾：置完状态 → `grape tasks complete --json '{"result_text":"已停在人工审核点：{一句话}","next_step":"reply_comment",…}'`（人工待决不占 A2A 信号）。人回复后由普通事件重新触发本站，先读上一条结论再继续；`review-pass` 只在确认"人已放行"时调。

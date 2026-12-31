@@ -190,7 +190,6 @@ grape feedback submit --json '{
 grape tasks complete --json '{
   "result_text": "结论：skill {skill_path} <合规检查全部通过 / 发现 N 项不合规>。",
   "next_step": "reply_comment",
-  "verdict": "{pass|pass_with_mustfix|blocked|fail}",
   "actions": ["读取 skill 文件", "按质量检查清单逐项验证", "交叉验证命令/schema/不存在能力", "发布审查评论", "置 pending-review 审核点 / A2A 交办 coding/sre（按结果）", "Agent feedback 审视：{无建议 / 已提交 #xxx}"],
   "conclusion": "检查 {skill_path}：<全部合规 / 不合规 N 项>；<已置 pending-review 待用户确认 / 已 A2A coding 修复 / 已 A2A sre 发布>",
   "artifacts": ["检查报告", "审查评论（comment id=XXXXXX）", "pending-review 状态变更 / A2A event seq=XXXX（如交办）"],

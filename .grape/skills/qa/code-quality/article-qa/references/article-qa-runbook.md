@@ -128,7 +128,7 @@ grape a2a handoff --json '{"agent":"sre","payload":{"repository":"'"$REPO_FULL_N
 ### Q5 评论与收尾
 
 - 评论前缀 `[Article QA Agent]`，写明归档结果、PR 编号、已交棒 sre。结论一律走评论，**不改写 Issue 正文与原始描述**（禁止用 `issues update` 回写正文）。
-- 收尾使用 `grape tasks complete` 自报完成，结构化请求体必填七字段（含 `verdict`，真实填充，非占位）：
+- 收尾使用 `grape tasks complete` 自报完成，结构化请求体必填六字段（真实填充，非占位）：
 
 ```bash
 grape tasks complete --json '{
@@ -137,8 +137,7 @@ grape tasks complete --json '{
   "conclusion":     "article-qa done 完成：PR #{PR} 只建不合并，已交棒 sre",
   "artifacts":      ["PR #{PR}", ".grape/article 归档", "A2A handoff to sre"],
   "issue_summary":  "article-qa 归档并创建 PR #{PR}，不合并自产 PR，已交棒 sre 合并门",
-  "next_step":      "a2a_sre",
-  "verdict":        "pass"
+  "next_step":      "a2a_sre（合并门）"
 }'
 ```
 

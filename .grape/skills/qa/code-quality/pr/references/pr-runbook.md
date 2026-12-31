@@ -156,8 +156,7 @@ grape tasks complete --json '{
     "conclusion":   "{pass / needs_changes / needs_major_changes}，{已 A2A coding / 已 A2A sre / 无需修改}",
     "artifacts":    ["PR #'"$PR_NUMBER"' 总结评论", "A2A handoff（如有）", ".sha 断点更新"],
     "issue_summary":"{审查结论摘要——结论/问题级别/去向 一句话}",
-    "next_step":    "a2a_sre",
-    "verdict":      "{pass|pass_with_mustfix|blocked|fail}"
+    "next_step":    "a2a_sre（合并验证通过时）/ a2a_coding（有问题时）/ 等待人工决策"
 }'
 ```
 

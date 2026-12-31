@@ -30,7 +30,7 @@ grape tasks complete --json '{
 
 ## 3. Step 7 `verdict` / `next_hop` 字段口径
 
-- `verdict` 按审查结论传 `pass` / `pass_with_mustfix` / `fail` / `blocked` / `infra_error` / `policy_blocked`；`blocked`/`fail` 且未传 `next_hop` 时落阻塞态并阻断自动进入 `pending_review`，同时传 `blocked_reason` 与 `resume_entry`。
+- `verdict` 按审查结论传 `pass`（通过）/ `fail`（需修改）/ `clear`。
 - `next_hop` **只在需修改分支且 Step 5 路径 A 被 `qa_verdict_inconclusive` 拦截时**传 `coding`（其它分支不传该字段）。
 - 传 `next_hop` 时平台按请求体执行轻量交棒，回执（`--json-out`）返回 `next_hop.seq`；取不到则按第 2 节同口径用 `grape a2a status --repository "{REPO_FULL_NAME}" --issue_number "{ISSUE_NUMBER}" --json-out` 回读 `events[].seq` 核验。
 - `next_hop.seq` 记入 `artifacts` 作交办证据；同轮**不得**再补发 Step 5 的 `a2a handoff`（单轮只交办一次）。

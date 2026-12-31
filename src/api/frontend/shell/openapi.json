@@ -13261,12 +13261,33 @@
         "summary": "Refresh agent runtimes",
         "description": "Manually refreshes executors: discovers local engines, child-process probe, and persists to DB.",
         "operationId": "settings_agent_runtimes_refresh",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -13293,12 +13314,33 @@
         "summary": "Refresh backend agents (legacy alias)",
         "description": "Legacy alias for refreshing agent runtimes.",
         "operationId": "settings_backend_agents_refresh",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -46878,6 +46920,17 @@
             "title": "Runtime Ids",
             "default": []
           },
+          "upgrading": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upgrading"
+          },
           "cpu_percent": {
             "anyOf": [
               {
@@ -47427,6 +47480,17 @@
             "type": "array",
             "title": "Runtime Ids",
             "default": []
+          },
+          "upgrading": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upgrading"
           },
           "cpu_percent": {
             "anyOf": [
@@ -54737,6 +54801,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "ad45c70e8d",
-  "x-generated-at": "2026-12-31T04:19:47.552022+00:00"
+  "x-source-commit": "22339c9d67",
+  "x-generated-at": "2026-12-31T06:21:48.782526+00:00"
 }

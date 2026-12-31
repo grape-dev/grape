@@ -174,8 +174,7 @@ grape tasks complete --json '{
   "conclusion": "仍有 target 未终态，输出 remaining 并等待下一轮聚合",
   "artifacts": ["remaining 列表"],
   "issue_summary": "组织聚合等待中 | remaining=<N>",
-  "next_step": "a2a_qa",
-  "verdict": "pass"
+  "next_step": "a2a_qa"
 }'
 ```
 
@@ -190,8 +189,7 @@ grape tasks complete --json '{
   "conclusion": "{completed/needs_review/partial_failed/failed/cancelled 结论}",
   "artifacts": ["targets 列表（repo/child_issue/pr/status）", "组织 Issue 评论"],
   "issue_summary": "组织需求 #{n} 聚合完成 | status={status}",
-  "next_step": "done",
-  "verdict": "pass"
+  "next_step": "done"
 }'
 ```
 

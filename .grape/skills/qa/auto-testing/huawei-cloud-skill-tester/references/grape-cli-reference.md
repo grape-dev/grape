@@ -19,7 +19,7 @@ grape refresh        # 契约保鲜（失败重试 ≤2 次后回退内置快照
 |----|------|
 | `$GRAPE_SESSION_TOKEN` | 服务端注入，任务级临时 token（`tk_` 前缀），`grape` 自动读取，不需手动 export |
 | `$GRAPE_SERVER_URL` | 服务端注入，指向 API 地址 |
-| Token 优先级 | `--token` > `GRAPE_AUTH_FILE`（CLI 文件回退，实测优先级高于环境变量）> `DSH_GRAPE_SESSION_TOKEN` > `GRAPE_SESSION_TOKEN`（tk_）> `GRAPE_API_TOKEN`（grape_）> config.json |
+| Token 优先级 | `--token` > `GRAPE_SESSION_TOKEN` > `GRAPE_API_TOKEN` > config.json |
 | base_url 优先级 | `--base-url` > `GRAPE_BASE_URL` > `GRAPE_SERVER_URL` > config.json > `http://localhost:8000` |
 | 环境变量 | `$REPO_OWNER`（仓库属主 owner）、`$REPO_NAME`（= `${REPO_FULL_NAME#*/}`）、`$ISSUE_NUMBER`、`$PR_NUMBER`；`$ACCOUNT` 为触发者 actor（一般不用作 `--owner`）|
 
@@ -30,7 +30,7 @@ grape refresh        # 契约保鲜（失败重试 ≤2 次后回退内置快照
 | 命令 | 用途 |
 |------|------|
 | `grape tasks current --json-out` | 获取分配给自己的任务（A2A payload 在此） |
-| `grape tasks complete --json '{"result_text":"...","actions":[...],"conclusion":"...","artifacts":[...],"next_step":"done","verdict":"{pass|fail}"}'` | 自报完成（收尾必做） |
+| `grape tasks complete --json '{"result_text":"...","actions":[...],"conclusion":"...","artifacts":[...],"next_step":"..."}'` | 自报完成（收尾必做） |
 | `grape refresh` | 契约保鲜 |
 
 ### 3.2 PR 操作
