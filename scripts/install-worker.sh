@@ -288,26 +288,29 @@ regex_escape_path() {
 # ——判活看不到新起的 agent（误判「New agent failed to start」并回滚），停进程也杀不掉
 # 旧 agent（遗留 ppid=1 孤儿）。候选由解释器自己报告（sys.executable /
 # sys._base_executable 及 macOS app bundle 布局）。
-# 限域边界（Issue #3418）：候选全为路径前缀，从不出裸模块名。本函数只返回实例目录内的
-# 路径，可直接交给 pgrep/pkill；实例目录外的 app bundle 是同机多实例共用的机器级二进制，
-# 由 own_agent_patterns 的共享段单独给出，命中后必须再按进程工作目录收窄（见 own_agent_pids）。
+# 限域边界（Issue #3418）：候选全为路径前缀，从不出裸模块名。实例目录内的候选可直接
+# 交给 pgrep/pkill；实例目录外的 app bundle 是同机多实例共用的机器级二进制，由共享段
+# 单独给出，命中后必须再按进程工作目录收窄（见 own_agent_pids）。
 # 解释器自报的候选，每行 `<inside|shared><TAB><路径>`：
-#   inside = 落在实例目录内；shared = 落在实例目录外的 macOS app bundle（re-exec 后的
-#   argv[0]，机器级共享）。自报路径本身即 app bundle（不仅是 framework bin 推导目标）时
-#   它也是 re-exec 后的 argv[0]，必须直接归入共享段，否则自报退化成空集。
+#   inside = 落在实例目录内，可直接交给 pgrep/pkill；
+#   shared = 落在实例目录外的 macOS app bundle（re-exec 后的 argv[0]，机器级共享），
+#   命中后由 own_agent_pids 按进程工作目录收窄。自报路径本身即 app bundle（不仅是
+#   framework bin 推导目标）时它也是 re-exec 后的 argv[0]，必须直接归入共享段，否则
+#   自报退化成空集。
 #   自报是判活唯一的信息源，失败必须留痕（含退出码）再降级——静默退回 venv 单候选正是
 #   #6503「空匹配判未启动」的复现路径。告警走 stderr：本函数 stdout 就是候选表本身。
 _interpreter_argv0_paths() {
   local _err _out _rc=0
-  [ -x "$VENV/bin/python" ] || return 0
+  if [ ! -x "$VENV/bin/python" ]; then return 0; fi
   _err="$(mktemp "${TMPDIR:-/tmp}/grape-own-pat.XXXXXX" 2>/dev/null || true)"
   if [ -z "$_err" ]; then
     mkdir -p "$INSTALL_DIR/data" 2>/dev/null || true
     _err="$INSTALL_DIR/data/.own-pat.$$.err"
   fi
-  _out="$("$VENV/bin/python" - "$INSTALL_DIR" 2>"$_err" <<'PY'
+  _out="$("$VENV/bin/python" - "$INSTALL_DIR" 2>"$_err" <<'PY_ARGV0'
 import os, sys
-root = (sys.argv[1] if len(sys.argv) > 1 else "").rstrip(os.sep)
+_arg = (sys.argv[1] if len(sys.argv) > 1 else "").rstrip(os.sep)
+root = os.path.realpath(_arg) if _arg else ""
 
 
 def _bundle_of(path):
@@ -340,7 +343,7 @@ for kind, cand in cands:
 for kind in ("inside", "shared"):
     for cand in sorted({c for k, c in keep if k == kind}):
         print(kind + "\t" + cand)
-PY
+PY_ARGV0
 )" || _rc=$?
   if [ "$_rc" -ne 0 ]; then
     log "Warning: interpreter self-report failed (exit $_rc: $(tail -n 1 "$_err" 2>/dev/null)) -- falling back to the venv path only; liveness may miss this instance's agent" >&2
@@ -351,7 +354,7 @@ PY
 }
 # 往限域 alternation 追加一个路径候选（已按项精确判重，含该路径则原样返回，空串从该候选起）
 _pat_add() {
-  local _pat="${1:-}" _cand="${2:-}" _esc _inner _rest _item
+  local _pat="${1:-}" _cand="${2:-}" _esc _inner _rest _item="" _ch _next
   _esc="$(regex_escape_path "$_cand")"
   if [ -z "$_pat" ]; then printf '%s\n' "$_esc"; return 0; fi
   _inner="$_pat"
@@ -360,12 +363,22 @@ _pat_add() {
   esac
   _rest="$_inner"
   while [ -n "$_rest" ]; do
-    case "$_rest" in
-      *"|"*) _item="${_rest%%|*}"; _rest="${_rest#*|}" ;;
-      *) _item="$_rest"; _rest="" ;;
-    esac
-    if [ "$_item" = "$_esc" ]; then printf '%s\n' "$_pat"; return 0; fi
+    _ch="${_rest%"${_rest#?}"}"
+    _rest="${_rest#?}"
+    if [ "$_ch" = "\\" ] && [ -n "$_rest" ]; then
+      _next="${_rest%"${_rest#?}"}"
+      _rest="${_rest#?}"
+      _item="$_item$_ch$_next"
+      continue
+    fi
+    if [ "$_ch" = "|" ]; then
+      if [ "$_item" = "$_esc" ]; then printf '%s\n' "$_pat"; return 0; fi
+      _item=""
+    else
+      _item="$_item$_ch"
+    fi
   done
+  if [ "$_item" = "$_esc" ]; then printf '%s\n' "$_pat"; return 0; fi
   printf '(%s|%s)\n' "$_inner" "$_esc"
 }
 # 本实例 agent 的限域模式（Issue #6503），单次自报产出两行：
@@ -671,9 +684,8 @@ own_agent_pids() {
     fi
   done
   if [ -n "$_unknown" ]; then
-    _mark="$INSTALL_DIR/data/.own-cwd-unknown.$$"
+    _mark="${TMPDIR:-/tmp}/grape-own-cwd-unknown.$$"
     if [ ! -e "$_mark" ]; then
-      mkdir -p "$INSTALL_DIR/data" 2>/dev/null || true
       : > "$_mark" 2>/dev/null || true
       log "Warning: cannot read working directory for shared-interpreter PID(s):$_unknown -- left unmatched as unknown; liveness may miss this instance's agent" >&2
     fi
@@ -2575,12 +2587,15 @@ install_android_toolchain
 proc_sid() {
   local _sid=""
   _sid="$(ps -o sess= -p "${1:-$$}" 2>/dev/null | tr -d '[:space:]')" || true
-  if [ -z "$_sid" ]; then
-    _sid="$(ps -o sid= -p "${1:-$$}" 2>/dev/null | tr -d '[:space:]')" || true
-  fi
   case "$_sid" in
     ""|*[!0-9]*) _sid="" ;;   # 非纯数字 = ps 的关键字清单/报错文本，丢弃
   esac
+  if [ -z "$_sid" ]; then
+    _sid="$(ps -o sid= -p "${1:-$$}" 2>/dev/null | tr -d '[:space:]')" || true
+    case "$_sid" in
+      ""|*[!0-9]*) _sid="" ;;
+    esac
+  fi
   printf '%s\n' "$_sid"
 }
 

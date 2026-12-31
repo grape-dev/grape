@@ -1,6 +1,7 @@
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -183,6 +184,12 @@ def test_interpreter_self_report_confines_and_classifies_candidates(tmp_path):
     assert ("shared", str(bundle)) in base_bundle, \
         f"仅 _base_executable 自报 app bundle 时也必须归入共享段: {base_bundle}"
 
+    link = tmp_path / "grape-inst-link"
+    link.symlink_to(inst)
+    via_link = _self_report(src, str(link), str(venv_py), "")
+    assert ("inside", str(venv_py)) in via_link, \
+        f"INSTALL_DIR 为软链时实例内候选不得被丢弃: {via_link}"
+
 
 def test_self_report_failure_keeps_venv_pattern_and_warns(tmp_path):
     """解释器自报失败必须留痕（含退出码）再降级为 venv 单候选，不再静默空匹配。"""
@@ -216,19 +223,39 @@ def test_self_report_failure_keeps_venv_pattern_and_warns(tmp_path):
     assert "broken interpreter" in msgs[0], f"告警须带解释器 stderr 首行: {msgs[0]}"
 
 
+def _preheat_block():
+    text = harness.script_text()
+    start = text.index("VENV_REUSED=0")
+    marker = "\n_own_agent_patterns_init\n"
+    end = text.index(marker, start) + len(marker)
+    return text[start:end]
+
+
 def test_own_agent_patterns_self_report_runs_once_per_process(tmp_path):
-    """候选表在父 shell 预热：生产路径多次 $(own_agent_pids) 只自报一次（F1/Required）。"""
+    """候选表在父 shell 预热：生产脚本 venv 就绪段执行后，多次 $(own_agent_pids) 只自报一次。"""
     dir_a, _, registry, lock = _sandbox(tmp_path)
-    venv_py = os.path.join(dir_a, ".venv", "bin", "python")
-    os.makedirs(os.path.dirname(venv_py), exist_ok=True)
+    venv_bin = os.path.join(dir_a, ".venv", "bin")
+    venv_py = os.path.join(venv_bin, "python")
+    os.makedirs(venv_bin, exist_ok=True)
     counter = os.path.join(dir_a, "self_report_count")
     with open(venv_py, "w") as f:
         f.write("#!/usr/bin/env bash\ncat >/dev/null\n"
                 f"echo x >> {shlex.quote(counter)}\n"
                 f"printf 'inside\\t%s\\n' {shlex.quote(venv_py)}\n")
     os.chmod(venv_py, 0o755)
+    pip_cmd = os.path.join(venv_bin, "pip")
+    with open(pip_cmd, "w") as f:
+        f.write("#!/usr/bin/env bash\nexit 0\n")
+    os.chmod(pip_cmd, 0o755)
     h = harness.build_harness(
-        '_own_agent_patterns_init\n'
+        "_venv_python_ok() { return 0; }\n"
+        "_venv_pip_ok() { return 0; }\n"
+        "_cleanup_stale_venv_trees() { :; }\n"
+        "_remove_legacy_grape() { :; }\n"
+        f"PY={shlex.quote(sys.executable)}\n"
+        "_PY_MM=3.12\n"
+        f"VERSION_FILE={shlex.quote(os.path.join(dir_a, '.venv', 'worker.version'))}\n"
+        f"{_preheat_block()}\n"
         'echo "OWN1=$(own_agent_pids | tr "\\n" ",")" >> "$CALLS"\n'
         'echo "OWN2=$(own_agent_pids | tr "\\n" ",")" >> "$CALLS"\n'
         'echo "PATS=$(own_agent_patterns | tr "\\n" ";")" >> "$CALLS"\n'
@@ -242,17 +269,6 @@ def test_own_agent_patterns_self_report_runs_once_per_process(tmp_path):
     assert "REPORTS=1" in log, \
         f"父 shell 预热后命令替换多次判活只应自报一次: {log}"
     assert "OWN1=" in log and "OWN2=" in log, f"命令替换判活路径须被执行: {log}"
-
-
-def test_patterns_prewarmed_in_parent_shell_after_venv_ready():
-    """第 4 步 venv 就绪后须在父 shell 顶层显式预热候选表（命令替换子 shell 不回写）。"""
-    text = harness.script_text()
-    idx_venv = text.find('PIP_CMD="$VENV/bin/pip3"')
-    assert idx_venv != -1, "install-worker.sh 应包含 venv/pip 就绪段"
-    match = re.search(r"^_own_agent_patterns_init$", text, re.M)
-    assert match is not None, "venv 就绪后须在顶层显式调用 _own_agent_patterns_init"
-    assert match.start() > idx_venv, \
-        "顶层预热的 _own_agent_patterns_init 须位于 venv 与 pip 就绪之后"
 
 
 def test_pat_add_dedups_by_exact_candidate_not_substring(tmp_path):
@@ -331,6 +347,9 @@ def test_own_agent_pids_traces_unknown_cwd_instead_of_silent_foreign(tmp_path):
         assert f"{proc.pid}," not in own, f"工作目录未知时不得当作本实例命中: {own}"
         assert "cannot read working directory" in log, f"工作目录未知必须留痕: {log}"
         assert str(proc.pid) in log, f"留痕须带未知 PID: {log}"
+        assert not [f for f in os.listdir(os.path.join(dir_a, "data"))
+                    if f.startswith(".own-cwd-unknown")], \
+            "未知工作目录标记不得残留在实例 data/ 目录"
     finally:
         _kill_quietly(proc)
 
@@ -600,3 +619,193 @@ def test_upgrade_failure_rollback_is_scoped_to_own_instance(tmp_path):
         _kill_by_pattern(venv_a, AGENT_MODULE)
         _kill_quietly(residual)
         _kill_quietly(proc_b)
+
+
+def test_pat_add_keeps_path_with_pipe_intact(tmp_path):
+    dir_a, _, registry, lock = _sandbox(tmp_path)
+    pipe = "/x/a|b/bin/python"
+    other = "/x/c/bin/python"
+    body = (
+        f"pipe={shlex.quote(pipe)}\n"
+        f"other={shlex.quote(other)}\n"
+        'a="$(regex_escape_path "$pipe")"\n'
+        'b="$(_pat_add "$a" "$other")"\n'
+        'echo "ADD=$b" >> "$CALLS"\n'
+        'echo "DUP1=$(_pat_add "$b" "$pipe")" >> "$CALLS"\n'
+        'echo "DUP2=$(_pat_add "$b" "$other")" >> "$CALLS"\n'
+        'echo done\n'
+    )
+    r = harness.run(harness.build_harness(
+        body, install_dir=dir_a, module=AGENT_MODULE,
+        registry_dir=registry, registry_lock=lock))
+    assert r.returncode == 0, f"harness 失败: {r.stderr}"
+    lines = _calls(dir_a).splitlines()
+    add = [ln for ln in lines if ln.startswith("ADD=")][0][len("ADD="):]
+    dup1 = [ln for ln in lines if ln.startswith("DUP1=")][0][len("DUP1="):]
+    dup2 = [ln for ln in lines if ln.startswith("DUP2=")][0][len("DUP2="):]
+    assert "a\\|b" in add, f"含 | 的路径必须整体保留为转义候选: {add}"
+    assert dup1 == add and dup2 == add, f"含 | 路径的候选去重不得切碎: {dup1} / {dup2}"
+
+
+def _run_extracted(names, body):
+    text = harness.script_text()
+    funcs = "\n".join(harness.extract_function(n, text) for n in names)
+    return subprocess.run([shutil.which("bash") or "/bin/bash", "-c",
+                           "set -u\n" + funcs + "\n" + body],
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_proc_sid_prefers_bsd_and_falls_back_to_gnu():
+    r = _run_extracted(["proc_sid"], r'''
+ps() {
+  case "$*" in
+    "-o sess= -p 42") printf " 6501 \n" ;;
+    "-o sess= -p 43") printf "ps: keyword not found\n"; return 1 ;;
+    "-o sid= -p 43") printf "6502\n" ;;
+    "-o sess= -p 44") printf "bogus-bsd\n" ;;
+    "-o sid= -p 44") printf "bogus-gnu\n" ;;
+    *) return 1 ;;
+  esac
+}
+printf "BSD=%s\n" "$(proc_sid 42)"
+printf "GNU=%s\n" "$(proc_sid 43)"
+printf "BAD=%s\n" "$(proc_sid 44)"
+''')
+    assert r.returncode == 0, r.stderr
+    assert "BSD=6501" in r.stdout, r.stdout
+    assert "GNU=6502" in r.stdout, r.stdout
+    assert "BAD=\n" in r.stdout, f"非数字报错文本必须丢弃: {r.stdout}"
+
+
+def test_proc_cwd_uses_lsof_when_proc_is_unavailable():
+    r = _run_extracted(["proc_cwd"], r'''
+lsof() { printf "p123\nn/tmp/sample-cwd\n"; }
+printf "LSOF=%s\n" "$(proc_cwd 2147483647)"
+lsof() { return 1; }
+if proc_cwd 2147483647 >/dev/null 2>&1; then echo EMPTY_RC0; else echo EMPTY_RC1; fi
+''')
+    assert r.returncode == 0, r.stderr
+    assert "LSOF=/tmp/sample-cwd" in r.stdout, r.stdout
+    assert "EMPTY_RC1" in r.stdout, f"lsof 无输出必须返回非 0: {r.stdout}"
+
+
+def test_package_checksum_supports_shasum_and_reports_missing_tool(tmp_path):
+    inst = tmp_path / "inst"
+    inst.mkdir()
+    (inst / "SHA256SUMS").write_text(
+        "a" * 64 + "  grape-worker/src/a.py\n", encoding="utf-8")
+    sed = shutil.which("sed")
+    bash = shutil.which("bash") or "/bin/bash"
+
+    def stub(path, body):
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def run(bin_dir, log_file):
+        script = (
+            "set -e\n"
+            f"INSTALL_DIR={shlex.quote(str(inst))}\n"
+            + harness.extract_function("_package_checksum")
+            + "\nrc=0\n_package_checksum || rc=$?\necho RC=$rc\n"
+        )
+        env = dict(os.environ)
+        env["PATH"] = str(bin_dir)
+        env["STUB_LOG"] = str(log_file)
+        return subprocess.run([bash, "-c", script], capture_output=True,
+                              text=True, timeout=30, env=env)
+
+    gnu_bin = tmp_path / "gnu_bin"
+    gnu_bin.mkdir()
+    os.symlink(sed, gnu_bin / "sed")
+    stub(gnu_bin / "sha256sum",
+         'printf "ARGS %s\\n" "$*" >> "$STUB_LOG"\n/bin/cat >> "$STUB_LOG"\n')
+    gnu_log = tmp_path / "gnu.log"
+    r = run(gnu_bin, gnu_log)
+    assert r.returncode == 0 and "RC=0" in r.stdout, r.stdout + r.stderr
+    gnu_out = gnu_log.read_text(encoding="utf-8")
+    assert "ARGS -c" in gnu_out, gnu_out
+    assert "  src/a.py" in gnu_out and "grape-worker/" not in gnu_out, gnu_out
+
+    bsd_bin = tmp_path / "bsd_bin"
+    bsd_bin.mkdir()
+    os.symlink(sed, bsd_bin / "sed")
+    stub(bsd_bin / "shasum",
+         'printf "ARGS %s\\n" "$*" >> "$STUB_LOG"\n/bin/cat >> "$STUB_LOG"\n')
+    bsd_log = tmp_path / "bsd.log"
+    r = run(bsd_bin, bsd_log)
+    assert r.returncode == 0 and "RC=0" in r.stdout, r.stdout + r.stderr
+    bsd_out = bsd_log.read_text(encoding="utf-8")
+    assert "ARGS -a 256 -c" in bsd_out, bsd_out
+    assert "  src/a.py" in bsd_out and "grape-worker/" not in bsd_out, bsd_out
+
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    r = run(empty_bin, tmp_path / "none.log")
+    assert "RC=2" in r.stdout, f"缺少校验工具必须返回 2: {r.stdout + r.stderr}"
+
+
+def test_bwrap_non_linux_reports_platform_hint_without_linux_packages(tmp_path):
+    text = harness.script_text()
+    start = text.index("# ===== 5.5 安装 bwrap")
+    end = text.index("# ===== 5.6 安装 sshpass", start)
+    block = text[start:end]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uname = bin_dir / "uname"
+    uname.write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
+    uname.chmod(0o755)
+    script = (
+        "set -euo pipefail\n"
+        'log() { printf "[install-worker] %s\\n" "$*"; }\n'
+        'ROOT_MODE="0"\n'
+        'CRED_TYPE="worker"\n' + block
+    )
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir)
+    r = subprocess.run([shutil.which("bash") or "/bin/bash", "-c", script],
+                       capture_output=True, text=True, timeout=30, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout + r.stderr
+    assert "bwrap is Linux-only" in out, out
+    assert "apt-get" not in out and "Hint: no usable bwrap detected" not in out, out
+
+
+def test_rollback_without_setsid_falls_back_to_nohup_bash(tmp_path):
+    inst = tmp_path / "inst"
+    (inst / "data").mkdir(parents=True)
+    (inst / "src").mkdir()
+    backup = inst / ".upgrade-backup"
+    (backup / "src").mkdir(parents=True)
+    (backup / "VERSION").write_text("v-old\n", encoding="utf-8")
+    start = inst / "start-worker.sh"
+    start.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    start.chmod(0o755)
+    calls = tmp_path / "calls.log"
+    script = f'''set -u
+INSTALL_DIR={shlex.quote(str(inst))}
+_upgrade_backup_dir={shlex.quote(str(backup))}
+START_SCRIPT={shlex.quote(str(start))}
+SERVICE_NAME=runtime-agent
+log() {{ echo "$*" >> {shlex.quote(str(calls))}; }}
+{harness.extract_function("rollback_reason_label")}
+{harness.extract_function("restore_upgrade_backup")}
+stop_own_worker() {{ :; }}
+own_agent_pids() {{ echo 7777; }}
+registry_register() {{ :; }}
+nohup() {{ echo "NOHUP $*" >> {shlex.quote(str(calls))}; }}
+setsid() {{ echo "SETSID $*" >> {shlex.quote(str(calls))}; }}
+disown() {{ :; }}
+sleep() {{ :; }}
+command() {{ if [ "$1" = "-v" ] && [ "$2" = "setsid" ]; then return 1; fi; builtin command "$@"; }}
+rb=0
+restore_upgrade_backup nohup || rb=$?
+wait
+echo "RB=$rb" >> {shlex.quote(str(calls))}
+'''
+    r = subprocess.run([shutil.which("bash") or "/bin/bash", "-c", script],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    log = calls.read_text(encoding="utf-8")
+    assert f"NOHUP bash {start}" in log, f"无 setsid 回滚必须走 nohup bash: {log}"
+    assert "SETSID" not in log, f"无 setsid 时不得调用 setsid: {log}"
+    assert "RB=0" in log, f"回滚应成功: {log}"
