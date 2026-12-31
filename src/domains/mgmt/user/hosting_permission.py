@@ -399,7 +399,9 @@ def can_repair_hosting(user: dict, repo_key: str, *, api_token: str | None = Non
                                       required_action="", host_user_id=_host_uid)
         return _can_repair_result(False, [], "REPO_CLAIM_FORBIDDEN")
     _orphan = not ctx["org_ids"] and not _host_uid and not ctx["cands"]
-    if _orphan and probe.get("reason") != "rate_limited":
+    _probe_reason = str(probe.get("reason") or "")
+    if _orphan and _probe_reason not in ("rate_limited", "upstream_unavailable",
+                                         "upstream_error"):
         return _can_repair_result(False, [], "REPO_CLAIM_FORBIDDEN")
     if probe.get("exc") is not None:
         code = int(getattr(probe["exc"], "status_code", 0) or 0)

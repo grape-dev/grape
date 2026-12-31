@@ -242,7 +242,10 @@ async def create_from_template(body: CreateTemplateRequest,
         provider = body.provider
         api_token = get_user_token_for(user["username"], user_id=str(user.get("id") or ""), provider=provider)
         if not api_token:
-            raise HTTPException(status_code=400, detail={"code": 400, "message": f"{provider} API Token 未配置，请先绑定 {provider} 平台"})
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "TOKEN_NOT_BOUND",
+                "message": f"{provider} API Token 未配置，请先绑定 {provider} 平台",
+                "missing": ["token"], "step": "resolve_token"})
     else:
         provider, api_token = _pick_platform_token(user)
         if not provider:
@@ -251,7 +254,10 @@ async def create_from_template(body: CreateTemplateRequest,
                 "message": "当前账号没有可用的仓库平台：请先在「设置 → 凭据」绑定平台（GitCode/GitHub/Gitee/GitLab 等）并配置访问令牌",
             })
     if not api_token:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "API Token 未配置，请先通过 OAuth 登录或配置个人 Token"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "TOKEN_NOT_BOUND",
+            "message": "API Token 未配置，请先通过 OAuth 登录或配置个人 Token",
+            "missing": ["token"], "step": "resolve_token"})
 
     repo_name = (body.repo_name or tpl.get("default_repo_name", tpl.get("id", ""))).strip()
     if not _REPO_NAME_RE.match(repo_name):
