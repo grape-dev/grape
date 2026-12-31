@@ -449,7 +449,7 @@ class TestCloudSandboxSecurity:
             return guard
 
         monkeypatch.setattr(ex, "_make_bwrap_guard", _spy_make)
-        monkeypatch.setattr("src.kernel.config.GRAPE_AGENT_SANDBOX", True)
+        monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "on")
         import src.domains.runtime.agents.sandbox as sandbox_pkg
         monkeypatch.setattr(sandbox_pkg, "build_bwrap_cmd",
                             lambda *a, **k: [sys.executable, "-c", "pass"])

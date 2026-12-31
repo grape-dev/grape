@@ -7,7 +7,7 @@ import time
 from src.kernel.config import log
 
 _SECURITY_DEFAULTS = {
-    "agent_sandbox": "on",
+    "agent_sandbox": "off",
     "sandbox_mode": "required",
     "extra_whitelist": "",
     "engine_overrides": {},
@@ -80,7 +80,7 @@ class ConfigSync:
             return False
 
     def _merge_agent_sandbox(self, remote: dict) -> str:
-        remote_val = str(remote.get("agent_sandbox", "on")).lower()
+        remote_val = str(remote.get("agent_sandbox", "off")).lower()
         local_val = os.environ.get("GRAPE_AGENT_SANDBOX", "").lower()
         if local_val in ("0", "false", "off", "no"):
             return "off"
@@ -137,12 +137,12 @@ class ConfigSync:
                 overrides = _defaults.get("engine_overrides", {})
                 if engine_type in overrides:
                     return overrides[engine_type]
-                return _defaults.get("agent_sandbox", "on")
+                return _defaults.get("agent_sandbox", "off")
 
             overrides = self._snapshot.get("engine_overrides", {})
             if engine_type in overrides:
                 return overrides[engine_type]
-            return self._snapshot.get("agent_sandbox", "on")
+            return self._snapshot.get("agent_sandbox", "off")
 
     def get(self, key: str) -> str:
         with self._lock:
@@ -176,3 +176,29 @@ _default = ConfigSync()
 
 def get_config_sync() -> ConfigSync:
     return _default
+
+
+def sandbox_enabled_for(engine_type: str = "") -> bool:
+    local = (os.environ.get("GRAPE_AGENT_SANDBOX") or "").strip().lower()
+    if local in ("0", "false", "off", "no"):
+        return False
+    if local in ("1", "true", "on", "yes"):
+        return True
+    val = str(get_config_sync().get_engine_sandbox(engine_type or "")).strip().lower()
+    return val in ("1", "true", "on", "yes")
+
+
+def bwrap_sandbox_enabled(engine_type: str = "") -> bool:
+    """Issue #8247 / #5380: delegate to the single ConfigSync criterion.
+
+    ``sandbox_enabled_for`` owns the env override, ConfigSync default
+    (``agent_sandbox`` defaults to off) and per-engine overrides, so both
+    sandbox judges agree when ``GRAPE_AGENT_SANDBOX`` is unset. Lookup
+    failures still fail-closed to sandbox enabled.
+    """
+    try:
+        return bool(sandbox_enabled_for(engine_type))
+    except Exception as e:
+        log.warning("bwrap sandbox flag lookup failed, fail-closed to enabled: "
+                    "%s (issue #8247)", e)
+        return True

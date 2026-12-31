@@ -18,6 +18,9 @@ BRANCH = "feat/issue-8280"
 
 @pytest.fixture(autouse=True)
 def _reset_guard(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bg, "check_pushed_head_ref", lambda *a, **k: {
+        "checked": False, "ok": True, "reason": "no_marker", "head_ref": ""})
     monkeypatch.setenv(lock_store.LOCK_STORE_PATH_ENV, str(tmp_path / "fb.db"))
     lock_store.reset_degraded_state()
     bg.clear_pr_query_cache()
@@ -278,11 +281,12 @@ def test_hook_timeout_fail_open_allows_and_audits(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "fail-open" in err
     assert "STATUS=GUARD_DEGRADED" in err
+    assert len(audits) == 1
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == "dependency-timeout"
     assert detail["fail_open"] is True
-    assert detail["allow_result"] == "allowed"
+    assert detail["allow_result"] == "fail_open"
 
 
 def test_guard_schema_ensure_is_idempotent(tmp_path):
@@ -305,11 +309,12 @@ def test_hook_missing_tables_fail_open_allows_and_audits(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "fail-open" in err
     assert "STATUS=GUARD_DEGRADED" in err
+    assert len(audits) == 1
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == "schema-missing"
     assert detail["fail_open"] is True
-    assert detail["allow_result"] == "allowed"
+    assert detail["allow_result"] == "fail_open"
 
 
 def test_token_path_timeout_is_dependency_timeout_with_configured_timeout(monkeypatch):
@@ -370,6 +375,7 @@ def test_preflight_token_timeout_fail_open_audit_has_attribution(monkeypatch, ca
     result = bg.guarded_push(REPO_KEY, BRANCH, "/nonexistent", token="tok")
 
     assert result["ok"] is True
+    assert len(audits) == 1
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == bg.REASON_CODE_DEPENDENCY_TIMEOUT
@@ -517,11 +523,12 @@ def test_cli_error_object_fail_open_audit_allows_push(monkeypatch, capsys):
     assert "fail-open" in err
     assert "reason=dependency-unavailable" in err
     assert "STATUS=GUARD_DEGRADED" in err
+    assert len(audits) == 1
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
     assert detail["fail_open"] is True
-    assert detail["allow_result"] == "allowed"
+    assert detail["allow_result"] == "fail_open"
 
 
 def test_hook_check_push_db_unavailable_fail_open_allows_and_audits(
@@ -540,12 +547,36 @@ def test_hook_check_push_db_unavailable_fail_open_allows_and_audits(
     assert "reason=db_unavailable" in err
     assert "repair=check_db" in err
     assert "STATUS=GUARD_DEGRADED" in err
+    assert len(audits) == 1
     event, detail = audits[-1]
     assert event == "branch_guard_fail_open"
     assert detail["reason_code"] == bg.REASON_CODE_DB_UNAVAILABLE
     assert detail["fail_open"] is True
-    assert detail["allow_result"] == "allowed"
+    assert detail["allow_result"] == "fail_open"
     assert detail["stage"] == "check_push"
+
+
+def test_handle_guard_failure_fail_open_writes_single_audit_with_context(
+        monkeypatch, capsys):
+    monkeypatch.setenv(bg.ALLOW_UNVERIFIED_ENV, "1")
+    audits = _audits(monkeypatch)
+
+    rc = bg._handle_guard_failure(
+        "branch guard db unavailable", "guard degraded",
+        reason_code=bg.REASON_CODE_DB_UNAVAILABLE, stage="check_push",
+        repo_key=REPO_KEY, head_branch=BRANCH)
+
+    assert rc == 0
+    assert len(audits) == 1
+    event, detail = audits[0]
+    assert event == "branch_guard_fail_open"
+    assert detail["reason_code"] == bg.REASON_CODE_DB_UNAVAILABLE
+    assert detail["fail_open"] is True
+    assert detail["allow_result"] == "fail_open"
+    assert detail["repo_key"] == REPO_KEY
+    assert detail["head_branch"] == BRANCH
+    assert detail["stage"] == "check_push"
+    assert "fail-open" in capsys.readouterr().err
 
 
 def test_hook_check_push_db_unavailable_is_blocked_and_audited(

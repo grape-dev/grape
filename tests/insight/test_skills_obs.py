@@ -339,10 +339,13 @@ class TestSkillsObs:
         src, dst = _obs_env.copied[0]
         assert "/skills/custom/" in src and "/skills/repo/gitcode/testobs/repo1/" in dst
         assert dst in _obs_env.objects
+        data = r.json()
         with db_lock:
             row = db.execute(
-                "SELECT file_path FROM skill WHERE skill_name='obs-test-convert' AND scope='repo' AND owner_id='gitcode:testobs/repo1'").fetchone()
-        assert row and row[0] == dst, f"repo 记录 file_path 应为目标固定 key, got {row}"
+                "SELECT id, file_path FROM skill WHERE skill_name='obs-test-convert' AND scope='repo' AND owner_id='gitcode:testobs/repo1'").fetchone()
+        assert row and row[1] == dst, f"repo 记录 file_path 应为目标固定 key, got {row}"
+        assert row[0] and data.get("skill_id") == row[0], (
+            f"convert 响应 skill_id 应为新建 repo 行 id, got {data.get('skill_id')!r} vs {row[0]!r}")
 
     def test_delete_obs_removes_object(self, _obs_env):
         zip_bytes = _make_skill_zip("obs-test-delete")

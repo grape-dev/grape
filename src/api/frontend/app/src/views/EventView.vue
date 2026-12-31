@@ -861,7 +861,10 @@ function modelSegment(d) {
       esc(t('model') || '模型') +
       '</span> <b>' +
       esc(d.engine_model) +
-      '</b>'
+      '</b>' +
+      (d.engine_model_source === 'config'
+        ? ' <span class="ts t3">' + esc(modelText('model_inferred', '配置推断')) + '</span>'
+        : '')
     )
   const st = d.engine_model_state || ''
   const label = ' <span style="color:var(--t3)">' + esc(modelText('model', '模型')) + '</span> '
@@ -2208,6 +2211,8 @@ function logModelSegment(info) {
     return m && m.model === info.model
   }) || ms[0] || null
   let out = '🧠 ' + esc(info.model)
+  if (info.model_source === 'config')
+    out += ' <span class="ts t3">' + esc(modelText('model_inferred', '配置推断')) + '</span>'
   if (top && (top.input || top.output))
     out +=
       ' <span style="color:var(--t3)">· ↑' +

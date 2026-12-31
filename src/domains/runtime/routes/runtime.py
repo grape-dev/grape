@@ -2380,16 +2380,21 @@ def _attach_skill_obs(task: dict) -> None:
         if not _okey:
             try:
                 from src.domains.mgmt.public import resolve_official_checker_skill
-                _fb = resolve_official_checker_skill(task.get("agent_type") or "")
-                if _fb and _fb.get("file_path"):
-                    _okey = _fb.get("file_path")
-                    task["skill_fallback"] = {
-                        "skill_name": _fb.get("skill_name"),
-                        "skill_id": _fb.get("id") or 0,
-                    }
-                    log.info(f"claim skill fallback: '{skill}' not found, agent_type="
-                             f"{task.get('agent_type')} -> official checker "
-                             f"'{_fb.get('skill_name')}' (id={_fb.get('id')})")
+                # Issue #6837：仅 official 档/无档位旧载荷允许官方回退；user/repo 绑定档
+                # 主来源缺失走 degraded + FALLBACK.md，不下发同名/检查器官方包。
+                from src.domains.runtime.engine.skill_materialize import (
+                    official_fallback_allowed)
+                if official_fallback_allowed(task.get("skill_scope") or ""):
+                    _fb = resolve_official_checker_skill(task.get("agent_type") or "")
+                    if _fb and _fb.get("file_path"):
+                        _okey = _fb.get("file_path")
+                        task["skill_fallback"] = {
+                            "skill_name": _fb.get("skill_name"),
+                            "skill_id": _fb.get("id") or 0,
+                        }
+                        log.info(f"claim skill fallback: '{skill}' not found, agent_type="
+                                 f"{task.get('agent_type')} -> official checker "
+                                 f"'{_fb.get('skill_name')}' (id={_fb.get('id')})")
             except Exception as _fb_e:
                 log.warning(f"claim skill fallback resolve failed: {_fb_e}")
         if not _okey:
@@ -6902,7 +6907,11 @@ def get_engine_sandbox_config(user: dict = Depends(require_no_session_token_or_a
             else:
                 _engines.append({"engine_type": _et, "sandbox_on": bool(_on)})
     except Exception:
-        _global_on = os.environ.get("GRAPE_AGENT_SANDBOX", "on").lower() in ("1", "true", "on", "yes")
+        try:
+            from src.domains.runtime.agents.sandbox.config_sync import sandbox_enabled_for
+            _global_on = bool(sandbox_enabled_for(""))
+        except Exception:
+            _global_on = True
     return {"global_sandbox_on": _global_on, "engines": _engines}
 
 

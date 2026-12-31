@@ -367,7 +367,10 @@ def _run_checks() -> dict:
         "GET",
         f"/api/context/cite?scope={SCOPE}&unit_key=issue:88&view=summary&version={version}&clearance=team",
     )
-    _assert(status == 200 and cited.get("items"), "cite failed")
+    _assert(status == 200 and cited.get("items")
+            and any((item.get("claim") or {}).get("statement") == "退款重试改用指数退避"
+                    for item in cited.get("items", [])),
+            "cite failed")
     status, navigated = _call(
         "GET",
         f"/api/context/navigate?scope={SCOPE}&start=issue:88&version={version}&max_hops=1&clearance=team",

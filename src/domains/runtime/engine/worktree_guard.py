@@ -18,6 +18,7 @@ import uuid
 from dataclasses import dataclass
 
 from src.kernel.config import log
+from src.kernel.task_states import ACTIVE_TASK_STATUSES
 
 BASELINE_SUFFIX = ".fidelity.json"
 
@@ -703,7 +704,6 @@ def _archive_keep_limit() -> int:
 
 _ARCHIVE_TOTAL_MAX_MB_DEFAULT = 3072
 _ARCHIVE_CAPACITY_RATIO = 0.05
-_ARCHIVE_ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running")
 _ARCHIVE_USAGE_CACHE: dict = {}
 
 
@@ -758,8 +758,8 @@ def _active_issue_keys(repo_key: str = "") -> tuple:
     try:
         from src.kernel.bulk_read import reader
         with reader() as c:
-            ph = ",".join("?" * len(_ARCHIVE_ACTIVE_TASK_STATUSES))
-            params: list = list(_ARCHIVE_ACTIVE_TASK_STATUSES)
+            ph = ",".join("?" * len(ACTIVE_TASK_STATUSES))
+            params: list = list(ACTIVE_TASK_STATUSES)
             sql = (f"SELECT DISTINCT issue_id FROM agent_tasks "
                    f"WHERE status IN ({ph})")
             if repo_key:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import ntpath
 import os
 import re
 import shlex
@@ -42,6 +43,7 @@ _REASON_POSIX_NORMALIZED = "posix-normalized"
 _DETAIL_TMPDIR_UNWRITABLE = "tmpdir-not-writable"
 # Issue #7146：声明目录可写但接近满盘时，写探针能通过、链路中途才 ENOSPC。注入前按
 # 剩余空间/占用率阈值探测，不足即走既有回退链；阈值可经环境变量按机型覆盖。
+_REASON_OUTSIDE_WORKSPACE = "outside-workspace"
 ENV_MIN_FREE_MB = "GRAPE_SESSION_TMPDIR_MIN_FREE_MB"
 ENV_MAX_USED_PCT = "GRAPE_SESSION_TMPDIR_MAX_USED_PCT"
 DEFAULT_MIN_FREE_MB = 512
@@ -549,8 +551,6 @@ def _probe_workspace_anchor(env: dict, key: str, declared: str, ws_tmp: str, *,
         return ""
     _WORKSPACE_CREATED.add(os.path.realpath(ws_tmp))
     _EXPECT_DIRS[key] = ws_tmp
-    if declared:
-        _try_write_persist_probe(declared, token)
     _emit_tmpdir_event(
         "anchor recovered", task_id=label, task_key=key, original=declared,
         new=ws_tmp, env=env, reason=_REASON_ANCHOR_MISSING,
@@ -559,11 +559,62 @@ def _probe_workspace_anchor(env: dict, key: str, declared: str, ws_tmp: str, *,
     return ws_tmp
 
 
-def _sandbox_tmpfs_nonpersistent(path: str) -> bool:
+def _sandbox_criterion_verdict(env: dict | None, loader_name: str,
+                               log_label: str) -> bool:
+    engine = _engine_of(env or {})
+    try:
+        from src.domains.runtime.agents.sandbox import config_sync
+        return bool(getattr(config_sync, loader_name)(engine))
+    except Exception as e:
+        log.warning(
+            "session tmpdir %s lookup failed, fail-closed to sandbox-on "
+            "(engine=%r): %s (issue #8247)", log_label, engine, e)
+        return True
+
+
+def _sandbox_on(env: dict | None = None) -> bool:
+    """Issue #8247: resolve sandbox confinement from ConfigSync, fail-closed.
+
+    Engine name missing must not short-circuit to sandbox-off: fall back to the
+    ConfigSync global default criterion (``agent_sandbox``, default ``off``).
+    Any lookup failure is treated as sandbox enabled so callers keep the
+    in-workspace confinement and never fall back outside the writable root.
+    """
+    return _sandbox_criterion_verdict(env, "sandbox_enabled_for",
+                                      "sandbox criterion")
+
+
+def _bwrap_sandbox_on(env: dict | None = None) -> bool:
+    return _sandbox_criterion_verdict(env, "bwrap_sandbox_enabled",
+                                      "bwrap sandbox")
+
+
+def _outside_workspace(path: str, workspace: str) -> bool:
+    if not path or not workspace:
+        return False
+    try:
+        if os_adapter.is_windows():
+            real_path = ntpath.normcase(ntpath.normpath(ntpath.realpath(path)))
+            real_ws = ntpath.normcase(ntpath.normpath(ntpath.realpath(workspace)))
+            sep = ntpath.sep
+        else:
+            real_path = os.path.normcase(os.path.normpath(os.path.realpath(path)))
+            real_ws = os.path.normcase(os.path.normpath(os.path.realpath(workspace)))
+            sep = os.sep
+    except Exception as e:
+        # Issue #8247: path resolution failure must not be read as "inside".
+        log.warning(
+            "session tmpdir workspace path compare failed, treating %r as outside %r: "
+            "%s (issue #8247)", path, workspace, e)
+        return True
+    real_ws = real_ws.rstrip(sep)
+    return real_path != real_ws and not real_path.startswith(real_ws + sep)
+
+
+def _sandbox_tmpfs_nonpersistent(path: str, env: dict | None = None) -> bool:
     if not path:
         return False
-    raw = (os.environ.get("GRAPE_AGENT_SANDBOX") or "").strip().lower()
-    if raw not in ("1", "true", "on", "yes"):
+    if not _bwrap_sandbox_on(env):
         return False
     try:
         real = os.path.realpath(path)
@@ -636,9 +687,13 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
     prior_nonpersist = _workspace_marked_nonpersist(ws_tmp)
     fallback_reason = ""
     probes: list[dict] = []
+    sandbox_on = _sandbox_on(env)
+    confined = bool(sandbox_on and workspace and declared)
 
     if declared and not prior_nonpersist:
-        if _sandbox_tmpfs_nonpersistent(declared):
+        if sandbox_on and _outside_workspace(declared, workspace or ""):
+            fallback_reason = _REASON_OUTSIDE_WORKSPACE
+        elif _sandbox_tmpfs_nonpersistent(declared, env):
             fallback_reason = _REASON_TMPFS
         elif _try_prepare(declared):
             # Issue #7146：可写只说明能写少量字节；接近满盘仍会中途 ENOSPC。先过剩余
@@ -679,6 +734,7 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
             workspace_probe = _space_probe(recovered, task_id=task_id, tier="workspace")
             probes.append(workspace_probe)
             if workspace_probe["ok"]:
+                _mark_workspace_nonpersist(recovered, declared)
                 env[ENV_ORIGINAL] = declared
                 return _apply_fallback(env, key, recovered, "workspace",
                                        task_id=task_id, reason=_REASON_ANCHOR_MISSING)
@@ -714,18 +770,30 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
         return _resolve_fallback(
             env, task_id, key, declared, workspace="", root=root,
             fallback_reason=workspace_probe.get("reason") or _REASON_LOW_SPACE,
-            probes=probes, mark_nonpersist=True)
+            probes=probes, mark_nonpersist=True, confined=confined)
     return _resolve_fallback(
         env, task_id, key, declared, workspace=workspace or "", root=root,
         fallback_reason=fallback_reason, probes=probes,
         mark_nonpersist=fallback_reason in (
-            "cleared-between-prepares", _REASON_TMPFS, _REASON_LOW_SPACE))
+            "cleared-between-prepares", _REASON_TMPFS, _REASON_LOW_SPACE,
+            _REASON_OUTSIDE_WORKSPACE),
+        confined=confined)
+
+
+def _confined_fallback_failure(task_id: str, key: str, declared: str, env: dict,
+                               probes: list) -> None:
+    _emit_tmpdir_event(
+        "unavailable", task_id=task_id, task_key=key, original=declared,
+        env=env, reason=FAILURE_FALLBACK_FAILED, level="error",
+        extra={"detail": "workspace .tmp unavailable; refusing fallback outside workspace under sandbox",
+               "probes": probes})
+    raise _unavailable(task_id, declared, FAILURE_FALLBACK_FAILED, probes)
 
 
 def _resolve_fallback(env: dict, task_id: str, key: str, declared: str, *,
                       workspace: str = "", root: str | None = None,
                       fallback_reason: str = "", mark_nonpersist: bool = False,
-                      probes: list | None = None) -> dict:
+                      probes: list | None = None, confined: bool = False) -> dict:
     """声明目录不可用时逐档回退：工作区 `.tmp` → worker 本地 → mktemp。
 
     每档先 `dir_writable` 探针（存在 ≠ 可写），失败结构化记 fallback failed。工作区档
@@ -733,6 +801,8 @@ def _resolve_fallback(env: dict, task_id: str, key: str, declared: str, *,
     SessionTmpdirFallbackError，绝不把死路径交给下游。
     """
     probes = list(probes or [])
+    if confined and not (declared and workspace):
+        _confined_fallback_failure(task_id, key, declared, env, probes)
     # 第二档（Issue #6017）：平台变量已注入但不可写（典型：只读卷）→ 回退到任务
     # 工作区 `.tmp`。它随 worktree 持久，保证同任务多次 bash 调用共享同一路径。
     # Issue #6285：可写但跨块被清空 / 沙箱 tmpfs 同样回退到此，并留持久标记。
@@ -768,6 +838,8 @@ def _resolve_fallback(env: dict, task_id: str, key: str, declared: str, *,
                 "fallback failed", task_id=task_id, task_key=key, original=declared,
                 new=ws_tmp, env=env, reason=FAILURE_FALLBACK_FAILED,
                 extra={"detail": "workspace .tmp not creatable/writable"})
+        if confined:
+            _confined_fallback_failure(task_id, key, declared, env, probes)
 
     local = platform_tmpdir(key, root=_worker_temp_root(root))
     if _try_prepare(local):
@@ -833,6 +905,7 @@ def verify_session_tmpdir(env: dict, *, root: str | None = None,
         return env
     expect_dir = workspace_session_tmpdir(ws, key)
     expected = _read_expect(expect_dir)
+    confined = bool(_sandbox_on(env) and ws and path)
     if not expected:
         recovered = _probe_workspace_anchor(
             env, key, path, expect_dir, task_id=key, trigger="pre-exec-verify")
@@ -844,7 +917,7 @@ def verify_session_tmpdir(env: dict, *, root: str | None = None,
                 return _resolve_fallback(
                     env, key, key, path, workspace="", root=root,
                     fallback_reason=probe.get("reason") or _REASON_LOW_SPACE,
-                    probes=[probe])
+                    probes=[probe], confined=confined)
             env[ENV_ORIGINAL] = path
             return _apply_fallback(env, key, recovered, "workspace",
                                    task_id=key, reason=_REASON_ANCHOR_MISSING)
@@ -859,7 +932,7 @@ def verify_session_tmpdir(env: dict, *, root: str | None = None,
             return _resolve_fallback(
                 env, key, key, path, workspace="", root=root,
                 fallback_reason=probe.get("reason") or _REASON_LOW_SPACE,
-                probes=[probe], mark_nonpersist=True)
+                probes=[probe], mark_nonpersist=True, confined=confined)
         _mark_workspace_nonpersist(expect_dir, path)
         env[ENV_ORIGINAL] = path
         _emit_tmpdir_event(
@@ -874,7 +947,7 @@ def verify_session_tmpdir(env: dict, *, root: str | None = None,
         extra={"detail": "declared dir cleared before execution"})
     return _resolve_fallback(
         env, key, key, path, workspace=ws, root=root,
-        fallback_reason=_REASON_CLEARED, mark_nonpersist=True)
+        fallback_reason=_REASON_CLEARED, mark_nonpersist=True, confined=confined)
 
 
 def session_tmpdir_fact_items(env: dict) -> dict:

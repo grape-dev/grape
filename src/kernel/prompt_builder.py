@@ -2178,18 +2178,34 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             _log_safe("debug", f"prompt_builder: inject runtime engine name failed: {_e}")
 
     if repo_key:
+        _issue_context_hint = ""
+        _context_issue_number = str(evt.get("issue_id") or "").strip().lstrip("#")
+        if not _context_issue_number and evt_type not in _PR_EVENT_TYPES and number:
+            _context_issue_number = str(number).strip()
+        if _context_issue_number.isdigit() and _context_issue_number != "0":
+            _unit = f"issue:{_context_issue_number}"
+            _issue_context_hint = (
+                f"\nCurrent Issue: read its summary and overview with "
+                f"`grape context read --unit-key {_unit} --view summary --json-out` and "
+                f"`grape context read --unit-key {_unit} --view overview --json-out`; "
+                f"`grape context cite --unit-key {_unit} --view summary --json-out` lists "
+                "its claims and citations."
+            )
         parts.append(
             "\n## Context Interface\n"
-            f"Repository context scope: repo:{repo_key}\n"
-            "Published context is available through the `grape context` CLI: "
-            "`grape context search --json-out` lists readable unit_key/view pairs, "
-            "`grape context read --unit-key <unit_key> --view <view> --json-out` reads one "
-            "artifact, `grape context search --q <query> --with-content --json-out` searches "
-            "content, and `grape context materialize --unit-key <unit_key> --view <view> "
-            "--content-hash <hash> --out <file>` writes raw bytes. Call "
-            "`grape context resolve --json-out` once at task start and pass "
-            "`--version <current_version>` on subsequent calls. "
-            "Context is read through the CLI, not files."
+            f"This repository's context is published in scope repo:{repo_key} and read "
+            "with the `grape context` CLI. "
+            "Run `grape context resolve --json-out` once at task start and pass "
+            "`--version <current_version>` on later calls. "
+            "Context is addressed by `unit_key` and `view` (summary, overview, source, "
+            "evidence); a unit or view that has not been published, or that the caller "
+            "may not read, returns not found — continue without it."
+            + _issue_context_hint +
+            "\nTo find related context: `grape context search --q \"<query>\" "
+            "--with-content --json-out` returns matching artifacts with their unit_key, "
+            "view and content; `grape context read` reads a specific artifact and "
+            "`grape context materialize --unit-key <unit_key> --view <view> "
+            "--content-hash <hash> --out <file>` writes raw bytes to a file."
         )
     parts.append(_build_output_contract(_rk, has_soul=bool(_soul_text)))
     if _soul_text:

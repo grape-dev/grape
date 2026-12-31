@@ -209,6 +209,16 @@ class TestAishellDshModel:
         monkeypatch.setenv("AISHELL_HOME", str(home))
         assert _aishell_dsh_model() == ""
 
+    def test_multiple_profiles_degrade_to_unknown(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine.engine_model import _aishell_dsh_model
+
+        acp = tmp_path / "aishell" / "profiles" / "acp"
+        acp.mkdir(parents=True)
+        (acp / "a.patch.yml").write_text(self._PROFILE, encoding="utf-8")
+        (acp / "b.patch.yml").write_text(self._PROFILE, encoding="utf-8")
+        monkeypatch.setenv("AISHELL_HOME", str(tmp_path / "aishell"))
+        assert _aishell_dsh_model() == ""
+
 
 class TestRegisterWithModel:
     def test_register_persists_model(self, client):
@@ -1031,16 +1041,19 @@ class TestDshAtomcodeModelProbe:
         ]), encoding="utf-8")
         assert em._dsh_model() == "glm-5.3"
 
-    def test_dsh_latest_profile_wins(self, tmp_path, monkeypatch):
+    def test_dsh_multi_profile_returns_unknown(self, tmp_path, monkeypatch):
+        """Issue #7820：多 Profile 并存时目录名不代表本次会话实际使用的 profile，
+        按目录名倒序取一份会把另一 Profile 的模型冒充成本次默认（web022 盖过 headless）。"""
         import yaml
         from src.domains.runtime.engine import engine_model as em
         monkeypatch.setenv("DSH_HOME", str(tmp_path))
-        for name, model in (("a", "old-model"), ("b", "new-model")):
+        for name, model in (("headless", "deepseek-v4.1-flash-1214"),
+                            ("web022", "deepseek-v4.1-flash-1017")):
             d = tmp_path / "profiles" / name
             d.mkdir(parents=True)
             (d / "cordis.patch.yml").write_text(yaml.safe_dump(
                 [{"id": "agent-default-model", "config": {"model": model}}]), encoding="utf-8")
-        assert em._dsh_model() == "new-model"
+        assert em._dsh_model() == ""
 
     def test_dsh_without_profile_empty(self, tmp_path, monkeypatch):
         from src.domains.runtime.engine import engine_model as em

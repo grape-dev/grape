@@ -1405,7 +1405,7 @@ def update_github_oauth_config(body: GitHubOAuthConfig, user: dict = Depends(req
 
 RTRange = Literal["", "all", "repo", "user"]
 
-@router.get("/agent-runtimes", operation_id="settings_agent_runtimes", summary="List agent runtimes", description="Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.")
+@router.get("/agent-runtimes", operation_id="settings_agent_runtimes", summary="List agent runtimes", description="Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422. Issue #8165: scope param accepts empty/all (all visible rows), local, global, repo, user; unknown scope values are rejected with 422; the response carries coverage stats (visible_total, matched_total, filtered_out and per-scope hit counts) so callers can verify no rows were silently dropped.")
 def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin), page: int = 1, page_size: int = 0,
                        scope: str = "", repo: str = "", range: RTRange = "",
                        q: str = "", type: str = "", scene: str = "", tag: str = "",
@@ -1462,6 +1462,8 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
 
     uid = str(user.get("id") or "")
     uname = user.get("username") or ""
+    _range_filter = _normalize_rt_range(range)
+    _scope_filter = _normalize_rt_scope(scope)
     user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else []) if r.get("is_join")}
 
     _tag_perm_org_role: dict = {}
@@ -1732,27 +1734,28 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
                                          valid_users, _devices_cached, now,
                                          include_archived=bool(include_archived))
 
-    if range:
+    _pre_scope_counts = _rt_scope_counts(
+        _dedupe_runtime_rows(visible_runtimes, now), _rt_row_scope_key)
+
+    if _range_filter:
         visible_runtimes = [rt for rt in visible_runtimes
                             if _rt_in_range(rt.get("scope") or "global", rt.get("owner") or "",
-                                            bool(rt.get("is_local")), range, uname,
+                                            bool(rt.get("is_local")), _range_filter, uname,
                                             local_owner=rt.get("owner_id") or "")]
         devices = [d for d in devices
                    if _rt_in_range(d.get("scope") or "global", d.get("owner") or "",
-                                   (d.get("credential_id") or 0) == 0, range, uname,
+                                   (d.get("credential_id") or 0) == 0, _range_filter, uname,
                                    local_owner=d.get("local_owner_id") or "")]
 
-    if scope:
-        if scope == "local":
-            visible_runtimes = [rt for rt in visible_runtimes if rt.get("is_local")]
-        else:
-            visible_runtimes = [rt for rt in visible_runtimes
-                                if (rt.get("scope") or "global") == scope]
+    if _scope_filter:
+        visible_runtimes = [rt for rt in visible_runtimes
+                            if _rt_in_scope(rt.get("scope") or "global",
+                                            bool(rt.get("is_local")), _scope_filter)]
+        devices = [d for d in devices
+                   if _rt_in_scope(d.get("scope") or "global",
+                                   (d.get("credential_id") or 0) == 0, _scope_filter)]
 
-    _avail_scopes = list(set(
-        ("local" if rt.get("is_local") else (rt.get("scope") or "global"))
-        for rt in visible_runtimes
-    ))
+    _avail_scopes = list(set(_rt_row_scope_key(rt) for rt in visible_runtimes))
 
     _avail_types = list(set(_engine_type_of(rt) for rt in visible_runtimes if _engine_type_of(rt)))
     _avail_scenes = sorted({s for rt in visible_runtimes for s in (rt.get("scene_tags") or []) if s})
@@ -1802,6 +1805,8 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
 
     visible_runtimes = _dedupe_runtime_rows(visible_runtimes, now)
     health_stats = _health_stats(visible_runtimes)
+    coverage = _rt_coverage(_pre_scope_counts, visible_runtimes, _rt_row_scope_key,
+                            _range_filter, _scope_filter)
 
     for rt in visible_runtimes:
         rt["page_type"] = _engine_type_of(rt)
@@ -1834,6 +1839,7 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
                 "facets": facets, "health_stats": health_stats,
+                "coverage": coverage,
                 "dedupe_scope": "display_only", "display_only": True,
                 "archive_policy": archive_policy, "archived_total": archived_total,
                 "needs_reissue": needs_reissue}
@@ -1842,6 +1848,7 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
             "facets": facets, "health_stats": health_stats,
+            "coverage": coverage,
             "dedupe_scope": "display_only", "display_only": True,
             "archive_policy": archive_policy, "archived_total": archived_total,
             "needs_reissue": needs_reissue}
@@ -2048,7 +2055,7 @@ def _make_visible_credential_fn(uname: str, user_repos: set, repo_filter: str = 
 def _rt_in_range(scope: str, owner: str, is_local: bool, rt_range: str, uname: str,
                  local_owner: str = "") -> bool:
     _r = (rt_range or "").strip().lower()
-    if not _r or _r in ("all", "global"):
+    if not _r or _r == "all":
         return True
     if _r == "repo":
         return (scope or "global") == "repo"
@@ -2056,7 +2063,73 @@ def _rt_in_range(scope: str, owner: str, is_local: bool, rt_range: str, uname: s
         if is_local:
             return (local_owner or "").strip() == uname
         return (owner or "") == uname and (scope or "global") == "user"
-    return True
+    return False
+
+
+_RT_RANGES = ("", "all", "repo", "user")
+_RT_SCOPES = ("local", "global", "repo", "user")
+
+
+def _normalize_rt_range(rt_range: str) -> str:
+    value = (rt_range or "").strip().lower()
+    if value not in _RT_RANGES:
+        raise HTTPException(status_code=422, detail=f"invalid range value: {rt_range}")
+    return value
+
+
+def _normalize_rt_scope(scope: str) -> str:
+    value = (scope or "").strip().lower()
+    if not value or value == "all":
+        return ""
+    if value not in _RT_SCOPES:
+        raise HTTPException(status_code=422, detail=f"invalid scope value: {scope}")
+    return value
+
+
+def _rt_scope_key(scope: str, is_local: bool) -> str:
+    if is_local:
+        return "local"
+    return (scope or "global") or "global"
+
+
+def _rt_row_scope_key(rt: dict) -> str:
+    return _rt_scope_key(rt.get("scope") or "global", bool(rt.get("is_local")))
+
+
+def _rt_device_scope_key(device: dict) -> str:
+    return _rt_scope_key(device.get("scope") or "global",
+                         (device.get("credential_id") or 0) == 0)
+
+
+def _rt_in_scope(scope: str, is_local: bool, requested: str) -> bool:
+    req = (requested or "").strip().lower()
+    if not req or req == "all":
+        return True
+    return _rt_scope_key(scope, is_local) == req
+
+
+def _rt_scope_counts(rows: list, key_fn) -> dict:
+    counts = {key: 0 for key in _RT_SCOPES}
+    for row in rows:
+        key = key_fn(row)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _rt_coverage(pre_counts: dict, post_rows: list, key_fn, range_value: str,
+                 scope_value: str) -> dict:
+    post_counts = _rt_scope_counts(post_rows, key_fn)
+    visible_total = sum(pre_counts.values())
+    matched_total = sum(post_counts.values())
+    return {
+        "range": range_value or "all",
+        "scope": scope_value or "all",
+        "visible_total": visible_total,
+        "matched_total": matched_total,
+        "filtered_out": visible_total - matched_total,
+        "by_scope": pre_counts,
+        "matched_by_scope": post_counts,
+    }
 
 def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_users: set,
                            local_runtimes: list, now: float,
@@ -2261,7 +2334,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
 
     return _merge_device_rows(devices, now)
 
-@router.get("/runtime-devices", operation_id="settings_runtime_devices", summary="List runtime devices (paginated)", description="Lists devices grouped by credential_id with hosted engines. Supports pagination via page/page_size and filtering via scope/type/q. total reflects the filtered count so the footer pager stays consistent with the displayed list (Issue #245). Issue #277: repo param filters repo-scoped devices to only the current repo. Issue #473: range param narrows the viewing scope - empty/all (default), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.")
+@router.get("/runtime-devices", operation_id="settings_runtime_devices", summary="List runtime devices (paginated)", description="Lists devices grouped by credential_id with hosted engines. Supports pagination via page/page_size and filtering via scope/type/q. total reflects the filtered count so the footer pager stays consistent with the displayed list (Issue #245). Issue #277: repo param filters repo-scoped devices to only the current repo. Issue #473: range param narrows the viewing scope - empty/all (default), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422. Issue #8165: scope param accepts empty/all (all visible rows), local, global, repo, user; unknown scope values are rejected with 422; the response carries coverage stats (visible_total, matched_total, filtered_out and per-scope hit counts).")
 def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1, page_size: int = 20,
                         scope: str = "", type: str = "", q: str = "", repo: str = "",
                         range: RTRange = "", sandbox_type: str = "", include_archived: int = 0):
@@ -2271,6 +2344,8 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
 
     uid = str(user.get("id") or "")
     uname = user.get("username") or ""
+    _range_filter = _normalize_rt_range(range)
+    _scope_filter = _normalize_rt_scope(scope)
     user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else []) if r.get("is_join")}
     now = _time.time()
 
@@ -2314,10 +2389,9 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
                                      valid_users, _local_runtimes, now,
                                      include_archived=bool(include_archived))
 
-    _avail_scopes = list(set(
-        ("local" if d.get("credential_id") == 0 else (d.get("scope") or "global"))
-        for d in devices
-    ))
+    _pre_scope_counts = _rt_scope_counts(devices, _rt_device_scope_key)
+
+    _avail_scopes = list(set(_rt_device_scope_key(d) for d in devices))
     _dev_type_engines = None
     from src.domains.runtime.engine.descriptor import get_registry as _get_engine_registry
     _dev_type_engines = _get_engine_registry().device_type_engines()
@@ -2325,10 +2399,10 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         _t for d in devices for _t in _device_engine_types(d, _dev_type_engines)
     ))
 
-    if range:
+    if _range_filter:
         devices = [d for d in devices
                    if _rt_in_range(d.get("scope") or "global", d.get("owner") or "",
-                                   (d.get("credential_id") or 0) == 0, range, uname,
+                                   (d.get("credential_id") or 0) == 0, _range_filter, uname,
                                    local_owner=d.get("local_owner_id") or "")]
 
     if q:
@@ -2339,10 +2413,10 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
             " ".join((r.get("name") or "") for r in d.get("runtimes", []))
         ]).lower()]
 
-    if scope:
-        devices = [d for d in devices if (
-            ("local" if d.get("credential_id") == 0 else (d.get("scope") or "global")) == scope
-        )]
+    if _scope_filter:
+        devices = [d for d in devices
+                   if _rt_in_scope(d.get("scope") or "global",
+                                   (d.get("credential_id") or 0) == 0, _scope_filter)]
 
     facets = {
         "types": sorted({t for d in devices for t in _device_engine_types(d, _dev_type_engines) if t}),
@@ -2370,6 +2444,8 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
 
     total = len(devices)
     health_stats = _health_stats(devices)
+    coverage = _rt_coverage(_pre_scope_counts, devices, _rt_device_scope_key,
+                            _range_filter, _scope_filter)
     archive_policy = _archive_policy()
     if page_size and page_size > 0:
         _page = max(page, 1)
@@ -2377,13 +2453,13 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         paged_devices = devices[_offset:_offset + page_size]
         return {"devices": paged_devices, "total": total, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
-                "facets": facets, "health_stats": health_stats,
+                "facets": facets, "health_stats": health_stats, "coverage": coverage,
                 "dedupe_scope": "display_only", "display_only": True,
                 "archive_policy": archive_policy,
                 "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
     return {"devices": devices, "total": total,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
-            "facets": facets, "health_stats": health_stats,
+            "facets": facets, "health_stats": health_stats, "coverage": coverage,
             "dedupe_scope": "display_only", "display_only": True,
             "archive_policy": archive_policy,
             "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
@@ -5761,18 +5837,17 @@ def list_repo_llm_credentials(repo_key: str = "", user: dict = Depends(require_n
 
 
 
-def _settings_write_error_response(request: Request, exc: BaseException, *, default_message: str,
-                                    status_code: int = 500) -> HTTPException:
-    """settings 域写路径异常按类型映射为结构化错误体，并就地落 log_api_error 的 ERROR 日志。
+def _settings_write_error_response(request: Request, exc: BaseException, *, default_message: str) -> HTTPException:
+    """settings 域写路径异常按类型映射为结构化错误体，由全局异常处理器统一记录 ERROR 日志。
 
     ``EncryptionKeyUnavailable`` 属服务端配置缺失（配置后即恢复），映射 503 + Retry-After；
-    其余异常映射 5xx，响应只带 error_code 与通用 message，异常原文仅进服务端日志。
+    其余异常映射 500，响应只带稳定 error_code 与通用 message，异常原文仅进服务端日志。
     """
-    from src.api.exception_handlers import log_api_error, _retry_after_s
+    from src.api.exception_handlers import request_id, retry_after_s
     from src.kernel.crypto import EncryptionKeyUnavailable
-    rid = log_api_error(request, exc)
+    rid = request_id(request)
     if isinstance(exc, EncryptionKeyUnavailable):
-        retry_after = _retry_after_s()
+        retry_after = retry_after_s()
         return HTTPException(status_code=503, headers={"Retry-After": str(retry_after)}, detail={
             "code": 503,
             "error_code": "ENCRYPTION_KEY_UNAVAILABLE",
@@ -5781,9 +5856,9 @@ def _settings_write_error_response(request: Request, exc: BaseException, *, defa
             "message": "LLM 凭据加密密钥未配置（GRAPE_DB_ENCRYPTION_KEY 环境变量或 "
                        "configs/crypto.json），无法保存凭据；请配置后重试。"
         })
-    return HTTPException(status_code=status_code, detail={
-        "code": status_code,
-        "error_code": type(exc).__name__,
+    return HTTPException(status_code=500, detail={
+        "code": 500,
+        "error_code": "SETTINGS_WRITE_FAILED",
         "request_id": rid,
         "message": default_message,
     })

@@ -1,6 +1,7 @@
 
 import json
 import os
+import re
 import asyncio
 import logging
 import tempfile
@@ -15,6 +16,9 @@ from src.domains.runtime.engine.skill_materialize import (
     parse_skill_md_references_text,
     read_skill_version_text,
     repull_registered_skill,
+    resolve_materialized_dir,
+    resolve_skill_tier,
+    rewrite_prompt_skill_layout,
     skill_entry_text_readable,
     skill_fallback_notice_text,
     skill_recovery_hint_text,
@@ -25,6 +29,10 @@ from src.domains.runtime.engine.skill_materialize import (
 from .skill_dir_guard import _DEFAULT_PROBE, resolve_skill_dir, verify_materialized_dir
 
 log = logging.getLogger(__name__)
+
+
+_SKILL_FILE_LINE_RE = re.compile(
+    r"(Skill (?:file|文件)\s*[:：]\s*)(\S+?)/SKILL\.md")
 
 
 def _is_entry_rel(rel: str) -> bool:
@@ -59,6 +67,10 @@ class SkillMaterializer:
         # 落盘裁决结果缓存（Issue #7035）：写入端与 {{SKILL_DIR}} 替换端必须同值，
         # 且一次任务内只探测一次 git。
         self._skill_dir = None
+        self._task_scope = ""
+        self._task_owner = ""
+        self._prompt_skill_name = ""
+        self._active_subdirs: dict = {}
 
     async def _progress(self, stage: str, detail: str = "") -> None:
         if not self._progress_cb:
@@ -68,9 +80,64 @@ class SkillMaterializer:
         except Exception:
             pass
 
+    @staticmethod
+    def _resolve_task_tier(task: dict) -> tuple:
+        _cached = (task or {}).get("_skill_tier")
+        if isinstance(_cached, dict) and "scope" in _cached:
+            return str(_cached.get("scope") or ""), str(_cached.get("owner_id") or "")
+        _scope = str(task.get("skill_scope") or task.get("scope") or "")
+        _owner = str(task.get("skill_owner") or task.get("owner_id") or "")
+        _sid = int(task.get("skill_id") or 0)
+        if _sid:
+            _row = resolve_skill_tier(_sid)
+            _scope = str(_row.get("scope") or _scope)
+            _owner = str(_row.get("owner_id") or _owner)
+        task["_skill_tier"] = {
+            "scope": _scope, "owner_id": _owner,
+            "skill_path": str(task.get("skill_path") or ""),
+        }
+        return _scope, _owner
+
+    def _subdir_for(self, skill_name: str, scope: str | None = None,
+                    owner: str | None = None) -> str:
+        _safe = _normalize_rel_path(skill_name)
+        _cached = self._active_subdirs.get(_safe)
+        if _cached:
+            return _cached
+        _scope = self._task_scope if scope is None else scope
+        _owner = self._task_owner if owner is None else owner
+        if not _scope:
+            return _safe
+        return os.path.basename(resolve_materialized_dir(
+            self._skill_target_dir(), _safe, _scope, _owner, for_write=True))
+
+    def _settle_uploaded_subdir(self, skill_name: str) -> str:
+        _safe = _normalize_rel_path(skill_name)
+        _desired = self._subdir_for(_safe)
+        if _desired == _safe:
+            return _safe
+        if not callable(getattr(self._sink, "read_file", None)):
+            self._active_subdirs[_safe] = _safe
+            return _safe
+        for _cand in (_desired, _safe):
+            _path = os.path.join(self._skill_target_dir(), _cand, SKILL_MD_FILENAME)
+            try:
+                _text = self._sink.read_file(_path)
+            except Exception as e:
+                log.warning(f"{self._log_tag}read back candidate {_path} for "
+                            f"skill '{skill_name}' failed: {e}")
+                continue
+            if _text is not None and skill_entry_text_readable(_text):
+                self._active_subdirs[_safe] = _cand
+                return _cand
+        return _desired
+
     async def materialize(self, task: dict, prompt: str) -> str:
         _skill_obs_url = self._env.get("SKILL_OBS_URL", "")
         _skill_name = str(task.get("skill") or "").strip()
+        self._task_scope, self._task_owner = self._resolve_task_tier(task)
+        self._prompt_skill_name = _skill_name
+        self._active_subdirs = {}
         _skill_id = int(task.get("skill_id") or 0)
         _skills, _ref_keys = self._split_skill_files(task.get("skill_files", ""))
         # 落盘裁决含只读 git 子进程，入口无条件在线程池预热并缓存（Issue #7035）：
@@ -98,6 +165,12 @@ class SkillMaterializer:
         if _skill_obs_url:
             try:
                 await asyncio.to_thread(self._sink.upload_skill, _skill_obs_url)
+                for _ename in self._skill_names(task, _skills, _ref_keys):
+                    try:
+                        await asyncio.to_thread(self._settle_uploaded_subdir, _ename)
+                    except ValueError as e:
+                        log.warning(f"{self._log_tag}skip settling skill '{_ename}': {e}")
+                        continue
                 _unreadable = await asyncio.to_thread(
                     self._unreadable_entries,
                     self._skill_names(task, _skills, _ref_keys))
@@ -213,13 +286,16 @@ class SkillMaterializer:
                 f"for: {', '.join(names)}")
 
     def _entry_readable(self, skill_name: str) -> bool:
-        """读回已落盘的 SKILL.md 判内容；不可读回按不可验证处理（fail-closed）。"""
         _read = getattr(self._sink, "read_file", None)
         if not callable(_read):
             log.warning(f"{self._log_tag}sink lacks read_file; cannot verify "
                         f"{skill_name}/{SKILL_MD_FILENAME}")
             return False
-        _path = f"{self._skill_target_dir()}/{skill_name}/{SKILL_MD_FILENAME}"
+        try:
+            _subdir = self._subdir_for(skill_name)
+        except ValueError:
+            return False
+        _path = os.path.join(self._skill_target_dir(), _subdir, SKILL_MD_FILENAME)
         try:
             _text = _read(_path)
         except Exception as e:
@@ -236,6 +312,7 @@ class SkillMaterializer:
     def _registry_repull_evidence(self, task: dict) -> tuple:
         _skill_id = int(task.get("skill_id") or 0)
         _scope = str(task.get("skill_scope") or task.get("scope") or "")
+        _owner = str(task.get("skill_owner") or task.get("owner_id") or "")
         _obs_key = ""
         try:
             _parsed = json.loads(task.get("skill_files") or "{}")
@@ -264,6 +341,7 @@ class SkillMaterializer:
                 _sk = get_skill_by_id(_skill_id) or {}
                 if _sk:
                     _scope = str(_sk.get("scope") or _scope)
+                    _owner = str(_sk.get("owner_id") or _owner)
                     _key = str(_sk.get("file_path") or "")
                     if _key:
                         _zip_key = _key
@@ -276,30 +354,39 @@ class SkillMaterializer:
         if _zip_key:
             from src.domains.runtime.storage import get_skill_zip_bytes
             _fetch_zip = lambda: get_skill_zip_bytes(_zip_key)
-        return _skill_id, _scope, _fetch_zip, _source_dir
+        return _skill_id, _scope, _owner, _fetch_zip, _source_dir
 
     async def _repull_registered_skill(self, task: dict) -> bool:
         _name = str(task.get("skill") or "").strip()
         if not _name:
             return False
         try:
-            _sid, _scope, _fetch_zip, _source_dir = self._registry_repull_evidence(task)
+            _sid, _scope, _owner, _fetch_zip, _source_dir = \
+                self._registry_repull_evidence(task)
         except Exception as e:
             log.warning(f"{self._log_tag}skill re-pull evidence resolve failed: {e}")
             return False
         if not (_sid or _scope or _fetch_zip or _source_dir):
             log.warning(f"{self._log_tag}skill re-pull skipped: no registry source for '{_name}'")
             return False
+        _skill_dir = self._skill_target_dir()
+        try:
+            _dst_subdir = self._subdir_for(_name, _scope, _owner)
+        except ValueError:
+            return False
         with tempfile.TemporaryDirectory(prefix="grape-skill-repull-") as _tmp:
             _out = await asyncio.to_thread(
                 repull_registered_skill, _tmp, _name,
-                skill_id=_sid, scope=_scope, fetch_zip=_fetch_zip,
-                source_dir=_source_dir, stage="cloud_sandbox")
+                skill_id=_sid, scope=_scope, owner_id=_owner,
+                fetch_zip=_fetch_zip, source_dir=_source_dir,
+                stage="cloud_sandbox")
             if _out.get("status") != "ok":
                 log.warning(f"{self._log_tag}skill re-pull failed for '{_name}': "
                             f"status={_out.get('status')} detail={(_out.get('detail') or '-')[:200]}")
                 return False
-            _root = os.path.join(_tmp, _name)
+            _root = (_out.get("skill_dir")
+                     or resolve_materialized_dir(_tmp, _name, _scope, _owner,
+                                                 for_write=True))
             _entries = []
             for _dirpath, _dirnames, _filenames in os.walk(_root):
                 _dirnames.sort()
@@ -319,10 +406,10 @@ class SkillMaterializer:
             if not _entries:
                 log.warning(f"{self._log_tag}skill re-pull produced no files for '{_name}'")
                 return False
-            _skill_dir = self._skill_target_dir()
             for _rel, _content in _entries:
                 await asyncio.to_thread(
-                    self._sink.write_file, _skill_dir, f"{_name}/{_rel}", _content)
+                    self._sink.write_file, _skill_dir, f"{_dst_subdir}/{_rel}", _content)
+            self._active_subdirs[_normalize_rel_path(_name)] = _dst_subdir
         _unreadable = await asyncio.to_thread(self._unreadable_entries, [_name])
         if _unreadable:
             log.warning(f"{self._log_tag}{self._empty_entry_reason('re-pull', _unreadable)}")
@@ -368,6 +455,7 @@ class SkillMaterializer:
         for _name, files in skills.items():
             try:
                 _safe_name = _normalize_rel_path(_name)
+                _subdir = self._subdir_for(_safe_name)
             except ValueError as e:
                 _failures.append(str(e))
                 continue
@@ -379,35 +467,35 @@ class SkillMaterializer:
                     _entry = _text
                     continue
                 _body.append((rel, _text))
-            _landed, _skill_failed = await self._write_entries(_skill_dir, _safe_name, _body)
+            _landed, _skill_failed = await self._write_entries(_skill_dir, _subdir, _body)
             _written.setdefault(_safe_name, []).extend(_landed)
             _failures.extend(_skill_failed)
             if _entry:
                 try:
-                    await self._write_entry(_skill_dir, _safe_name, SKILL_MD_FILENAME, _entry)
+                    await self._write_entry(_skill_dir, _subdir, SKILL_MD_FILENAME, _entry)
                     _written[_safe_name].append(SKILL_MD_FILENAME)
                 except Exception as e:
                     _failures.append(f"{_name}/{SKILL_MD_FILENAME}: {e}")
         return {n: rels for n, rels in _written.items() if rels}, _failures
 
-    async def _write_entries(self, skill_dir: str, safe_name: str,
+    async def _write_entries(self, skill_dir: str, subdir: str,
                              entries: list) -> tuple[list, list]:
         _landed: list = []
         _failures: list = []
         for rel, content in entries:
             try:
-                await self._write_entry(skill_dir, safe_name, rel, content)
+                await self._write_entry(skill_dir, subdir, rel, content)
                 _landed.append(_normalize_rel_path(rel))
             except Exception as e:
-                _failures.append(f"{safe_name}/{rel}: {e}")
+                _failures.append(f"{subdir}/{rel}: {e}")
         return _landed, _failures
 
-    async def _write_entry(self, skill_dir: str, safe_name: str, rel: str,
+    async def _write_entry(self, skill_dir: str, subdir: str, rel: str,
                            content: str) -> None:
         _safe_rel = _normalize_rel_path(rel)
         _text = strip_utf8_bom_text(content if isinstance(content, str) else str(content))
         await asyncio.to_thread(
-            self._sink.write_file, skill_dir, f"{safe_name}/{_safe_rel}", _text)
+            self._sink.write_file, skill_dir, f"{subdir}/{_safe_rel}", _text)
 
     @staticmethod
     def _missing_references(skills: dict, written: dict) -> dict:
@@ -506,6 +594,7 @@ class SkillMaterializer:
         for _name in dict.fromkeys([n for n in [*skill_names, _bound] if n]):
             try:
                 _safe_name = _normalize_rel_path(_name)
+                _subdir = self._subdir_for(_safe_name)
             except ValueError:
                 continue
             if _safe_name in _settled:
@@ -513,10 +602,11 @@ class SkillMaterializer:
             try:
                 await asyncio.to_thread(
                     self._sink.write_file, _skill_dir,
-                    f"{_safe_name}/{FALLBACK_FILENAME}",
+                    f"{_subdir}/{FALLBACK_FILENAME}",
                     skill_fallback_notice_text(
                         _name, reason, "sandbox_materialize", _skill_dir,
-                        skill_id=skill_id, version=version, missing=_missing))
+                        skill_id=skill_id, version=version, missing=_missing,
+                        dst=os.path.join(_skill_dir, _subdir)))
                 _marked.append(_safe_name)
             except Exception as e:
                 log.warning(f"{self._log_tag}fallback notice write failed for {_name}: {e}")
@@ -524,15 +614,24 @@ class SkillMaterializer:
                                       "skill_dir": _skill_dir,
                                       "skill_id": int(skill_id or task.get("skill_id") or 0),
                                       "version": version, "missing": _missing}
+        _notice_dst = ""
+        _notice_name = _bound or (_marked[0] if _marked else "")
+        if _notice_name:
+            try:
+                _notice_dst = os.path.join(
+                    _skill_dir, self._subdir_for(_notice_name))
+            except ValueError:
+                _notice_dst = ""
         return self._replace_skill_dir(prompt) + self._degrade_notice(
             _skill_dir, reason, _marked, _settled, set((missing_refs or {})),
-            skill_name=_bound, skill_id=skill_id, version=version)
+            skill_name=_bound, skill_id=skill_id, version=version,
+            dst=_notice_dst)
 
     @staticmethod
     def _degrade_notice(skill_dir: str, reason: str, fallback_written: list,
                         entry_landed: set, refs_missing: set,
                         skill_name: str = "", *, skill_id: int = 0,
-                        version: str = "") -> str:
+                        version: str = "", dst: str = "") -> str:
         _states = []
         if fallback_written:
             _states.append(
@@ -564,9 +663,19 @@ class SkillMaterializer:
                          f"(`grape skills detail --skill_id {int(skill_id)} --json-out`) "
                          f"or resolve it by name (`grape skills search --q <skill> --json-out`) "
                          f"before proceeding. ")
+        _hint = ""
+        if dst:
+            _hint = skill_recovery_hint_text(_name, skill_dir, dst=dst)
+        else:
+            try:
+                _dst = os.path.join(skill_dir, _normalize_rel_path(_name))
+            except ValueError:
+                _dst = ""
+            if _dst:
+                _hint = skill_recovery_hint_text(_name, skill_dir, dst=_dst)
         return (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
                 f"{_id_text} (degraded): {reason}. {' '.join(_states)} {_guidance}"
-                f"{skill_recovery_hint_text(_name, skill_dir)}")
+                f"{_hint}")
 
     def _skill_target_dir(self) -> str:
         if self._skill_dir is None:
@@ -620,4 +729,22 @@ class SkillMaterializer:
 
     def _replace_skill_dir(self, prompt: str) -> str:
         _skill_dir = self._skill_target_dir()
-        return prompt.replace("{{SKILL_DIR}}", _skill_dir)
+        out = prompt.replace("{{SKILL_DIR}}", _skill_dir)
+        _name = (self._prompt_skill_name or "").strip()
+        if not _name:
+            return out
+        try:
+            _subdir = self._subdir_for(_name)
+        except ValueError:
+            return out
+        if not _subdir or _subdir == _name:
+            return out
+        out = rewrite_prompt_skill_layout(out, _name, _subdir)
+        _name_dir = os.path.join(_skill_dir, _name)
+        _sub_dir = os.path.join(_skill_dir, _subdir)
+
+        def _repl(m):
+            if (m.group(2) or "") != _name_dir:
+                return m.group(0)
+            return f"{m.group(1)}{_sub_dir}/SKILL.md"
+        return _SKILL_FILE_LINE_RE.sub(_repl, out)

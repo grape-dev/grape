@@ -18,6 +18,8 @@ BRANCH = "feat/issue-7422"
 def _reset_lock_store(monkeypatch, tmp_path):
     monkeypatch.setenv(lock_store.LOCK_STORE_PATH_ENV, str(tmp_path / "guard-locks.db"))
     lock_store.reset_degraded_state()
+    monkeypatch.setattr(bg, "check_pushed_head_ref", lambda *a, **k: {
+        "checked": False, "ok": True, "reason": "no_marker", "head_ref": ""})
     yield
     lock_store.reset_degraded_state()
 
@@ -363,8 +365,7 @@ def test_lease_readonly_cause_not_masked_by_generic_reason_in_alert(
     assert lease["readonly_reason"] == expected_cause
     assert expected_repair_marker in lease["repair_action"]
 
-    bg._lock_store_alert_emitted = False
-    bg._emit_lock_store_degraded_alert(
+    bg._lock_store_readonly_decision(
         REPO_KEY, BRANCH, lease.get("reason", ""),
         lease.get("exception_type", ""),
         diagnostics=bg._lease_lock_store_diagnostics(lease))
@@ -376,8 +377,7 @@ def test_lease_readonly_cause_not_masked_by_generic_reason_in_alert(
     assert detail["repair_action"] == lease["repair_action"]
     assert detail["lock_store_path"] == str(store_path)
 
-    bg._lock_store_alert_emitted = False
-    bg._emit_lock_store_degraded_alert(
+    bg._lock_store_readonly_decision(
         REPO_KEY, BRANCH, lease.get("reason", ""),
         lease.get("exception_type", ""))
     err2 = capsys.readouterr().err

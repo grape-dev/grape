@@ -2,8 +2,15 @@ import inspect
 import os
 import stat
 
+import pytest
+
 from src.domains.runtime.engine import session_tmpdir as st
 from src.domains.runtime.engine.delivery_verify import _filter_platform_artifacts
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_off(monkeypatch):
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
 
 
 def _declared_readonly(monkeypatch, readonly_root):

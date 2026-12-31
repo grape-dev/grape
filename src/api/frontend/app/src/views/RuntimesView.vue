@@ -1915,6 +1915,12 @@ import {
   schemaFieldPlaceholder as resolveFieldPlaceholder,
   schemaGroupTitle as resolveGroupTitle,
 } from '../composables/adminPlatformFields.js'
+import {
+  resolveRuntimesInitialTab,
+  applyRuntimesTabHistory,
+} from './runtime-tab-url.js'
+
+const props = defineProps({ initialTab: { type: String, default: '' } })
 
 const G = globalThis
 const showSunsetBanner = Date.now() < Date.parse('2026-12-31T00:00:00+08:00')
@@ -1999,7 +2005,10 @@ const _UI = uiConfig()
 const PAGE_SIZE_OPTIONS = _UI.pageSizes
 
 // ═══ 状态 ═══
-const tab = ref('engines')
+const initialRuntimesTab = resolveRuntimesInitialTab(
+  props.initialTab, G.window.location.hash,
+)
+const tab = ref(initialRuntimesTab)
 const loaded = ref(false)
 const loadError = ref('')
 const runtimes = ref([])
@@ -2520,9 +2529,13 @@ function ensureSceneTags(cb) {
 }
 
 // ═══ 筛选/分页 ═══
+function syncTabUrl(t, mode) {
+  applyRuntimesTabHistory(G.window && G.window.history, t, mode)
+}
 function switchTab(t) {
   if (tab.value === t) return
   tab.value = t
+  syncTabUrl(t, 'push')
   sceneDropdown.value = false
   tagDropdown.value = false
   if (t === 'workers') loadRuntimeDevices()
@@ -4191,8 +4204,10 @@ onMounted(function () {
   } catch (e) {
     grapeUsername = ''
   }
+  syncTabUrl(tab.value, 'replace')
   // Engines 端 avail_scopes 从返回数据取
-  loadRuntimesData()
+  if (tab.value === 'workers') loadRuntimeDevices()
+  else loadRuntimesData()
   // Issue #6713：探测可用仓库，决定 repo scope 是否可选。
   loadRepoAvailability()
   // 异步拉一次 scene-tags（与老代码一致：先渲染骨架再补 display_name）

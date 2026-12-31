@@ -2434,6 +2434,25 @@ register_migration(
 )
 
 
+def _fn_repo_platforms_webhook_secret_columns() -> None:
+    from src.kernel.session_manager import db as _c_db, db_lock as _c_lock
+    with _c_lock:
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms",
+                       "webhook_secret_mode", "TEXT DEFAULT ''")
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms",
+                       "webhook_path_b", "INTEGER DEFAULT 0")
+        _c_db.commit()
+
+
+register_migration(
+    version="202612310001",
+    name="repo-platforms-webhook-secret-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_repo_platforms_webhook_secret_columns,
+)
+
+
 def _fn_repo_platforms_create_repo_options() -> None:
     from src.kernel.session_manager import db as _c_db, db_lock as _c_lock
     with _c_lock:

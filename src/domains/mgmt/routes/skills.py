@@ -1029,6 +1029,21 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
         s["readable"] = readable
         s["access"] = access
 
+    # Issue #6837：同名跨档显式标记。列表对同名（skill_name）出现在不同 (scope, owner_id)
+    # 的多档给出 name_collisions，作为列表 API 的增量输出字段（当前仅 API 输出，
+    # 前端消费未纳入本次范围），不再只在选择时可见。
+    # 输出只回 `{skill_id, scope}`：owner_id 仅供读授权内部判定（见 access_inputs 口径），
+    # 不进响应体（Issue #4018）。
+    _collision_groups: dict[str, list] = {}
+    for s, (sid, sc, _ow) in zip(skills, access_inputs):
+        _collision_groups.setdefault(s["name"], []).append(
+            {"skill_id": int(sid), "scope": sc})
+    for s in skills:
+        _group = _collision_groups.get(s["name"]) or []
+        if len(_group) > 1:
+            s["name_collisions"] = [
+                g for g in _group if int(g["skill_id"]) != int(s["id"])]
+
     # 批量查 liked_by_me
     liked_map = batch_skill_liked(str(user.get("id") or ""), skill_ids) if skill_ids else {}
     # 批量查使用统计（按本页 skill_ids 过滤）
@@ -2459,7 +2474,7 @@ def convert_skill(body: ConvertSkillRequest, user: dict = Depends(require_no_ses
         mem_cache_invalidate(dst_key)  # Issue #444 (P49)：object_key 口径（原 skill_name 会失效错键）
         invalidate_skill_read_caches()
         dst_label = f"仓库 {repo}" if dst_scope == "repo" else "个人技能"
-        return {"message": f"技能 {skill_name} 已复制到{dst_label}", "skill_name": skill_name, "scope": dst_scope, "repo": repo if dst_scope == "repo" else ""}
+        return {"message": f"技能 {skill_name} 已复制到{dst_label}", "skill_name": skill_name, "skill_id": int(skill_id or 0), "scope": dst_scope, "repo": repo if dst_scope == "repo" else ""}
 
     # local 分支已移除：均衡负载环境下 local 存储会导致文件只存在单机
     raise HTTPException(status_code=503, detail={"code": 503, "message": "OBS 存储未启用，技能复制失败。请检查服务端 OBS 配置后重试。"})

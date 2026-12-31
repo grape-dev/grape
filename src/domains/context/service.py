@@ -64,7 +64,7 @@ class ContextService:
         max_search_limit: int = 64,
         search_key_overfetch: int = 2,
         search_content_overfetch: int = 4,
-        search_expand_hops: int = 1,
+        search_expand_hops: int = 0,
         search_expand_terms: int = 8,
         search_term_limit: int = 16,
         search_expand_seed_artifacts: int = 4,

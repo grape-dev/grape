@@ -138,10 +138,11 @@ def repair_action(cause: str, path: str = "") -> str:
     at = f" {target}" if target else ""
     if cause == READONLY_CAUSE_PERMISSION:
         return (f"锁库路径{at} 对运行用户不可写：调整该文件及所在目录属主/权限"
-                "（chown/chmod u+rw）后重试")
+                "（chown/chmod u+rw）后重试，或通过 DEVOPS_DB_PATH / "
+                "GRAPE_BRANCH_GUARD_LOCK_DB 指向可写卷后重试")
     if cause == READONLY_CAUSE_FILESYSTEM:
         return (f"锁库所在文件系统{at} 为只读挂载：重新挂载为可写，或通过 "
-                "DEVOPS_DB_PATH 指向可写卷后重试")
+                "DEVOPS_DB_PATH / GRAPE_BRANCH_GUARD_LOCK_DB 指向可写卷后重试")
     if cause == READONLY_CAUSE_TRANSACTION:
         return "当前数据库连接处于只读事务：结束只读会话后以可写连接重试"
     if cause == READONLY_CAUSE_MYSQL:
@@ -167,6 +168,7 @@ def diagnostics(exc: BaseException | None = None, *, reason: str = "",
         "readonly": True,
         "lock_store_path": target_path,
         "backend": backend_label,
+        "lock_store_backend": backend_label,
         "readonly_reason": cause,
         "exception_type": exc_type,
         "repair_action": repair_action(cause, target_path),
@@ -263,6 +265,7 @@ def _probe_result(*, path: str, backend: str, writable: bool = False,
         "readonly": readonly,
         "lock_store_path": path,
         "backend": backend,
+        "lock_store_backend": backend,
         "readonly_reason": readonly_reason,
         "exception_type": exception_type,
         "repair_action": repair_action,

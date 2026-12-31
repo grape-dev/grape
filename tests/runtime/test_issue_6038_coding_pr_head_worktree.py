@@ -64,6 +64,10 @@ def src_repo(tmp_path, monkeypatch):
     monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path / "ws"))
     monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(src))
     monkeypatch.setattr(repogit, "_install_branch_guard_hook", lambda *a, **k: None)
+    monkeypatch.setattr(repogit, "resolve_pr_state_from_api", lambda *a, **k: {
+        "found": True, "error_class": "", "state": "open", "number": int(PR),
+        "sha": "", "head_ref": "", "base_sha": "", "base_ref": "",
+        "mergeable": None, "conflict_passed": None, "reason": ""})
     repogit.clear_worktree_failure()
     yield src
     repogit.clear_worktree_failure()

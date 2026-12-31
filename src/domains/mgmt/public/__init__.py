@@ -2147,7 +2147,7 @@ _ANY_QUERIES: dict[str, str] = {
     
     "repo_platform_cards": (
         "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
-        "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
+        "webhook_verify, webhook_dialect, webhook_secret_mode, webhook_path_b, pr_head_filter, clone_auth, issue_write_form, "
         "branch_create_form, create_repo_options, issue_search, git_tree_family, "
         "pr_comment_endpoint, "
         "pr_labels_via_issues, workflows_write, legacy_token_symbol, pat_create_url, "
@@ -2158,7 +2158,7 @@ _ANY_QUERIES: dict[str, str] = {
         "FROM grape_t_repo_platforms WHERE enabled=1 ORDER BY provider"),
     "repo_platform_cards_all": (
         "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
-        "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
+        "webhook_verify, webhook_dialect, webhook_secret_mode, webhook_path_b, pr_head_filter, clone_auth, issue_write_form, "
         "branch_create_form, create_repo_options, issue_search, git_tree_family, "
         "pr_comment_endpoint, "
         "pr_labels_via_issues, workflows_write, legacy_token_symbol, pat_create_url, "
@@ -3151,6 +3151,7 @@ def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
 _PLATFORM_CARD_COLUMNS = (
     "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
     "event_header", "webhook_verify", "webhook_dialect",
+    "webhook_secret_mode", "webhook_path_b",
     "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",

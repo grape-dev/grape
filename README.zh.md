@@ -32,8 +32,8 @@
   </p>
 
   <p>
-    <a href="https://www.grapedev.cn/community.html?cat=join" title="加入社区群"><img src="assets/community/feishu.svg" width="18" height="18" alt="飞书">&nbsp;飞书</a> ·
-    <a href="https://www.grapedev.cn/community.html?cat=join" title="加入社区群"><img src="assets/community/wechat.svg" width="18" height="18" alt="微信">&nbsp;微信</a>
+    <a href="https://www.grapedev.cn/?join=1" title="加入社区群"><img src="assets/community/feishu.svg" width="18" height="18" alt="飞书">&nbsp;飞书</a> ·
+    <a href="https://www.grapedev.cn/?join=1" title="加入社区群"><img src="assets/community/wechat.svg" width="18" height="18" alt="微信">&nbsp;微信</a>
   </p>
 </div>
 
@@ -201,7 +201,7 @@ cd grape
 
 - **官网**：[grapedev.cn](https://www.grapedev.cn/)
 - **问题反馈**：[Issues](https://github.com/grape-dev/grape/issues)
-- **交流**：<a href="https://www.grapedev.cn/community.html?cat=join" title="加入社区群"><img src="assets/community/feishu.svg" width="18" height="18" alt="飞书">&nbsp;飞书</a> · <a href="https://www.grapedev.cn/community.html?cat=join" title="加入社区群"><img src="assets/community/wechat.svg" width="18" height="18" alt="微信">&nbsp;微信</a>
+- **交流**：<a href="https://www.grapedev.cn/?join=1" title="加入社区群"><img src="assets/community/feishu.svg" width="18" height="18" alt="飞书">&nbsp;飞书</a> · <a href="https://www.grapedev.cn/?join=1" title="加入社区群"><img src="assets/community/wechat.svg" width="18" height="18" alt="微信">&nbsp;微信</a>
 - **贡献**：修 bug、加需求、写 Skill 都欢迎 —— 见 [CONTRIBUTING.zh.md](CONTRIBUTING.zh.md)
 
 ## 安全与隐私

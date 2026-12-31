@@ -107,7 +107,9 @@ def _assert_three_states(runner, extract_cmds, cmd_tail_check, monkeypatch, tmp_
     def run(sandbox_on, break_import):
         popen_cmds = []
         caplog.clear()
-        monkeypatch.setattr(src.kernel.config, "GRAPE_AGENT_SANDBOX", sandbox_on)
+        # Issue #5380: the real bwrap gate reads the single ConfigSync/env
+        # criterion, not the kernel import-time constant.
+        monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "on" if sandbox_on else "off")
         if break_import:
             monkeypatch.delattr("src.domains.runtime.agents.sandbox.build_bwrap_cmd", raising=False)
         else:
@@ -134,7 +136,7 @@ def _assert_three_states(runner, extract_cmds, cmd_tail_check, monkeypatch, tmp_
 
     popen_cmds = []
     caplog.clear()
-    monkeypatch.setattr(src.kernel.config, "GRAPE_AGENT_SANDBOX", True)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "on")
     monkeypatch.delattr("src.domains.runtime.agents.sandbox.build_bwrap_cmd", raising=False)
     runner(popen_cmds)
     runner(popen_cmds)
@@ -209,6 +211,15 @@ def _run_executor_once(popen_cmds):
         def wait(self, timeout=None):
             return 0
 
+        def poll(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
         def read(self):
             return b""
 
@@ -235,6 +246,64 @@ class TestExecutorBwrapNoise:
 
         _assert_three_states(runner, lambda cmds: cmds, cmd_tail_check, monkeypatch, tmp_path, caplog)
 
+
+
+class TestGateEnginePassthrough:
+    @pytest.mark.parametrize("env_val,global_val,override_val,expected", [
+        (None, "off", "on", True),
+        (None, "on", "off", False),
+        ("on", "on", "off", True),
+        ("off", "off", "on", False),
+    ])
+    @pytest.mark.parametrize("runner_name", ["executor", "hermes", "hwcloud"])
+    def test_gate_follows_env_and_engine_override_matrix(
+            self, runner_name, env_val, global_val, override_val, expected,
+            monkeypatch, tmp_path):
+        from src.domains.runtime.agents.sandbox import config_sync as cs
+        import src.domains.runtime.agents.sandbox as sbx
+
+        if env_val is None:
+            monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+        else:
+            monkeypatch.setenv("GRAPE_AGENT_SANDBOX", env_val)
+        stub = cs.ConfigSync()
+        stub._snapshot = dict(stub._snapshot)
+        stub._snapshot["agent_sandbox"] = global_val
+        stub._snapshot["engine_overrides"] = {
+            "opencode": override_val,
+            "hermes": override_val,
+            "hwcloud": override_val,
+        }
+        monkeypatch.setattr(cs, "get_config_sync", lambda: stub)
+        gates, builds = [], []
+
+        def spy_enabled(engine_type=""):
+            gates.append(engine_type)
+            return cs.sandbox_enabled_for(engine_type)
+
+        def spy_build(cwd, backend_name="", *a, **k):
+            builds.append(backend_name)
+            return None
+
+        monkeypatch.setattr(sbx, "sandbox_enabled", spy_enabled)
+        monkeypatch.setattr(sbx, "build_bwrap_cmd", spy_build)
+        for _mod in (ha, hwa, ex):
+            monkeypatch.setattr(_mod, "_bwrap_fail_notified", False, raising=False)
+        monkeypatch.setenv("GRAPE_ENGINE_NAME", "")
+        cmds = []
+        if runner_name == "executor":
+            _run_executor_once(cmds)
+            engine = "opencode"
+        elif runner_name == "hermes":
+            _run_acp_backend(ha, ha.HermesACPBackend, monkeypatch, tmp_path, cmds)
+            engine = "hermes"
+        else:
+            _run_acp_backend(hwa, hwa.HwcloudACPBackend, monkeypatch, tmp_path, cmds)
+            engine = "hwcloud"
+        assert engine in gates, f"门禁应以引擎名 {engine} 查询判据: {gates}"
+        assert (engine in builds) is expected, (
+            f"门禁与 build_bwrap_cmd 判据不一致 gates={gates} builds={builds} "
+            f"expected={expected}")
 
 
 class TestSandboxPackage:

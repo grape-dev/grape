@@ -3,12 +3,13 @@
   ;['bridge.css', 'ag-ui.css', 'viewcss/runtimes-view.css'].forEach(function (f) {
     var link = document.createElement('link')
     link.rel = 'stylesheet'
-    link.href = '/static-vue/assets/' + f + '?v=6bd8b1f7'
+    link.href = '/static-vue/assets/' + f + '?v=91db8456'
     document.head.appendChild(link)
   })
 })()
 import { createApp } from 'vue'
 import RuntimesView from '../RuntimesView.vue'
+import { resolveRuntimesEntryProps } from '../runtime-tab-url.js'
 
 // Batch 11 (runtimes): legacy shell contract —
 //   renderRuntimes(data?) : app.js nav('runtimes') 调 _loadRuntimesData()；无参调用=组件自加载
@@ -23,7 +24,7 @@ function mount(props) {
   _app = createApp(RuntimesView, props || {})
   _app.mount(el)
 }
-window.renderRuntimes = function () {
-  mount()
+window.renderRuntimes = function (tab) {
+  mount(resolveRuntimesEntryProps(tab, window.location.hash))
 }
 window.renderRuntimesLegacy = window.renderRuntimes

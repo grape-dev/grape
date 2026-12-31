@@ -31,7 +31,7 @@ _STACK_LINE_MAX = 240
 INTERNAL_ERROR_MESSAGE = "服务器内部错误，请稍后重试"
 
 
-def _request_id(request: Request) -> str:
+def request_id(request: Request) -> str:
     rid = str(request.scope.get("request_id") or "").strip()
     if not rid:
         rid = str(request.headers.get("X-Request-ID") or "").strip()
@@ -94,7 +94,7 @@ def is_db_busy_error(exc: BaseException) -> bool:
     return False
 
 
-def _retry_after_s() -> int:
+def retry_after_s() -> int:
     try:
         import os
         raw = os.environ.get(RETRY_AFTER_ENV, "")
@@ -104,10 +104,13 @@ def _retry_after_s() -> int:
     return max(1, val)
 
 
+_retry_after_s = retry_after_s
+
+
 def log_api_error(request: Request, exc: BaseException, *, reason: str = "",
                   cause: BaseException | None = None) -> str:
     from src.kernel.config import log
-    rid = _request_id(request)
+    rid = request_id(request)
     fields = exception_log_fields(exc)
     suffix = f" reason={reason}" if reason else ""
     stack_lines = list(fields["exc_stack"])
@@ -142,7 +145,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def db_lock_timeout_handler(request: Request, exc: LockAcquireTimeout):
         from src.kernel.config import log
         rid = request.scope.get("request_id", "-")
-        retry_after = _retry_after_s()
+        retry_after = retry_after_s()
         log.error(
             f"API db_lock acquire timeout ({request.url.path}): "
             f"waiter={exc.owner} waited={exc.waited:.2f}s budget={exc.timeout:.2f}s "
@@ -185,6 +188,8 @@ def install_exception_handlers(app: FastAPI) -> None:
             rid = log_api_error(request, exc, reason="http_exception_500", cause=cause)
             headers = dict(headers) if headers else {}
             headers["X-Request-ID"] = rid
+            if isinstance(detail, dict) and not getattr(exc, "_grape_flat_envelope", False):
+                detail = {**detail, "request_id": rid}
         if getattr(exc, "_grape_flat_envelope", False) and isinstance(detail, dict):
             content = dict(detail)
             content.setdefault("detail", detail)
@@ -196,7 +201,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
         from src.kernel.config import log
-        rid = _request_id(request)
+        rid = request_id(request)
         if is_client_abort_error(exc):
             exc_name = type(exc).__name__
             if isinstance(exc, ClientDisconnect):
@@ -218,7 +223,7 @@ def install_exception_handlers(app: FastAPI) -> None:
                          "reason": "client_abort", "request_id": rid})
         if is_db_busy_error(exc):
             rid = log_api_error(request, exc, reason="db_busy")
-            retry_after = _retry_after_s()
+            retry_after = retry_after_s()
             return JSONResponse(
                 status_code=503,
                 headers={"Retry-After": str(retry_after), "X-Request-ID": rid},

@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '593',
+'all-views.css': '594',
         'api.js': '47',
         'app.css': '33',
         'app.js': '415',
@@ -170,13 +170,12 @@ def test_register_and_forgot_agree():
 # 2026-12-30（同步 gitcode/dev 并集）：dev 侧 view 样式改动与 PR 侧 AGSearchSelect/ChatView/RuntimesView 样式并集，再抬一档 584→585，重算指纹。
 # 2026-12-30（QA 复审整改 F3/F5/F7/F8）：AutopilotView/ChatView/RuntimesView 改动，源指纹变化，抬一档 585→586，重算指纹。
 # 2026-12-30（同步 dev 2823f352cd 并集）：dev 侧 view 样式改动与 PR 侧 ProviderDynamicFields/SandboxView 等样式并集，586→587，重算指纹。
-# 2026-12-31（仓库大厅空间/用户下拉补壳层外部点击节点 ID，去掉与壳层双控的 v-show）：ReposView 源变化，587→588，重算指纹。
-# 2026-12-31（仓库大厅顶栏品牌区改为内容宽度，右侧区不再撑开，收回品牌区右侧空白）：ReposView 样式源变化，588→589，重算指纹。
-# 2026-12-31（仓库大厅品牌区改为链接到官网 https://www.grapedev.cn/）：ReposView 模板与样式源变化，589→590，重算指纹。
-# 2026-12-31（品牌区跳官网统一为当前窗口打开，与官网进入工作台方式一致）：ReposView 模板变化，590→591，重算指纹。
-# 2026-12-31（需求看板→详情→事件→返回需求详情→面包屑需求保留来源看板/列表视图）：IssuesView 源变化，591→592，重算指纹。
-# 2026-12-31（事件详情面包屑「需求」/无 Issue 号返回同样还原来源看板/列表视图）：IssuesView 与 EventView 源变化，592→593，重算指纹。
-ALL_VIEWS = ('593', '5c0cca67f2f6545e')
+# 2026-12-31（issue #7941 并集到 dev）：RuntimesView 增加 runtime-tab-url 导入与 tab URL 同步，源指纹变化，587→588，重算指纹。
+# 2026-12-31（QA r1 CS8-03 整改）：RuntimesView 改用 runtime-tab-url 的纯函数行为接缝，源指纹变化，588→589，重算指纹。
+# 2026-12-31（仓库大厅空间/用户下拉外部点击收起、品牌区收窄并跳官网当前窗口）：ReposView 源变化。
+# 2026-12-31（需求看板/列表详情→事件后，面包屑返回保留来源视图）：IssuesView 与 EventView 源变化。
+# 2026-12-31（同步 gitcode/dev c014dd11 并集）：双侧 view 源改动并集，再抬一档 593→594，重算指纹。
+ALL_VIEWS = ('594', '4747d360a6a3963f')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

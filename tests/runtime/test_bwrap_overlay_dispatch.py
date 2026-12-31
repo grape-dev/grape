@@ -6,9 +6,8 @@ import pytest
 
 @pytest.fixture
 def bwrap_on(monkeypatch, tmp_path):
-    import src.kernel.config as cfg
     from src.domains.runtime.agents.sandbox import _compat_module as cm
-    monkeypatch.setattr(cfg, "GRAPE_AGENT_SANDBOX", True, raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "on")
     monkeypatch.setattr(cm, "_bwrap_bin", lambda: "/usr/bin/bwrap")
     return tmp_path
 

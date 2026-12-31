@@ -813,8 +813,6 @@ def replace_skill_dir_placeholders(prompt: str, base_dir: str = "") -> str:
 
 
 
-GRAPE_AGENT_SANDBOX = os.environ.get("GRAPE_AGENT_SANDBOX", "off").lower() in ("1", "true", "on", "yes")
-
 BWRAP_RO_SYSTEM = ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/run")
 
 BWRAP_RO_ENGINE_COMMON = ("/usr/local",)

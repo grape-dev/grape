@@ -129,6 +129,7 @@
   "model_interrupted": "not collected (task did not finish normally)",
   "model_missing": "not collected (usage missing)",
   "model_no_model": "collected (model name missing)",
+  "model_inferred": "inferred from config",
   "fail_reason": "Failure reason",
   "btn_a2a_redo": "🤝 A2A Redispatch",
   "status_pending": "⏳ Queued",

@@ -1,89 +1,67 @@
-import os
-import sys
 import hashlib
 
-ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
-os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_issue_473.db"))
-os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
-for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_PORT", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD", "DEVOPS_DB_NAME"):
-    os.environ.pop(_k, None)
-
 import pytest
+
+from runtime_filter_fixtures import (
+    OTHER_NAME,
+    REPO_FULL,
+    REPO_KEY,
+    USER_ID,
+    USER_NAME,
+    cleanup_db,
+    configure_env,
+    create_cred,
+    seed_db,
+    user_for,
+)
+
+configure_env(__file__, "test_issue_473.db")
 
 from src.api.db_setup import init_database
 from src.kernel.session_manager import db, db_lock
 
 init_database()
 
+_REPO_FULL = REPO_FULL
+
+_USER_NAME = USER_NAME
+_OTHER_NAME = OTHER_NAME
+
 _ORG_PERSONAL = 947101
 _ORG_COMPANY = 947102
 _ORG_REPO_OWNER = 947104
 
-_USER_ID = 87
-_USER_NAME = "songspace"
-_OTHER_NAME = "bob"
-_REPO_FULL = "songspace/blog-team"
-_REPO_KEY = "gitcode:songspace/blog-team"
-
 
 @pytest.fixture(autouse=True)
 def _seed():
-    with db_lock:
-        c = db.cursor()
-        c.execute("DELETE FROM runtime_credentials WHERE name LIKE 't473-%'")
-        c.execute("DELETE FROM agent_runtimes WHERE name LIKE 't473-%'")
-        c.execute("DELETE FROM organization WHERE id IN (?,?,?)", (_ORG_PERSONAL, _ORG_COMPANY, _ORG_REPO_OWNER))
-        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO_KEY,))
-        c.execute("DELETE FROM grape_accounts WHERE id IN (?,?)", (_USER_ID, 88))
-        c.execute(
-            "INSERT INTO organization (id, name, slug, owner_id, is_personal) VALUES (?,?,?,?,1)",
-            (_ORG_PERSONAL, "t473-songspace", "t473-songspace", _USER_ID))
-        c.execute(
-            "INSERT INTO organization (id, name, slug, owner_id, is_personal) VALUES (?,?,?,?,0)",
-            (_ORG_COMPANY, "t473-company", "t473-company", _USER_ID))
-        c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, org_id) "
-                  "VALUES (?,?,?,?,?)", (_REPO_KEY, _USER_NAME, "blog-team", _REPO_FULL, _ORG_REPO_OWNER))
-        c.execute("INSERT OR IGNORE INTO grape_accounts (id, username) VALUES (?,?)", (_USER_ID, _USER_NAME))
-        c.execute("INSERT OR IGNORE INTO grape_accounts (id, username) VALUES (?,?)", (88, _OTHER_NAME))
-        db.commit()
+    seed_db("t473", _ORG_PERSONAL, _ORG_COMPANY, _ORG_REPO_OWNER)
     yield
-    with db_lock:
-        c = db.cursor()
-        c.execute("DELETE FROM runtime_credentials WHERE name LIKE 't473-%'")
-        c.execute("DELETE FROM agent_runtimes WHERE name LIKE 't473-%'")
-        c.execute("DELETE FROM organization WHERE id IN (?,?,?)", (_ORG_PERSONAL, _ORG_COMPANY, _ORG_REPO_OWNER))
-        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO_KEY,))
-        c.execute("DELETE FROM grape_accounts WHERE id IN (?,?)", (_USER_ID, 88))
-        db.commit()
+    cleanup_db("t473", _ORG_PERSONAL, _ORG_COMPANY, _ORG_REPO_OWNER)
 
 
 def _user():
-    return {"id": _USER_ID, "username": _USER_NAME, "auth_type": "jwt", "org_id": _ORG_COMPANY}
+    return user_for(_ORG_COMPANY)
+
+
+_ENGINES = {
+    "t473-worker-user": "t473-opencode",
+    "t473-worker-repo": "t473-hermes",
+    "t473-worker-global": "t473-codex",
+    "t473-worker-bob": "t473-aishell",
+}
 
 
 def _create_cred(name, scope, owner_name, repo_key="", org_id=0):
-    with db_lock:
-        c = db.cursor()
-        c.execute(
-            "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_name, owner_id, repo_key, org_id, status) "
-            "VALUES (?,?,?,?,?,?,?,?, 'active')",
-            (hashlib.sha256(name.encode()).hexdigest(), name, name, scope, owner_name, "", repo_key, org_id))
-        cid = c.lastrowid
-        engine = {"t473-worker-user": "t473-opencode", "t473-worker-repo": "t473-hermes",
-                  "t473-worker-global": "t473-codex", "t473-worker-bob": "t473-aishell"}[name]
-        c.execute(
-            "INSERT INTO agent_runtimes (credential_id, name, display_name, installed, healthy, "
-            "scope, owner_id, org_id, status) VALUES (?,?,?,1,1,'user','',?,'online')",
-            (cid, engine, engine, org_id))
-        db.commit()
-        return cid, engine
+    engine = _ENGINES[name]
+    return create_cred(name, scope, owner_name, engine,
+                       repo_key=repo_key, org_id=org_id), engine
 
 
 @pytest.fixture()
 def seeded_all():
     return [
         _create_cred("t473-worker-user", "user", _USER_NAME, org_id=_ORG_COMPANY),
-        _create_cred("t473-worker-repo", "repo", _USER_NAME, repo_key=_REPO_KEY, org_id=_ORG_REPO_OWNER),
+        _create_cred("t473-worker-repo", "repo", _USER_NAME, repo_key=REPO_KEY, org_id=_ORG_REPO_OWNER),
         _create_cred("t473-worker-global", "global", "admin", org_id=_ORG_COMPANY),
         _create_cred("t473-worker-bob", "user", _OTHER_NAME, org_id=_ORG_COMPANY),
     ]

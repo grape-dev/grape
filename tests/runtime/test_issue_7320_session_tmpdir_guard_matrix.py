@@ -14,6 +14,11 @@ SH_ENGINES = ("aishell-dsh",)
 SHELLS = ("sh", "dash", "zsh", "ksh")
 
 
+@pytest.fixture(autouse=True)
+def _sandbox_off(monkeypatch):
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
+
+
 def _workspace(tmp_path, name):
     root = tmp_path / ("tmp-" + name)
     root.mkdir()

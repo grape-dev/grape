@@ -205,9 +205,12 @@ def _append_conclusion(hint: str, conclusion: str) -> str:
     if text and text[-1] not in "。；;.":
         text += "；"
     return text + conclusion
+
+
+ALLOW_RESULT_FAIL_OPEN = "fail_open"
 BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT = "branch_guard_fail_open"
+BRANCH_GUARD_ANCHOR_CHANGE_AUDIT_EVENT = "branch_guard_anchor_change"
 DEGRADED_REASON_LOCK_STORE_READONLY = "guard_lock_store_readonly"
-_lock_store_alert_emitted = False
 
 
 class BranchGuardStateError(RuntimeError):
@@ -319,7 +322,10 @@ def _lock_store_readonly_hint() -> str:
     return (
         "锁库只读（reason_code=lock_store_readonly）：worker 本地可写降级库已接管租约/状态；"
         "跨 worker 互斥在降级期内退化为本机互斥。请检查 worker 锁库路径/挂载/权限恢复可写："
-        + WORKER_REINSTALL_HINT)
+        + WORKER_REINSTALL_HINT +
+        "；确需临时放行须显式配置 BRANCH_GUARD_ALLOW_UNVERIFIED=1"
+        "（放行记为 GUARD_DEGRADED 并写入审计，租约/漂移校验不生效），"
+        "推送后须尽快恢复可写锁库。")
 
 
 def _lock_store_module():
@@ -734,12 +740,54 @@ def _lock_store_diagnostics(exc: Exception | None = None, reason: str = "",
         return {}
 
 
-def _lock_store_readonly_fields(message: str, exception_type: str = "",
-                                diagnostics: dict | None = None) -> dict:
+def _lock_store_diag_payload_fields(diag: dict | None) -> dict:
+    info = diag or {}
+    return {
+        "lock_store_path": info.get("lock_store_path", ""),
+        "lock_store_backend": (info.get("lock_store_backend")
+                               or info.get("backend", "")),
+        "readonly_reason": info.get("readonly_reason", ""),
+        "repair_action": info.get("repair_action", ""),
+        "fallback_path": info.get("fallback_path", ""),
+    }
+
+
+def _resolve_lock_store_diagnostics(diagnostics: dict | None = None,
+                                  exception_type: str = "",
+                                  exc: Exception | None = None) -> dict:
     info = _lock_store_degraded_state()
     diag = diagnostics or _lock_store_diagnostics(
-        reason=info.get("reason", ""),
+        exc, reason=info.get("reason", ""),
         exception_type=exception_type or info.get("exception_type", ""))
+    fields = _lock_store_diag_payload_fields(diag)
+    fields["exception_type"] = (
+        exception_type or diag.get("exception_type", "")
+        or info.get("exception_type", ""))
+    if not fields["fallback_path"]:
+        fields["fallback_path"] = info.get("path", "")
+    return fields
+
+
+_LOCK_STORE_DIAG_FIELD_KEYS = (
+    "lock_store_path", "lock_store_backend", "readonly_reason",
+    "repair_action", "fallback_path")
+
+
+def _lock_store_diag_payload(fields: dict | None) -> dict:
+    info = fields or {}
+    return {key: info.get(key, "") for key in _LOCK_STORE_DIAG_FIELD_KEYS}
+
+
+def lock_store_fail_open_payload(verdict: dict) -> dict:
+    return {"fail_open": True, "degraded": True,
+            "reason_code": REASON_CODE_LOCK_STORE_READONLY,
+            **_lock_store_diag_payload(verdict)}
+
+
+def _lock_store_readonly_fields(message: str, exception_type: str = "",
+                                diagnostics: dict | None = None) -> dict:
+    fields = _resolve_lock_store_diagnostics(diagnostics, exception_type)
+    exc_type = fields.pop("exception_type", "")
     return {
         "ok": False,
         "allowed": False,
@@ -747,26 +795,29 @@ def _lock_store_readonly_fields(message: str, exception_type: str = "",
         "reason": DEGRADED_REASON_LOCK_STORE_READONLY,
         "reason_code": REASON_CODE_LOCK_STORE_READONLY,
         "fault_class": FAULT_CLASS_INFRA,
-        "exception_type": exception_type or info.get("exception_type", ""),
+        "exception_type": exc_type,
         "message": f"[DEGRADED][{REASON_CODE_LOCK_STORE_READONLY}] " + message,
-        "lock_store_path": diag.get("lock_store_path", ""),
-        "lock_store_backend": diag.get("backend", ""),
-        "readonly_reason": diag.get("readonly_reason", ""),
-        "repair_action": diag.get("repair_action", ""),
-        "fallback_path": diag.get("fallback_path") or info.get("path", ""),
+        **_lock_store_diag_payload(fields),
     }
+
+
+def _degraded_lease_state(repo_key: str, head_branch: str,
+                          expected_remote_sha: str | None) -> dict:
+    try:
+        state = _load_state_fallback(repo_key, head_branch) or {}
+    except BranchGuardStateError as e:
+        _safe_debug(f"branch guard degraded state read failed "
+                    f"{repo_key}:{head_branch}: {e.__class__.__name__}: {e}")
+        state = {}
+    if expected_remote_sha is not None:
+        state = dict(state, expected_remote_sha=expected_remote_sha or "")
+    return state
 
 
 def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
                              holder: str | None, expected_remote_sha: str | None,
                              message: str = "") -> dict:
-    state = {}
-    try:
-        state = _load_state_fallback(repo_key, head_branch) or {}
-    except BranchGuardStateError:
-        state = {}
-    if expected_remote_sha is not None:
-        state = dict(state, expected_remote_sha=expected_remote_sha or "")
+    state = _degraded_lease_state(repo_key, head_branch, expected_remote_sha)
     fields = _lock_store_readonly_fields(
         message or ("分支守卫锁库只读，推送被阻断（DEGRADED，跨 worker 互斥退化为本机互斥，"
                     "租约/漂移校验失效）；" + _lock_store_readonly_hint()))
@@ -779,6 +830,39 @@ def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
         **fields,
         "expected_remote_sha": state.get("expected_remote_sha", ""),
     }
+
+
+def _degraded_lock_conflict_lease(repo_key: str, head_branch: str, key: str,
+                                  holder: str | None,
+                                  expected_remote_sha: str | None) -> dict:
+    state = _degraded_lease_state(repo_key, head_branch, expected_remote_sha)
+    fields = _resolve_lock_store_diagnostics()
+    current, _expires = _peek_holder(key)
+    msg = ("分支守卫锁库只读降级期间，本机降级锁库中该分支租约仍被占用，"
+           "按租约冲突阻断（不因显式降级开关放行）")
+    fallback = fields.get("fallback_path", "")
+    if fallback:
+        msg += f"；fallback_path={fallback}"
+    res = {
+        "ok": False,
+        "allowed": False,
+        "code": ERR_CODE_VERIFICATION_FAILED,
+        "reason": "branch_locked",
+        "reason_code": REASON_CODE_LEASE_REJECTED,
+        "fault_class": FAULT_CLASS_VALIDATION,
+        "degraded": True,
+        "exception_type": fields.get("exception_type", ""),
+        "message": f"[{REASON_CODE_LEASE_REJECTED}] {msg}",
+        "lock_key": key,
+        "holder": current or holder,
+        "expected_remote_sha": state.get("expected_remote_sha", ""),
+        **_lock_store_diag_payload(fields),
+    }
+    _audit_guard_blocked(
+        REASON_CODE_LEASE_REJECTED, msg, fields.get("exception_type", ""),
+        stage="acquire", repo_key=repo_key, head_branch=head_branch,
+        extra=fields)
+    return res
 
 
 def _schema_missing_lease(repo_key: str, head_branch: str, key: str,
@@ -909,11 +993,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             return _unverified_lease(repo_key, head_branch, key, port_name)
     if not acquired:
         if _lock_store_degraded():
-            return _readonly_degraded_lease(
-                repo_key, head_branch, key, holder, expected_remote_sha,
-                message="分支守卫锁库只读（降级库中该分支租约仍被占用），推送被阻断"
-                        "（DEGRADED，跨 worker 互斥退化为本机互斥）；"
-                        + _lock_store_readonly_hint())
+            return _degraded_lock_conflict_lease(
+                repo_key, head_branch, key, holder, expected_remote_sha)
         current, _expires = _peek_holder(key)
         return {
             "ok": False,
@@ -1015,11 +1096,14 @@ def branch_lease(repo_key: str, head_branch: str, expected_remote_sha: str | Non
     """
     lease = acquire_branch_lease(repo_key, head_branch,
                                  expected_remote_sha=expected_remote_sha,
-                                 ttl=ttl, task_id=task_id, session_id=session_id)
+                                ttl=ttl, task_id=task_id, session_id=session_id)
+    if lease.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY \
+            and not lease.get("allowed"):
+        lease = _apply_lock_store_readonly_decision(lease, repo_key, head_branch)
     try:
         yield lease
     finally:
-        if lease.get("ok"):
+        if lease.get("ok") and not lease.get("fail_open"):
             release_branch_lease(repo_key, head_branch, task_id=task_id,
                                  session_id=session_id)
 
@@ -1253,6 +1337,18 @@ def _check_state_unavailable(exc: BranchGuardStateError, repo_key: str,
     verdict["port"] = _unverified_port_name(exc)
     if tables:
         verdict["missing_tables"] = tables
+    if exc.reason_code == REASON_CODE_LOCK_STORE_READONLY:
+        verdict.update(_resolve_lock_store_diagnostics(
+            exception_type=exc.exception_type))
+    return verdict
+
+
+def _lock_store_state_verdict(exc: BranchGuardStateError, repo_key: str,
+                              head_branch: str) -> dict:
+    verdict = _check_state_unavailable(exc, repo_key, head_branch)
+    if verdict.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY:
+        verdict = _apply_lock_store_readonly_decision(
+            verdict, repo_key, head_branch)
     return verdict
 
 
@@ -1271,23 +1367,50 @@ def _preflight_query_result(future, stage: str, repo_key: str,
 
 WORKSPACE_MARKER_FILE = ".grape-workspace.json"
 REASON_HEAD_REF_MISMATCH = "head_ref_mismatch"
+REASON_ANCHOR_REBOUND = "anchor_rebound"
+
+_ISSUE_TOKEN_RE = re.compile(r"(?:^|[/_-])issue-(\d+)(?=$|[/_-])", re.IGNORECASE)
 
 
-def read_workspace_head_ref(repo_dir: str) -> tuple[str, str]:
+def branch_issue_number(branch: str) -> str:
+    match = _ISSUE_TOKEN_RE.search(str(branch or "").strip())
+    return match.group(1) if match else ""
+
+
+def _branch_belongs_to_issue(branch: str, issue_number) -> bool:
+    issue = str(issue_number or "").strip().lstrip("#")
+    num = branch_issue_number(branch)
+    return bool(issue and num and num == issue)
+
+
+def _branch_is_other_issue(branch: str, issue_number) -> bool:
+    issue = str(issue_number or "").strip().lstrip("#")
+    num = branch_issue_number(branch)
+    return bool(issue and num and num != issue)
+
+
+def _read_workspace_marker_doc(repo_dir: str) -> tuple[str, dict]:
     if not repo_dir:
-        return "absent", ""
+        return "absent", {}
     path = os.path.join(repo_dir, WORKSPACE_MARKER_FILE)
     if not os.path.isfile(path):
-        return "absent", ""
+        return "absent", {}
     try:
         with open(path, encoding="utf-8") as f:
             marker = json.load(f)
     except Exception as e:
         log.warning(f"branch guard workspace marker read failed {path}: {e}")
-        return "error", ""
+        return "error", {}
     if not isinstance(marker, dict):
         log.warning(f"branch guard workspace marker malformed {path}")
-        return "error", ""
+        return "error", {}
+    return "ok", marker
+
+
+def read_workspace_head_ref(repo_dir: str) -> tuple[str, str]:
+    status, marker = _read_workspace_marker_doc(repo_dir)
+    if status != "ok":
+        return status, ""
     return "ok", str(marker.get("pr_head_ref") or "").strip()
 
 
@@ -1363,6 +1486,166 @@ def _marker_pr_terminal_verdict(head_ref: str, repo_key: str,
     return {}
 
 
+def fetch_pr_state_by_number(repo_key: str, pr_number, token: str = "") -> dict:
+    from src.domains.runtime.engine.repogit import resolve_pr_state_from_api
+    state = resolve_pr_state_from_api(repo_key, pr_number, token=token,
+                                      attempts=3, use_cli=not bool(token))
+    error_class = str(state.get("error_class") or "")
+    return {
+        "found": bool(state.get("found")),
+        "rejected": error_class in ("missing", "rejected", "invalid"),
+        "state": str(state.get("state") or ""),
+        "number": int(state.get("number") or 0),
+        "head_ref": str(state.get("head_ref") or ""),
+        "base_ref": str(state.get("base_ref") or ""),
+        "error_class": error_class,
+        "reason": str(state.get("reason") or ""),
+    }
+
+
+def validate_workspace_anchor(marker: dict, pushed: str, *, repo_key: str = "",
+                              token: str = "") -> dict:
+    head_ref = str(marker.get("pr_head_ref") or "").strip()
+    issue = str(marker.get("issue_number") or "").strip().lstrip("#")
+    if not head_ref or not issue:
+        return {"ok": False, "reason": "anchor_unverifiable"}
+    if not _branch_belongs_to_issue(pushed, issue):
+        return {"ok": False, "reason": "pushed_branch_other_issue"}
+    if _branch_is_other_issue(head_ref, issue):
+        return {"ok": True, "anchor_reason": "anchor_head_other_issue",
+                "detached_head_ref": head_ref}
+    pr_num = str(marker.get("pr_number") or "").strip().lstrip("#")
+    if not repo_key:
+        return {"ok": False, "reason": "anchor_unverified"}
+    if not pr_num.isdigit() or int(pr_num) <= 0:
+        return {"ok": True, "anchor_reason": "anchor_pr_missing",
+                "detached_head_ref": head_ref}
+    try:
+        pr_state = fetch_pr_state_by_number(repo_key, pr_num, token=token)
+    except Exception as e:
+        log.warning(f"branch guard anchor PR query failed {repo_key}#{pr_num}: {e}")
+        return {"ok": False, "reason": "anchor_query_failed"}
+    if not pr_state.get("found"):
+        error_class = str(pr_state.get("error_class") or "")
+        if error_class in ("missing", "invalid", "transient", "rejected") \
+                or pr_state.get("rejected"):
+            log.warning(f"branch guard anchor PR state unavailable "
+                        f"{repo_key}#{pr_num} error_class={error_class or '-'} "
+                        f"(keep anchor)")
+        return {"ok": False, "reason": "anchor_pr_unverified"}
+    state = str(pr_state.get("state") or "").strip().lower()
+    if state == "merged":
+        return {"ok": True, "anchor_reason": "anchor_pr_merged",
+                "detached_head_ref": head_ref}
+    if state == "closed":
+        return {"ok": True, "anchor_reason": "anchor_pr_closed",
+                "detached_head_ref": head_ref}
+    live_head = str(pr_state.get("head_ref") or "").strip()
+    if live_head and _branch_is_other_issue(live_head, issue):
+        return {"ok": True, "anchor_reason": "anchor_head_other_issue",
+                "detached_head_ref": head_ref}
+    if live_head and live_head != head_ref:
+        return {"ok": True, "anchor_reason": "anchor_head_moved",
+                "detached_head_ref": head_ref}
+    return {"ok": False, "reason": "anchor_open_owned"}
+
+
+def _apply_workspace_anchor_marker(repo_dir: str, marker: dict, *, branch: str,
+                                    pr_number: str, pr_head_sha: str) -> dict:
+    """Rewrite the workspace marker with the anchor fields.
+
+    Reads the original file first so a failed lease sync can roll it back.
+    Returns the marker path, normalized anchor fields, original text and a
+    failure reason ("" on success).
+    """
+    path = os.path.join(repo_dir, WORKSPACE_MARKER_FILE)
+    result = {"path": path, "original": "", "reason": ""}
+    try:
+        with open(path, encoding="utf-8") as f:
+            result["original"] = f.read()
+    except Exception as e:
+        log.warning(f"branch guard workspace anchor read failed {path}: {e}")
+        result["reason"] = "marker_unreadable"
+        return result
+    marker["branch"] = branch
+    marker["pr_number"] = pr_number
+    marker["pr_head_ref"] = branch
+    marker["pr_head_sha"] = pr_head_sha
+    marker["pr_head_available"] = bool(pr_head_sha)
+    marker.pop("pr_head_head_check", None)
+    marker.pop("pr_head_hint", None)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(marker, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        log.warning(f"branch guard workspace anchor write failed {path}: {e}")
+        result["reason"] = "marker_write_failed"
+    return result
+
+
+def _sync_anchor_lease(repo_key: str, branch: str, *, pr_number: str,
+                       base_branch: str = "", marker: dict | None = None,
+                       expected_remote_sha: str | None = None,
+                       path: str = "", original: str = "") -> bool:
+    """Sync the anchor lease state; roll the marker file back on failure."""
+    fields = {"pr_number": int(pr_number) if pr_number.isdigit() else 0}
+    _bb = str(base_branch or (marker or {}).get("baseline") or "").strip()
+    if _bb:
+        fields["base_branch"] = _bb
+    if expected_remote_sha is not None:
+        fields["expected_remote_sha"] = str(expected_remote_sha or "")
+    try:
+        save_lease_state(repo_key, branch, **fields)
+        return True
+    except Exception as e:
+        log.warning(f"branch guard anchor lease sync failed "
+                    f"{repo_key}:{branch}: {e}")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(original)
+        except Exception as re:
+            log.warning(f"branch guard workspace anchor rollback failed "
+                        f"{path}: {re}")
+        return False
+
+
+def register_workspace_anchor(repo_dir: str, branch: str, *, pr_number="",
+                              pr_head_sha: str = "", base_branch: str = "",
+                              expected_remote_sha: str | None = None,
+                              repo_key: str = "") -> dict:
+    out = {"ok": False, "head_ref": "", "pr_number": "",
+           "lease_synced": False, "reason": ""}
+    _branch = str(branch or "").strip()
+    if _branch.startswith("refs/heads/"):
+        _branch = _branch[len("refs/heads/"):].strip()
+    if not repo_dir or not _branch:
+        out["reason"] = "invalid_target"
+        return out
+    status, marker = _read_workspace_marker_doc(repo_dir)
+    if status != "ok":
+        out["reason"] = "marker_unreadable" if status == "error" else "marker_absent"
+        return out
+    from src.kernel.pr_scope import normalize_pr_number
+    _pr = normalize_pr_number(pr_number)
+    written = _apply_workspace_anchor_marker(
+        repo_dir, marker, branch=_branch, pr_number=_pr,
+        pr_head_sha=str(pr_head_sha or "").strip())
+    if written["reason"]:
+        out["reason"] = written["reason"]
+        return out
+    if repo_key and not _sync_anchor_lease(
+            repo_key, _branch, pr_number=_pr, base_branch=base_branch,
+            marker=marker, expected_remote_sha=expected_remote_sha,
+            path=written["path"], original=written["original"]):
+        out["reason"] = "lease_sync_failed"
+        return out
+    out["ok"] = True
+    out["head_ref"] = _branch
+    out["pr_number"] = _pr
+    out["lease_synced"] = bool(repo_key)
+    return out
+
+
 def _head_ref_mismatch_message(local_branch: str, head_ref: str) -> str:
     return (f"[{ERR_CODE_HEAD_REF_MISMATCH}] 本地分支 {local_branch} 与 PR 目标分支 "
             f"{head_ref} 不一致，继续推送会在远端新建游离分支；请改用 "
@@ -1370,21 +1653,83 @@ def _head_ref_mismatch_message(local_branch: str, head_ref: str) -> str:
             f"（或先 checkout 到 {head_ref} 再推送）")
 
 
+def _audit_anchor_change(action: str, *, repo_key: str = "", issue: str = "",
+                         old_head_ref: str = "", new_head_ref: str = "",
+                         reason: str = "", lease_synced: bool | None = None,
+                         **extra) -> None:
+    """Record workspace anchor rebind/unbind with its own audit event."""
+    detail = {
+        "event": BRANCH_GUARD_ANCHOR_CHANGE_AUDIT_EVENT,
+        "source": "pre_push_branch_guard",
+        "repo_key": repo_key or _current_guard_repo,
+        "head_branch": new_head_ref or old_head_ref or _current_guard_branch,
+        "issue": str(issue or ""),
+        "anchor_action": action,
+        "old_head_ref": str(old_head_ref or ""),
+        "new_head_ref": str(new_head_ref or ""),
+        "reason": str(reason or ""),
+    }
+    if lease_synced is not None:
+        detail["lease_synced"] = bool(lease_synced)
+    for key, value in extra.items():
+        if value not in (None, ""):
+            detail[key] = value
+    _audit_anchor_change_event(detail)
+
+
+def _rebind_workspace_anchor(repo_dir: str, pushed: str, marker: dict,
+                             verdict: dict, *, repo_key: str = "",
+                             remote_sha: str = "") -> dict:
+    registered = register_workspace_anchor(
+        repo_dir, pushed, pr_number="", pr_head_sha="", base_branch="",
+        expected_remote_sha=(remote_sha or None), repo_key=repo_key)
+    if not registered.get("ok"):
+        return registered
+    old_head_ref = str(marker.get("pr_head_ref") or "")
+    anchor_reason = str(verdict.get("anchor_reason") or "")
+    log.info(f"branch guard anchor rebound {repo_dir}: "
+             f"{marker.get('pr_head_ref') or '-'} -> {pushed} "
+             f"reason={verdict.get('anchor_reason') or '-'} "
+             f"lease_synced={bool(registered.get('lease_synced'))}")
+    _audit_anchor_change(
+        "rebind", repo_key=repo_key,
+        issue=str(marker.get("issue_number") or ""),
+        old_head_ref=old_head_ref, new_head_ref=str(pushed or ""),
+        reason=anchor_reason,
+        lease_synced=bool(registered.get("lease_synced")))
+    return registered
+
+
 def check_pushed_head_ref(pushed: str, repo_dir: str, repo_key: str = "",
                           token: str = "", *,
+                          remote_sha: str = "",
                           terminal_cache: dict | None = None) -> dict:
-    status, head_ref = read_workspace_head_ref(repo_dir)
+    status, marker = _read_workspace_marker_doc(repo_dir)
     if status == "absent":
         return {"checked": False, "ok": True, "reason": "no_marker", "head_ref": ""}
     if status == "error":
         return {"checked": True, "ok": False, "reason": "marker_unreadable",
                 "head_ref": "",
                 "message": "无法读取工作区标记以确定 PR 目标分支，已阻断推送（fail-closed）"}
+    head_ref = str(marker.get("pr_head_ref") or "").strip()
     if not head_ref:
         return {"checked": False, "ok": True, "reason": "no_pr", "head_ref": ""}
     if (pushed or "").strip() == head_ref:
         return {"checked": True, "ok": True, "reason": "ok", "head_ref": head_ref}
-    if repo_key:
+    verdict = validate_workspace_anchor(marker, pushed, repo_key=repo_key,
+                                        token=token)
+    if verdict.get("ok"):
+        registered = _rebind_workspace_anchor(repo_dir, pushed, marker, verdict,
+                                              repo_key=repo_key,
+                                              remote_sha=remote_sha)
+        if registered.get("ok"):
+            return {"checked": True, "ok": True, "reason": REASON_ANCHOR_REBOUND,
+                    "head_ref": pushed, "previous_head_ref": head_ref,
+                    "anchor_reason": verdict.get("anchor_reason") or "",
+                    "lease_synced": bool(registered.get("lease_synced"))}
+        log.warning(f"branch guard anchor rebind failed {repo_dir}: "
+                    f"reason={registered.get('reason') or '-'}")
+    elif verdict.get("reason") == "anchor_unverifiable" and repo_key:
         terminal = _marker_pr_terminal_verdict(head_ref, repo_key,
                                                token=token,
                                                terminal_cache=terminal_cache)
@@ -1420,37 +1765,66 @@ def parse_receive_pack_refs(header: bytes) -> list[str]:
 def check_receive_pack_refs(ref_names: list[str], repo_dir: str,
                             repo_key: str = "", token: str = "", *,
                             terminal_cache: dict | None = None) -> dict:
-    status, head_ref = read_workspace_head_ref(repo_dir)
+    status, marker = _read_workspace_marker_doc(repo_dir)
     if status == "absent":
         return {"checked": False, "ok": True, "head_ref": ""}
     if status == "error":
         return {"checked": True, "ok": False, "reason": "marker_unreadable", "head_ref": "",
                 "message": "无法读取工作区标记以确定 PR 目标分支，已阻断推送（fail-closed）"}
+    head_ref = str(marker.get("pr_head_ref") or "").strip()
     if not head_ref:
         return {"checked": False, "ok": True, "head_ref": ""}
     _cache = terminal_cache if isinstance(terminal_cache, dict) else {}
     _cleanup_head_ref = ""
+    rebound_from = ""
+    pending_rebind = None
     for ref in ref_names or []:
         if not ref.startswith("refs/heads/"):
             continue
         pushed = ref[len("refs/heads/"):]
-        if pushed != head_ref:
-            if repo_key:
-                terminal = _marker_pr_terminal_verdict(head_ref, repo_key,
-                                                       token=token,
-                                                       terminal_cache=_cache)
-                if terminal:
-                    if terminal.get("ok"):
-                        _cleanup_head_ref = str(
-                            terminal.get(MARKER_PR_HEAD_CLEANUP_KEY) or head_ref)
-                        continue
-                    return terminal
+        if pushed == head_ref:
+            continue
+        if pending_rebind and pending_rebind[0] != pushed:
             return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
                     "head_ref": head_ref, "pushed": pushed,
                     "message": _head_ref_mismatch_message(pushed, head_ref)}
+        verdict = validate_workspace_anchor(marker, pushed, repo_key=repo_key,
+                                            token=token)
+        if verdict.get("ok"):
+            if not pending_rebind:
+                pending_rebind = (pushed, verdict)
+            continue
+        if verdict.get("reason") == "anchor_unverifiable" and repo_key:
+            terminal = _marker_pr_terminal_verdict(head_ref, repo_key,
+                                                   token=token,
+                                                   terminal_cache=_cache)
+            if terminal:
+                if terminal.get("ok"):
+                    _cleanup_head_ref = str(
+                        terminal.get(MARKER_PR_HEAD_CLEANUP_KEY) or head_ref)
+                    continue
+                return terminal
+        return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
+                "head_ref": head_ref, "pushed": pushed,
+                "message": _head_ref_mismatch_message(pushed, head_ref)}
+    if pending_rebind:
+        pushed, verdict = pending_rebind
+        registered = _rebind_workspace_anchor(repo_dir, pushed, marker, verdict,
+                                              repo_key=repo_key)
+        if not registered.get("ok"):
+            log.warning(f"branch guard anchor rebind failed {repo_dir}: "
+                        f"reason={registered.get('reason') or '-'}")
+            return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
+                    "head_ref": head_ref, "pushed": pushed,
+                    "message": _head_ref_mismatch_message(pushed, head_ref)}
+        rebound_from = head_ref
+        head_ref = pushed
     result = {"checked": True, "ok": True, "head_ref": head_ref}
     if _cleanup_head_ref:
         result[MARKER_PR_HEAD_CLEANUP_KEY] = _cleanup_head_ref
+    if rebound_from:
+        result["reason"] = REASON_ANCHOR_REBOUND
+        result["previous_head_ref"] = rebound_from
     return result
 
 
@@ -1484,7 +1858,7 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
         try:
             state_row = load_lease_state(repo_key, head_branch)
         except BranchGuardStateError as e:
-            return _check_state_unavailable(e, repo_key, head_branch)
+            return _lock_store_state_verdict(e, repo_key, head_branch)
         expected = state_row.get("expected_remote_sha", "")
     if not expected or not remote_sha or expected == remote_sha:
         return {"allowed": True, "reason": "ok", "message": ""}
@@ -1511,7 +1885,7 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
         try:
             state_row = load_lease_state(repo_key, head_branch)
         except BranchGuardStateError as e:
-            return _check_state_unavailable(e, repo_key, head_branch)
+            return _lock_store_state_verdict(e, repo_key, head_branch)
     relation = "unrelated" if forward is False else "undetermined"
     msg = (f"远端 {head_branch} 已漂移：租约期望 {str(expected)[:12]}，"
            f"当前 {str(remote_sha)[:12]}；请先 fetch/rebase 重新解冲突，"
@@ -1865,7 +2239,7 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
             pr = _preflight_query_result(
                 f_pr, "pr_query", repo_key, head_branch)
         except BranchGuardStateError as e:
-            verdict = _check_state_unavailable(e, repo_key, head_branch)
+            verdict = _lock_store_state_verdict(e, repo_key, head_branch)
             verdict["remote_sha"] = ""
             verdict["pr"] = {}
             return verdict
@@ -1875,7 +2249,7 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
         expected = reconcile_pending(repo_key, head_branch, remote_sha,
                                      repo_dir=worktree_dir, token=token)
     except BranchGuardStateError as e:
-        verdict = _check_state_unavailable(e, repo_key, head_branch)
+        verdict = _lock_store_state_verdict(e, repo_key, head_branch)
         verdict["remote_sha"] = remote_sha
         verdict["pr"] = pr
         return verdict
@@ -1890,6 +2264,10 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
         repo_dir=worktree_dir,
         token=token,
     )
+    if verdict.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY:
+        verdict["remote_sha"] = remote_sha
+        verdict["pr"] = pr
+        return verdict
     if verdict.get("allowed"):
         _snap = check_target_base_snapshot(
             repo_key, head_branch, local_sha, worktree_dir)
@@ -1905,7 +2283,7 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
         try:
             record_remote_sha(repo_key, head_branch, verdict["refresh_expected"])
         except BranchGuardStateError as e:
-            verdict = _check_state_unavailable(e, repo_key, head_branch)
+            verdict = _lock_store_state_verdict(e, repo_key, head_branch)
     verdict["remote_sha"] = remote_sha
     verdict["pr"] = pr
     return verdict
@@ -1920,14 +2298,12 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
             log_msg += " " + _drift_log_fields(pre)
         if (pre.get("reason_code") in PREFLIGHT_FAIL_OPEN_REASON_CODES
                 and _allow_unverified()):
-            _audit_guard_fail_open(
-                pre.get("reason_code") or "", pre.get("message") or log_msg,
-                pre.get("exception_type", ""), stage="preflight",
-                repo_key=repo_key, head_branch=head_branch)
             _fail_open(
                 log_msg,
                 f"守卫无法完成校验，已按 {ALLOW_UNVERIFIED_ENV}=1 显式降级放行",
-                reason_code=pre.get("reason_code") or "", stage="preflight")
+                reason_code=pre.get("reason_code") or "", stage="preflight",
+                exception_type=pre.get("exception_type", ""),
+                repo_key=repo_key, head_branch=head_branch)
         else:
             _block(log_msg, pre.get("message") or "push blocked",
                    code=pre.get("code") or ERR_CODE_VERIFICATION_FAILED)
@@ -1940,13 +2316,16 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
                 _audit_guard_blocked(
                     pre.get("reason_code") or "", pre.get("message") or log_msg,
                     pre.get("exception_type", ""), stage="preflight",
-                    repo_key=repo_key, head_branch=head_branch)
-            return {"ok": False, "stage": "preflight",
-                    "reason": pre.get("reason", "guard_blocked"),
-                    "reason_code": pre.get("reason_code", ""),
-                    "fault_class": pre.get("fault_class", ""),
-                    "exception_type": pre.get("exception_type", ""),
-                    "message": pre.get("message", "")}
+                    repo_key=repo_key, head_branch=head_branch, extra=pre)
+            out = {"ok": False, "stage": "preflight",
+                   "reason": pre.get("reason", "guard_blocked"),
+                   "reason_code": pre.get("reason_code", ""),
+                   "fault_class": pre.get("fault_class", ""),
+                   "exception_type": pre.get("exception_type", ""),
+                   "message": pre.get("message", "")}
+            out.update(_lock_store_diag_payload(pre))
+            return out
+    fail_open = bool(pre.get("fail_open"))
     if run_git is None:
         from src.domains.runtime.engine.repogit import _run_git as run_git
     from src.domains.runtime.engine.repogit import push_branch_with_baseline
@@ -1959,7 +2338,7 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
                 "message": push.get("message", "git push failed"),
                 "error_code": push.get("error_code", "")}
     sha = push.get("sha") or ""
-    if sha:
+    if sha and not fail_open:
         try:
             record_remote_sha(repo_key, head_branch, sha)
         except BranchGuardStateError as e:
@@ -1973,7 +2352,10 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
                     "exception_type": e.exception_type,
                     "message": f"[{e.reason_code}] 推送已发出但守卫状态写回失败：{e}",
                     "sha": sha}
-    return {"ok": True, "stage": "pushed", "reason": "ok", "message": "", "sha": sha}
+    out = {"ok": True, "stage": "pushed", "reason": "ok", "message": "", "sha": sha}
+    if fail_open:
+        out.update(lock_store_fail_open_payload(pre))
+    return out
 
 
 def resolve_remote_head(repo_key: str, head_branch: str, token: str = "") -> str:
@@ -2083,32 +2465,16 @@ def reconcile_remote_tracking_ref(repo_key: str, head_branch: str, wt_dir: str,
 def _match_pr(items, head_branch: str) -> dict:
     if not isinstance(items, list):
         return {}
+    from src.domains.runtime.engine.repogit import normalize_pr_state
     matched = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        head = item.get("head") if isinstance(item.get("head"), dict) else {}
-        ref = head.get("ref") or item.get("source_branch") or ""
-        if ref != head_branch:
+        norm = normalize_pr_state(item)
+        if norm["head_ref"] != head_branch:
             continue
-        raw_state = str(item.get("state") or "").lower()
-        merged = bool(item.get("merged") or item.get("merged_at")
-                      or raw_state == "merged")
-        if merged:
-            state = "merged"
-        elif raw_state in ("closed", "close"):
-            state = "closed"
-        elif raw_state in ("open", "opened"):
-            state = "open"
-        else:
-            state = raw_state
-        base = item.get("base") if isinstance(item.get("base"), dict) else {}
-        try:
-            number = int(item.get("number") or item.get("iid") or 0)
-        except (TypeError, ValueError):
-            number = 0
-        matched.append({"state": state, "number": number,
-                        "base": base.get("ref") or item.get("target_branch") or ""})
+        matched.append({"state": norm["state"], "number": norm["number"],
+                        "base": norm["base_ref"]})
     if not matched:
         return {}
     return max(matched, key=lambda m: m["number"])
@@ -2855,23 +3221,63 @@ def guard_availability() -> dict:
 
 def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
                *, reason_code: str = "guard_error", stage: str = "",
-               port_name: str = "") -> None:
+               port_name: str = "", exception_type: str = "",
+               diagnostics: dict | None = None,
+               exc: Exception | None = None,
+               repo_key: str = "", head_branch: str = "",
+               missing_tables: list[str] | None = None) -> None:
+    resolved_code = reason_code or "guard_error"
     structured = _structured_degraded_alert(
-        reason_code, port_name, stage=stage)
-    restore_hint = _fail_open_restore_hint(reason_code)
-    repair_hint = _repair_hint_for_reason(reason_code)
+        resolved_code, port_name, stage=stage)
+    exc_type = str(exception_type or "")
+    fields = {}
+    if resolved_code == REASON_CODE_LOCK_STORE_READONLY:
+        diag = diagnostics if diagnostics is not None else _lock_store_diagnostics(
+            exc, exception_type=exc_type)
+        fields = _lock_store_diag_payload_fields(diag)
+        if not exc_type:
+            exc_type = str((diag or {}).get("exception_type", ""))
+    alert = {
+        "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
+        "source": "pre_push_branch_guard",
+        "repo_key": repo_key or _current_guard_repo,
+        "head_branch": head_branch or _current_guard_branch,
+        "reason_code": resolved_code,
+        "exception_type": exc_type,
+        "error_message": _redact_fail_open(reason),
+        "fail_open": True,
+        "allow_result": ALLOW_RESULT_FAIL_OPEN,
+        "allow_switch": ALLOW_UNVERIFIED_ENV,
+    }
+    if stage:
+        alert["stage"] = stage
+    if missing_tables:
+        alert["missing_tables"] = list(missing_tables)
+    if fields:
+        alert.update(fields)
+    restore_hint = _fail_open_restore_hint(resolved_code)
+    repair_hint = fields.get("repair_action") or _repair_hint_for_reason(resolved_code)
     sys.stderr.write(f"\n[branch-guard] WARNING guard=fail-open (skipped) "
-                     f"reason={reason_code} {user_hint} [{structured}]"
-                     f"；{restore_hint}\n")
+                     f"reason_code={resolved_code} reason={resolved_code} "
+                     f"{user_hint} [{structured}]；{restore_hint}\n")
+    if fields.get("lock_store_path") or fields.get("readonly_reason"):
+        sys.stderr.write(
+            f"[branch-guard] 锁库诊断: lock_store_path={fields.get('lock_store_path') or '-'} "
+            f"lock_store_backend={fields.get('lock_store_backend') or '-'} "
+            f"readonly_reason={fields.get('readonly_reason') or '-'} "
+            f"fallback_path={fields.get('fallback_path') or '-'} "
+            f"exception_type={exc_type or '-'}\n")
     sys.stderr.write("[branch-guard] 修复指引: "
                      f"{_append_conclusion(repair_hint, FAIL_OPEN_CONCLUSION)}\n")
     _mark_guard_fail_open()
-    _set_guard_status(STATUS_GUARD_DEGRADED, reason_code)
+    _set_guard_status(STATUS_GUARD_DEGRADED, resolved_code)
     try:
-        log.warning(f"branch guard fail-open: {reason} [{structured}]"
-                    f"；修复指引: {_append_conclusion(repair_hint, FAIL_OPEN_CONCLUSION)}")
+        log.warning(f"branch guard fail-open {json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
+                    f" [{structured}]；修复指引: "
+                    f"{_append_conclusion(repair_hint, FAIL_OPEN_CONCLUSION)}")
     except Exception:
-        return
+        _safe_debug("branch guard fail-open log write failed")
+    _audit_fail_open(alert)
 
 
 _STRUCTURED_REASON = {
@@ -2950,13 +3356,14 @@ def _fail_closed(reason: str, user_hint: str,
                  exception_type: str = "", stage: str = "",
                  missing_tables: list[str] | None = None,
                  port_name: str = "",
-                 diagnostics: dict | None = None) -> dict:
+                 diagnostics: dict | None = None,
+                 repo_key: str = "", head_branch: str = "") -> dict:
     resolved_code = reason_code or _reason_code_for_exception(exc)
     alert = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
-        "repo_key": _current_guard_repo,
-        "head_branch": _current_guard_branch,
+        "repo_key": repo_key or _current_guard_repo,
+        "head_branch": head_branch or _current_guard_branch,
         "reason_code": resolved_code,
         "exception_type": (exc.__class__.__name__ if exc is not None
                            else str(exception_type or "")),
@@ -2965,14 +3372,13 @@ def _fail_closed(reason: str, user_hint: str,
         "allow_result": ALLOW_RESULT_BLOCKED,
     }
     if resolved_code == REASON_CODE_LOCK_STORE_READONLY:
-        diag = diagnostics or _lock_store_diagnostics(
-            exc, exception_type=alert["exception_type"])
-        if diag:
-            alert["lock_store_path"] = diag.get("lock_store_path", "")
-            alert["lock_store_backend"] = diag.get("backend", "")
-            alert["readonly_reason"] = diag.get("readonly_reason", "")
-            alert["repair_action"] = diag.get("repair_action", "")
-            alert["fallback_path"] = diag.get("fallback_path", "")
+        fields = _resolve_lock_store_diagnostics(
+            diagnostics, alert["exception_type"], exc=exc)
+        if not alert["exception_type"]:
+            alert["exception_type"] = fields.pop("exception_type", "")
+        else:
+            fields.pop("exception_type", None)
+        alert.update(fields)
     if stage:
         alert["stage"] = stage
     if alert["reason_code"] == REASON_CODE_SCHEMA_MISSING:
@@ -2998,7 +3404,9 @@ def _fail_closed(reason: str, user_hint: str,
     if alert.get("lock_store_path") or alert.get("readonly_reason"):
         sys.stderr.write(
             f"[branch-guard] 锁库诊断: lock_store_path={alert.get('lock_store_path') or '-'} "
+            f"lock_store_backend={alert.get('lock_store_backend') or '-'} "
             f"readonly_reason={alert.get('readonly_reason') or '-'} "
+            f"fallback_path={alert.get('fallback_path') or '-'} "
             f"exception_type={alert.get('exception_type') or '-'}\n")
     if alert.get("repair_action"):
         sys.stderr.write("[branch-guard] 修复指引: "
@@ -3025,50 +3433,30 @@ def _allow_unverified() -> bool:
             in _ALLOW_UNVERIFIED_VALUES)
 
 
-def _audit_guard_fail_open(reason_code: str, reason: str,
-                           exception_type: str = "", *, stage: str = "",
-                           missing_tables: list[str] | None = None,
-                           repo_key: str = "",
-                           head_branch: str = "") -> None:
-    detail = {
-        "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
-        "source": "pre_push_branch_guard",
-        "repo_key": repo_key,
-        "head_branch": head_branch,
-        "reason_code": reason_code or REASON_CODE_RUNTIME_ERROR,
-        "exception_type": str(exception_type or ""),
-        "error_message": _redact_fail_open(reason),
-        "fail_open": True,
-        "allow_result": "allowed",
-        "stage": stage,
-    }
-    if missing_tables:
-        detail["missing_tables"] = list(missing_tables)
-    _audit_fail_open(detail)
-
-
 def _handle_guard_failure(reason: str, user_hint: str, *,
                           reason_code: str = "", exc: Exception | None = None,
                           exception_type: str = "", stage: str = "",
                           missing_tables: list[str] | None = None,
                           port_name: str = "", repo_key: str = "",
-                          head_branch: str = "") -> int:
+                          head_branch: str = "",
+                          diagnostics: dict | None = None) -> int:
+    exc_type = exception_type or (exc.__class__.__name__ if exc is not None else "")
     if _allow_unverified():
         code = reason_code or _reason_code_for_exception(exc)
-        _audit_guard_fail_open(
-            code, reason,
-            exception_type or (exc.__class__.__name__ if exc is not None else ""),
-            stage=stage, missing_tables=missing_tables,
-            repo_key=repo_key, head_branch=head_branch)
         _fail_open(
             reason,
             f"守卫无法完成校验，已按 {ALLOW_UNVERIFIED_ENV}=1 显式降级放行",
             reason_code=code,
-            stage=stage, port_name=port_name)
+            stage=stage, port_name=port_name,
+            exception_type=exc_type, diagnostics=diagnostics, exc=exc,
+            missing_tables=missing_tables,
+            repo_key=repo_key, head_branch=head_branch)
         return 0
     _fail_closed(reason, user_hint, reason_code=reason_code, exc=exc,
                  exception_type=exception_type, stage=stage,
-                 missing_tables=missing_tables, port_name=port_name)
+                 missing_tables=missing_tables, port_name=port_name,
+                 diagnostics=diagnostics,
+                 repo_key=repo_key, head_branch=head_branch)
     return 1
 
 
@@ -3105,15 +3493,28 @@ def _redact_fail_open(message: str) -> str:
         return ""
 
 
-def _audit_fail_open(alert: dict) -> None:
+def _write_guard_audit(event_type: str, detail: dict, label: str) -> None:
     try:
         from src.domains.mgmt import public as mgmt_public
         mgmt_public.log_audit(
-            BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT, user_id="0", operator_id="0",
-            detail=alert)
+            event_type, user_id="0", operator_id="0", detail=detail)
     except Exception as e:
-        _safe_debug(f"branch guard fail-open audit write failed: "
-                    f"{e.__class__.__name__}: {e}")
+        try:
+            log.warning(f"branch guard {label} audit write failed: "
+                        f"{e.__class__.__name__}: {e}")
+        except Exception:
+            _safe_debug(f"branch guard {label} audit write failed")
+
+
+def _audit_fail_open(alert: dict) -> None:
+    _write_guard_audit(
+        alert.get("event") or BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
+        alert, "fail-open")
+
+
+def _audit_anchor_change_event(detail: dict) -> None:
+    _write_guard_audit(
+        BRANCH_GUARD_ANCHOR_CHANGE_AUDIT_EVENT, detail, "anchor-change")
 
 
 def _lease_lock_store_diagnostics(lease: dict) -> dict:
@@ -3121,6 +3522,7 @@ def _lease_lock_store_diagnostics(lease: dict) -> dict:
         "code": lease.get("reason_code", ""),
         "lock_store_path": lease.get("lock_store_path", ""),
         "backend": lease.get("lock_store_backend", ""),
+        "lock_store_backend": lease.get("lock_store_backend", ""),
         "readonly_reason": lease.get("readonly_reason", ""),
         "exception_type": lease.get("exception_type", ""),
         "repair_action": lease.get("repair_action", ""),
@@ -3128,27 +3530,66 @@ def _lease_lock_store_diagnostics(lease: dict) -> dict:
     }
 
 
-def _emit_lock_store_degraded_alert(repo_key: str, head_branch: str,
-                                    reason: str = "",
-                                    exception_type: str = "",
-                                    diagnostics: dict | None = None) -> None:
-    global _lock_store_alert_emitted
-    if _lock_store_alert_emitted:
-        return
-    _lock_store_alert_emitted = True
+def _lock_store_readonly_decision(repo_key: str, head_branch: str,
+                                  reason: str = "",
+                                  exception_type: str = "",
+                                  diagnostics: dict | None = None,
+                                  message: str = "") -> dict:
     if diagnostics is None:
         diag = _lock_store_diagnostics(reason=reason,
                                        exception_type=exception_type)
     else:
         diag = diagnostics
-    _fail_closed(
-        f"branch guard lock store readonly {repo_key}:{head_branch or '-'}: {reason}",
-        "[DEGRADED] 分支守卫锁库只读，推送已阻断"
-        f"（reason_code={REASON_CODE_LOCK_STORE_READONLY}；"
-        "跨 worker 互斥退化为本机互斥，不自动升回主库）",
-        reason_code=REASON_CODE_LOCK_STORE_READONLY,
-        exception_type=exception_type, stage="lock_store_readonly",
-        diagnostics=diag)
+    diag_exc_type = str((diag or {}).get("exception_type", "") or exception_type)
+    allowed = _allow_unverified()
+    if allowed:
+        _fail_open(
+            f"branch guard lock store readonly {repo_key}:{head_branch or '-'}: {reason}",
+            "[DEGRADED] 分支守卫锁库只读，已按 "
+            f"{ALLOW_UNVERIFIED_ENV}=1 显式降级放行本次 push（fail-open）；"
+            "跨 worker 互斥退化为本机互斥，租约/漂移校验不生效",
+            reason_code=REASON_CODE_LOCK_STORE_READONLY,
+            exception_type=diag_exc_type, stage="lock_store_readonly",
+            diagnostics=diag, repo_key=repo_key, head_branch=head_branch)
+    else:
+        _fail_closed(
+            f"branch guard lock store readonly {repo_key}:{head_branch or '-'}: {reason}",
+            "[DEGRADED] 分支守卫锁库只读，推送已阻断"
+            f"（reason_code={REASON_CODE_LOCK_STORE_READONLY}；"
+            "跨 worker 互斥退化为本机互斥，不自动升回主库）",
+            reason_code=REASON_CODE_LOCK_STORE_READONLY,
+            exception_type=exception_type, stage="lock_store_readonly",
+            diagnostics=diag, repo_key=repo_key, head_branch=head_branch)
+    fields = _resolve_lock_store_diagnostics(diag, diag_exc_type)
+    exc_type = fields.pop("exception_type", diag_exc_type)
+    return {
+        "ok": allowed,
+        "allowed": allowed,
+        "degraded": True,
+        "fail_open": allowed,
+        "reason": DEGRADED_REASON_LOCK_STORE_READONLY,
+        "reason_code": REASON_CODE_LOCK_STORE_READONLY,
+        "fault_class": FAULT_CLASS_INFRA,
+        "exception_type": exc_type,
+        "message": (
+            f"[DEGRADED][{REASON_CODE_LOCK_STORE_READONLY}] 分支守卫锁库只读，"
+            f"已按 {ALLOW_UNVERIFIED_ENV}=1 显式降级放行（fail-open）"
+            if allowed else (message or (
+                f"[DEGRADED][{REASON_CODE_LOCK_STORE_READONLY}] 分支守卫锁库只读，推送已阻断"))),
+        **_lock_store_diag_payload(fields),
+    }
+
+
+def _apply_lock_store_readonly_decision(result: dict, repo_key: str,
+                                        head_branch: str) -> dict:
+    decision = _lock_store_readonly_decision(
+        repo_key, head_branch,
+        result.get("reason", ""), result.get("exception_type", ""),
+        diagnostics=_lease_lock_store_diagnostics(result),
+        message=result.get("message", ""))
+    out = dict(result)
+    out.update(decision)
+    return out
 
 
 def _hook_not_upgraded(repo_key: str, wt_dir: str, reason: str) -> None:
@@ -3499,10 +3940,9 @@ def _set_current_guard_repo(repo_key: str) -> None:
 
 
 def hook_main(argv: list | None = None) -> int:
-    global _current_guard_branch, _current_guard_repo, _lock_store_alert_emitted
+    global _current_guard_branch, _current_guard_repo
     _current_guard_branch = ""
     _current_guard_repo = ""
-    _lock_store_alert_emitted = False
     _reset_lock_store_degraded()
     clear_pr_query_cache()
     args = argv if argv is not None else sys.argv[1:]
@@ -3531,9 +3971,9 @@ def hook_main(argv: list | None = None) -> int:
                     code = _state_error_code(e)
                 exc_type = e.__class__.__name__
             if code == REASON_CODE_LOCK_STORE_READONLY:
-                _emit_lock_store_degraded_alert(
+                decision = _lock_store_readonly_decision(
                     repo_key, _current_guard_branch, str(e), exc_type)
-                rc = 1
+                rc = 0 if decision["allowed"] else 1
             else:
                 if code == REASON_CODE_DEPENDENCY_UNAVAILABLE:
                     _ensure_guard_ports_bound()
@@ -3709,6 +4149,7 @@ def _hook_main(argv: list | None = None) -> int:
     for pushed, local_sha, remote_sha in refs:
         _mismatch = check_pushed_head_ref(pushed, repo_dir,
                                           repo_key=repo_key,
+                                          remote_sha=remote_sha,
                                           terminal_cache=_terminal_cache)
         if _mismatch.get(MARKER_PR_HEAD_CLEANUP_KEY):
             _cleanup_head_refs.append(_mismatch[MARKER_PR_HEAD_CLEANUP_KEY])
@@ -3728,12 +4169,12 @@ def _hook_main(argv: list | None = None) -> int:
                 repo_key, pushed,
                 expected_remote_sha=_initial_expected(repo_key, pushed, remote_sha))
             if lease.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY:
-                _emit_lock_store_degraded_alert(
+                decision = _lock_store_readonly_decision(
                     repo_key, pushed, lease.get("reason", ""),
                     lease.get("exception_type", ""),
-                    diagnostics=_lease_lock_store_diagnostics(lease))
-                _set_guard_status(STATUS_BLOCKED, REASON_CODE_LOCK_STORE_READONLY)
-                return 1
+                    diagnostics=_lease_lock_store_diagnostics(lease),
+                    message=lease.get("message", ""))
+                return 0 if decision["allowed"] else 1
             if not lease.get("ok"):
                 reason_code = lease.get("reason_code", "")
                 if reason_code in FAIL_OPEN_REASON_CODES:
@@ -3792,14 +4233,12 @@ def _hook_main(argv: list | None = None) -> int:
                 if verdict.get("reason") == "remote_drift":
                     log_msg += " " + _drift_log_fields(verdict)
                 if verdict.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY:
-                    _fail_closed(log_msg,
-                                 verdict.get("message") or "push blocked",
-                                 reason_code=verdict.get("reason_code", ""),
-                                 exception_type=verdict.get("exception_type", ""),
-                                 stage="check_push",
-                                 missing_tables=verdict.get("missing_tables"),
-                                 port_name=verdict.get("port", ""))
-                    return 1
+                    decision = _lock_store_readonly_decision(
+                        repo_key, pushed, log_msg,
+                        verdict.get("exception_type", ""),
+                        diagnostics=_lease_lock_store_diagnostics(verdict),
+                        message=verdict.get("message", ""))
+                    return 0 if decision["allowed"] else 1
                 if verdict.get("reason_code") in FAIL_OPEN_REASON_CODES:
                     return _handle_guard_failure(
                         log_msg,
