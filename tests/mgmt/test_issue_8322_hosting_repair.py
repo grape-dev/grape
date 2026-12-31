@@ -919,6 +919,25 @@ def test_can_repair_maps_provider_failure_classes(monkeypatch):
         assert out["retryable"] is retryable
 
 
+def test_can_repair_orphan_upstream_unknown_is_retryable(monkeypatch):
+    for probe, reason, retryable in [
+        ({"state": "unknown", "reason": "upstream_unavailable"},
+         "UPSTREAM_UNAVAILABLE", True),
+        ({"state": "unknown", "reason": "upstream_error"},
+         "UPSTREAM_UNAVAILABLE", True),
+        ({"state": "unknown", "reason": "rate_limited", "upstream_status": 429},
+         "UPSTREAM_RATE_LIMITED", True),
+        ({"state": "unknown", "reason": "no_credential"},
+         "REPO_CLAIM_FORBIDDEN", False),
+    ]:
+        _setup_owner(monkeypatch, row={"host_user_id": "", "org_id": ""},
+                     orgs=[], role="member", probe=probe)
+        out = HP.can_repair_hosting({"id": "u1"}, "gitcode:o/r")
+        assert out["allowed"] is False
+        assert out["reason_code"] == reason, (probe, out)
+        assert out["retryable"] is retryable
+
+
 def test_audit_body_failure_accounting_helpers():
     from src.kernel.audit.decorators import _body_failure_status
 

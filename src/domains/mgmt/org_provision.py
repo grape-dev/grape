@@ -526,7 +526,7 @@ def _org_host_fast_bot_state(ctx: dict, org: dict, repo_key: str,
     import secrets
 
     from src.domains.mgmt.user.repo_manager import (
-        _RateLimitedError,
+        _PermissionProbeError,
         accept_invite_for_repo,
         get_member_permission,
     )
@@ -547,7 +547,7 @@ def _org_host_fast_bot_state(ctx: dict, org: dict, repo_key: str,
                 use_path_b = True
                 log.warning(f"org host parallel: bot access<40 org={org.get('id')} "
                             f"repo={repo_key}, fallback path B")
-        except _RateLimitedError as exc:
+        except _PermissionProbeError as exc:
             log.warning(f"org host parallel: bot permission rate-limited org={org.get('id')} "
                         f"repo={repo_key}: {exc}")
         except Exception as exc:
