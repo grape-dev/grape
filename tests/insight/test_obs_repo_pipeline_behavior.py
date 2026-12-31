@@ -3,83 +3,160 @@ from datetime import datetime, timedelta, timezone
 from src.domains.insight.observability import repo_pipeline as rp
 
 
-def _now():
-    return datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
 
 
-def _window(now):
+def _iso(dt):
+    return dt.isoformat()
+
+
+class FakeVcsClient:
+    pr_calls = 0
+    issue_calls = 0
+
+    def __init__(self, provider, token, owner, repo):
+        pass
+
+    def list_prs(self, state="all", page=0, per_page=100, timeout=None):
+        FakeVcsClient.pr_calls += 1
+        if page != 1:
+            return []
+        return [
+            {"number": 201, "state": "open", "head": {"ref": "feat/issue-12"}},
+            {"number": 202, "state": "merged", "merged_at": _iso(NOW),
+             "head": {"ref": "feat/issue-11"}},
+            {"number": 203, "state": "closed", "closed_at": _iso(NOW),
+             "head": {"ref": "feat/issue-13"}},
+        ]
+
+    def list_issues(self, state="all", page=0, per_page=100, timeout=None):
+        FakeVcsClient.issue_calls += 1
+        if page != 1:
+            return []
+        return [
+            {"number": 10, "state": "open",
+             "created_at": _iso(NOW - timedelta(days=90))},
+            {"number": 11, "state": "closed",
+             "created_at": _iso(NOW - timedelta(days=1)), "closed_at": _iso(NOW)},
+            {"number": 12, "state": "open",
+             "created_at": _iso(NOW - timedelta(days=1))},
+            {"number": 13, "state": "open",
+             "created_at": _iso(NOW - timedelta(days=1))},
+            {"number": 14, "state": "open",
+             "created_at": _iso(NOW - timedelta(days=40))},
+        ]
+
+
+def _window(now=NOW):
     start, end = rp._day_window(now)
     return rp._Window(start=start, end=end, now=now)
 
 
-def _issue(num, created_days_ago, state="open"):
-    now = _now()
-    return {
-        "number": num,
-        "state": state,
-        "created_at": now - timedelta(days=created_days_ago),
-        "closed_at": now if state == "closed" else None,
+def _platform_map():
+    out = {}
+    for num, days in ((10, 90), (11, 1), (12, 1), (13, 1), (14, 40)):
+        out[num] = {"number": num, "scene_id": "s",
+                    "created_at": NOW - timedelta(days=days)}
+    return out
+
+
+def _patch_collect(monkeypatch, delivery, non_delivery):
+    import src.domains.mgmt.public as mgmt_public
+    import src.domains.runtime.public as rt_public
+    import src.kernel.repo_key as repo_key_mod
+
+    FakeVcsClient.pr_calls = 0
+    FakeVcsClient.issue_calls = 0
+    monkeypatch.setattr(mgmt_public, "repo_token_for", lambda repo_key: "tok")
+    monkeypatch.setattr(rt_public, "VcsApiClient", FakeVcsClient)
+    monkeypatch.setattr(repo_key_mod, "parse_repo_key",
+                        lambda repo_key: ("gitcode", "o", "r"))
+    monkeypatch.setattr(rp, "_load_scenes",
+                        lambda repo_key: ((delivery, non_delivery, []), None))
+    monkeypatch.setattr(rp, "_load_review_table",
+                        lambda *a, **k: (rp._empty_table(), None))
+    monkeypatch.setattr(rp, "_platform_issue_map", lambda repo_key: _platform_map())
+    monkeypatch.setattr(rp, "_handoff_map", lambda *a, **k: ({}, False))
+    return rp._collect_refresh_data("gitcode:o/r", _window(), None)
+
+
+def test_collect_keeps_legacy_window_metrics_and_adds_all_time_metrics(monkeypatch):
+    delivery = [{"id": "s", "name": "Delivery", "nodes": [{"id": "coding"}]}]
+    data = _patch_collect(monkeypatch, delivery, [])
+    total = data["delivery_table"]["total"]
+    assert total["monthly_total"] == 3
+    assert total["monthly_closed"] == 1
+    assert total["monthly_garbage"] == 1
+    assert total["close_rate"] == 0.5
+    assert total["garbage_rate"] == 1 / 3
+    assert total["all_time_total"] == 5
+    assert total["all_time_closed"] == 1
+    assert total["all_time_garbage"] == 1
+    assert total["all_time_close_rate"] == 0.25
+    assert total["all_time_garbage_rate"] == 0.2
+    assert total["open_issues"] == 4
+    assert total["open_ge2d"] == 2
+    assert total["open_ge7d"] == 2
+    assert total["in_flight_pr"] == 1
+    assert total["today_closed"] == 1
+    thresholds = rp._thresholds()
+    assert thresholds == {
+        "open_ge2d_days": 2,
+        "open_ge7d_days": 7,
+        "monthly_window_days": 30,
     }
+    assert FakeVcsClient.pr_calls == 1
+    assert FakeVcsClient.issue_calls == 1
 
 
-def test_all_time_cohort_counts_issues_older_than_thirty_days():
-    now = _now()
-    old, new = 10, 11
-    ctx = rp._IssuePoolInputs(
-        platform_map={
-            old: {"number": old, "created_at": now - timedelta(days=90), "scene_id": "s"},
-            new: {"number": new, "created_at": now - timedelta(days=1), "scene_id": "s"},
-        },
-        vcs_issue_map={old: _issue(old, 90), new: _issue(new, 1)},
-        prs_by_issue={},
-        batch_keys=set(),
-        window=_window(now),
-        open_age_ge2_days=2,
-        open_age_ge7_days=7,
-        monthly_window_days=30,
-        monthly_future_skew_days=1,
-    )
-    flags = rp._IssueFlags()
-    rp._issue_flags_for_pool({old, new}, ctx, flags, record_pr=True, record_monthly=True)
-    metrics = rp._flags_to_metrics(flags)
-    assert flags.cohort == {new}
-    assert flags.all_time_cohort == {old, new}
-    assert metrics["monthly_total"] == 1
-    assert metrics["all_time_total"] == 2
-    assert metrics["open_ge7d"] == 1
+def test_collect_skips_pr_list_without_delivery_scenes(monkeypatch):
+    non_delivery = [{"id": "s", "name": "Analysis", "nodes": [{"id": "issue"}]}]
+    _patch_collect(monkeypatch, [], non_delivery)
+    assert FakeVcsClient.pr_calls == 0
+    assert FakeVcsClient.issue_calls == 1
 
 
-def test_manual_refresh_cooldown_defaults_to_ten_minutes():
-    now = _now()
-    assert rp.force_min_interval_sec() == 600
-    fresh = {"updated_at": (now - timedelta(minutes=5)).isoformat()}
-    stale = {"updated_at": (now - timedelta(minutes=11)).isoformat()}
-    assert not rp._due_for_refresh(fresh, now, rp.force_min_interval_sec())
-    assert rp._due_for_refresh(stale, now, rp.force_min_interval_sec())
+def _patch_response(monkeypatch, updated_ago_seconds):
+    now = datetime.now(timezone.utc)
+    row = {
+        "repo_key": "gitcode:o/r",
+        "snapshot_json": "{}",
+        "snapshot_at": _iso(now - timedelta(seconds=updated_ago_seconds)),
+        "last_success_at": _iso(now - timedelta(seconds=updated_ago_seconds)),
+        "last_access_at": _iso(now),
+        "vcs_ok": 1,
+        "vcs_error": "",
+        "vcs_failed_at": "",
+        "schema_version": 1,
+        "updated_at": _iso(now - timedelta(seconds=updated_ago_seconds)),
+    }
+    calls = []
+    monkeypatch.setattr(rp, "_get_row", lambda repo_key: row)
+    monkeypatch.setattr(rp, "trigger_refresh", lambda repo_key: calls.append(repo_key) or True)
+    monkeypatch.setattr(rp, "is_refreshing", lambda repo_key: False)
+    monkeypatch.setattr(rp, "_touch_access", lambda *a, **k: None)
+    return calls
 
 
-def _patch_collect(monkeypatch, scenes):
-    seen = []
+def test_response_force_respects_manual_cooldown(monkeypatch):
+    calls = _patch_response(monkeypatch, updated_ago_seconds=300)
+    data = rp.response_for_repo("gitcode:o/r", force=True)
+    assert calls == []
+    assert data["refreshing"] is False
 
-    monkeypatch.setattr(rp, "_load_scenes", lambda repo_key: (scenes, None))
-    monkeypatch.setattr(rp, "_load_review_table", lambda *a, **k: (rp._empty_table(), None))
-    monkeypatch.setattr(rp, "_load_issue_tables", lambda *a, **k: (
-        (rp._empty_table(), rp._empty_table()), None, False))
-
-    def fake_vcs(repo_key, need_prs=True):
-        seen.append(need_prs)
-        return (([], [], False), None)
-
-    monkeypatch.setattr(rp, "_load_vcs_tables", fake_vcs)
-    rp._collect_refresh_data("gitcode:o/r", _window(_now()), None)
-    return seen
+    calls = _patch_response(monkeypatch, updated_ago_seconds=660)
+    data = rp.response_for_repo("gitcode:o/r", force=True)
+    assert calls == ["gitcode:o/r"]
+    assert data["refreshing"] is True
 
 
-def test_collect_skips_pr_fetch_without_delivery_scenes(monkeypatch):
-    scenes = ([], [{"id": "s", "name": "s"}], [])
-    assert _patch_collect(monkeypatch, scenes) == [False]
+def test_response_access_refresh_respects_access_trigger(monkeypatch):
+    calls = _patch_response(monkeypatch, updated_ago_seconds=600)
+    data = rp.response_for_repo("gitcode:o/r", force=False)
+    assert calls == []
+    assert data["refreshing"] is False
 
-
-def test_collect_keeps_pr_fetch_with_delivery_scenes(monkeypatch):
-    scenes = ([{"id": "d", "name": "d"}], [], [])
-    assert _patch_collect(monkeypatch, scenes) == [True]
+    calls = _patch_response(monkeypatch, updated_ago_seconds=1860)
+    data = rp.response_for_repo("gitcode:o/r", force=False)
+    assert calls == ["gitcode:o/r"]
+    assert data["refreshing"] is True
