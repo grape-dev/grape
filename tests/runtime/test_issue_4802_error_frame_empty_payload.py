@@ -150,9 +150,10 @@ def test_stderr_redaction_survives_tail_truncation_boundary():
 
 
 def test_agent_stderr_hint_is_redacted_and_capped():
-    hint = agent._failure_stderr_hint({"stderr": "token=TVALUE1234abcdefgh" + "z" * 3000})
+    hint = agent._failure_stderr_hint({"stderr": "\x1b[91m\x1b[1mtoken=TVALUE1234abcdefgh" + "z" * 3000})
     assert "TVALUE1234" not in hint
     assert "***REDACTED***" in hint
+    assert "\x1b" not in hint
     assert len(hint) <= 2000
     assert agent._failure_stderr_hint({}) == ""
     assert agent._failure_stderr_hint(None) == ""
@@ -199,6 +200,12 @@ class _FakeQueue:
         return True
 
     def remove(self, task_id):
+        pass
+
+    def mark_inflight(self, task_id):
+        pass
+
+    def clear_inflight(self, task_id):
         pass
 
     def pending(self):
@@ -266,3 +273,17 @@ def test_run_loop_appends_redacted_stderr_tail():
     assert "| stderr: " in hit[0]
     assert "TVALUE1234" not in hit[0]
     assert "***REDACTED***" in hit[0]
+
+
+def test_run_loop_appends_stderr_tail_when_errors_present():
+    client, _fake_q, _execute_fn = _run_loop_once({
+        "exit_code": 1, "text": "", "errors": ["opencode exited rc=1"],
+        "stderr": "\x1b[91mError: invalid config at /work/opencode.json\x1b[0m",
+        "sandbox_id": "sb-9",
+    })
+    texts = [str(c.args[1]) for c in client.fail.await_args_list]
+    assert texts
+    hit = [t for t in texts if "opencode exited rc=1" in t]
+    assert hit, texts
+    assert "| stderr: Error: invalid config at /work/opencode.json" in hit[0]
+    assert "\x1b" not in hit[0]
