@@ -47,13 +47,24 @@ def test_channel_login_capability_keys_are_tolerated_by_importer():
 @pytest.mark.parametrize(
     "column",
     ["create_repo_options", "branch_create_form", "issue_write_form", "issue_search",
-     "pr_comment_endpoint", "pr_labels_via_issues", "workflows_write", "webhook_dialect"],
+     "pr_comment_endpoint", "pr_labels_via_issues", "workflows_write", "webhook_dialect",
+     "webhook_secret_mode", "webhook_path_b"],
 )
 def test_card_capability_flags_are_persisted_columns(column):
     from src.kernel.persistence.models_platform_object import RepoPlatformModel
 
     cols = {c.name for c in RepoPlatformModel.__table__.columns}
     assert column in cols, f"卡能力位 {column} 未落表（importer 会整条拒绝平台配置）"
+
+
+def test_gitcode_webhook_secret_mode_defaults_when_config_omits_it():
+    from src.domains.runtime.vcs.platform_card import build_platform_card
+
+    card = build_platform_card("gitcode", {
+        "dialect": "github", "host": "gitcode.com", "webhook_dialect": "gitee_v5",
+    })
+    assert card.webhook_secret_mode == "random_secret"
+    assert card.webhook_path_b is True
 
 _CARD_SRC = os.path.join(ROOT, "src", "domains", "runtime", "vcs", "platform_card.py")
 _MGMT_SRC = os.path.join(ROOT, "src", "domains", "mgmt", "public", "__init__.py")

@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS grape_t_repo_platforms (
     event_header        TEXT NOT NULL DEFAULT '',      -- 事件类型请求头名（如 X-Gitee-Event）
     webhook_verify      TEXT NOT NULL DEFAULT '',      -- 验签方式：hmac | token_compare
     webhook_dialect     TEXT NOT NULL DEFAULT '',      -- webhook 载荷族：github_web | gitee_v5（未声明则托管 fail-closed）
+    webhook_secret_mode TEXT NOT NULL DEFAULT '',
+    webhook_path_b      INTEGER NOT NULL DEFAULT 0,
     pr_head_filter      TEXT NOT NULL DEFAULT '',      -- PR 列表 head 参数形态：bare_ref | owner_ref（形态错会静默空集）
     clone_auth          TEXT NOT NULL DEFAULT '',      -- clone 凭据形态：x_access_token | oauth2 | basic_password
     issue_write_form    TEXT NOT NULL DEFAULT '',      -- 建/关 Issue 端点形态：repo_path | owner_param（Gitee=owner_param）
