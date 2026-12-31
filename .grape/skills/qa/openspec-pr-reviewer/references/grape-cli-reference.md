@@ -27,8 +27,8 @@ grape git-repo pulls list --owner {owner} --repo {repo} --state open --json-out
 grape git-repo pulls get --owner {owner} --repo {repo} --number {pr} --json-out
 grape git-repo pulls files --owner {owner} --repo {repo} --number {pr} --json-out      # 变更清单 + patch diff
 grape git-repo pulls comments list --owner {owner} --repo {repo} --number {pr} --json-out
-grape git-repo commits --owner {owner} --repo {repo} --json-out                        # commit message（按 pulls get 的 base..head sha 过滤取本 PR 范围）
-grape git-repo pulls commits --owner {owner} --repo {repo} --number {pr}                # ❌ 不存在，勿调用（会报未知命令）
+grape git-repo commits --owner {owner} --repo {repo} --sha {head_sha} --per_page 100 --json-out            # 本 PR commit：从 PR head sha 拉取，按 base.sha 截断区间
+grape git-repo pulls commits --owner {owner} --repo {repo} --number {pr}                # ❌ 不存在，勿调用（会报未知命令）；本 PR commit 用上方 commits --sha
 grape git-repo contents --owner {owner} --repo {repo} --path {path} --ref {sha} --raw  # 新增文件全文
 
 # 报告发布（唯一写操作：PR 评论；--json-out 回读 comment id 取 note_id/id）

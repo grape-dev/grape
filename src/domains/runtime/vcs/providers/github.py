@@ -4,6 +4,10 @@ from . import base
 
 API_BASE = "https://api.github.com"
 
+# 来源=厂商 API 文档（五源②）：默认 JSON 响应 files 单页至多 300 个（Link 分页最多 3000）；
+# https://docs.github.com/en/rest/commits/commits#get-a-commit
+COMMIT_FILES_UPSTREAM_CAP = 300
+
 SETTINGS_TOKEN_FIELD_SUFFIX = "token"
 
 LABELS_ARRAY_FORM = True

@@ -24,13 +24,62 @@ grape scenes detail --scene_id "$GRAPE_SCENE_ID" --json-out   # 场景节点核�
 > ⚠️ **材料双轨复用**：合规审查（`openspec-checklist.md`）与坏味道审查（`code-smells-checklist.md`）**共用同一份 PR 材料**（本节只拉一次），不重复拉取。
 
 ```bash
-grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out       # 元信息 + head/base/sha
+PR_JSON="$(grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out)"   # 元信息 + head/base/sha
+HEAD_SHA="$(echo "$PR_JSON" | python3 -c 'import json,sys;d=json.load(sys.stdin);print((d.get("data") or d)["head"]["sha"])')"
+BASE_SHA="$(echo "$PR_JSON" | python3 -c 'import json,sys;d=json.load(sys.stdin);print((d.get("data") or d)["base"]["sha"])')"
 grape git-repo pulls files --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out     # 变更清单 + patch diff 全文
-grape git-repo commits --owner "$REPO_OWNER" --repo "$REPO_NAME" --json-out                               # 本 PR commit：按 pulls get 的 base..head sha 过滤，勿用仓库全量
 grape git-repo pulls comments list --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out  # 已有评论（防重复报告 + 遗留项状态跟踪）
+
+# 本 PR commit：以源分支 head 为区间起点拉取（首轮 --sha "$HEAD_SHA"），逐页按 base sha 截断
+# 每页首行输出状态：reached_base / merge / bottom / fallback / next（下一页续拉起点 sha）
+PER_PAGE=100
+PAGE_SHA="$HEAD_SHA"
+SKIP_SHA=""
+grape git-repo commits --owner "$REPO_OWNER" --repo "$REPO_NAME" --sha "$PAGE_SHA" --per_page "$PER_PAGE" --json-out | \
+  python3 -c '
+import json, subprocess, sys
+base, skip, head, per_page = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+payload = json.load(sys.stdin)
+page = payload.get("data", payload) if isinstance(payload, dict) else payload
+full = len(page) >= per_page      # 去重前取页长：满页才可能有下一页
+if skip and page and page[0]["sha"] == skip:
+    page = page[1:]              # --sha 是闭区间起点，续拉会把上一页末条重出
+hit = any(c["sha"] == base for c in page)
+considered = page[:next(i for i, c in enumerate(page) if c["sha"] == base)] if hit else page
+merge = any(len(c.get("parents") or []) > 1 for c in considered)
+rows = []
+fallback = ""
+if merge:
+    # 日期序不是拓扑序，遇到 base 即停会漏掉排在 base 之后的 side-branch commit；
+    # 含 merge 的区间改用只读 git log base..head，本地无对象则显式标 unavailable。
+    proc = subprocess.run(["git", "log", "--format=%H%x09%s", "%s..%s" % (base, head)],
+                          capture_output=True, text=True)
+    if proc.returncode == 0:
+        fallback = "readonly_git"
+        rows = [(parts[0][:12], parts[1][:100])
+                for line in proc.stdout.splitlines() if "\t" in line
+                for parts in [line.split("\t", 1)]]
+    else:
+        fallback = "unavailable"
+else:
+    for c in page:
+        if c["sha"] == base:
+            break
+        rows.append((c["sha"][:12], (c.get("commit") or {}).get("message", "").splitlines()[0][:100]))
+bottom = (not merge) and (not hit) and (not full or not page or not page[-1].get("parents"))
+next_sha = "" if (hit or merge or bottom or not page) else page[-1]["sha"]
+print("reached_base=%s merge=%s bottom=%s fallback=%s next=%s" % (hit, merge, bottom, fallback, next_sha))
+for sha, msg in rows:
+    print(sha, msg)
+' "$BASE_SHA" "$SKIP_SHA" "$HEAD_SHA" "$PER_PAGE"
 ```
 
-> ⚠️ **命令口径（已校准）**：`git-repo pulls commits` **不存在**；本 PR commit 一律用 `git-repo commits` 拉取后**按 `pulls get` 的 base sha..head sha 区间过滤**，只保留 PR 范围内的 commit；无法界定区间时以 `pulls get` 的 commits 数量为准，超出部分一律不审。
+> ⚠️ **命令口径**：`commits` 的 `--sha` 已支持按 ref（分支 / 标签 / commit sha）拉取，拉取起点一律用 `pulls get` 的 `head.sha`。不传 `--sha` 拉到的是仓库默认分支历史，PR 源分支的 commit 不在其中——按区间过滤必然为空，`git-repo pulls commits` 也不存在（勿调用，会报未知命令）。
+>
+> - **区间起点与截断（祖先关系，不以日期序「遇到 `base.sha` 即停」作包含判定）**：返回顺序是提交日期序而不是拓扑序，含 merge 的区间里 side-branch commit 的提交日期可早于 `base.sha`、在列表里排在 `base.sha` 之后——遇到 `base.sha` 即停会把它们静默截掉，而状态行仍显示命中。线性历史（截至 `base.sha` 的页内无 merge）才按 `base.sha` 截断；页内任一 commit 有多个 `parents`（merge）→ `merge=true`，改用只读 `git log base..head` 取完整区间（`fallback=readonly_git`），本地无对象则 `fallback=unavailable` 并标「需人工复核」，不得把截断结果当完整区间。`per_page` 上限 100（超出上游 422），脚本由 `PER_PAGE` 单一变量传入。
+> - **分页续拉**：`--sha` 是闭区间起点，用上一页末条 sha 续拉时该 commit 会被重出一次——脚本按 `$SKIP_SHA` 跳过与续拉起点同 sha 的首条。仅当状态行 `reached_base=false` 且 `merge=false` 且 `bottom=false` 时，把 `next=` 同时赋给 `$PAGE_SHA` 与 `$SKIP_SHA` 再拉一页；区间已命中、转兜底或到底时 `next=` 为空，不再续拉。
+> - **「到底」判据（`base.sha` 非 head 祖先）**：`bottom=true`——本页去重前不足 `per_page`，或本页末条无 `parents`（已回溯到源分支根）——仍未命中 `base.sha`，说明目标分支在分枝后前进、`base.sha` 不是 head 的祖先：停止回溯，区间终点改用分枝点，由「只读兜底边界」声明的只读 `git log` / `git merge-base` 取；无法确定时把已确认段作为本 PR 范围，并在报告「本轮增量」注明区间终点未解析（需人工复核）。
+> - **只读兜底边界（唯一许可集）**：仅在下列情形回退本地只读 `git log base..head` / `git merge-base`——`pulls get` 缺 `head.sha`/`base.sha`；`--sha` 返回 404（ref 未发布/上游异常）；分页续拉 `bottom=true` 仍未命中 `base.sha`（`base.sha` 非 head 祖先，见「到底」判据）；页内出现多 `parents` 的 merge（日期序不可按线性截断，见区间截断条款）。只在当前检出已含所需对象时使用，不 checkout、不 fetch、不写库；本地不具备对象则标「需人工复核」，不得据此判「不符合」。变更对象仍以 `pulls files` 为准，兜底失败不影响 diff 审查。
 
 - 新增文件需要全文核查时：`grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path "{path}" --ref "{head_sha}" --raw`。
 - 大 PR（变更文件 > 数百）：分批聚焦——优先审查新增/修改文件 diff 与 PR 范围内 commit message，纯删除/二进制只登记不改写。
@@ -150,8 +199,9 @@ grape feedback submit --json '{
 | `pulls files` 文件清单不全 | Issue #585：不带 `--page` 时 CLI 自动翻页拉全（`_pagination.has_more` 可核验）；带 `--page N` 只取单页、页满 stderr 告警；超大 PR 用 `git-repo tree`（GitHub 可 `--depth recursive`）兜底核对清单 |
 | `pulls comments create` 返回 422（非 `pr_comment_channel_closed`） | 请求体校验失败：按响应 `error_code`/`message` 修正 `--json` body 后重投 **同一 PR**；不要改投 `issues comments create --number {PR_NUMBER}`（PR 与 Issue 号段独立，会写到无关对象） |
 | `pulls comments create` 返回 405 / `pr_comment_channel_closed` | PR 已合入/关闭，PR 评论通道关闭（Issue #7056）：默认已自动回退到唯一关联 Issue（2xx + `degraded=true`/`comment_target`），无需传参；仅在显式 `allow_merged_fallback=false` 时才 422 未写入。无唯一关联 Issue（`pr_comment_no_linked_issue` / `pr_comment_linked_issue_unresolved`）→ 结论写 `tasks complete` 的 result_text，不静默当作已发布 |
-| `commits` 未含 PR head | 用 `pulls get` 的 head sha 过滤；per_page 不足加大分页 |
-| `pulls commits` 报「命令不存在」 | 预期行为：该子命令不存在，改用 `git-repo commits` + base..head sha 过滤 |
+| `commits` 未含 PR head | 拉取时漏传 `--sha "$HEAD_SHA"`（落到默认分支）→ 补传；续拉用状态行 `next=` 作 `--sha` 并同步赋给 `$SKIP_SHA`（跳过重出的边界 commit），`bottom=true` 停止续拉 |
+| 含 merge 的区间只报 merge 自身 / 少 side-branch commit | 页内多 `parents` 触发 `merge=true fallback=readonly_git`，改用只读 `git log base..head` 取完整区间；`fallback=unavailable`（本地无对象）→ 标「需人工复核」，不得按截断结果当完整区间 |
+| `commits --sha` 返回 404 | ref 未发布/拼写错 → 核对 `pulls get` 的 `head.sha`；仍 404 走只读 `git log` 兜底，无对象则标「需人工复核」 |
 | 坏味道条目判不出（阈值类写法上下文合理） | 标「需人工复核」，不判发现；不因无证据推测 |
 | 大 PR 坏味道逐类超时 | 分批聚焦新增/修改行；纯删除/二进制只登记 |
 | 5xx | 用 `grape tasks wait` / 内置退避重试，不 sleep 固定时长 |
