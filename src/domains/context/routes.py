@@ -520,27 +520,28 @@ def cite(
     result = service.cite(env, int(version), unit_key, view)
     if result is None:
         raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
+    citations: dict[str, dict] = {}
+    items = []
+    for item in result:
+        items.append({
+            "claim": {
+                "id": item.claim.id,
+                "state": item.claim.state.value,
+                "statement": item.claim.statement,
+                "evidence": list(item.claim.evidence),
+            },
+        })
+        for citation in item.citations:
+            citations.setdefault(citation.id, {
+                "id": citation.id,
+                "source_ref": citation.source_ref,
+                "source_hash": citation.source_hash,
+                "verified": citation.verified,
+            })
     return {
         "version": int(version),
-        "items": [
-            {
-                "claim": {
-                    "id": item.claim.id,
-                    "state": item.claim.state.value,
-                    "evidence": list(item.claim.evidence),
-                },
-                "citations": [
-                    {
-                        "id": c.id,
-                        "source_ref": c.source_ref,
-                        "source_hash": c.source_hash,
-                        "verified": c.verified,
-                    }
-                    for c in item.citations
-                ],
-            }
-            for item in result
-        ],
+        "items": items,
+        "citations": [citations[cid] for cid in sorted(citations)],
     }
 
 
