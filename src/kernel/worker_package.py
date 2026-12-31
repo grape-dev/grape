@@ -1213,19 +1213,7 @@ def package_version(force: bool = False, *, variant: str = _VARIANT_DEFAULT) -> 
     if variant == _VARIANT_DEFAULT and not force and _cached_package_version \
             and (_now - _cached_package_version_ts) < _PACKAGE_VERSION_TTL:
         return _cached_package_version
-    base = ""
-    try:
-        if os.path.isdir(os.path.join(ROOT, ".git")) or os.path.isfile(os.path.join(ROOT, ".git")):
-            r = subprocess.run(
-                ["git", "-C", ROOT, "rev-parse", "--short=12", "HEAD"],
-                capture_output=True, text=True, timeout=5,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                base = "git-" + r.stdout.strip()
-    except Exception:
-        pass
-    if not base:
-        base = "h-" + _manifest_version()
+    base = _compute_worker_code_version()
     if _bundles_pythons(variant):
         py = _pythons_fingerprint(_scan_pythons())
         ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
