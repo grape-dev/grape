@@ -280,7 +280,7 @@ def test_auto_upgrade_probe_failure_blocks_without_bot_write(monkeypatch):
                         lambda evt, **kw: audits.append((evt, kw.get("detail"))))
     out = udb.auto_upgrade_path_b_repos("gitcode", "BOT", "grape_bot")
     assert out["upgraded"] == 0
-    assert out["blocked"][0]["reason"] == "bot_permission_required"
+    assert out["blocked"][0]["reason"] == "permission_probe_failed"
     assert not updates
     assert any(e == "path_b_blocked" for e, _ in audits)
 
