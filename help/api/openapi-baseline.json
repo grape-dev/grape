@@ -5245,6 +5245,194 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/git-repo/{owner}/{repo}/compare": {
+      "get": {
+        "tags": [
+          "git-repo"
+        ],
+        "summary": "Compare two refs (per-commit files + range diff)",
+        "description": "Compares `base...head` (provider compare: commits reachable from head but not base, from the merge base to head) and returns the isolated changes of each commit in that range plus the cumulative range diff. Issue #4561: `commits[]` is the per-commit view — each commit keeps its provider fields (sha/author/committer/commit; top-level `message` is mirrored from commit.message) and gains `files` (the exact commits files shape: filename/status/additions/deletions, `patch.diff` bare diff text plus top-level `diff` alias, `diff_unavailable_reason` when no diff is available), `files_total`, `files_truncated` (provider per-commit cap: GitCode 100, GitHub 300, default 300), and `diff` (that commit's unified diff) / `diff_size`. Top-level `files` is the cumulative changed-file set across the whole range (normalized the same way) and top-level `diff` is their aggregated unified diff — this is range-cumulative like pulls files/pulls diff, so use `commits[].files` / `commits[].diff` to isolate one commit instead of subtracting cumulative diffs. `base` and `head` are required refs (branch/tag/sha); a trailing `^` on base resolves that ref's first parent commit locally before comparing (so `base=<sha>^&head=<sha>` covers a single commit; a root commit returns 422 `compare_base_no_parent`). `page`/`per_page` paginate `commits` only (default page=1, per_page=20, max 100) over the provider's returned commit list: `total_commits`/`omitted_commits`/`has_more` describe that accessible list, and per-commit details are fetched only for the current page, with bounded concurrency (at most 8 upstream reads in flight). Provider dialects are adapted (GitLab uses `/projects/:id/repository/compare?from=&to=` with `diffs` normalized to `files`, and per-commit files from `/repository/commits/:sha/diff`; GitCode requests `show_diff=true` and falls back to a single-commit compare when detail lists only filenames). `ahead_by`/`behind_by`/`status` echo the provider comparison; when `ahead_by` exceeds the returned commits, the commit list (250) or file list (provider cap) reaches the provider cap, or the upstream compare response reports `truncated`, `truncated=true` (never a silent complete claim), and `head_sha` is not guessed from a truncated commit list. Upstream errors such as a nonexistent ref pass through (404 etc., never 200 empty); malformed refs (empty/dot/`..`/whitespace) return local 422 before any upstream call.",
+        "operationId": "gitrepo_compare",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "base",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Base ref (branch/tag/sha); trailing '^' resolves the first parent commit.",
+              "title": "Base"
+            },
+            "description": "Base ref (branch/tag/sha); trailing '^' resolves the first parent commit."
+          },
+          {
+            "name": "head",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Head ref (branch/tag/sha).",
+              "title": "Head"
+            },
+            "description": "Head ref (branch/tag/sha)."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "页码（1-based，按 commits 切页）",
+              "default": 1,
+              "title": "Page"
+            },
+            "description": "页码（1-based，按 commits 切页）"
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "description": "每页提交数（默认 20，上限 100）",
+              "default": 20,
+              "title": "Per Page"
+            },
+            "description": "每页提交数（默认 20，上限 100）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "owner": {
+                      "type": "string"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "base": {
+                      "type": "string"
+                    },
+                    "head": {
+                      "type": "string"
+                    },
+                    "base_sha": {
+                      "type": "string"
+                    },
+                    "head_sha": {
+                      "type": "string"
+                    },
+                    "merge_base_sha": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "ahead_by": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "behind_by": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "commits": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": {}
+                    },
+                    "diff": {
+                      "type": "string"
+                    },
+                    "file_count": {
+                      "type": "integer"
+                    },
+                    "diff_size": {
+                      "type": "integer"
+                    },
+                    "total_commits": {
+                      "type": "integer"
+                    },
+                    "omitted_commits": {
+                      "type": "integer"
+                    },
+                    "page": {
+                      "type": "integer"
+                    },
+                    "per_page": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
     "/api/git-repo/{owner}/{repo}/tree": {
       "get": {
         "tags": [
@@ -54327,6 +54515,7 @@
       "/api/devbox/credentials/install-status",
       "/api/devbox/credentials/revalidate",
       "/api/devbox/credentials/status",
+      "/api/git-repo/{owner}/{repo}/compare",
       "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize",
       "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
       "/api/git-repo/{owner}/{repo}/review-materials",
@@ -54754,7 +54943,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 565,
+  "x-endpoint-count": 566,
   "x-groups": [
     "a2a",
     "agents",
@@ -54801,8 +54990,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "22339c9d67",
-  "x-generated-at": "2026-12-31T06:19:54.954362+00:00",
-  "change_reason": "同步 gitcode/dev ef90184e93 并集：纳入七日周合并新增端点与 /api/obs/repo-pipeline，重基线 endpoint_count 565",
-  "updated_at": "2026-12-31T06:21:10.649010+00:00"
+  "x-source-commit": "7826b697df",
+  "x-generated-at": "2026-12-31T08:08:08.277315+00:00",
+  "change_reason": "Issue #4561: add git-repo compare endpoint",
+  "updated_at": "2026-12-31T08:08:39.960487+00:00"
 }

@@ -95,15 +95,17 @@ from src.domains.runtime.vcs.git_repo_support import (
     _authoritative_branch_tip,
     _branch_tip_single,
     _canonical_pull_file_status,
+    _compare_envelope_schema,
+    _compare_refs_payload,
     _cred_source_of,
     _ident_of,
     _is_labels_write,
     _is_permanent_upstream_status,
-    _iter_pull_file_dicts,
     _labels_write_403_error_code,
     _log_upstream_failure,
     _normalize_pull_files_diff,
     _observe_archived,
+    _project_pull_files_diff,
     _project_pull_files_status,
     _provider_branch_tip,
     _provider_module,
@@ -3025,6 +3027,55 @@ def list_commits(owner: str, repo: str, per_page: int = Query(20, ge=1, le=100),
         params["sha"] = sha
     return _vcs_req(p, "GET", _vcs_url(owner, repo, "/commits", params, p),
                     _repo_token(owner, repo, user, p))
+
+
+@router.get("/{owner}/{repo}/compare", operation_id="gitrepo_compare",
+            summary="Compare two refs (per-commit files + range diff)",
+            description="Compares `base...head` (provider compare: commits reachable from head "
+                        "but not base, from the merge base to head) and returns the isolated "
+                        "changes of each commit in that range plus the cumulative range diff. "
+                        "Issue #4561: `commits[]` is the per-commit view — each commit keeps its "
+                        "provider fields (sha/author/committer/commit; top-level `message` is "
+                        "mirrored from commit.message) and gains `files` (the exact commits files "
+                        "shape: filename/status/additions/deletions, `patch.diff` bare diff text "
+                        "plus top-level `diff` alias, `diff_unavailable_reason` when no diff is "
+                        "available), `files_total`, `files_truncated` (provider per-commit cap: "
+                        "GitCode 100, GitHub 300, default 300), and `diff` (that commit's unified "
+                        "diff) / `diff_size`. Top-level `files` is the cumulative changed-file set "
+                        "across the whole range (normalized the same way) and top-level `diff` is "
+                        "their aggregated unified diff — this is range-cumulative like pulls "
+                        "files/pulls diff, so use `commits[].files` / `commits[].diff` to isolate "
+                        "one commit instead of subtracting cumulative diffs. `base` and `head` are "
+                        "required refs (branch/tag/sha); a trailing `^` on base resolves that ref's "
+                        "first parent commit locally before comparing (so `base=<sha>^&head=<sha>` "
+                        "covers a single commit; a root commit returns 422 `compare_base_no_parent`). "
+                        "`page`/`per_page` paginate `commits` only (default page=1, per_page=20, "
+                        "max 100) over the provider's returned commit list: "
+                        "`total_commits`/`omitted_commits`/`has_more` describe that accessible list, "
+                        "and per-commit details are fetched only for the current page, with bounded "
+                        "concurrency (at most 8 upstream reads in flight). Provider dialects are "
+                        "adapted (GitLab uses `/projects/:id/repository/compare?from=&to=` with "
+                        "`diffs` normalized to `files`, and per-commit files from "
+                        "`/repository/commits/:sha/diff`; GitCode requests `show_diff=true` and "
+                        "falls back to a single-commit compare when detail lists only filenames). "
+                        "`ahead_by`/`behind_by`/`status` echo the provider comparison; when "
+                        "`ahead_by` exceeds the returned commits, the commit list (250) or file list "
+                        "(provider cap) reaches the provider cap, or the upstream compare response "
+                        "reports `truncated`, `truncated=true` (never a silent complete claim), and "
+                        "`head_sha` is not guessed from a truncated commit list. Upstream errors such as "
+                        "a nonexistent ref pass through (404 etc., never 200 empty); malformed refs "
+                        "(empty/dot/`..`/whitespace) return local 422 before any upstream call.",
+            openapi_extra=_compare_envelope_schema())
+def compare_refs(owner: str, repo: str,
+                 base: str = Query(..., description="Base ref (branch/tag/sha); trailing '^' resolves the first parent commit."),
+                 head: str = Query(..., description="Head ref (branch/tag/sha)."),
+                 page: int = Query(1, ge=1, description="页码（1-based，按 commits 切页）"),
+                 per_page: int = Query(20, ge=1, le=100,
+                                       description="每页提交数（默认 20，上限 100）"),
+                 user: dict = Depends(get_current_user_or_api_key),
+                 p: str = Depends(_provider)):
+    token = _repo_token(owner, repo, user, p)
+    return _compare_refs_payload(owner, repo, base, head, page, per_page, token, p)
 
 
 @router.get("/{owner}/{repo}/tree", operation_id="gitrepo_tree", summary="Repository tree (single-level; GitHub recursive)", description="Repository directory tree. Single-level (default) resolves ref existence then proxies git/trees/{sha}; depth=recursive is GitHub-only (GitCode rejects it). ref empty resolves the default branch; nonexistent ref returns 404 (Issue #734).")
@@ -6998,67 +7049,6 @@ def _pull_files_normalize(resp, *, p: str, page: int = 1,
 
 
 
-
-
-_PULL_FILES_BINARY_EXTENSIONS = frozenset((
-    "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tif", "tiff", "psd", "ai",
-    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
-    "zip", "gz", "bz2", "xz", "tar", "tgz", "7z", "rar", "jar", "war", "ear",
-    "exe", "dll", "so", "dylib", "bin", "obj", "o", "a", "lib", "class", "pyc", "pyd",
-    "ttf", "otf", "woff", "woff2", "eot",
-    "mp3", "wav", "flac", "ogg", "mp4", "avi", "mov", "mkv", "webm", "wmv",
-    "sqlite", "db", "iso", "dmg",
-))
-
-
-
-
-def _any_flag_true(*objs, keys):
-    return any(obj.get(key) is True for obj in objs for key in keys)
-
-
-_PULL_FILES_REASON_PREFIX_MAP = (
-    ("too_large", ("too_large",)),
-    ("binary", ("binary",)),
-    ("empty_file", ("empty_file", "empty", "unchanged")),
-    ("upstream_missing", ("no_diff", "upstream_missing")),
-)
-
-
-def _pull_file_diff_unavailable_reason(item: dict, patch: dict) -> str:
-    reason = patch.get("reason")
-    if isinstance(reason, str) and reason.strip():
-        low = reason.strip().lower()
-        for enum, prefixes in _PULL_FILES_REASON_PREFIX_MAP:
-            if low.startswith(prefixes):
-                return enum
-    if _any_flag_true(item, patch, keys=("too_large",)):
-        return "too_large"
-    if _any_flag_true(item, patch, keys=("binary", "binary_file")):
-        return "binary"
-    filename = str(item.get("filename") or "")
-    if filename and filename.rsplit(".", 1)[-1].lower() in _PULL_FILES_BINARY_EXTENSIONS:
-        return "binary"
-    additions = item.get("additions")
-    deletions = item.get("deletions")
-    if (str(item.get("status") or "") in ("added", "unchanged")
-            and additions is not None and deletions is not None
-            and not additions and not deletions):
-        return "empty_file"
-    return "upstream_missing"
-
-
-def _project_pull_files_diff(resp):
-    for item in _iter_pull_file_dicts(resp):
-        patch = item.get("patch")
-        diff = patch.get("diff") if isinstance(patch, dict) else ""
-        item["diff"] = diff if isinstance(diff, str) else ""
-        item.pop("diff_unavailable_reason", None)
-        if item["diff"]:
-            continue
-        item["diff_unavailable_reason"] = _pull_file_diff_unavailable_reason(
-            item, patch if isinstance(patch, dict) else {})
-    return resp
 
 
 @router.get("/{owner}/{repo}/pulls/{number}/files", operation_id="gitrepo_pulls_files", summary="List PR changed files",

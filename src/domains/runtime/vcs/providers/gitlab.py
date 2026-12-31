@@ -16,6 +16,14 @@ def commit_tree_path(sha: str) -> str:
     return f"/repository/commits/{sha}"
 
 
+def commit_diff_path(sha: str) -> str:
+    return f"/repository/commits/{sha}/diff"
+
+
+def compare_path(base: str, head: str):
+    return "/repository/compare", {"from": base, "to": head}
+
+
 def repo_segment(owner: str, repo: str) -> str:
     return "projects/" + _up.quote(f"{owner}/{repo}", safe="")
 
@@ -228,3 +236,29 @@ def normalize_pull_files(resp):
     else:
         pagination.setdefault("changed_files", len(files))
     return out
+
+
+def normalize_compare(resp):
+    if not isinstance(resp, dict):
+        return resp
+    out = dict(resp)
+    if "files" not in out and isinstance(out.get("diffs"), list):
+        out["files"] = [normalize_pull_files_item(item)
+                        for item in out["diffs"] if isinstance(item, dict)]
+    if out.get("compare_timeout") is True:
+        out["truncated"] = True
+    if not out.get("head_commit") and not out.get("head"):
+        commit = out.get("commit")
+        head = commit.get("id") or commit.get("sha") if isinstance(commit, dict) else commit
+        if isinstance(head, str) and head.strip():
+            out["head_commit"] = {"sha": head.strip()}
+    return out
+
+
+def normalize_commit_diff(resp):
+    if isinstance(resp, list):
+        return [normalize_pull_files_item(item)
+                for item in resp if isinstance(item, dict)]
+    if isinstance(resp, dict) and isinstance(resp.get("diffs"), list):
+        return normalize_compare(resp).get("files") or []
+    return resp
