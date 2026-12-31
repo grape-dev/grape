@@ -3732,6 +3732,17 @@ def create_label(owner: str, repo: str, body: LabelCreateBody, user: dict = Depe
 _MILESTONE_STATE_MAP = {"active": "open", "opened": "open", "closed": "closed"}
 
 
+def _milestone_state_value(obj) -> str:
+    """Return the normalized milestone state (open/closed), or '' when missing/invalid."""
+    if not isinstance(obj, dict):
+        return ""
+    raw = str(obj.get("state") or "").strip().lower()
+    if not raw:
+        return ""
+    normalized = str(_MILESTONE_STATE_MAP.get(raw, raw)).strip().lower()
+    return normalized if normalized in ("open", "closed") else ""
+
+
 def _milestone_id_from_url(url):
     if not isinstance(url, str):
         return None
@@ -3942,9 +3953,9 @@ def _milestone_by_id(milestones, milestone_id):
     return None
 
 
-def _verify_milestone_due_on(owner: str, repo: str, user: dict, p: str,
-                             resp, target_due: str, *, number=None,
-                             expected_state=None):
+def _verify_milestone_writeback(owner: str, repo: str, user: dict, p: str,
+                                resp, target_due: str, *, number=None,
+                                expected_state=None):
     if (not isinstance(resp, dict) or "error" in resp
             or not _pflag(p, "MILESTONE_VERIFY_READBACK")):
         return resp
@@ -3953,7 +3964,7 @@ def _verify_milestone_due_on(owner: str, repo: str, user: dict, p: str,
         log.warning(f"milestone due_on 回显缺失（{p}）且非回读校验平台：保留写入响应")
     if not check_due and not expected_state:
         return resp
-    resp_state = str(_normalize_milestone_states(resp).get("state") or "").strip().lower()
+    resp_state = _milestone_state_value(resp)
     state_ok = not expected_state or resp_state == expected_state
     due_ok = (not check_due or bool(
         resp.get("due_on")
@@ -3970,9 +3981,8 @@ def _verify_milestone_due_on(owner: str, repo: str, user: dict, p: str,
         log.warning(f"milestone 写后回读未命中 #{num}（{p} {owner}/{repo}，"
                     f"请求 due_on={target_due!r} state={expected_state!r}）：保留写入响应")
         return resp
-    found_norm = _normalize_milestone_states(found)
     if expected_state:
-        got_state = str(found_norm.get("state") or "").strip().lower()
+        got_state = _milestone_state_value(found)
         if got_state != expected_state:
             raise HTTPException(status_code=422, detail={
                 "code": 422,
@@ -4213,10 +4223,8 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
                     "message": (f"更新里程碑 #{number} 需回填 due_on，但读回 due_on 为空"
                                 f"（该里程碑从未设置截止日）；请显式传 due_on。")})
         if preserve_state:
-            _raw_state = str(current.get("state") or "").strip()
-            _norm_state = _normalize_milestone_states({"state": _raw_state})
-            _state = str(_norm_state.get("state") or "").strip().lower()
-            if _state not in ("open", "closed"):
+            _state = _milestone_state_value(current)
+            if not _state:
                 raise HTTPException(status_code=400, detail={
                     "code": 400,
                     "message": (f"更新里程碑 #{number} 需回填 state 以保留既有状态，"
@@ -4230,8 +4238,8 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
     except HTTPException as e:
         raise _structured_write_403(e, CAP_MILESTONES_WRITE, auth_type_of(user),
                                     _MILESTONE_WRITE_ACTION_HINT)
-    data = _verify_milestone_due_on(owner, repo, user, p, data, due_on, number=number,
-                                    expected_state=preserved_state)
+    data = _verify_milestone_writeback(owner, repo, user, p, data, due_on, number=number,
+                                       expected_state=preserved_state)
     return _normalize_milestone_states(data)
 
 
