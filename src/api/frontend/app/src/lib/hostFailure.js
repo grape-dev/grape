@@ -1,30 +1,10 @@
-export const HOST_FAILURE_REASONS = Object.freeze([
-  'invite_permission_denied',
-  'invite_not_found',
-  'invite_invalid',
-  'invite_member_conflict',
-  'invite_rate_limited',
-  'invite_upstream_error',
-  'invite_failed',
-  'accept_failed',
-  'insufficient_permission',
-  'missing_credentials',
-  'credentials_unavailable',
-  'owner_token',
-  'host_token_missing',
-  'owner_type_unavailable',
-])
-
 export function hostFailureReasonKey(det) {
   const reason = String((det && det.reason) || '')
   if (!reason) return ''
   if (reason.indexOf('permission_probe_failed') === 0) {
     return 'repos.host.reason.permission_probe_failed'
   }
-  if (HOST_FAILURE_REASONS.indexOf(reason) >= 0) {
-    return 'repos.host.reason.' + reason
-  }
-  return 'repos.host.reason.default'
+  return 'repos.host.reason.' + reason
 }
 
 export function hostFailureToast(det, reasonKey, options = {}) {
@@ -35,11 +15,15 @@ export function hostFailureToast(det, reasonKey, options = {}) {
   if (typeof t !== 'function') return reasonKey || ''
   const bot = _det.bot_username || t('repos.host.reason.bot_default')
   const action = String(_det.suggested_action || '').trim()
+  const translated = reasonKey ? t(reasonKey, { provider, bot }) : ''
+  const known = translated && translated !== reasonKey
   let msg = ''
-  if (reasonKey === 'repos.host.reason.default' && _det.retryable) {
-    msg = t('repos.host.reason.default_retryable', { provider, bot })
+  if (!known) {
+    msg = _det.retryable
+      ? t('repos.host.reason.default_retryable', { provider, bot })
+      : t('repos.host.reason.default')
   } else {
-    msg = t(reasonKey, { provider, bot })
+    msg = translated
   }
   if (action && msg && msg.indexOf(action) < 0) {
     msg = msg + ' ' + action

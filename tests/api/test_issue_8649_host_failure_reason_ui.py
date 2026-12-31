@@ -32,7 +32,6 @@ const ten = makeT(en)
 const det = { reason: 'invite_member_conflict', provider: 'github', bot_username: 'grape-bot' }
 const key = mod.hostFailureReasonKey(det)
 const out = {
-  reasons: mod.HOST_FAILURE_REASONS,
   keys: {
     known: key,
     unknown: mod.hostFailureReasonKey({ reason: 'totally_unknown' }),
@@ -108,7 +107,7 @@ def test_repos_view_consumes_structured_host_failure_reasons():
 def test_host_failure_reason_mapping_and_toast_behavior(probe):
     keys = probe["keys"]
     assert keys["known"] == "repos.host.reason.invite_member_conflict"
-    assert keys["unknown"] == "repos.host.reason.default"
+    assert keys["unknown"] == "repos.host.reason.totally_unknown"
     assert keys["empty"] == ""
     assert keys["probe"] == "repos.host.reason.permission_probe_failed"
 
@@ -127,12 +126,11 @@ def test_host_failure_reason_mapping_and_toast_behavior(probe):
     assert "personal or an organization" in probe["en_owner_type"]
 
 
-def test_host_failure_reason_contract_matches_backend_and_locales(probe):
+def test_host_failure_reason_contract_matches_backend_and_locales():
     from src.domains.mgmt.routes import repos as routes
 
-    frontend_reasons = set(probe["reasons"])
-    assert frontend_reasons == set(routes._BOT_FAILURE_ACTIONS)
-    expected_locale_keys = frontend_reasons | {
+    backend_reasons = set(routes._BOT_FAILURE_ACTIONS)
+    expected_locale_keys = backend_reasons | {
         "permission_probe_failed", "bot_default", "default", "default_retryable"}
     seen = {}
     for lang in ("zh", "en"):
