@@ -417,10 +417,11 @@ def read(
 
 
 @router.get("/search", operation_id="context_search", summary="Search readable context artifacts",
-           description="Returns readable active artifacts at the version, ordered by unit_key and view. "
-                       "Omit q to list every readable artifact (bounded by limit and max_search_limit). "
-                       "q matches a unit_key prefix first, then ranked content terms; "
-                       "q=<unit_key> returns all views of that unit.")
+           description="Returns readable active artifacts at the version, at most one representative "
+                       "view per matching unit (summary, overview, index, aggregate, evidence, then "
+                       "source) unless q is exactly a unit_key, which returns all views of that unit. "
+                       "Omit q to list every readable unit (bounded by limit and max_search_limit). "
+                       "q matches a unit_key prefix first, then ranked content terms.")
 def search(
     scope: str,
     request: Request,
