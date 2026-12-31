@@ -204,6 +204,10 @@ def _codearts_wrapper_target_missing_error(cmd: list[str]) -> str:
 
 
 def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
+    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
+    if is_engine_excluded(engine_name):
+        return {"status": "skip", "latency": 0,
+                "error": "engine excluded by RUNTIME_EXCLUDE_ENGINES"}
     from src.domains.runtime.engine.descriptor import get_registry
     d = get_registry().get(engine_name)
     if d is None:

@@ -1604,6 +1604,9 @@ jobs:
         # 可写探针失败仍静默放行，都会被改回且不变红。Windows 侧另有 windows-smoke 入口。
         run: |
           python -m pytest -q tests/runtime/test_issue_7691_windows_tmpdir.py
+      - name: "Local engine exclude list regression (issue #6651)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6651_engine_exclude.py
 
       - name: "Admin global workers compatibility regression (issue #7887)"
         # 本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：存量 Provider

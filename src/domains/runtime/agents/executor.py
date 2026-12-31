@@ -1055,9 +1055,12 @@ def discover_backends() -> list[dict]:
             return []
     from src.domains.runtime.engine.os_adapter import find_cli_candidates
     from src.domains.runtime.engine.descriptor import get_registry
+    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
     known = get_registry().discover_map()
     results = []
     for name, info in known.items():
+        if is_engine_excluded(name):
+            continue
         candidates = find_cli_candidates(info["cli"])
         cli_path = candidates[0] if candidates else ""
         installed = bool(cli_path)

@@ -1105,10 +1105,11 @@ if ($cliCheck.Ok) {
 $preservedKeys = @()
 if (Test-Path $EnvFile) {
     $lines = Get-Content $EnvFile -ErrorAction SilentlyContinue
+    $managedKeyPattern = '^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPE_WORKER_CONFIG_DIR|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE)='
     foreach ($line in $lines) {
         # Issue #8285：RUNTIME_UPGRADE_INSTALL_TIMEOUT 是运维调参键（不在受管块内），
         # 升级时必须随文件保留——否则大包升级会退回默认 600s，下次升级再次被 kill。
-        if ($line -match '^HERMES_CUSTOM' -or $line -match '^RUNTIME_UPGRADE_INSTALL_TIMEOUT=') {
+        if ($line -match '^[A-Za-z_][A-Za-z0-9_]*=' -and $line -notmatch $managedKeyPattern) {
             $preservedKeys += $line
         }
     }
@@ -1191,6 +1192,7 @@ RUNTIME_HEARTBEAT_INTERVAL=15
 # Custom -Dir installs only (default dir keeps the shared path, no key in env file).
 $(if (-not $IsDefaultWorkerDir) { "GRAPE_WORKER_CONFIG_DIR=$CfgDir" })
 # GRAPE_MODEL_CHECK_DISABLED=1  # emergency: skip install-time model check (hermes engine only; skip is always logged explicitly)
+# RUNTIME_EXCLUDE_ENGINES=cursor,codearts  # local engines to skip discovery/probe entirely (comma-separated)
 "@
 
 if ($preservedKeys.Count -gt 0) {

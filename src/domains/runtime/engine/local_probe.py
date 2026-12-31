@@ -126,6 +126,9 @@ def probe_local_engines(engines: list | None = None) -> list[dict]:
     if engines is None:
         from src.domains.runtime.engine.executor import discover_backends
         engines = discover_backends()
+    from src.domains.runtime.engine.engine_exclude import is_engine_excluded
+    engines = [e for e in (engines or [])
+               if isinstance(e, dict) and not is_engine_excluded(e.get("name"))]
     from src.domains.runtime.engine.descriptor import get_registry as _reg
     engines = [
         {**e, "acp_probe": True}

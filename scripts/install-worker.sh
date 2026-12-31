@@ -1819,6 +1819,9 @@ fi
 if ! grep -q '^# GRAPE_MODEL_CHECK_DISABLED=' "$ENV_FILE" 2>/dev/null; then
   printf '# GRAPE_MODEL_CHECK_DISABLED=1  # emergency: skip install-time model check (hermes engine only; skip is always logged explicitly)\n' >> "$ENV_FILE"
 fi
+if ! grep -q '^# RUNTIME_EXCLUDE_ENGINES=' "$ENV_FILE" 2>/dev/null; then
+  printf '# RUNTIME_EXCLUDE_ENGINES=cursor,codearts  # local engines to skip discovery/probe entirely (comma-separated)\n' >> "$ENV_FILE"
+fi
 # root 安装必须把放行写进 ENV_FILE（Issue #3602）：agent.py 在 geteuid()==0 且没有
 # GRAPE_ALLOW_ROOT_ENGINE=1 时以退出码 78 拒绝启动。原先放行只写进两处 ——
 # systemd drop-in 30-allow-root.conf 和生成的 start-worker.sh —— 而这两份文件
