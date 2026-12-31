@@ -5,13 +5,59 @@ import threading
 import time
 
 from src.kernel.config import log
+from src.domains.runtime.engine.provider_check import resolve_runtime_type
 
-_SECURITY_DEFAULTS = {
-    "agent_sandbox": "off",
+_SECURITY_DEFAULTS_BASE = {
     "sandbox_mode": "required",
     "extra_whitelist": "",
     "engine_overrides": {},
 }
+
+_OFF_TOKENS = frozenset({"0", "false", "off", "no"})
+_ON_TOKENS = frozenset({"1", "true", "on", "yes"})
+
+_CLOUD_FORCE_WARNED: set[str] = set()
+_CLOUD_FORCE_LOCK = threading.Lock()
+
+
+def _warn_cloud_force(reason: str) -> None:
+    with _CLOUD_FORCE_LOCK:
+        if reason in _CLOUD_FORCE_WARNED:
+            return
+        _CLOUD_FORCE_WARNED.add(reason)
+    log.warning(f"cloud worker forces agent_sandbox=on, ignoring {reason}")
+
+
+def _is_cloud_worker_runtime() -> bool:
+    env = {
+        "GRAPE_RUNTIME_MODE": os.environ.get("GRAPE_RUNTIME_MODE", ""),
+        "CLOUD_WORKER_PROVIDER": os.environ.get("CLOUD_WORKER_PROVIDER", ""),
+    }
+    return resolve_runtime_type(env=env) == "cloud"
+
+
+def _default_agent_sandbox() -> str:
+    """Cloud workers are always sandboxed; the main service defaults off."""
+    return "on" if _is_cloud_worker_runtime() else "off"
+
+
+def _agent_sandbox_override() -> str:
+    raw = (os.environ.get("GRAPE_AGENT_SANDBOX") or "").strip().lower()
+    if _is_cloud_worker_runtime():
+        if raw in _OFF_TOKENS:
+            _warn_cloud_force("explicit GRAPE_AGENT_SANDBOX=off")
+        return "on"
+    if raw in _OFF_TOKENS:
+        return "off"
+    if raw in _ON_TOKENS:
+        return "on"
+    return ""
+
+
+def _security_defaults() -> dict:
+    defaults = dict(_SECURITY_DEFAULTS_BASE)
+    defaults["agent_sandbox"] = _agent_sandbox_override() or _default_agent_sandbox()
+    return defaults
 
 _MODE_RANK = {"required": 3, "preferred": 2, "disabled": 1}
 
@@ -27,13 +73,11 @@ class ConfigSync:
     def __init__(self):
         self._lock = threading.Lock()
         self._version = 0
-        self._last_good: dict = dict(_SECURITY_DEFAULTS)
+        _defaults = _security_defaults()
+        self._last_good: dict = dict(_defaults)
         self._last_good_ts = time.time()
         self._remote_fail = False
-        self._snapshot: dict = dict(_SECURITY_DEFAULTS)
-        _local_sb = os.environ.get("GRAPE_AGENT_SANDBOX", "").lower()
-        if _local_sb in ("0", "false", "off", "no"):
-            self._snapshot["agent_sandbox"] = "off"
+        self._snapshot: dict = dict(_defaults)
 
     def apply_remote(self, config: dict, version: int) -> bool:
         if not config or not isinstance(config, dict):
@@ -80,13 +124,15 @@ class ConfigSync:
             return False
 
     def _merge_agent_sandbox(self, remote: dict) -> str:
+        override = _agent_sandbox_override()
+        if override:
+            if override == "on" and _is_cloud_worker_runtime():
+                remote_raw = remote.get("agent_sandbox")
+                if remote_raw is not None and str(remote_raw).strip().lower() in _OFF_TOKENS:
+                    _warn_cloud_force("remote agent_sandbox=off")
+            return override
         remote_val = str(remote.get("agent_sandbox", "off")).lower()
-        local_val = os.environ.get("GRAPE_AGENT_SANDBOX", "").lower()
-        if local_val in ("0", "false", "off", "no"):
-            return "off"
-        remote_on = remote_val in ("1", "true", "on", "yes")
-        local_on = local_val in ("1", "true", "on", "yes")
-        return "on" if (remote_on or local_on) else "off"
+        return "on" if remote_val in _ON_TOKENS else "off"
 
     def _merge_sandbox_mode(self, remote: dict) -> str:
         remote_val = str(remote.get("sandbox_mode", "preferred")).lower()
@@ -132,8 +178,11 @@ class ConfigSync:
 
     def get_engine_sandbox(self, engine_type: str) -> str:
         with self._lock:
+            override = _agent_sandbox_override()
+            if override:
+                return override
             if self._remote_fail and (time.time() - self._last_good_ts > _TTL):
-                _defaults = _SECURITY_DEFAULTS
+                _defaults = _security_defaults()
                 overrides = _defaults.get("engine_overrides", {})
                 if engine_type in overrides:
                     return overrides[engine_type]
@@ -146,9 +195,13 @@ class ConfigSync:
 
     def get(self, key: str) -> str:
         with self._lock:
+            if key == "agent_sandbox":
+                override = _agent_sandbox_override()
+                if override:
+                    return override
             if self._remote_fail and (time.time() - self._last_good_ts > _TTL):
-                return _SECURITY_DEFAULTS.get(key, "")
-            return self._snapshot.get(key, _SECURITY_DEFAULTS.get(key, ""))
+                return _security_defaults().get(key, "")
+            return self._snapshot.get(key, _security_defaults().get(key, ""))
 
     def on_heartbeat_fail(self):
         with self._lock:
@@ -157,16 +210,17 @@ class ConfigSync:
 
     def _reset_to_security_defaults(self, reason: str):
         with self._lock:
-            self._snapshot = dict(_SECURITY_DEFAULTS)
+            self._snapshot = _security_defaults()
             self._remote_fail = True
             self._last_good_ts = time.time()
         log.error(f"ConfigSync: reset to security defaults (reason={reason})")
 
     def reset(self):
         with self._lock:
+            _defaults = _security_defaults()
             self._version = 0
-            self._snapshot = dict(_SECURITY_DEFAULTS)
-            self._last_good = dict(_SECURITY_DEFAULTS)
+            self._snapshot = dict(_defaults)
+            self._last_good = dict(_defaults)
             self._last_good_ts = time.time()
             self._remote_fail = False
 
@@ -179,20 +233,19 @@ def get_config_sync() -> ConfigSync:
 
 
 def sandbox_enabled_for(engine_type: str = "") -> bool:
-    local = (os.environ.get("GRAPE_AGENT_SANDBOX") or "").strip().lower()
-    if local in ("0", "false", "off", "no"):
-        return False
-    if local in ("1", "true", "on", "yes"):
-        return True
+    override = _agent_sandbox_override()
+    if override:
+        return override == "on"
     val = str(get_config_sync().get_engine_sandbox(engine_type or "")).strip().lower()
-    return val in ("1", "true", "on", "yes")
+    return val in _ON_TOKENS
 
 
 def bwrap_sandbox_enabled(engine_type: str = "") -> bool:
     """Issue #8247 / #5380: delegate to the single ConfigSync criterion.
 
     ``sandbox_enabled_for`` owns the env override, ConfigSync default
-    (``agent_sandbox`` defaults to off) and per-engine overrides, so both
+    (``agent_sandbox`` defaults to off on the main service, cloud workers
+    are always on) and per-engine overrides, so both
     sandbox judges agree when ``GRAPE_AGENT_SANDBOX`` is unset. Lookup
     failures still fail-closed to sandbox enabled.
     """
