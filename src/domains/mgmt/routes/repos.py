@@ -3821,7 +3821,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         raise
 
     try:
-        from src.domains.mgmt.user.repo_manager import add_collaborator, accept_invite_for_repo, get_member_permission, _RateLimitedError
+        from src.domains.mgmt.user.repo_manager import add_collaborator, accept_invite_for_repo, get_member_permission, _PermissionProbeError
         
         
         
@@ -4360,7 +4360,7 @@ def get_repo_host_failure(owner: str, repo: str,
 def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                 user: dict = Depends(require_no_session_token)):
     from src.kernel.repo_key import to_repo_key, parse_repo_key
-    from src.domains.mgmt.user.repo_manager import get_hosting_provider_config, _RateLimitedError
+    from src.domains.mgmt.user.repo_manager import get_hosting_provider_config, _PermissionProbeError
     from src.domains.mgmt.user.db import get_webhook_url, set_host_status
     from src.api.deps import get_user_token_with_refresh, get_user_github_token_with_refresh
 
@@ -4541,7 +4541,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         try:
             _ensure_bot_identity_for_hosting(
                 repo_key, owner, repo, bot_token, bot_username, api_token, _provider)
-        except _RateLimitedError as _rl:
+        except _PermissionProbeError as _rl:
             _retry_after = _upstream_retry_after(_rl)
             _rl_text = _host_rate_limited_text(_rl)
             _mark("bot_missing", "check_bot", _rl_text)

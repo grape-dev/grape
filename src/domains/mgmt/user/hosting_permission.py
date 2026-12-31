@@ -94,7 +94,7 @@ def _token_fingerprint(user: dict) -> str:
 
 
 def _probe_upstream_repo_admin_uncached(user: dict, provider: str, owner: str, repo: str) -> dict:
-    from src.domains.mgmt.user.repo_manager import _RateLimitedError, vcs_user_login
+    from src.domains.mgmt.user.repo_manager import _PermissionProbeError, vcs_user_login
     from src.domains.mgmt.vcs import create_provider
 
     uid = str((user or {}).get("id") or "")
@@ -105,7 +105,7 @@ def _probe_upstream_repo_admin_uncached(user: dict, provider: str, owner: str, r
                "reason": "", "exc": None}
         try:
             login = vcs_user_login(provider, token)
-        except _RateLimitedError as _exc:
+        except _PermissionProbeError as _exc:
             res["reason"] = str(getattr(_exc, "reason", "rate_limited") or "rate_limited")
             return res
         except HTTPException as exc:
@@ -168,7 +168,7 @@ def _probe_upstream_repo_admin_uncached(user: dict, provider: str, owner: str, r
            "reason": "no_credential", "exc": None}
     try:
         _r = with_oauth_token(user, provider, _attempt)
-    except _RateLimitedError as _exc:
+    except _PermissionProbeError as _exc:
         out["reason"] = str(getattr(_exc, "reason", "rate_limited") or "rate_limited")
         _r = None
     except HTTPException as exc:
@@ -262,8 +262,8 @@ def _probe_upstream_repo_admin(user: dict, provider: str, owner: str, repo: str)
 
 
 def _is_rate_limited(exc) -> bool:
-    from src.domains.mgmt.user.repo_manager import _RateLimitedError
-    if isinstance(exc, _RateLimitedError):
+    from src.domains.mgmt.user.repo_manager import _PermissionProbeError
+    if isinstance(exc, _PermissionProbeError):
         return str(getattr(exc, "reason", "rate_limited") or "rate_limited") == "rate_limited"
     from src.domains.mgmt.vcs.base import structured_http_status
     return structured_http_status(exc) == 429

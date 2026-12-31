@@ -205,25 +205,27 @@ def _template_persisted_host_step(full_name: str, provider: str) -> str:
         return ""
 
 
+_TEMPLATE_HOST_ERROR_CODE_MAP = {
+    400: "HOST_REQUEST_INVALID",
+    401: "AUTH_REQUIRED",
+    403: "PERMISSION_DENIED",
+    404: "REPO_NOT_FOUND",
+    409: "WEBHOOK_MISMATCH",
+    429: "RATE_LIMITED",
+    502: "UPSTREAM_UNAVAILABLE",
+    503: "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
+    504: "UPSTREAM_TIMEOUT",
+}
+
+
 def _template_host_error_code(status_code: int, detail) -> str:
-    _mapping = {
-        400: "HOST_REQUEST_INVALID",
-        401: "AUTH_REQUIRED",
-        403: "PERMISSION_DENIED",
-        404: "REPO_NOT_FOUND",
-        409: "WEBHOOK_MISMATCH",
-        429: "RATE_LIMITED",
-        502: "UPSTREAM_UNAVAILABLE",
-        503: "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
-        504: "UPSTREAM_TIMEOUT",
-    }
     _status = status_code
     if isinstance(detail, dict):
         try:
             _status = int(detail.get("code") or status_code)
         except (TypeError, ValueError):
             _status = status_code
-    return _mapping.get(_status, "HOST_FAILED")
+    return _TEMPLATE_HOST_ERROR_CODE_MAP.get(_status, "HOST_FAILED")
 
 
 @router.post("/create", operation_id="project_template_create", summary="Create project from template", description="One-shot create: create repo -> write template code -> auto-host -> apply dev scene.")

@@ -23,7 +23,7 @@ REPO_CLAIM_PROBE_UNAVAILABLE = "REPO_CLAIM_PROBE_UNAVAILABLE"
 def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
                           repo_name: str, *, require_admin: bool = False) -> dict:
     from src.domains.mgmt.user.repo_manager import (
-        _RateLimitedError, vcs_user_login, vcs_user_permission)
+        _PermissionProbeError, vcs_user_login, vcs_user_permission)
     from src.domains.runtime.public import get_platform_card
 
     _pc = get_platform_card(provider)
@@ -43,7 +43,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
 
         try:
             _login = vcs_user_login(provider, token)
-        except _RateLimitedError as _rl:
+        except _PermissionProbeError as _rl:
             res["reason"] = str(getattr(_rl, "reason", "rate_limited") or "rate_limited")
             return _done()
         except HTTPException as _he:
@@ -66,7 +66,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
             return _done()
         try:
             _perm = vcs_user_permission(provider, token, owner, repo_name, _login)
-        except _RateLimitedError as _rl:
+        except _PermissionProbeError as _rl:
             res["reason"] = str(getattr(_rl, "reason", "rate_limited") or "rate_limited")
             return _done()
         except HTTPException as _he:
@@ -109,7 +109,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
 
     try:
         _r = with_oauth_token(user, provider, _attempt)
-    except _RateLimitedError as _rl:
+    except _PermissionProbeError as _rl:
         out["reason"] = str(getattr(_rl, "reason", "rate_limited") or "rate_limited")
         _log_probe()
         return out

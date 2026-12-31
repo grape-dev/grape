@@ -759,8 +759,8 @@ def get_member_permission_status(token: str, owner: str, repo: str, username: st
     _reason = ("rate_limited"
                if (last_code == 429 or (last is not None and "429" in str(last)))
                else "upstream_unavailable")
-    raise _RateLimitedError(f"GitCode API permission probe failed: {last}",
-                            headers=getattr(last, "headers", None), reason=_reason)
+    raise _PermissionProbeError(f"GitCode API permission probe failed: {last}",
+                                headers=getattr(last, "headers", None), reason=_reason)
 
 
 def get_member_permission(token: str, owner: str, repo: str, username: str,
@@ -768,7 +768,9 @@ def get_member_permission(token: str, owner: str, repo: str, username: str,
     res = get_member_permission_status(token, owner, repo, username, _retries=_retries)
     return res["data"] if res["status"] == 200 else None
 
-class _RateLimitedError(RuntimeError):
+
+class _PermissionProbeError(RuntimeError):
+    """上游权限探测未完成（429 限流或 5xx/超时不可用），由 ``reason`` 区分。"""
 
     def __init__(self, message, headers=None, reason="rate_limited"):
         super().__init__(message)
@@ -3859,7 +3861,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
            f"/collaborators/{_up.quote(username, safe='')}/permission")
     try:
         data = _req("GET", url, token) or {}
-    except _RateLimitedError:
+    except _PermissionProbeError:
         return _bot_cred_result("unknown", "rate_limited", 429)
     except Exception as e:  
         code = _extract_http_code(e)
@@ -3994,7 +3996,7 @@ def _perm_github_web(provider, token, owner, repo, login):
         role = str(res.get("role") or "").strip().lower()
         return {"is_maintainer": role in _BOT_MAINTAINER_ROLES, "role": role, "access_level": 0}
     if status == 429:
-        raise _RateLimitedError("GitHub permission probe rate limited (429)",
+        raise _PermissionProbeError("GitHub permission probe rate limited (429)",
                                 reason="rate_limited")
     if status in (401, 403, 404):
         return {"is_maintainer": False, "role": "", "access_level": 0}
@@ -4005,7 +4007,7 @@ def _perm_adapter(provider, token, owner, repo, login):
     try:
         from src.domains.mgmt.vcs import create_provider
         res = create_provider(provider).get_collaborator_permission(token, owner, repo, login)
-    except _RateLimitedError:
+    except _PermissionProbeError:
         raise
     except Exception:
         res = None

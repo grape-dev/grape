@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import sqlite3
 import uuid
 
 import pytest
@@ -9,6 +11,8 @@ from src.domains.mgmt.routes import templates as templates_mod
 from src.domains.mgmt.user import repo_ownership as ownership_mod
 from src.domains.mgmt.user import repo_manager as repo_manager_mod
 from src.kernel.session_manager import db, db_lock
+
+_log = logging.getLogger(__name__)
 
 REPO_KEY = "gitcode:example-org/example-repo"
 USER = {"id": "u-1", "username": "user-a"}
@@ -27,8 +31,8 @@ def _cleanup(repo_key):
         c.execute("DELETE FROM user_repos WHERE repo_key=?", (repo_key,))
         try:
             c.execute("DELETE FROM grape_t_repo_host_failures WHERE repo_key=?", (repo_key,))
-        except Exception:
-            pass
+        except sqlite3.OperationalError as _exc:
+            _log.debug(f"cleanup host failures skipped ({repo_key}): {_exc}")
         db.commit()
 
 
@@ -272,7 +276,7 @@ def _patch_probe(monkeypatch, *, login="user-a", perm=None, login_exc=None,
 
 
 def test_claim_probe_rate_limited_is_retryable_not_403(monkeypatch):
-    _patch_probe(monkeypatch, login_exc=repo_manager_mod._RateLimitedError("HTTP 429"))
+    _patch_probe(monkeypatch, login_exc=repo_manager_mod._PermissionProbeError("HTTP 429"))
     with pytest.raises(HTTPException) as ei:
         ownership_mod._claim_allowed(USER, REPO_KEY)
     assert ei.value.status_code == 429
@@ -301,7 +305,7 @@ def test_claim_probe_timeout_is_retryable_503(monkeypatch):
 
 
 def test_takeover_probe_rate_limited_is_retryable_not_403(monkeypatch):
-    _patch_probe(monkeypatch, login_exc=repo_manager_mod._RateLimitedError("HTTP 429"))
+    _patch_probe(monkeypatch, login_exc=repo_manager_mod._PermissionProbeError("HTTP 429"))
     with pytest.raises(HTTPException) as ei:
         ownership_mod._repo_takeover_override(USER, REPO_KEY)
     assert ei.value.status_code == 429
@@ -373,7 +377,7 @@ def test_claim_probe_permission_404_is_not_disguised_as_403(monkeypatch):
 
 
 def test_claim_probe_gitcode_5xx_classified_unavailable_not_rate_limited(monkeypatch):
-    _patch_probe(monkeypatch, login_exc=repo_manager_mod._RateLimitedError(
+    _patch_probe(monkeypatch, login_exc=repo_manager_mod._PermissionProbeError(
         "GitCode API permission probe failed: GET /collaborators failed (502)",
         reason="upstream_unavailable"))
     with pytest.raises(HTTPException) as ei:
@@ -393,7 +397,7 @@ def test_get_member_permission_status_distinguishes_5xx_and_429(monkeypatch):
         raise RuntimeError("GitCode API GET permission failed (502)")
 
     monkeypatch.setattr(rm, "_req", _raise_502)
-    with pytest.raises(rm._RateLimitedError) as ei:
+    with pytest.raises(rm._PermissionProbeError) as ei:
         rm.get_member_permission_status("tok", "owner", "repo", "user-a")
     assert ei.value.reason == "upstream_unavailable"
 
@@ -401,7 +405,7 @@ def test_get_member_permission_status_distinguishes_5xx_and_429(monkeypatch):
         raise RuntimeError("GitCode API GET permission failed (429)")
 
     monkeypatch.setattr(rm, "_req", _raise_429)
-    with pytest.raises(rm._RateLimitedError) as ei2:
+    with pytest.raises(rm._PermissionProbeError) as ei2:
         rm.get_member_permission_status("tok", "owner", "repo", "user-a")
     assert ei2.value.reason == "rate_limited"
 
@@ -422,7 +426,7 @@ def test_perm_github_web_does_not_mask_upstream_errors(monkeypatch):
 
     monkeypatch.setattr(rm, "get_github_collaborator_permission_status",
                         lambda *a, **k: {"status": 429, "role": ""})
-    with pytest.raises(rm._RateLimitedError) as ei_rl:
+    with pytest.raises(rm._PermissionProbeError) as ei_rl:
         rm._perm_github_web("github", "tok", "owner", "repo", "user-a")
     assert ei_rl.value.reason == "rate_limited"
 
