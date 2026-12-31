@@ -29,6 +29,11 @@ def test_invite_permission_dialects_and_thresholds():
         "User": ("admin", "write", "push"),
         "Organization": ("admin", "maintain"),
     }
+    from src.domains.runtime.public import normalize_owner_type as _norm
+    assert _norm("org") == "Organization"
+    assert _norm("USER") == "User"
+    assert _norm("Team") == ""
+    assert rm.normalize_owner_type("organization") == "Organization"
 
 
 def test_maintainer_roles_unknown_owner_type_fail_closed(monkeypatch):

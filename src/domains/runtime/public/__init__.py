@@ -10778,6 +10778,12 @@ def get_platform_card(provider: str):
     return _impl(provider)
 
 
+def normalize_owner_type(raw_key: str) -> str:
+    from src.domains.runtime.vcs.platform_card import normalize_owner_type as _impl
+
+    return _impl(raw_key)
+
+
 def list_vcs_platforms() -> list[str]:
     from src.domains.runtime.vcs.platform_card import list_vcs_platforms as _impl
 

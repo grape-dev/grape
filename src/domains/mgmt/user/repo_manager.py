@@ -3270,13 +3270,9 @@ def get_github_repo_permissions(api_token: str, owner: str, repo: str) -> dict |
 
 
 def normalize_owner_type(owner_type: str) -> str:
-    """规范仓库所有者类型为 User / Organization；未知返回空串。"""
-    _low = str(owner_type or "").strip().lower()
-    if _low == "user":
-        return "User"
-    if _low in ("organization", "org"):
-        return "Organization"
-    return ""
+    """规范仓库所有者类型为 User / Organization；未知返回空串（委托平台卡层唯一实现）。"""
+    from src.domains.runtime.public import normalize_owner_type as _normalize
+    return _normalize(owner_type)
 
 
 def normalize_github_owner_type(owner_type: str) -> str:
@@ -3804,8 +3800,7 @@ def maintainer_roles_for(provider: str, owner_type: str = "") -> tuple[str, ...]
         # 明确传入了无法识别的归属类型：fail-closed，不回退默认门槛
         return ()
     else:
-        _roles = getattr(_card, "maintainer_roles", ()) \
-            or ("admin", "maintain", "maintainer")
+        _roles = getattr(_card, "maintainer_roles", ())
         if not isinstance(_roles, (list, tuple, set)):
             _roles = (_roles,)
     return tuple(dict.fromkeys(
@@ -4534,7 +4529,13 @@ def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
                                 bot_token: str, bot_username: str,
                                 owner_token: str, accept_fn=None,
                                 owner_type: str = "") -> dict:
-    """owner 令牌邀请 bot → 接受邀请 → 复核 Maintainer（>=40 或 GitHub maintain/admin）。"""
+    """owner 令牌邀请 bot → 接受邀请 → 复核维护者门槛。
+
+    门槛由平台卡能力位决定：默认 maintainer_roles（平台卡默认
+    admin/maintain/maintainer），非空时按 owner_type 取
+    maintainer_roles_by_owner_type（如 GitHub 个人仓 User 认 admin/write/push，
+    组织仓 Organization 认 admin/maintain），并保留 access_level >= 40 门槛。
+    """
     out = {"ok": False, "bot_status": "not_configured",
            "access_level": 0, "reason": "", "upstream_status": 0,
            "retryable": False, "detail": ""}

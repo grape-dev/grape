@@ -621,10 +621,23 @@ def _card_role_list(provider: str, field: str, raw_value, *,
     return tuple(out)
 
 
-def _card_owner_type_key(raw_key) -> str:
-    return {"user": "User", "organization": "Organization",
-            "org": "Organization"}.get(str(raw_key).strip().lower(),
-                                       str(raw_key).strip())
+def normalize_owner_type(raw_key) -> str:
+    """仓库所有者类型归一化唯一实现：User / Organization；未知返回空串。"""
+    _low = str(raw_key or "").strip().lower()
+    if _low == "user":
+        return "User"
+    if _low in ("organization", "org"):
+        return "Organization"
+    return ""
+
+
+def _card_owner_type_key(provider: str, field: str, raw_key) -> str:
+    _raw = str(raw_key or "").strip()
+    _normalized = normalize_owner_type(raw_key)
+    if _raw and not _normalized:
+        raise PlatformCardError(
+            f"{provider}: {field} 归属类型必须是 User/Organization: {raw_key!r}")
+    return _normalized
 
 
 def build_platform_card(provider: str, raw: dict) -> PlatformCard:
@@ -726,7 +739,8 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         raise PlatformCardError(f"{provider}: invite_permission_by_owner_type 必须是对象")
     _invite_by_type: dict = {}
     for _ot_key, _ot_perm in _raw_invite_by_type.items():
-        _ot_norm = _card_owner_type_key(_ot_key)
+        _ot_norm = _card_owner_type_key(
+            provider, "invite_permission_by_owner_type", _ot_key)
         _ot_val = str(_ot_perm or "").strip()
         if _ot_norm and _ot_val:
             _invite_by_type[_ot_norm] = _ot_val
@@ -739,7 +753,8 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
             f"{provider}: maintainer_roles_by_owner_type 必须是对象")
     _maintainer_by_type: dict = {}
     for _ot_key, _ot_roles in _raw_maintainer_by_type.items():
-        _ot_norm = _card_owner_type_key(_ot_key)
+        _ot_norm = _card_owner_type_key(
+            provider, "maintainer_roles_by_owner_type", _ot_key)
         if not _ot_norm:
             continue
         _maintainer_by_type[_ot_norm] = _card_role_list(
