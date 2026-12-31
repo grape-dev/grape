@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 562,
-  "min_endpoint_count": 505,
+  "endpoint_count": 565,
+  "min_endpoint_count": 508,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "add /api/settings/sandbox-platforms registry-driven platform list and admin-scoped token access for the AgentSphere backend",
-  "source_commit": "unknown"
+  "change_reason": "Issue #8108: strip spurious application/json from chat_image_get 200 response (binary image only); fix chat rate-limit/thumb-cache/live-conv-cache env defaults to disabled",
+  "source_commit": "ad45c70e8d"
 }

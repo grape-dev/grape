@@ -171,7 +171,8 @@ grape tasks complete --json '{
   "actions": ["做了什么，如 tested:<skill-name> / merged:PR#N / a2a:sre / a2a:coding"],
   "conclusion": "<处理结论（测试通过已自动合并 / 测试失败 / 自动合并失败）>",
   "artifacts": ["产生的产物：测试报告评论 / PR 评论 / 合并状态"],
-  "next_step": "<下一步建议>"
+  "next_step": "a2a_sre",
+  "verdict": "{pass|fail}"
 }'
 # 最终答复末尾输出结构化 JSON 块（actions/conclusion/artifacts/issue_summary must 真实填充）
 ```

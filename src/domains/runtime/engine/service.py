@@ -15,6 +15,7 @@ from src.kernel.lock import (
 )
 from src.kernel.time_utils import normalize_event_time
 from src.kernel.token_service import is_auth_401_error
+from src.kernel.opt_truncate import opt_truncate
 from src.kernel.issue_ident import native_issue_number, is_native_issue_ident
 from src.domains.runtime.event_store import bounded_lock_wait
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
@@ -433,12 +434,8 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0,
 
 
 def _broadcast_enabled_value(raw) -> bool:
-    if raw is None or raw == "":
-        return True
-    try:
-        return int(raw) != 0
-    except Exception:
-        return True
+    from src.domains.runtime.engine.broadcast_policy import broadcast_enabled_value
+    return broadcast_enabled_value(raw)
 
 
 _engine_facts_cache = threading.local()
@@ -3369,21 +3366,80 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
 def set_agent_pool(agent_type: str, runtime_ids: list[int], weight: int = 1, priority: int = 5):
     if not agent_type:
         raise ValueError("agent_type is required")
+    from src.domains.runtime.engine.broadcast_policy import (
+        broadcast_member_admissible, is_missing_broadcast_column_error,
+    )
+    ids = [int(rid) for rid in (runtime_ids or [])]
     with db_lock:
         c = _rt_db.cursor()
+        rejected = []
+        has_broadcast = True
+        for rid in ids:
+            try:
+                if has_broadcast:
+                    c.execute(
+                        "SELECT name, broadcast_enabled FROM agent_runtimes WHERE id=?",
+                        (rid,))
+                    row = c.fetchone()
+                    raw_broadcast = row[1] if row else True
+                else:
+                    c.execute("SELECT name FROM agent_runtimes WHERE id=?", (rid,))
+                    row = c.fetchone()
+                    raw_broadcast = True
+            except Exception as e:
+                if has_broadcast and is_missing_broadcast_column_error(e):
+                    has_broadcast = False
+                    log.warning("set_agent_pool: broadcast_enabled column unavailable, "
+                                "fallback to legacy schema")
+                    c.execute("SELECT name FROM agent_runtimes WHERE id=?", (rid,))
+                    row = c.fetchone()
+                    raw_broadcast = True
+                else:
+                    log.warning(f"set_agent_pool: broadcast check failed rid={rid}: {e}")
+                    raise
+            if not row:
+                continue
+            ok, reason = broadcast_member_admissible(
+                runtime_id=rid, name=row[0] or "", broadcast_enabled=raw_broadcast)
+            if not ok:
+                rejected.append(reason)
+        if rejected:
+            raise ValueError("; ".join(rejected))
         c.execute("DELETE FROM agent_type_runtime_pool WHERE agent_type=?", (agent_type,))
-        for rid in (runtime_ids or []):
+        for rid in ids:
             c.execute(
                 "INSERT OR IGNORE INTO agent_type_runtime_pool (agent_type, runtime_id, weight, priority) VALUES (?,?,?,?)",
                 (agent_type, int(rid), int(weight), int(priority)))
         _rt_db.commit()
-    log.info(f"Agent pool set: {agent_type} -> {runtime_ids or []} (weight={weight}, priority={priority})")
+    log.info(f"Agent pool set: {agent_type} -> {ids} (weight={weight}, priority={priority})")
 
 
 def get_agent_pool(agent_type: str) -> list[dict]:
+    from src.domains.runtime.engine.broadcast_policy import (
+        broadcast_enabled_value, broadcast_member_admissible,
+        is_missing_broadcast_column_error,
+    )
     with db_lock:
         c = _rt_db.cursor()
         try:
+            c.execute(
+                "SELECT p.runtime_id, p.weight, p.priority, p.enabled, p.remark, "
+                "       r.name, r.status, r.healthy, r.busy_slots, r.max_concurrent, r.version, "
+                "       r.credential_id, COALESCE(rc.device_name, ''), COALESCE(rc.last_ip, ''), "
+                "       r.broadcast_enabled "
+                "FROM agent_type_runtime_pool p "
+                "LEFT JOIN agent_runtimes r ON r.id = p.runtime_id "
+                "LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
+                "WHERE p.agent_type=? ORDER BY p.priority ASC, p.id ASC",
+                (agent_type,))
+            rows = c.fetchall()
+            has_broadcast = True
+        except Exception as e:
+            if not is_missing_broadcast_column_error(e):
+                log.warning(f"get_agent_pool failed: {e}")
+                raise
+            log.warning("get_agent_pool: broadcast_enabled column unavailable, "
+                        "fallback to legacy schema")
             c.execute(
                 "SELECT p.runtime_id, p.weight, p.priority, p.enabled, p.remark, "
                 "       r.name, r.status, r.healthy, r.busy_slots, r.max_concurrent, r.version, "
@@ -3394,16 +3450,24 @@ def get_agent_pool(agent_type: str) -> list[dict]:
                 "WHERE p.agent_type=? ORDER BY p.priority ASC, p.id ASC",
                 (agent_type,))
             rows = c.fetchall()
-        except Exception as e:
-            log.warning(f"get_agent_pool failed: {e}")
-            return []
-    return [{
-        "runtime_id": r[0], "weight": r[1], "priority": r[2], "enabled": bool(r[3]),
-        "remark": r[4] or "", "name": r[5] or "", "status": r[6] or "offline",
-        "healthy": bool(r[7]), "busy_slots": r[8] or 0, "max_concurrent": r[9] or 0,
-        "version": r[10] or "", "credential_id": r[11] or 0,
-        "device_name": r[12] or "", "last_ip": r[13] or "",
-    } for r in rows]
+            has_broadcast = False
+    out = []
+    for r in rows:
+        raw_broadcast = r[14] if has_broadcast and len(r) > 14 else True
+        ok, reason = broadcast_member_admissible(
+            runtime_id=r[0], name=r[5] or "", broadcast_enabled=raw_broadcast)
+        out.append({
+            "runtime_id": r[0], "weight": r[1], "priority": r[2], "enabled": bool(r[3]),
+            "remark": r[4] or "", "name": r[5] or "", "status": r[6] or "offline",
+            "healthy": bool(r[7]), "busy_slots": r[8] or 0, "max_concurrent": r[9] or 0,
+            "version": r[10] or "", "credential_id": r[11] or 0,
+            "device_name": r[12] or "", "last_ip": r[13] or "",
+            "broadcast_enabled": broadcast_enabled_value(raw_broadcast),
+            "broadcast_admissible": ok,
+            "broadcast_disabled": not ok,
+            "broadcast_disabled_reason": reason,
+        })
+    return out
 
 
 def pool_runtime_ids(agent_type: str) -> list[int]:
@@ -3428,11 +3492,15 @@ def _issue_num(issue_id) -> int:
 
 
 def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
+    from src.domains.runtime.engine.broadcast_policy import is_missing_broadcast_column_error
     try:
         cursor.execute(
             "SELECT broadcast_enabled FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = cursor.fetchone()
-    except Exception:
+    except Exception as e:
+        if not is_missing_broadcast_column_error(e):
+            log.warning(f"_runtime_broadcast_enabled: query failed runtime={runtime_id}: {e}")
+            raise
         return True
     if not row:
         return True
@@ -8460,6 +8528,21 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
                      f"(stage already '{_current_stage}')")
             return {"action": "none", "reason": "stage_already_advanced",
                     "stage": _current_stage}
+        from src.domains.runtime.task_verdict import (
+            blocking_verdict_of, declare_issue_blocked, structured_of_result_text)
+        _out_data = output if isinstance(output, dict) else structured_of_result_text(result_text)
+        _blocking = blocking_verdict_of(_out_data)
+        if _blocking:
+            _decl = declare_issue_blocked(task, _blocking) or {}
+            log.info(f"auto-advance: blocked issue={issue_id} agent={agent_type} "
+                     f"verdict={_blocking.get('verdict')} "
+                     f"declared={bool(_decl.get('declared'))} "
+                     f"reason={_decl.get('reason') or 'ok'}")
+            return {"action": "blocked", "verdict": _blocking.get("verdict"),
+                    "blocked_reason": _blocking.get("blocked_reason"),
+                    "resume_entry": _blocking.get("resume_entry"),
+                    "declared": bool(_decl.get("declared")),
+                    "issue_status": _decl.get("status") or ""}
         _scene_tuple = get_issue_scene(repo_key, issue_id)
         _scene_id = ((_scene_tuple[0] if _scene_tuple else "") or "default")
         _transition = get_pipeline_transition(_scene_id, agent_type, repo_key=repo_key)
@@ -8977,6 +9060,11 @@ def _complete_task_evidence_and_verdict(state):
     from src.domains.runtime.engine.completion_evidence import (
         has_structured_delivery as _has_structured_delivery)
     state.revive_to_success = bool(state.exit_code != 0 and _has_structured_delivery(state.pre_output))
+    from src.domains.runtime.task_verdict import blocking_verdict_of
+    state.blocking_verdict = blocking_verdict_of(state.pre_output)
+    if state.blocking_verdict:
+        state.exit_code = 1
+        state.revive_to_success = False
     state.asb_reason = None
     try:
         from src.kernel.account_security import (
@@ -9001,11 +9089,16 @@ def _complete_task_evidence_and_verdict(state):
             _handoff = check_task_handoff(state.task) or {}
             if str(_handoff.get("status") or "") == _HG_OK:
                 state.handoff_status = _HG_OK
+                if _handoff.get("reused_seq"):
+                    log.info(f"complete_task: handoff evidence reused "
+                             f"task={state.task_id} "
+                             f"reused_seq={_handoff.get('reused_seq')}")
         except Exception as _hge:
             log.debug(f"complete_task: handoff evidence check failed task={state.task_id}: {_hge}")
     state.completion_verdict = None
     state.completion_override = False
     if (state.exit_code > 0 and not state.revive_to_success and not state.asb_reason
+            and not state.blocking_verdict
             and not _has_termination_attribution(state.task_errors)):
         from src.domains.runtime.engine.completion_evidence import (
             evaluate_completion_evidence, COMPLETE, PENDING_VERIFY)
@@ -9023,14 +9116,30 @@ def _complete_task_evidence_and_verdict(state):
 
 
 def _complete_task_delivery_verify(state):
+    if state.blocking_verdict:
+        state.dv_result = None
+        state.dv_failed = False
+        state.dv_pending = False
+        state.dv_entry = None
+        state.wd_failed = False
+        state.wd_result = None
+        return
     if (state.task and (state.task.get("agent_type") or "") == "coding"
             and (state.exit_code == 0 or (state.revive_to_success and not state.asb_reason))):
         from src.domains.runtime.engine.delivery_verify import (
-            is_a2a_entered, verify_coding_delivery_safe)
+            is_a2a_entered, record_delivery_state, resolve_delivery_mode_for_task,
+            verify_coding_delivery_safe)
+        _dm = resolve_delivery_mode_for_task(state.task)
         state.dv_result = verify_coding_delivery_safe(
             state.task.get("repo_key") or "", state.task.get("issue_id") or "",
             "coding", state.task.get("skill") or "",
-            is_a2a_entered(state.task.get("event_type")))
+            is_a2a_entered(state.task.get("event_type")),
+            delivery_mode=_dm.get("delivery_mode"),
+            workdir=state.task.get("cwd") or "",
+            since=state.task.get("started_at") or "")
+        record_delivery_state(
+            state.task.get("repo_key") or "", state.task.get("event_seq"),
+            state.dv_result, _dm.get("delivery_mode_source") or "")
     from src.domains.runtime.engine.delivery_verify import is_delivery_unverified
     state.dv_failed = is_delivery_unverified(state.dv_result)
     from src.domains.runtime.engine.delivery_verify import is_delivery_pending
@@ -9062,6 +9171,8 @@ def _complete_task_redispatch_and_provider(state):
     state.rv_outcome = ""
     state.rv_failed = False
     state.term_rd = None
+    if state.blocking_verdict:
+        return
     if state.task and not state.revive_to_success:
         try:
             from src.domains.runtime.engine import termination_redispatch as _trd
@@ -9145,6 +9256,8 @@ def _complete_task_result_validity_and_health(state):
 def _complete_task_transient_retry(state):
     from src.domains.runtime.engine.delivery_verify import is_delivery_unverified
     _dv_transient = {}
+    if state.blocking_verdict:
+        return
     if state.exit_code != 0 and not state.dv_failed and not state.wd_failed and not state.rv_failed:
         try:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
@@ -9172,7 +9285,7 @@ def _complete_task_event_archive(state):
     state.output_structured = state.output
     if (state.exit_code != 0 and state.output and state.output.get("actions")
             and state.output.get("conclusion") and not state.dv_failed and not state.wd_failed
-            and not state.asb_reason and not state.rv_failed):
+            and not state.asb_reason and not state.rv_failed and not state.blocking_verdict):
         log.info(f"Task {state.task_id}: exit_code {state.exit_code} but has structured output, "
                  f"overriding to 0 (reason=cleanup_after_structured_output)")
         state.exit_code = 0
@@ -9199,6 +9312,12 @@ def _complete_task_event_archive(state):
     if state.output and state.output.get("conclusion"):
         _conclusion = state.output["conclusion"]
     state.result_show = _conclusion or (state.result_text or "")[:200]
+    if state.blocking_verdict:
+        _bv = state.blocking_verdict
+        state.result_show = (
+            f"blocked({_bv.get('verdict') or 'blocked'}): "
+            f"{_bv.get('blocked_reason') or ''}"
+            f" | resume_entry={_bv.get('resume_entry') or ''}")
     if state.asb_reason:
         from src.kernel.account_security import block_result_text
         state.result_show = block_result_text(
@@ -9289,6 +9408,10 @@ def _complete_task_event_complete(state):
         _failure_info = _merge_preserving_failure_info(
             _failure_info, block_failure_info(state.asb_reason, state.exit_code))
     _failure_info = _merge_engine_anomaly_summary(_failure_info, state.task_errors)
+    if state.blocking_verdict:
+        from src.domains.runtime.task_verdict import blocking_failure_info
+        _failure_info = _merge_preserving_failure_info(
+            _failure_info, blocking_failure_info(state.blocking_verdict))
     if isinstance(state.term_rd, dict) and state.term_rd.get("attribution"):
         from src.domains.runtime.agents.failure_info import apply_termination_attribution
         _failure_info = apply_termination_attribution(
@@ -9304,8 +9427,18 @@ def _complete_task_event_complete(state):
                           task_id=state.task_id,
                           repo_key=state.task.get("repo_key") or "",
                           issue_id=state.task.get("issue_id") or "")
-    if (state.status == "completed" and state.task.get("issue_id")
-            and not state.post_error):
+    if state.blocking_verdict:
+        try:
+            from src.domains.runtime.task_verdict import declare_issue_blocked
+            _bd = declare_issue_blocked(state.task or {}, state.blocking_verdict)
+            log.info(f"Task {state.task_id}: verdict blocked "
+                     f"verdict={state.blocking_verdict.get('verdict')} "
+                     f"issue_declared={bool(_bd.get('declared'))} "
+                     f"reason={_bd.get('reason') or 'ok'}")
+        except Exception as _bd_e:
+            log.warning(f"Task {state.task_id}: declare blocked issue failed: {_bd_e}")
+    if ((state.status == "completed" or state.blocking_verdict)
+            and state.task.get("issue_id") and not state.post_error):
         try:
             _fold_rep = _consume_fold_terminal_report(state.task, state.status, state.result_text or "")
             state.fold_consumed = True
@@ -9315,7 +9448,19 @@ def _complete_task_event_complete(state):
                          f"{(_fold_rep or {}).get('status')}")
         except Exception as _fold_e:
             log.warning(f"Task {state.task_id}: consume fold-terminal report failed: {_fold_e}")
-        _schedule_auto_advance_after_complete(state.task, state.output, state.result_text or "")
+        _dv_waiting = bool(state.dv_result and state.dv_result.get("waiting"))
+        if (_dv_waiting and state.dv_result.get("handoff") == "pending-review"):
+            try:
+                from src.domains.runtime.issues_center import (
+                    finalize_issue_to_pending_review)
+                finalize_issue_to_pending_review(
+                    state.task.get("repo_key") or "", state.task.get("issue_id") or "",
+                    state.task.get("agent_type") or "", source="delivery_waiting")
+            except Exception as _pe_w:
+                log.warning(f"Task {state.task_id}: delivery pending-review handoff "
+                            f"failed: {_pe_w}")
+        if not _dv_waiting and not state.suppress_auto_advance:
+            _schedule_auto_advance_after_complete(state.task, state.output, state.result_text or "")
 
 
 def _complete_task_event_finalize(state):
@@ -9348,6 +9493,9 @@ def _complete_task_build_errors(state):
                 if e not in (None, "", [])]
 
     _err_items = []
+    if state.blocking_verdict:
+        from src.domains.runtime.task_verdict import blocking_error_entry
+        _err_items.append(blocking_error_entry(state.blocking_verdict))
     if state.completion_override and state.exit_code == 0:
         _err_items = _stored_task_errors()
         from src.domains.runtime.engine.completion_evidence import completion_error_entry
@@ -9419,7 +9567,7 @@ def _complete_task_write_terminal(state):
     from src.domains.runtime.engine.result_validity import OUTCOME_BLOCKED
     _rv_blocked = state.rv_failed and state.rv_outcome == OUTCOME_BLOCKED
     _task_terminal_status = (
-        TASK_BLOCKED if (state.asb_reason or _rv_blocked)
+        TASK_BLOCKED if (state.asb_reason or _rv_blocked or state.blocking_verdict)
         else ("completed" if state.exit_code == 0 else "failed"))
     _category_kw = {}
     if state.post_error and state.exit_code == 0:
@@ -9499,7 +9647,8 @@ def _complete_task_post_hooks(state):
                     _concl = ""
                 from src.kernel.account_security import block_post_text
                 _post_text = block_post_text(state.asb_reason, _concl or _result_text)
-            if _agent_type == "issue" and not state.asb_reason and not state.post_error:
+            if (_agent_type == "issue" and not state.asb_reason
+                    and not state.post_error and not state.blocking_verdict):
                 try:
                     from src.api.session_store import is_subtask_mode_enabled, set_issue_stage
                     if is_subtask_mode_enabled(_repo_key, _issue_id):
@@ -9681,6 +9830,8 @@ _COMPLETE_TASK_ANNOTATIONS = dict(
     result_show=str | None,
     err_kw=dict | None,
     post_error=dict | None,
+    suppress_auto_advance=bool,
+    blocking_verdict=dict | None,
 )
 
 class CompleteTaskState:
@@ -9720,6 +9871,8 @@ class CompleteTaskState:
         'result_show',
         'err_kw',
         'post_error',
+        'suppress_auto_advance',
+        'blocking_verdict',
     )
     __annotations__ = build_annotations(__slots__, _COMPLETE_TASK_ANNOTATIONS)
     __required__ = frozenset({'task_id', 'result_text', 'exit_code', 'usage', 'revive_from_timeout_failed', 'task_errors'})
@@ -9727,11 +9880,12 @@ class CompleteTaskState:
         init_slotted(self, fields, type(self).__required__)
 
 def complete_task(task_id, result_text, exit_code=0, usage=None,
-                  revive_from_timeout_failed: bool = False, task_errors=None):
+                  revive_from_timeout_failed: bool = False, task_errors=None,
+                  suppress_auto_advance: bool = False):
     state = CompleteTaskState(
         task_id=task_id, result_text=result_text, exit_code=exit_code,
         usage=usage, revive_from_timeout_failed=revive_from_timeout_failed,
-        task_errors=task_errors)
+        task_errors=task_errors, suppress_auto_advance=suppress_auto_advance)
     for _stage in COMPLETE_TASK_STAGE_FUNCS:
         _stage_result = _stage(state)
         if _stage_result is _STAGE_STOP:
@@ -9902,22 +10056,81 @@ def _stream_output_context(task: dict, fallback_text: str) -> tuple[str, dict | 
     return (candidates[0] if candidates else ""), None
 
 
+_TASKS_COMPLETE_TERMINAL_CONVERGE_ENV = "GRAPE_TASKS_COMPLETE_TERMINAL_CONVERGE"
+
+
+def tasks_complete_terminal_converge_enabled() -> bool:
+    from src.kernel.env_values import env_flag_on
+    return env_flag_on(os.environ.get(_TASKS_COMPLETE_TERMINAL_CONVERGE_ENV))
+
+
+def confirm_task_self_complete_terminal(task_id: str, result_text: str = "",
+                                        exit_code: int = 0, status: str = "completed",
+                                        usage: dict | None = None,
+                                        task_errors=None,
+                                        suppress_auto_advance: bool = False) -> dict:
+    _status = str(status or "completed").strip().lower()
+    if _status not in TASK_TERMINAL_STATUSES:
+        return {"converged": False, "reason": "non_terminal_status",
+                "status": _status}
+    task = get_task(task_id)
+    if not task:
+        return {"converged": False, "reason": "task_not_found"}
+    if task.get("status") in TASK_TERMINAL_STATUSES:
+        return {"converged": False, "reason": "already_terminal",
+                "already": True, "status": task.get("status")}
+    _guard, _skip_reason = _acquire_task_finalize_guard(
+        task_id, "confirm_task_self_complete_terminal", "convergence")
+    if _guard is None:
+        return {"converged": False, "reason": _skip_reason}
+    _lock, _claim = _guard
+    try:
+        task = get_task(task_id) or task
+        if task.get("status") in TASK_TERMINAL_STATUSES:
+            return {"converged": False, "reason": "already_terminal",
+                    "already": True, "status": task.get("status")}
+        if _status == "completed":
+            complete_task(task_id, result_text or "", exit_code,
+                          usage=usage or {}, task_errors=task_errors,
+                          suppress_auto_advance=suppress_auto_advance)
+        else:
+            update_task_status(task_id, _status, exit_code=exit_code,
+                               result_text=result_text or "")
+        after = get_task(task_id) or {}
+        _after_status = after.get("status") or ""
+        return {"converged": _after_status in TASK_TERMINAL_STATUSES,
+                "status": _after_status, "already": False}
+    finally:
+        _claim.release()
+        _release_finalize_lock(task_id, _lock)
+
+
+def _acquire_task_finalize_guard(task_id: str, caller: str,
+                                 skip_action: str):
+    _lock = _acquire_finalize_lock(task_id)
+    if _lock is None:
+        log.warning(f"{caller}: task {task_id} finalize lock timeout, "
+                    f"skip {skip_action}")
+        return None, "finalize_lock_timeout"
+    _claim = _FinalizeClaim(task_id)
+    if not _claim.acquire():
+        _release_finalize_lock(task_id, _lock)
+        log.info(f"{caller}: task {task_id} already claimed by another finalize, "
+                 f"skip {skip_action}")
+        return None, "already_claimed"
+    return (_lock, _claim), ""
+
+
 def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int = 0,
                            usage: dict | None = None, task_errors=None) -> bool:
     task = get_task(task_id)
     if not task:
         return False
-    _lock = _acquire_finalize_lock(task_id)
-    if _lock is None:
-        log.warning(f"finalize_by_stream_end: task {task_id} finalize lock timeout, "
-                    f"skip duplicate stream-end")
+    _guard, _skip_reason = _acquire_task_finalize_guard(
+        task_id, "finalize_by_stream_end", "duplicate stream-end")
+    if _guard is None:
         return False
-    _claim = _FinalizeClaim(task_id)
-    if not _claim.acquire():
-        _release_finalize_lock(task_id, _lock)
-        log.info(f"finalize_by_stream_end: task {task_id} already claimed by another "
-                 f"finalize, skip duplicate stream-end")
-        return False
+    _lock, _claim = _guard
     try:
         return _finalize_stream_end_locked(task_id, fallback_text, exit_code, usage, task,
                                            task_errors)
@@ -10034,6 +10247,10 @@ def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code
                      f"(attempt={_miss.get('attempt')}, "
                      f"should_alert={_miss.get('should_alert')}, "
                      f"notified={_sent}, node={_rep.get('node')})")
+        elif _rep.get("status") == _hg.STATUS_OK and _rep.get("reused_seq"):
+            log.info(f"finalize_by_stream_end: task {task_id} handoff reused "
+                     f"reused_seq={_rep.get('reused_seq')} "
+                     f"reason={_rep.get('reason')}")
     except Exception as e:
         log.warning(f"finalize_by_stream_end: handoff gate skipped task={task_id}: {e}")
     result_text = fallback_text or ""
@@ -10104,6 +10321,80 @@ def revive_timeout_task(task_id, result_text: str = "", exit_code: int = 0,
     return True
 
 
+def mark_task_blocked_by_verdict(task_id: str, task: dict, result_text: str,
+                                 info: dict) -> dict:
+    from src.domains.runtime.task_verdict import (
+        blocking_error_entry, blocking_failure_info, declare_issue_blocked)
+    try:
+        from src.kernel.otel import feature_span
+        from src.kernel.profiling import feature_profile
+        _span = feature_span("task_verdict.blocked",
+                             {"task_id": str(task_id),
+                              "verdict": str((info or {}).get("verdict") or "")})
+        _prof = feature_profile({"feature": "task_verdict",
+                                 "operation": "blocked"})
+    except Exception:
+        from contextlib import nullcontext
+        _span = nullcontext()
+        _prof = nullcontext()
+    with _span:
+        with _prof:
+            return _mark_task_blocked_by_verdict_inner(
+                task_id, task, result_text, info)
+
+
+def _mark_task_blocked_by_verdict_inner(task_id: str, task: dict,
+                                        result_text: str, info: dict) -> dict:
+    from src.domains.runtime.task_verdict import (
+        blocking_error_entry, blocking_failure_info, declare_issue_blocked)
+    _now = datetime.now(timezone.utc).isoformat()
+    _entry = blocking_error_entry(info)
+    update_task_status(
+        task_id, TASK_BLOCKED, exit_code=1, result_text=result_text or "",
+        errors=json.dumps([_entry], ensure_ascii=False), completed_at=_now)
+    _seq = int((task or {}).get("event_seq") or 0)
+    if _seq:
+        structured = None
+        try:
+            import json as _j
+            _parsed = _j.loads(result_text or "")
+            if isinstance(_parsed, dict):
+                structured = _parsed
+        except (TypeError, ValueError):
+            structured = None
+        if not isinstance(structured, dict):
+            structured = dict(info)
+        _reason = str(info.get("blocked_reason") or "")
+        try:
+            from src.domains.runtime.event_store import update_event_complete
+            update_event_complete(
+                _seq, "failed", exit_code=1, completed_at=_now,
+                result=opt_truncate(_reason or "blocked", "GRAPE_TASK_FAILURE_RESULT_MAX"),
+                structured_output=structured,
+                failure_info=blocking_failure_info(info),
+                task_id=task_id,
+                repo_key=str((task or {}).get("repo_key") or ""),
+                issue_id=str((task or {}).get("issue_id") or ""))
+        except Exception as e:
+            log.warning(f"task verdict: update blocked event failed task={task_id} "
+                        f"seq={_seq}: {e}")
+    _decl = {}
+    try:
+        _decl = declare_issue_blocked(task or {}, info) or {}
+    except Exception as e:
+        log.warning(f"task verdict: declare issue blocked failed task={task_id}: {e}")
+    log.info(f"task verdict blocked task={task_id} "
+             f"verdict={str((info or {}).get('verdict') or '')} "
+             f"declared={bool(_decl.get('declared'))}")
+    return {
+        "declared": bool(_decl.get("declared")),
+        "reason": str(_decl.get("reason") or ""),
+        "issue_status": str(_decl.get("status") or ""),
+        "blocked_reason": str(info.get("blocked_reason") or ""),
+        "resume_entry": str(info.get("resume_entry") or ""),
+    }
+
+
 def enrich_task_on_late_report(task_id: str, result_text: str = "") -> str:
     task = get_task(task_id)
     if not task:
@@ -10113,15 +10404,22 @@ def enrich_task_on_late_report(task_id: str, result_text: str = "") -> str:
         return "noop"
     _raw = result_text or (task.get("result_text") or "")
     structured = None
+    _parsed = None
     try:
         import json as _j
         _d = _j.loads(_raw)
         if isinstance(_d, dict) and (_d.get("actions") or _d.get("conclusion")):
             structured = _raw
+            _parsed = _d
     except Exception:
         structured = None
     if structured is None:
         return "noop"
+    from src.domains.runtime.task_verdict import blocking_verdict_of
+    _blocking = blocking_verdict_of(_parsed)
+    if _blocking:
+        mark_task_blocked_by_verdict(task_id, task, structured, _blocking)
+        return "blocked"
 
     _event_seq = task.get("event_seq")
     if status == "completed":
@@ -10142,11 +10440,18 @@ def enrich_task_on_late_report(task_id: str, result_text: str = "") -> str:
         return "already"
     from src.domains.runtime.engine.delivery_verify import (
         delivery_unverified_error_entry, is_a2a_entered, is_delivery_unverified,
+        record_delivery_state, resolve_delivery_mode_for_task,
         verify_coding_delivery_safe)
+    _dm = resolve_delivery_mode_for_task(task)
     _dv = verify_coding_delivery_safe(
         task.get("repo_key") or "", task.get("issue_id") or "",
         task.get("agent_type") or "", task.get("skill") or "",
-        is_a2a_entered(task.get("event_type")))
+        is_a2a_entered(task.get("event_type")),
+        delivery_mode=_dm.get("delivery_mode"),
+        workdir=task.get("cwd") or "", since=task.get("started_at") or "")
+    record_delivery_state(
+        task.get("repo_key") or "", task.get("event_seq"), _dv,
+        _dm.get("delivery_mode_source") or "")
     if is_delivery_unverified(_dv):
         try:
             from src.domains.runtime.engine.transient_retry import _append_task_error

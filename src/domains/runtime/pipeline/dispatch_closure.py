@@ -99,9 +99,13 @@ def decision_from_scene_check(check: dict | None) -> dict:
 
 
 def evaluate_target_base_sha_gate(payload: dict | None, *, agent_name: str = "") -> dict:
+    from src.kernel.delivery_mode import (
+        DELIVERY_MODE_CODE_PR, delivery_mode_from_payload,
+    )
     from src.kernel.sha_snapshot import (
         EMPTY_REPO_FIELD, ERROR_TARGET_BRANCH_UNRESOLVED, SNAPSHOT_ERROR_FIELD,
-        SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        SNAPSHOT_FIELD, SNAPSHOT_NOT_APPLICABLE_FIELD, SNAPSHOT_REF_FIELD,
+        SNAPSHOT_UNRESOLVED_FIELD,
     )
 
     p = payload if isinstance(payload, dict) else {}
@@ -110,6 +114,11 @@ def evaluate_target_base_sha_gate(payload: dict | None, *, agent_name: str = "")
         return decision_proceed(PHASE_BASE_SHA_CHECK)
     sha = str(p.get(SNAPSHOT_FIELD) or "").strip()
     if sha or not bool(p.get(SNAPSHOT_UNRESOLVED_FIELD)):
+        return decision_proceed(PHASE_BASE_SHA_CHECK)
+    if bool(p.get(SNAPSHOT_NOT_APPLICABLE_FIELD)):
+        return decision_proceed(PHASE_BASE_SHA_CHECK)
+    mode = delivery_mode_from_payload(p)
+    if mode and mode != DELIVERY_MODE_CODE_PR:
         return decision_proceed(PHASE_BASE_SHA_CHECK)
     if str(agent_name or "").strip().lower() != "coding":
         return decision_proceed(PHASE_BASE_SHA_CHECK)

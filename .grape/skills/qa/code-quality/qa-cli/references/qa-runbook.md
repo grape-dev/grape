@@ -455,14 +455,14 @@ grape feedback submit --json '{
 grape tasks complete --json '{
   "result_text": "结论：PR #'"$PR_NUMBER"' 审查完成（配置检查通过 / 发现 X 项问题）。回执落点：{issue_comment 触发轮写 location=issue#$ISSUE_NUMBER comment_id={comment_id}；其它轮写 location=pr#$PR_NUMBER comment_id={comment_id}；折叠轮写 location=none}。折叠轮追加：folded={bool} reason={reason} incoming_comment_id={id} key={sha8} chain_epoch={n} receipts={n} terminus={bool}",
   "next_step": "done",
-  "verdict": "{pass|fail|clear}",
+  "verdict": "{pass|pass_with_mustfix|fail|blocked|infra_error|policy_blocked}",
   "actions": ["代码审查 + 工作流审查", "发布问题评论 + 汇总评论", "A2A 交办 coding Agent 修复", "A0b 折叠：{reason}（非折叠轮写「无」）", "Agent feedback 审视：{无建议 / 已提交 #xxx}"],
   "conclusion": "PR #'"$PR_NUMBER"' 审查结论：{通过 / 需修改}；发现问题 {n} 项；A2A 交办 coding",
   "artifacts": ["审查报告回执（location={issue|pr}#{N}，comment id=XXXXXX）", "A2A event seq=XXXX / 轻量交棒 next_hop.seq=XXXX"],
   "issue_summary": "PR #'"$PR_NUMBER"' 审查完成 | 结论 {通过/需修改} | 发现 {n} 项 | A2A {已/未}交办"
 }'
 ```
-> **回执落点口径（与 Step 6 同源）**：`issue_comment` 触发轮（判据 A 命中）写 `location=issue#$ISSUE_NUMBER`、回执命令为 `grape git-repo issues comments create`；PR 触发轮写 `location=pr#$PR_NUMBER`；折叠轮写 `location=none`。`artifacts` 的 comment id 取 `create --json-out` 返回的非空 `id`（不取 list 序号/本地计数），与 Step 6 成功判据一致。`verdict` 按审查结论传 `pass`（通过）/ `fail`（需修改）/ `clear`；`next_hop` **只在需修改分支且 Step 5 路径 A 被 `qa_verdict_inconclusive` 拦截时**传 `coding`（其它分支不传该字段），回执返回 `next_hop.seq`（取不到用 `a2a status` 回读 `events[].seq` 核验）并记入 `artifacts`，同轮不得再补发 `a2a handoff`；完整路径 B 模板见 `references/qa-verdict-handoff.md`。
+> **回执落点口径（与 Step 6 同源）**：`issue_comment` 触发轮（判据 A 命中）写 `location=issue#$ISSUE_NUMBER`、回执命令为 `grape git-repo issues comments create`；PR 触发轮写 `location=pr#$PR_NUMBER`；折叠轮写 `location=none`。`artifacts` 的 comment id 取 `create --json-out` 返回的非空 `id`（不取 list 序号/本地计数），与 Step 6 成功判据一致。`verdict` 按审查结论传 `pass` / `pass_with_mustfix` / `fail` / `blocked` / `infra_error` / `policy_blocked`；`next_hop` **只在需修改分支且 Step 5 路径 A 被 `qa_verdict_inconclusive` 拦截时**传 `coding`（其它分支不传该字段），回执返回 `next_hop.seq`（取不到用 `a2a status` 回读 `events[].seq` 核验）并记入 `artifacts`，同轮不得再补发 `a2a handoff`；完整路径 B 模板见 `references/qa-verdict-handoff.md`。
 
 ```bash
 # 回读 ① 任务态（complete 之后）：status=done/已完成；不一致 → 记 unobserved，不宣称完成
@@ -471,4 +471,4 @@ grape issues status get --issue_id "$ISSUE_ID" --json-out
 grape git-repo pulls get --owner "${REPO_FULL_NAME%/*}" --repo "${REPO_FULL_NAME#*/}" --number "$PR_NUMBER" --json-out
 # 期望：merged / open-待拍板；不得恒记 unmerged，也不得在 complete 前用 status=done 判等
 ```
-> `next_step` 值域：`done` / `reply_comment` / `a2a_{agent}`（如 `a2a_coding`）；不要用 `a2a_issue` / `a2a_need_clarify` 等旧名。`already:true` 忽略。折叠轮（`folded=true`）`next_step=done`，不再交办、不再等待回复。路径 B 轻量交棒（`next_hop=coding`）`next_step=a2a_coding`，以回执 `next_hop.seq` 为交办证据。**然后结束任务**
+> `next_step` 值域：空串 / `done` / `reply_comment` / `cross_scene_handoff` / `a2a_need_clarify` / `wait_for_dispatch` / `a2a_{agent}`（如 `a2a_coding`）；不得写执行状态。`verdict` 值域：`pass` / `pass_with_mustfix` / `blocked` / `fail` / `infra_error` / `policy_blocked`；`blocked`/`fail`（未传 `next_hop`）落阻塞态并阻断自动进入 `pending_review`，需同时写 `blocked_reason` 与 `resume_entry`。`already:true` 忽略。折叠轮（`folded=true`）`next_step=done`，不再交办、不再等待回复。路径 B 轻量交棒（`next_hop=coding`）`next_step=a2a_coding`，以回执 `next_hop.seq` 为交办证据。**然后结束任务**

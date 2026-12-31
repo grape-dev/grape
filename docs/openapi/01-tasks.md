@@ -57,12 +57,14 @@
 |------|------|:---:|------|
 | `task_id` | string | 会话 token 时可省 | 会话 token（`tk_`）下由 token 自动定位（`session_key`）；JWT/API Key 必填 |
 | `result_text` | string | 非结构化时为 ✅ | 结论/动作/产出摘要（写入事件 result），未结构化时兜底为「任务自报完成…」 |
-| `next_step` | string | 否 | `a2a_issue` / `reply_comment` / `a2a_need_clarify` / `done` |
+| `next_step` | string | 否 | 路由/后续动作枚举：空串 / `a2a_coding` / `cross_scene_handoff` / `reply_comment` / `a2a_need_clarify` / `wait_for_dispatch` / `done` / `a2a_<agent>`；非法值返回 422（含字段与 `allowed_values`），不得在 `next_step` 写状态 |
 | `actions` | string[] | 否 | 动作清单（如 `["修改代码修复审查意见", "grape git push 分支", "在 PR #N 评论告知重新审查"]） |
 | `conclusion` | string | 否 | 结论（如「已按审查意见完成哪些修复，测试结果，待 QA 重新审查」） |
 | `artifacts` | string[] | 否 | 产出/标识（如 `["PR #N 评论", "commit xxxxxx"]`） |
 | `issue_summary` | string | 否 | 一句话摘要（如「已按审查意见修复 \| 修改摘要 \| 待重新审查」） |
-| `verdict` | string | 否 | qa 收尾的结构化裁断（`pass` / `fail` / `skipped`）：写入事件 `structured_output`，合入门禁按结构化值取权威 verdict；其它角色留空即不落该键 |
+| `verdict` | string | 否 | 结构化裁断枚举：`pass` / `pass_with_mustfix` / `blocked` / `fail` / `skipped` / `infra_error` / `policy_blocked`；兼容旧调用，缺省不强制 422；新契约推荐显式 verdict；阻塞值落 `blocked` 态并阻断自动进入 `pending_review`，保留 `blocked_reason` / `resume_entry` |
+| `blocked_reason` | string | 否 | 阻塞原因；阻塞 verdict 时写入结构化结果与事件/等待记录 |
+| `resume_entry` | string | 否 | 恢复入口（缺省 `awaiting_input`）；阻塞 verdict 时写入结构化结果与等待记录 |
 
 > 结构化示例（agent 收尾 `grape tasks complete --json`）：
 > ```json
@@ -70,7 +72,7 @@
 >   "actions": ["修改代码修复审查意见", "grape git push 分支", "在 PR #N 评论告知重新审查"],
 >   "conclusion": "已按审查意见完成哪些修复，测试结果，待 QA 重新审查",
 >   "artifacts": ["PR #N 评论", "commit xxxxxx"],
->   "next_step": "QA Agent 重新审查 PR #N",
+>   "next_step": "a2a_coding",
 >   "issue_summary": "已按审查意见修复 | 修改摘要 | 待重新审查"
 > }
 > ```
@@ -79,10 +81,10 @@
 | 项 | 值 |
 |----|-----|
 | 出参 | `{"ok": true, "task_id": "t_xxx", "status": "completed"}`；终态幂等返回 `already: true` |
-| 返回 | 200；401 未认证；400 缺 task_id；403 作用域不匹配/非本人托管仓库；404 任务不存在 |
+| 返回 | 200；401 未认证；400 缺 task_id；403 作用域不匹配/非本人托管仓库；404 任务不存在；422 非法 `next_step`/`verdict`（含 `field` 与 `allowed_values`） |
 
 > 会话 token：任务 id 由 `session_key` 自动定位（M2 以 task_id 签发），agent 收尾直接
-> `grape tasks complete --json '{"result_text":"...","next_step":"a2a_issue"}'`，无需 `--task-id`。
+> `grape tasks complete --json '{"result_text":"...","next_step":"a2a_coding"}'`，无需 `--task-id`。
 
 ---
 

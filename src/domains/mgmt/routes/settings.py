@@ -1542,6 +1542,9 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
     except Exception:
         _norm_worker_version = None
         _latest_wv = ""
+    from src.domains.runtime.engine.broadcast_policy import (
+        broadcast_enabled_value, broadcast_member_admissible,
+    )
     visible_runtimes = []
     archived_total = 0
     for rt in cached:
@@ -1552,10 +1555,14 @@ def _get_agent_runtimes_impl(user: dict, page: int = 1, page_size: int = 0,
                             _cred_early.get("owner_name") or ""):
             continue
         rt["health"] = _runtime_health(rt, now)
-        try:
-            rt["broadcast_enabled"] = int(rt.get("broadcast_enabled", 1))
-        except (TypeError, ValueError):
-            rt["broadcast_enabled"] = 1
+        _raw_broadcast = rt.get("broadcast_enabled", 1)
+        _b_ok, _b_reason = broadcast_member_admissible(
+            runtime_id=rt.get("id"), name=rt.get("name") or "",
+            broadcast_enabled=_raw_broadcast)
+        rt["broadcast_enabled"] = 1 if broadcast_enabled_value(_raw_broadcast) else 0
+        rt["broadcast_admissible"] = _b_ok
+        rt["broadcast_disabled"] = not _b_ok
+        rt["broadcast_disabled_reason"] = _b_reason
         cid = rt.get("credential_id") or 0
         cred = cred_map.get(cid) or {"name": "", "device_name": "", "scope": "global",
                                      "owner_name": "", "owner_id": "", "last_ip": ""}

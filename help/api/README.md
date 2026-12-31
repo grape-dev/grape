@@ -40,7 +40,8 @@
 | [02 Repos](02-repos.md) | `managed/member/sync/check-name/create/host/repair/bot-token/deploy-url/remove/project-info` | user_only |
 | | `{owner}/{repo}/git-credential`、`{owner}/{repo}/workspace` | session_only |
 | [03 Agents](03-agents.md) | 全部 | user_only |
-| [04 Chat](04-chat.md) | 全部 | user_only |
+| [04 Chat](04-chat.md) | `analyze-image`、`image/{conv_id}/{filename}` | dual |
+| | 其余 | user_only |
 | [05 Skills](05-skills.md) | 全部 | user_only |
 | [06 Scenes](06-scenes.md) | `GET /api/scenes`（VOD 技能用 session，有意例外） | dual |
 | | 其余 | user_only |

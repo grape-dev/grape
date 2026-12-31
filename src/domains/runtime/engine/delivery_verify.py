@@ -7,6 +7,15 @@ import os
 import threading
 import time
 
+from src.kernel.delivery_mode import (
+    DEFAULT_DELIVERY_MODE,
+    DELIVERY_MODE_DEFERRED_PR,
+    DELIVERY_MODE_DISPATCH_ONLY, DELIVERY_MODE_FIELD,
+    DELIVERY_MODE_MANUAL_PUBLISH, DELIVERY_MODE_SOURCE_FIELD,
+    DELIVERY_MODE_WORKSPACE_ARTIFACT, load_skill_delivery_declaration,
+    normalize_delivery_mode, resolve_delivery_mode,
+)
+
 log = logging.getLogger("devops-bot")
 
 DEFAULT_DELIVERY_VERIFY_SKILLS = ("atomcode-bug-fix",)
@@ -65,6 +74,16 @@ DELIVERY_CODE_PR_QUERY_PENDING = "pr_query_pending"
 DELIVERY_PENDING_RECHECK_CODE = "CODING_DELIVERY_RECHECK_PENDING"
 DELIVERY_CODE_NO_LINKED_PR = "no_linked_pr"
 DELIVERY_CODE_ZERO_DELIVERY = "zero_delivery"
+DELIVERY_STATUS_VERIFIED = "verified"
+DELIVERY_STATUS_UNVERIFIED = "unverified"
+DELIVERY_STATUS_NOT_REQUIRED = "not_required"
+DELIVERY_STATUS_PENDING_HUMAN_PUBLISH = "pending_human_publish"
+DELIVERY_STATUS_DEFERRED = "deferred"
+DELIVERY_HANDOFF_PENDING_REVIEW = "pending-review"
+WORKSPACE_ARTIFACT_NEXT_STEP = (
+    "在工作区产出报告/文档/证据等交付物后重新核验")
+MANUAL_PUBLISH_NEXT_STEP = "人工完成 commit/push/PR 后复核交付"
+DEFERRED_PR_NEXT_STEP = "pending-review"
 DELIVERY_ROOT_CAUSE_ERROR_CODES = frozenset((
     DELIVERY_UNVERIFIED_ERROR_CODE, DELIVERY_TIMEOUT_ERROR_CODE,
     DELIVERY_PENDING_RECHECK_CODE))
@@ -729,19 +748,150 @@ def is_a2a_entered(event_type) -> bool:
     return str(event_type or "").strip().lower() == A2A_ENTRY_EVENT_TYPE
 
 
+def delivery_verify_override() -> bool | None:
+    raw = (os.environ.get(ENV_DELIVERY_VERIFY_ENABLED) or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
 def delivery_verify_enabled() -> bool:
     raw = (os.environ.get(ENV_DELIVERY_VERIFY_ENABLED) or "").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
+def _load_pipeline_delivery_context(repo_key: str, agent_name: str,
+                                    scene_id: str, user_id=0) -> tuple:
+    pipeline = {}
+    node = {}
+    if not scene_id:
+        return pipeline, node
+    try:
+        from src.domains.mgmt.public import (
+            get_node_by_tag, get_pipeline_config,
+        )
+        pipeline = get_pipeline_config(scene_id, repo_key=repo_key) or {}
+        node = get_node_by_tag(
+            scene_id, agent_name, repo_key=repo_key, user_id=user_id or 0) or {}
+    except Exception as e:
+        log.warning(f"delivery_mode: load pipeline context failed "
+                    f"scene={scene_id}: {e}")
+    return pipeline, node
+
+
+def _load_skill_delivery_declaration(skill_name: str = "", skill_id=0, cwd: str = "",
+                                     skill_path: str = "") -> dict:
+    resolved_path = skill_path
+    if skill_id and not resolved_path:
+        try:
+            from src.domains.mgmt.public import get_skill_path
+            resolved_path = get_skill_path(skill_id) or ""
+        except Exception as e:
+            log.warning(f"delivery_mode: resolve skill path failed "
+                        f"skill_id={skill_id}: {e}")
+    return load_skill_delivery_declaration(
+        skill_name=skill_name, cwd=cwd, skill_path=resolved_path)
+
+
+def _record_delivery_mode_obs(declared: dict, outcome: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_delivery_mode
+        from src.kernel.otel import feature_span
+        from src.kernel.profiling import feature_profile
+        mode = normalize_delivery_mode(
+            declared.get(DELIVERY_MODE_FIELD)) or DEFAULT_DELIVERY_MODE
+        src = str(declared.get(DELIVERY_MODE_SOURCE_FIELD) or "default")
+        with feature_span("delivery_verify.mode_resolved",
+                          {"mode": mode, "outcome": outcome, "source": src}):
+            with feature_profile({"feature": "delivery_verify",
+                                  "operation": "mode_resolved"}):
+                record_delivery_mode(mode, outcome)
+        log.info(f"delivery_mode resolved mode={mode} outcome={outcome} "
+                 f"source={src}")
+    except Exception as e:
+        log.debug(f"delivery_mode obs record skipped: {e}")
+
+
+def resolve_dispatch_delivery_mode(payload, *, repo_key: str = "",
+                                   agent_name: str = "coding",
+                                   scene_id: str = "", user_id=0,
+                                   skill_name: str = "", skill_id=0,
+                                   skill_path: str = "", cwd: str = "") -> dict:
+    declared = resolve_delivery_mode(payload=payload)
+    if declared.get(DELIVERY_MODE_SOURCE_FIELD) != "default":
+        _record_delivery_mode_obs(declared, "resolved")
+        return declared
+    pipeline, node = _load_pipeline_delivery_context(
+        repo_key, agent_name, scene_id, user_id)
+    skill = _load_skill_delivery_declaration(
+        skill_name=skill_name, skill_id=skill_id, cwd=cwd, skill_path=skill_path)
+    result = resolve_delivery_mode(node=node, pipeline=pipeline, skill=skill)
+    _record_delivery_mode_obs(result, "resolved")
+    return result
+
+
+def _event_payload_for_seq(event_seq) -> dict:
+    if not event_seq:
+        return {}
+    try:
+        from src.domains.runtime import public as rt_public
+        payload = rt_public.event_payload(int(event_seq))
+        return payload if isinstance(payload, dict) else {}
+    except Exception as e:
+        log.warning(f"delivery_mode: load event payload seq={event_seq} failed: {e}")
+        return {}
+
+
+def resolve_delivery_mode_for_task(task, payload=None) -> dict:
+    task = task if isinstance(task, dict) else {}
+    if not isinstance(payload, dict) or not payload:
+        payload = _event_payload_for_seq(task.get("event_seq"))
+    declared = resolve_delivery_mode(payload=payload)
+    if declared.get(DELIVERY_MODE_SOURCE_FIELD) != "default":
+        _record_delivery_mode_obs(declared, "resolved")
+        return declared
+    scene = ""
+    user_id = 0
+    repo_key = str(task.get("repo_key") or "")
+    issue_id = str(task.get("issue_id") or "")
+    if repo_key and issue_id:
+        try:
+            from src.domains.runtime.issue_query import get_issue_scene
+            scene_info = get_issue_scene(repo_key, issue_id)
+            if isinstance(scene_info, tuple):
+                scene = str(scene_info[0] or "")
+                user_id = scene_info[1] or 0
+            elif isinstance(scene_info, str):
+                scene = scene_info
+        except Exception as e:
+            log.warning(f"delivery_mode: load issue scene failed "
+                        f"repo={repo_key} issue={issue_id}: {e}")
+    pipeline, node = _load_pipeline_delivery_context(
+        repo_key, str(task.get("agent_type") or "coding"), scene, user_id)
+    skill = _load_skill_delivery_declaration(
+        skill_name=str(task.get("skill") or payload.get("skill_name") or ""),
+        skill_id=payload.get("skill_id") or 0,
+        cwd=str(task.get("cwd") or ""))
+    result = resolve_delivery_mode(node=node, pipeline=pipeline, skill=skill)
+    _record_delivery_mode_obs(result, "resolved")
+    return result
+
+
 def delivery_verify_applies(agent_type: str, skill: str,
-                            entered_via_a2a: bool = False) -> bool:
-    if not delivery_verify_enabled():
-        return False
+                            entered_via_a2a: bool = False,
+                            delivery_mode: str = "") -> bool:
+    mode = normalize_delivery_mode(delivery_mode) or DEFAULT_DELIVERY_MODE
     if (agent_type or "").strip().lower() != "coding":
         return False
     s = (skill or "").strip().lower()
-    if s in DISPATCH_ONLY_SKILLS:
+    if s in DISPATCH_ONLY_SKILLS or mode == DELIVERY_MODE_DISPATCH_ONLY:
+        return False
+    override = delivery_verify_override()
+    if override is False:
         return False
     if entered_via_a2a:
         return True
@@ -749,7 +899,13 @@ def delivery_verify_applies(agent_type: str, skill: str,
         log.warning("delivery verify: empty skill for coding task; "
                     "skip verification (fail-open)")
         return False
-    return s in delivery_verify_skills()
+    if override is True:
+        return s in delivery_verify_skills()
+    return False
+
+
+def _effective_delivery_mode(declared: str) -> str:
+    return normalize_delivery_mode(declared) or DEFAULT_DELIVERY_MODE
 
 
 def _issue_text(issue_id) -> str:
@@ -1060,22 +1216,100 @@ def codearts_write_denied_message(result) -> str:
     return f"⚠️ {CODEARTS_WRITE_DENIED_PREFIX}（{r.get('code') or CODEARTS_WRITE_DENIED_CODE}）：{r.get('reason') or ''}"
 
 
+def _verify_workspace_artifact(result: dict, workdir: str, since: str = "") -> dict:
+    result["workdir"] = str(workdir or "")
+    has_evidence, why = workdir_has_delivery_evidence(workdir, since)
+    result["evidence"] = why
+    if has_evidence:
+        result.update(delivered=True, code="", prs=[],
+                      delivery_status=DELIVERY_STATUS_VERIFIED,
+                      reason=f"工作区有交付证据：{why}")
+        return result
+    result.update(delivered=False, code=DELIVERY_CODE_ZERO_DELIVERY, prs=[],
+                  delivery_status=DELIVERY_STATUS_UNVERIFIED,
+                  reason=f"工作区无交付产物/证据（{why}）",
+                  next_step=WORKSPACE_ARTIFACT_NEXT_STEP, retryable=False)
+    return result
+
+
+def _verify_manual_publish(result: dict, workdir: str, since: str = "") -> dict:
+    result.update(delivered=True, code=DELIVERY_STATUS_PENDING_HUMAN_PUBLISH,
+                  delivery_status=DELIVERY_STATUS_PENDING_HUMAN_PUBLISH,
+                  pending_human_publish=True, waiting=True, prs=[],
+                  workdir=str(workdir or ""), next_step=MANUAL_PUBLISH_NEXT_STEP,
+                  reason="人工发布（no-mr）：等待人工完成发布，不判零交付")
+    if workdir:
+        result["artifact_path"] = str(workdir)
+        has_evidence, why = workdir_has_delivery_evidence(workdir, since)
+        result["evidence"] = why
+        result["has_delivery_evidence"] = bool(has_evidence)
+    return result
+
+
+def _verify_deferred_pr(result: dict, workdir: str = "") -> dict:
+    result.update(delivered=True, code=DELIVERY_MODE_DEFERRED_PR,
+                  delivery_status=DELIVERY_STATUS_DEFERRED,
+                  deferred=True, waiting=True, prs=[],
+                  handoff=DELIVERY_HANDOFF_PENDING_REVIEW,
+                  next_step=DEFERRED_PR_NEXT_STEP,
+                  workdir=str(workdir or ""),
+                  reason="同段竞争延后建 PR：转 pending-review 等待，不判零交付")
+    return result
+
+
+def record_delivery_state(repo_key: str, event_seq, result,
+                          delivery_mode_source: str = "") -> None:
+    if not event_seq or not isinstance(result, dict) or not result.get("applies"):
+        return
+    status = result.get("delivery_status") or ""
+    fields = {
+        DELIVERY_MODE_FIELD: result.get("delivery_mode") or DEFAULT_DELIVERY_MODE,
+        DELIVERY_MODE_SOURCE_FIELD: (delivery_mode_source
+                                     or result.get(DELIVERY_MODE_SOURCE_FIELD) or ""),
+        "delivery_status": status,
+        "delivery_code": result.get("code") or "",
+        "delivery_reason": result.get("reason") or "",
+        "delivery_workdir": result.get("workdir") or "",
+        "pending_human_publish": status == DELIVERY_STATUS_PENDING_HUMAN_PUBLISH,
+        "deferred_pr": status == DELIVERY_STATUS_DEFERRED,
+        "delivery_handoff": result.get("handoff") or "",
+    }
+    try:
+        from src.domains.runtime.event_store import merge_event_payload
+        merge_event_payload(int(event_seq), fields)
+    except Exception as e:
+        log.warning(f"delivery verify: record delivery state failed "
+                    f"repo={repo_key} seq={event_seq}: {e}")
+
+
 def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
-                           entered_via_a2a: bool = False) -> dict:
+                           entered_via_a2a: bool = False, delivery_mode=None,
+                           workdir: str = "", since: str = "") -> dict:
+    declared = normalize_delivery_mode(delivery_mode) or DEFAULT_DELIVERY_MODE
     result = {"applies": False, "delivered": True, "code": "", "reason": "",
-              "next_step": "", "prs": []}
-    if not delivery_verify_applies(agent_type, skill, entered_via_a2a):
+              "next_step": "", "prs": [], "delivery_mode": declared,
+              "delivery_status": DELIVERY_STATUS_NOT_REQUIRED}
+    if not delivery_verify_applies(agent_type, skill, entered_via_a2a, declared):
         return result
     if is_pr_subscription_issue_id(issue_id):
         log.info(f"delivery verify: skip PR-subscription pseudo issue_id={issue_id!r}")
         return result
+    mode = _effective_delivery_mode(declared)
     result["applies"] = True
+    result["delivery_mode"] = mode
     result["agent_type"] = agent_type or "coding"
     result["repo_key"] = repo_key
     num = _issue_number_of(issue_id)
     result["issue_number"] = num
+    if mode == DELIVERY_MODE_WORKSPACE_ARTIFACT:
+        return _verify_workspace_artifact(result, workdir, since)
+    if mode == DELIVERY_MODE_MANUAL_PUBLISH:
+        return _verify_manual_publish(result, workdir, since)
+    if mode == DELIVERY_MODE_DEFERRED_PR:
+        return _verify_deferred_pr(result, workdir)
     if not num:
         result.update(delivered=False, code=DELIVERY_CODE_NO_ISSUE_NUMBER,
+                      delivery_status=DELIVERY_STATUS_UNVERIFIED,
                       reason="无关联需求编号，无法核实关联 PR",
                       next_step=QUERY_FAILED_NEXT_STEP, retryable=False)
         log.info(f"delivery verify: no issue number for skill={skill} issue_id={issue_id!r}")
@@ -1084,6 +1318,7 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
         prs, err = find_delivery_prs(repo_key, num)
     except Exception as e:
         result.update(delivered=False, code=DELIVERY_CODE_PR_QUERY_FAILED,
+                      delivery_status=DELIVERY_STATUS_UNVERIFIED,
                       reason=f"交付核实异常：{str(e)[:200]}",
                       next_step=QUERY_FAILED_NEXT_STEP, retryable=True,
                       suggested_action=DELIVERY_TIMEOUT_SUGGESTED_ACTION)
@@ -1093,6 +1328,7 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
         if err.startswith(DELIVERY_QUERY_TIMEOUT_MARKER):
             result.update(delivered=False, pending_recheck=True,
                           code=DELIVERY_CODE_PR_QUERY_PENDING,
+                          delivery_status=DELIVERY_STATUS_UNVERIFIED,
                           error_code=DELIVERY_TIMEOUT_ERROR_CODE,
                           retryable=True,
                           suggested_action=DELIVERY_TIMEOUT_SUGGESTED_ACTION,
@@ -1101,7 +1337,9 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
             log.error(f"delivery verify: query timeout repo={repo_key} issue=#{num} "
                       f"skill={skill} -> pending recheck: {err}")
             return result
-        result.update(delivered=False, code=DELIVERY_CODE_PR_QUERY_FAILED, reason=err,
+        result.update(delivered=False, code=DELIVERY_CODE_PR_QUERY_FAILED,
+                      delivery_status=DELIVERY_STATUS_UNVERIFIED,
+                      reason=err,
                       next_step=QUERY_FAILED_NEXT_STEP, retryable=True,
                       suggested_action=DELIVERY_TIMEOUT_SUGGESTED_ACTION)
         log.error(f"delivery verify: query failed repo={repo_key} issue=#{num}: {err}")
@@ -1109,35 +1347,44 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
     if not prs:
         if entered_via_a2a:
             result.update(delivered=False, code=DELIVERY_CODE_ZERO_DELIVERY,
+                          delivery_status=DELIVERY_STATUS_UNVERIFIED,
                           reason=f"A2A 进入的 coding 任务在 Issue #{num} 无关联 PR（零交付）",
                           next_step=ZERO_DELIVERY_NEXT_STEP, retryable=False)
             log.warning(f"delivery verify: zero delivery (A2A) repo={repo_key} "
                         f"issue=#{num} skill={skill}")
             return result
         result.update(delivered=False, code=DELIVERY_CODE_NO_LINKED_PR,
+                      delivery_status=DELIVERY_STATUS_UNVERIFIED,
                       reason=f"Issue #{num} 在托管平台无关联 PR", retryable=False)
         log.warning(f"delivery verify: no linked PR repo={repo_key} issue=#{num} skill={skill}")
         return result
     numbers = _pr_numbers(prs)
     result["prs"] = numbers
+    result["delivery_status"] = DELIVERY_STATUS_VERIFIED
     log.info(f"delivery verify: delivered repo={repo_key} issue=#{num} "
              f"prs={numbers} skill={skill}")
     return result
 
 
 def verify_coding_delivery_safe(repo_key: str, issue_id, agent_type: str, skill: str,
-                                entered_via_a2a: bool = False) -> dict:
-    if not delivery_verify_applies(agent_type, skill, entered_via_a2a):
+                                entered_via_a2a: bool = False, delivery_mode=None,
+                                workdir: str = "", since: str = "") -> dict:
+    declared = normalize_delivery_mode(delivery_mode) or DEFAULT_DELIVERY_MODE
+    if not delivery_verify_applies(agent_type, skill, entered_via_a2a, declared):
         return {"applies": False, "delivered": True, "code": "", "reason": "",
-                "next_step": "", "prs": []}
+                "next_step": "", "prs": [], "delivery_mode": declared,
+                "delivery_status": DELIVERY_STATUS_NOT_REQUIRED}
     try:
-        result = verify_coding_delivery(repo_key, issue_id, agent_type, skill,
-                                        entered_via_a2a)
+        result = verify_coding_delivery(
+            repo_key, issue_id, agent_type, skill, entered_via_a2a,
+            delivery_mode=declared, workdir=workdir, since=since)
     except Exception as e:
         log.warning(f"delivery verify: crashed repo={repo_key} issue={issue_id!r} "
                     f"skill={skill} a2a={entered_via_a2a}: {e}")
         result = {"applies": True, "delivered": False,
                   "code": DELIVERY_CODE_PR_QUERY_FAILED,
+                  "delivery_mode": declared,
+                  "delivery_status": DELIVERY_STATUS_UNVERIFIED,
                   "reason": f"交付核实异常：{str(e)[:200]}",
                   "next_step": QUERY_FAILED_NEXT_STEP, "retryable": True,
                   "suggested_action": DELIVERY_TIMEOUT_SUGGESTED_ACTION, "prs": []}
@@ -1152,17 +1399,25 @@ def verify_task_delivery(task_id) -> dict | None:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             row = db.cursor().execute(
-                "SELECT repo_key, issue_id, agent_type, skill, event_type "
-                "FROM agent_tasks WHERE id=?",
+                "SELECT repo_key, issue_id, agent_type, skill, event_type, "
+                "cwd, started_at, event_seq FROM agent_tasks WHERE id=?",
                 (task_id,)).fetchone()
         if not row:
             return None
-        repo_key, issue_id, agent_type, skill, event_type = row
+        (repo_key, issue_id, agent_type, skill, event_type,
+         cwd, started_at, event_seq) = row
         if (agent_type or "").strip().lower() != "coding":
             return None
+        task_ctx = {"repo_key": repo_key or "", "issue_id": issue_id or "",
+                    "agent_type": agent_type or "coding", "event_seq": event_seq or 0,
+                    "skill": skill or "", "cwd": cwd or "",
+                    "started_at": started_at or ""}
+        mode = resolve_delivery_mode_for_task(task_ctx)
         return verify_coding_delivery_safe(
             repo_key or "", issue_id or "", agent_type, skill or "",
-            is_a2a_entered(event_type))
+            is_a2a_entered(event_type),
+            delivery_mode=mode.get(DELIVERY_MODE_FIELD),
+            workdir=cwd or "", since=started_at or "")
     except Exception as e:
         log.warning(f"delivery verify: load task {task_id} failed: {e}")
         return None

@@ -38,7 +38,7 @@ grape a2a handoff --json '{"agent": "coding", "payload": {"repository": "'"$REPO
 ### 2.4 任务收尾
 
 ```bash
-grape tasks complete --json '{"result_text": "{结论}", "next_step": "a2a_sre", "actions": ["..."], "conclusion": "{...}", "artifacts": ["..."], "issue_summary": "{...}"}'
+grape tasks complete --json '{"result_text": "{结论}", "next_step": "a2a_sre", "verdict": "{pass|fail}", "actions": ["..."], "conclusion": "{...}", "artifacts": ["..."], "issue_summary": "{...}"}'
 ```
 
 - `already:true` 返回属正常（任务已终态），忽略并结束。

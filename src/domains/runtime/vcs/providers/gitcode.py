@@ -3,13 +3,14 @@ from . import base
 
 API_BASE = "https://gitcode.com/api/v5"
 
-def request(method, url, token, body=None):
+def request(method, url, token, body=None, timeout=None):
     from src.domains.mgmt.public import gitcode_req, gitcode_req_form
-    if method == "GET" or body is None:
-        return gitcode_req(method, url, token, None)
-    if method == "POST" and url.rstrip("/").endswith("/labels"):
-        return gitcode_req_form(method, url, token, body)
-    return gitcode_req(method, url, token, body)
+    _body = None if method == "GET" or body is None else body
+    if method == "POST" and _body is not None and url.rstrip("/").endswith("/labels"):
+        return gitcode_req_form(method, url, token, _body)
+    if timeout is None:
+        return gitcode_req(method, url, token, _body)
+    return gitcode_req(method, url, token, _body, timeout=timeout)
 
 
 def bot_token(repo_key):

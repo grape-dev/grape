@@ -1,28 +1,23 @@
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
 import tempfile
 
-from src.kernel import endpoint_guard_metrics as guard_metrics
 from src.kernel.attachment_refs import safe_filename as _safe_filename
 from src.kernel.attachment_refs import url_fallback_text as _url_fallback_text
+from src.kernel.bounded_download import BoundedDownloadError, fetch_bounded_url
 from src.kernel.config import log
 from src.kernel.endpoint_guard import (
-    CODE_REDIRECT,
-    EndpointGuardError,
     open_pinned_connection,
     parse_allowed_hosts,
     resolve_pinned_target,
 )
 from src.kernel.env_values import env_flag_on
-from src.kernel.otel import feature_span
 from src.kernel.profiling import feature_profile
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
-_DOWNLOAD_CHUNK_BYTES = io.DEFAULT_BUFFER_SIZE
 _ALLOW_PRIVATE_ENV = "ATTACHMENT_ALLOW_PRIVATE_ENDPOINT"
 _ALLOWED_HOSTS_ENV = "ATTACHMENT_ALLOWED_HOSTS"
 
@@ -85,86 +80,26 @@ def _allowed_hosts() -> tuple[str, ...]:
 
 def _download_url(url: str, *, max_bytes: int | None = None):
     limit = _max_bytes() if max_bytes is None else int(max_bytes)
-    with feature_span("outbound_guard.attachment_materialize.download", {
-            "feature": "attachment_materialize", "operation": "download"}) as span, \
-            feature_profile({"feature": "attachment_materialize", "operation": "download"}):
+    with feature_profile({"feature": "attachment_materialize", "operation": "download"}):
         try:
-            target = resolve_pinned_target(
-                url, allow_private=_allow_private_endpoints(),
-                allowed_hosts=_allowed_hosts())
-            conn = open_pinned_connection(target, timeout=_download_timeout())
-            try:
-                headers = {
-                    "Host": target.netloc,
-                    "User-Agent": "grape-attachment-materialize/1.0",
-                    "Connection": "close",
-                }
-                conn.request("GET", target.request_path, headers=headers)
-                resp = conn.getresponse()
-                if 300 <= resp.status < 400:
-                    raise EndpointGuardError(
-                        CODE_REDIRECT, f"endpoint redirect rejected (status {resp.status})")
-                if not 200 <= resp.status < 300:
-                    guard_metrics.record(
-                        "attachment_materialize", "download", "failed", "http_status")
-                    if span is not None:
-                        span.set_attribute("guard.outcome", "failed")
-                    log.warning(
-                        "attachment materialize: download rejected "
-                        f"feature=attachment_materialize operation=download status={resp.status}")
-                    return None
-                chunks = []
-                total = 0
-                while True:
-                    chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > limit:
-                        raise _AttachmentTooLarge(
-                            f"exceeds size limit ({total}>{limit} bytes)")
-                    chunks.append(chunk)
-                guard_metrics.record(
-                    "attachment_materialize", "download", "allowed", "ok")
-                if span is not None:
-                    span.set_attribute("guard.outcome", "allowed")
-                log.info(
-                    "attachment materialize: interface call allowed "
-                    f"feature=attachment_materialize operation=download "
-                    f"status={resp.status} bytes={total}")
-                return b"".join(chunks)
-            finally:
-                conn.close()
-        except _AttachmentTooLarge:
-            guard_metrics.record(
-                "attachment_materialize", "download", "degraded", "too_large")
-            if span is not None:
-                span.set_attribute("guard.outcome", "degraded")
-                span.set_attribute("guard.reason", "too_large")
-            log.warning(
-                "attachment materialize: download degraded "
-                "feature=attachment_materialize operation=download status=too_large")
-            raise
-        except EndpointGuardError as e:
-            guard_metrics.record(
-                "attachment_materialize", "download", "blocked", e.code)
-            if span is not None:
-                span.set_attribute("guard.outcome", "blocked")
-                span.set_attribute("guard.reason", e.code)
-            log.warning(
-                "attachment materialize: outbound blocked "
-                f"feature=attachment_materialize operation=download status={e.code}")
-            return None
-        except Exception as e:
-            guard_metrics.record(
-                "attachment_materialize", "download", "failed", "network_error")
-            if span is not None:
-                span.set_attribute("guard.outcome", "failed")
-                span.set_attribute("guard.reason", "network_error")
-            log.warning(
-                "attachment materialize: download failed "
-                f"feature=attachment_materialize operation=download "
-                f"status=network_error error_type={type(e).__name__}")
+            return fetch_bounded_url(
+                url,
+                feature="attachment_materialize",
+                max_bytes=limit,
+                timeout=_download_timeout(),
+                user_agent="grape-attachment-materialize/1.0",
+                resolve_pinned_target=resolve_pinned_target,
+                open_pinned_connection=open_pinned_connection,
+                resolve_kwargs={
+                    "allow_private": _allow_private_endpoints(),
+                    "allowed_hosts": _allowed_hosts(),
+                },
+                log_prefix="attachment materialize",
+                allowed_log="interface call allowed",
+            )
+        except BoundedDownloadError as e:
+            if e.reason == "too_large":
+                raise _AttachmentTooLarge(e.detail) from None
             return None
 
 

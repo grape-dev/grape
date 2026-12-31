@@ -35,10 +35,11 @@ LOCALES = SHELL / "locales"
 # 2026-12-28（同步 dev 77d25e0f51）：dev 侧 permissions/dashboard/app 词条并入，语言包指纹变化，
 # 四页 cacheVer 再抬一档（index 296→297 / admin 20261226-2→20261228-1 / register,forgot 248→249），重算指纹。
 # 2026-12-30（同步 dev 2823f352cd 并集）：dev 侧词条与 PR 侧 admin 云沙箱 provider 字段词条并集，语言包指纹变化，四页 cacheVer 再抬一档（index 325→326 / admin 20261229-13→-14 / register,forgot 278→279），重算指纹。
-# 2026-12-31（同步 dev c014dd11b4 并集）：dev 侧 #7820 events model_inferred 词条与
+# 2026-12-31（issue #7820 并集到 dev）：events.json 新增 model_inferred（zh/en），语言包指纹变化，四页 cacheVer 抬一档（index 327 / admin 20261229-15 / register,forgot 280）。
+# 2026-12-31（同步 dev c014dd11b4 并集到 HEAD）：dev 侧 #7820 events model_inferred 词条与
 # 本 PR 词条并集成一棵树，语言包指纹变化，四页 cacheVer 再抬一档
-# （index 327→328 / admin 20261229-15→-16 / register,forgot 280→281），重算指纹。
-LOCALE_FINGERPRINT = '7ac5775bd541913c'
+# （index 328→329 / admin 20261229-16→-17 / register,forgot 281→282），重算指纹。
+LOCALE_FINGERPRINT = 'ec1ef493ec234c14'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -106,10 +107,10 @@ LOCALE_FINGERPRINT = '7ac5775bd541913c'
 # 2026-12-30（同步 gitcode/dev 并集）：dev 侧新增词条与 PR 侧 autopilot 分支搜索词条并集，
 # 四页 cacheVer 再抬一档（index 324→325 / admin 20261229-12→-13 / register,forgot 277→278），重算指纹。
 CACHE_VER = {
-    'index.html': ('328', '53'),
-    'admin.html': ('20261229-16', '20261114-23'),
-    'register.html': ('281', '45'),
-    'forgot.html': ('281', '45'),
+    'index.html': ('329', '53'),
+    'admin.html': ('20261229-17', '20261114-23'),
+    'register.html': ('282', '45'),
+    'forgot.html': ('282', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

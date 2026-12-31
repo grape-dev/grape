@@ -438,7 +438,8 @@ grape tasks complete --json '{
   "conclusion":   "{PASS — 验收通过，结束 / REVISE — 打回 coding（{n} 项）}",
   "artifacts":    ["评论: {PASS/REVISE 摘要}", "A2A handoff: {agent=coding, status=ok/降级（仅 REVISE 时）}", "evidence: {self_check_exit, health, ws_smoke, ...}"],
   "issue_summary":"{Domain}Swarm 验收（verdict={PASS/REVISE}，{通过数}/{总项数}）",
-  "next_step":    "a2a_coding"
+  "next_step":    "a2a_coding",
+  "verdict":      "{pass|fail}"
 }'
 # REVISE：打回 coding——需手动再调 grape a2a handoff（见 Q3 命令块）
 ```
@@ -484,7 +485,7 @@ grape tasks complete --json '{
 
 ⚠️ **结构化字段必填**（结尾 = 下一节点的输入）：`actions[]`/`conclusion`/`artifacts[]`/`issue_summary` must 真实填充——只传 `result_text` 会丢结构化归档。
 
-⚠️ **结束信号**：`grape tasks complete` 后立即结束任务。A2A 交办成功 ≠ 任务结束（仍需 complete）。
+⚠️ **结束信号**：`grape tasks complete` 后立即结束任务。A2A 交办成功 ≠ 任务结束（仍需 complete）。QA 节点必须显式传 `verdict`；`blocked`/`fail` 未传 `next_hop` 时落阻塞态并阻断自动进入 `pending_review`，需同时带 `blocked_reason` 与 `resume_entry`。
 
 ## 参考
 

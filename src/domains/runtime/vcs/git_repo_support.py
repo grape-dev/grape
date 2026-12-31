@@ -347,7 +347,8 @@ def _labels_write_403_error_code(message: str) -> str:
     return "TOKEN_PERMISSION_INSUFFICIENT"
 
 
-def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None = None):
+def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None = None,
+             timeout: "float | None" = None):
     """按 provider 注册表分发原生 API 调用（新增 provider=加模块）。
 
     Issue #549/#558：上游 Git 平台返回 >=400 时透传真实状态码与完整 message
@@ -363,7 +364,9 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         _mod = _provider_module(provider)
         if _mod is None:
             raise ValueError(f"Git provider 未支持: {provider}")
-        return _mod.request(method, url, token, body)
+        if timeout is None:
+            return _mod.request(method, url, token, body)
+        return _mod.request(method, url, token, body, timeout=timeout)
     except HTTPException:
         raise
     except UpstreamAPIError as e:

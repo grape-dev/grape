@@ -683,6 +683,32 @@ def _collapse_token_scopes(ops) -> dict:
     return scopes
 
 
+def _strip_json_from_binary_responses(node) -> None:
+    """FastAPI auto-injects ``application/json`` with an empty schema into every
+    response ``content`` block.  For endpoints that only return binary image data
+    (declared via ``responses`` with image/* media types and no JSON model), the
+    spurious ``application/json`` entry is incorrect and must be stripped so the
+    contract matches the actual runtime behaviour (FileResponse / Response with
+    image/* content type)."""
+    if isinstance(node, dict):
+        for _path, _methods in (node.get("paths") or {}).items():
+            if not isinstance(_methods, dict):
+                continue
+            for _method, _op in _methods.items():
+                if not isinstance(_op, dict):
+                    continue
+                _responses = _op.get("responses") or {}
+                for _code, _resp in _responses.items():
+                    if not isinstance(_resp, dict):
+                        continue
+                    _content = _resp.get("content") or {}
+                    if "application/json" not in _content:
+                        continue
+                    _image_keys = [k for k in _content if k.startswith("image/")]
+                    if _image_keys:
+                        _content.pop("application/json", None)
+
+
 def _restore_upload_binary_format(node) -> None:
     """UploadFile 的 OpenAPI schema 在 FastAPI 0.16x 起只输出 contentMediaType，
     丢掉了旧渲染里同时给出的 `format: binary`；契约基线按 dev 口径保留两者，
@@ -794,6 +820,7 @@ def custom_openapi(app, check_baseline: bool = True):
         log.warning(
             "openapi deprecation markup degraded (registry missing/unreadable): %s", _de)
     _restore_upload_binary_format(schema)
+    _strip_json_from_binary_responses(schema)
     attach_contract_meta(schema)
     if not check_baseline:
         app.openapi_schema = schema

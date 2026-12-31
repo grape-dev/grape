@@ -172,7 +172,7 @@ def test_register_and_forgot_agree():
 # 2026-12-30（同步 dev 2823f352cd 并集）：dev 侧 view 样式改动与 PR 侧 ProviderDynamicFields/SandboxView 等样式并集，586→587，重算指纹。
 # 2026-12-31（issue #7941 并集到 dev）：RuntimesView 增加 runtime-tab-url 导入与 tab URL 同步，源指纹变化，587→588，重算指纹。
 # 2026-12-31（QA r1 CS8-03 整改）：RuntimesView 改用 runtime-tab-url 的纯函数行为接缝，源指纹变化，588→589，重算指纹。
-ALL_VIEWS = ('589', 'dbfc64f6320ff24f')
+ALL_VIEWS = ('589', '16679e1cc4c7d61c')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

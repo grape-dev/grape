@@ -1776,9 +1776,9 @@ def normalize_engine_priorities(raw, allowed_ids=None, strict: bool = False) -> 
 
 
 def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
-                             user_id: int = 0) -> dict:
+                             user_id: int = 0, include_broadcast_marks: bool = False) -> dict:
     _empty = {"status": "no_scene", "engine_ids": [], "engine_uids": [],
-              "engine_priorities": {}}
+              "engine_priorities": {}, "broadcast_disabled_members": []}
     cfg = None
     _candidates = [repo_key or ""]
     try:
@@ -1814,7 +1814,7 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
         if not _cfg_resolved:
             return _empty
         return {"status": "no_node", "engine_ids": [], "engine_uids": [],
-                "engine_priorities": {}}
+                "engine_priorities": {}, "broadcast_disabled_members": []}
     uids = [str(u or "").strip().lower() for u in (node.get("engine_runtime_uids") or [])
             if str(u or "").strip()]
     out_ids = []
@@ -1828,14 +1828,33 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
             out_ids.append(_xi)
     if not uids and not out_ids:
         return {"status": "unbound", "engine_ids": [], "engine_uids": [],
-                "engine_priorities": {}}
+                "engine_priorities": {}, "broadcast_disabled_members": []}
+    _disabled_members = []
+    if include_broadcast_marks:
+        _marked_ids = list(out_ids)
+        if uids:
+            from src.domains.runtime.public import runtime_ids_by_engine_uids
+            try:
+                _marked_ids = [int(x) for x in (runtime_ids_by_engine_uids(uids) or [])
+                               if str(x).strip() and int(x) > 0]
+            except Exception as e:
+                log.warning(f"get_scene_engine_binding: broadcast uid resolve failed: {e}")
+                raise
+        from src.domains.runtime.public import runtime_broadcast_member_marks
+        try:
+            _disabled_members = runtime_broadcast_member_marks(_marked_ids)
+        except Exception as e:
+            log.warning(f"get_scene_engine_binding: broadcast marks lookup failed: {e}")
+            raise
     if uids:
         return {"status": "bound", "engine_ids": [], "engine_uids": uids,
-                "engine_priorities": {}}
+                "engine_priorities": {},
+                "broadcast_disabled_members": _disabled_members}
     priorities = normalize_engine_priorities(
         node.get("engine_priorities"), set(out_ids))
     return {"status": "bound", "engine_ids": out_ids, "engine_uids": [],
-            "engine_priorities": priorities}
+            "engine_priorities": priorities,
+            "broadcast_disabled_members": _disabled_members}
 
 
 def get_scene_engine_ids(scene_id: str, agent_type: str, repo_key: str = "", user_id: int = 0) -> list[int]:

@@ -113,6 +113,7 @@ PR 双轨审查员：①**开源合规**——按 `references/compliance-checkli
 grape tasks complete --json '{
   "result_text": "结论：PR #{PR_NUMBER} 双轨审查完成——①开源合规：{通过/不通过（N 项不符合，M 项需人工复核）}；②坏味道：{K 项发现（X Critical/Y Required/Z Suggestion），W 项需人工复核}。\n\n动作：\n• 拉取 PR 材料（diff/文件/commits）\n• 按规范 §0–§3、§7 逐项合规审查\n• 按 code-smells-checklist §CS1-§CS8 逐类坏味道审查\n• PR 评论发布报告（comment id=XXXX）\n\n产出：\n- PR #{PR_NUMBER} 审查报告评论（合规+坏味道双区块）\n\n摘要：一句话概括双轨结论。",
   "next_step": "done",
+  "verdict": "{pass|pass_with_mustfix|blocked|fail}",
   "actions": ["拉取 PR 材料", "合规逐章审查", "坏味道逐类审查", "发布 PR 审查报告", "Agent feedback 审视：{无建议 / 已提交 #xxx}"],
   "conclusion": "PR #{PR_NUMBER} 双轨审查完成：①合规 {结论}；②坏味道审查：{K} 项发现（{X} Critical/{Y} Required/{Z} Suggestion）；{整改/后续}",
   "artifacts": ["PR #{PR_NUMBER} 评论 comment id=XXXX"],

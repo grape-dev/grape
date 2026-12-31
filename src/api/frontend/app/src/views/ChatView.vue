@@ -1260,6 +1260,7 @@ watch(messages, function (list) {
     const text = stripChatImgMarkers(m.content || '')
     if (text) recallTexts.set(id, text)
   })
+  nextTick(hydrateChatImages)
 })
 // 当前 SSE 的 AbortController（必须先声明：switchConversation 在 setup 期间就会读它）
 let streamAbort = null
@@ -1312,12 +1313,11 @@ function renderMsg(m) {
   if (m._html) return linkifyIssueNumbers(m._html, repoKey)
   let rendered = renderMarkdown(m.content || '')
   rendered = rendered.replace(/\[chat_img:([^\]]+)\]/g, function (match, url) {
+    if (!isChatImageUrl(url)) return ''
     return (
-      '<img src="' +
-      url +
-      '?thumb=1" style="max-width:140px;max-height:140px;border-radius:6px;margin-top:4px;display:inline-block;cursor:pointer" onclick="window.open(\'' +
-      url +
-      "','_blank')\">"
+      '<img class="chat-img" data-chat-img="' +
+      esc(url) +
+      '" alt="" style="max-width:140px;max-height:140px;border-radius:6px;margin-top:4px;display:inline-block;cursor:pointer">'
     )
   })
   // Issue #7346：刷新后已停止的回复仍带「已停止」标记（generate_status=4）
@@ -1326,6 +1326,115 @@ function renderMsg(m) {
   }
   return linkifyIssueNumbers(rendered, repoKey)
 }
+const chatImgObjectUrls = new Map()
+const chatImgPending = new Map()
+let chatImgGeneration = 0
+
+function isChatImageUrl(url) {
+  if (typeof url !== 'string') return false
+  if (!/^\/api\/chat\/image\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\.(png|jpg|jpeg)$/.test(url)) return false
+  try {
+    const parsed = new URL(url, G.window.location.origin)
+    return parsed.origin === G.window.location.origin && parsed.pathname === url
+  } catch (e) {
+    return false
+  }
+}
+
+function chatImgFetch(url, thumb) {
+  if (!isChatImageUrl(url)) return Promise.reject(new Error('invalid chat image url'))
+  const sep = url.indexOf('?') >= 0 ? '&' : '?'
+  const target = thumb ? url + sep + 'thumb=1' : url
+  return G.API.ensureTokenValid().then(function (token) {
+    const headers = {}
+    if (token) headers.Authorization = 'Bearer ' + token
+    return fetch(target, { headers: headers })
+  }).then(function (resp) {
+    if (!resp.ok) throw new Error('chat image ' + resp.status)
+    return resp.blob()
+  })
+}
+
+function getChatImgObjectUrl(url, thumb) {
+  const key = (thumb ? 't:' : 'o:') + url
+  if (chatImgObjectUrls.has(key)) return Promise.resolve(chatImgObjectUrls.get(key))
+  if (chatImgPending.has(key)) return chatImgPending.get(key)
+  const gen = chatImgGeneration
+  const pending = chatImgFetch(url, thumb).then(function (blob) {
+    if (gen !== chatImgGeneration) {
+      if (chatImgPending.get(key) === pending) chatImgPending.delete(key)
+      throw new Error('chat image request superseded')
+    }
+    const objectUrl = URL.createObjectURL(blob)
+    chatImgObjectUrls.set(key, objectUrl)
+    if (chatImgPending.get(key) === pending) chatImgPending.delete(key)
+    return objectUrl
+  }).catch(function (e) {
+    if (chatImgPending.get(key) === pending) chatImgPending.delete(key)
+    throw e
+  })
+  chatImgPending.set(key, pending)
+  return pending
+}
+
+function revokeChatImgUrls() {
+  chatImgGeneration += 1
+  chatImgObjectUrls.forEach(function (objectUrl) {
+    try {
+      URL.revokeObjectURL(objectUrl)
+    } catch (e) {
+      /* ignore */
+    }
+  })
+  chatImgObjectUrls.clear()
+  chatImgPending.clear()
+}
+
+function hydrateChatImages() {
+  const root = G.document.getElementById('chatBody')
+  if (!root) return
+  const imgs = root.querySelectorAll('img[data-chat-img]')
+  for (let i = 0; i < imgs.length; i++) {
+    const img = imgs[i]
+    const url = img.getAttribute('data-chat-img')
+    if (!url || img.dataset.chatImgState) continue
+    img.dataset.chatImgState = 'loading'
+    getChatImgObjectUrl(url, true)
+      .then(function (objectUrl) {
+        if (img.getAttribute('data-chat-img') !== url) return
+        img.src = objectUrl
+        img.dataset.chatImgState = 'loaded'
+      })
+      .catch(function () {
+        if (img.getAttribute('data-chat-img') !== url) return
+        img.dataset.chatImgState = 'error'
+      })
+  }
+}
+
+function openChatImage(url) {
+  if (!url) return
+  const win = G.window.open('', '_blank')
+  if (win) win.opener = null
+  getChatImgObjectUrl(url, false)
+    .then(function (objectUrl) {
+      if (win && !win.closed) win.location.href = objectUrl
+      else G.window.open(objectUrl, '_blank')
+    })
+    .catch(function () {
+      if (win && !win.closed) win.close()
+      G.app.showToast(t('load_failed'))
+    })
+}
+
+function onChatBodyClick(ev) {
+  const target = ev.target
+  const img = target && target.closest ? target.closest('img[data-chat-img]') : null
+  if (!img) return
+  ev.preventDefault()
+  openChatImage(img.getAttribute('data-chat-img'))
+}
+
 const convMeta2 = ref(null)
 
 function msgTime(m) {
@@ -1365,6 +1474,7 @@ function applyHdrTitle(conv) {
 
 function switchConversation(convId) {
   if (currentConvId.value !== convId) {
+    revokeChatImgUrls()
     // 切会话即中止上一个会话的 SSE：不中止会白占连接与定时器（事件已被 isOwnerConv 丢弃）；
     // 任务态留在 storedTask，切回时由 resume 逻辑重新订阅。
     if (streamAbort) { try { streamAbort.abort() } catch (e) { /* 已中止/不可中止则忽略 */ } streamAbort = null }
@@ -2416,7 +2526,11 @@ onBeforeUnmount(function () {
   G.window.removeEventListener('resize', onPickerResize)
   G.document.removeEventListener('click', onPickerDocClick, true)
   const chatBodyEl = document.getElementById('chatBody')
-  if (chatBodyEl) chatBodyEl.removeEventListener('scroll', onBodyScroll)
+  if (chatBodyEl) {
+    chatBodyEl.removeEventListener('scroll', onBodyScroll)
+    chatBodyEl.removeEventListener('click', onChatBodyClick)
+  }
+  revokeChatImgUrls()
   if (scrollRafId) {
     G.window.cancelAnimationFrame(scrollRafId)
     scrollRafId = 0
@@ -2445,7 +2559,11 @@ onMounted(function () {
   G.document.addEventListener('click', onPickerDocClick, true)
   // Issue #5445：监听消息容器滚动，维护底部判定与「回到底部」按钮显隐。
   const chatBodyEl = document.getElementById('chatBody')
-  if (chatBodyEl) chatBodyEl.addEventListener('scroll', onBodyScroll, { passive: true })
+  if (chatBodyEl) {
+    chatBodyEl.addEventListener('scroll', onBodyScroll, { passive: true })
+    chatBodyEl.addEventListener('click', onChatBodyClick)
+  }
+  nextTick(hydrateChatImages)
 })
 </script>
 

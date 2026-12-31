@@ -13,7 +13,7 @@ from src.kernel.session_manager import db, db_lock
 init_database()
 
 from src.domains.runtime import handoff_guard as hg
-from src.domains.runtime.event_store import append_event
+from src.domains.runtime.event_store import append_event, append_skipped_event
 
 REPO = "gitcode:ho/repo"
 
@@ -29,6 +29,7 @@ def _fresh(scene_id: str, nodes=NODES_CODING_QA):
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO,))
+        c.execute("DELETE FROM event_skipped WHERE repo_key=?", (REPO,))
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
         c.execute(
             "INSERT INTO devops_pipeline_scene (scene_id, name, nodes_json, is_active, repo_key) "
@@ -115,6 +116,35 @@ def test_unresolved_target_base_sha_is_rejected():
     assert rep["reason"] == "target_base_sha_unresolved"
 
 
+def test_unresolved_base_sha_not_blocked_for_non_code_delivery_mode():
+    scene = "scene-base-non-code"
+    _fresh(scene)
+    n = _issue(scene, 1005)
+    seq = append_event(
+        repo_key=REPO, event_type="a2a_event", agent_type="coding",
+        payload={"issue_number": n, "delivery_mode": "workspace_artifact",
+                 "target_base_sha_unresolved": True,
+                 "target_base_sha_error": "vcs_unreachable"},
+        status="failed")
+    rep = hg.check_task_handoff(_task(n, event_seq=seq))
+    assert rep["reason"] != "target_base_sha_unresolved", rep
+
+
+def test_unresolved_base_sha_not_blocked_when_not_applicable():
+    scene = "scene-base-not-applicable"
+    _fresh(scene)
+    n = _issue(scene, 1006)
+    seq = append_event(
+        repo_key=REPO, event_type="a2a_event", agent_type="coding",
+        payload={"issue_number": n,
+                 "target_base_sha_not_applicable": True,
+                 "target_base_sha_unresolved": True,
+                 "target_base_sha_error": "vcs_unreachable"},
+        status="failed")
+    rep = hg.check_task_handoff(_task(n, event_seq=seq))
+    assert rep["reason"] != "target_base_sha_unresolved", rep
+
+
 def test_pr_subscription_and_autopilot_are_exempt():
     for ident in ("#pr_123_abc", "", "not-a-number-xx"):
         rep = hg.check_task_handoff({"id": "t", "repo_key": REPO,
@@ -142,6 +172,97 @@ def test_a2a_event_after_source_seq_is_ok():
     rep = hg.check_task_handoff(_task(n, event_seq=base))
     assert rep["status"] == hg.STATUS_OK
     assert rep["reason"] == "a2a_event"
+
+
+def _backdate_event(seq: int, created_at: str = "2020-01-01 00:00:00"):
+    with db_lock:
+        db.cursor().execute("UPDATE events SET created_at=? WHERE seq=?", (created_at, seq))
+        db.commit()
+
+
+def _skip_audit(number: int, reason: str):
+    append_skipped_event(REPO, "a2a_event", reason, detail="test",
+                         issue_id=f"#{number}")
+
+
+def test_dedup_skipped_audit_marks_handoff_reused():
+    for i, prefix in enumerate(("duplicate_key", "duplicate_fingerprint",
+                                "duplicate_a2a", "cross_channel_active")):
+        scene = f"scene-reuse-{prefix}"
+        _fresh(scene)
+        n = _issue(scene, 1200 + i)
+        seq = _handoff_event(n, status="running")
+        _backdate_event(seq)
+        _skip_audit(n, f"{prefix}:{seq}")
+        rep = hg.check_task_handoff(_task(n))
+        assert rep["status"] == hg.STATUS_OK
+        assert rep["reason"] == "a2a_event_reused"
+        assert rep["reused_seq"] == seq
+
+
+def test_active_dispatch_and_invalid_reused_events_stay_missing():
+    scene = "scene-reuse-negative"
+    _fresh(scene)
+    n = _issue(scene, 1210)
+    seq = _handoff_event(n, status="running")
+    _backdate_event(seq)
+    _skip_audit(n, f"active_dispatch:{seq}")
+    rep = hg.check_task_handoff(_task(n))
+    assert rep["status"] == hg.STATUS_MISSING
+
+    other = _handoff_event(n + 1, status="running")
+    _backdate_event(other)
+    _skip_audit(n, f"duplicate_a2a:{other}")
+    assert hg.check_task_handoff(_task(n))["status"] == hg.STATUS_MISSING
+
+    _fresh(scene)
+    n = _issue(scene, 1211)
+    failed = _handoff_event(n, status="failed")
+    _backdate_event(failed)
+    _skip_audit(n, f"duplicate_key:{failed}")
+    assert hg.check_task_handoff(_task(n))["status"] == hg.STATUS_MISSING
+
+    _fresh(scene)
+    n = _issue(scene, 1212)
+    cancelled = _handoff_event(n, status="cancelled")
+    _backdate_event(cancelled)
+    _skip_audit(n, f"duplicate_fingerprint:{cancelled}")
+    assert hg.check_task_handoff(_task(n))["status"] == hg.STATUS_MISSING
+
+    _fresh(scene)
+    n = _issue(scene, 1213)
+    wrong_agent = append_event(
+        repo_key=REPO, event_type="a2a_event", agent_type="sre",
+        payload={"issue_number": n}, status="running")
+    _backdate_event(wrong_agent)
+    _skip_audit(n, f"cross_channel_active:{wrong_agent}")
+    assert hg.check_task_handoff(_task(n))["status"] == hg.STATUS_MISSING
+
+
+def test_duplicate_a2a_skip_response_audit_enables_reuse():
+    scene = "scene-reuse-prod"
+    _fresh(scene)
+    n = _issue(scene, 1230)
+    seq = _handoff_event(n, status="running")
+    _backdate_event(seq)
+    from src.domains.runtime.routes.webhook import (
+        _duplicate_a2a_skip_response, _audit_duplicate_a2a_skip,
+    )
+
+    _audit_duplicate_a2a_skip("qa", REPO, seq)
+    resp = _duplicate_a2a_skip_response("qa", REPO, seq)
+    assert resp.status_code == 200
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT issue_id, reason, detail FROM event_skipped "
+            "WHERE repo_key=? AND issue_id=? ORDER BY id DESC LIMIT 1",
+            (REPO, f"#{n}")).fetchone()
+    assert row[0] == f"#{n}"
+    assert row[1] == f"duplicate_a2a:{seq}"
+    rep = hg.check_task_handoff(_task(n))
+    assert rep["status"] == hg.STATUS_OK
+    assert rep["reason"] == "a2a_event_reused"
+    assert rep["reused_seq"] == seq
 
 
 def test_only_historical_a2a_event_is_missing():

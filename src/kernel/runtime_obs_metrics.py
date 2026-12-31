@@ -25,6 +25,34 @@ _ENGINE_FAILURE_CLASSIFIED: Any = None
 _ENGINE_ANOMALY: Any = None
 _ENGINE_FAILOVER: Any = None
 
+_DELIVERY_MODE_RESOLVED: Any = None
+_TASK_VERDICT_COUNTER: Any = None
+_VCS_READBACK_CACHE: Any = None
+_VCS_READBACK_DEADLINE: Any = None
+_VCS_READBACK_DURATION: Any = None
+_BROADCAST_ADMISSION: Any = None
+
+_DELIVERY_MODES = frozenset({
+    "code_pr", "workspace_artifact", "manual_publish",
+    "deferred_pr", "dispatch_only",
+})
+_DELIVERY_OUTCOMES = frozenset({"resolved", "default", "error"})
+_VERDICT_LABELS = frozenset({
+    "blocked", "fail", "pass", "pass_with_mustfix",
+    "skipped", "infra_error", "policy_blocked", "",
+})
+_VERDICT_OUTCOMES = frozenset({"declared", "not_blocked", "error"})
+_VCS_CACHES = frozenset({"issue_readback", "ref_404"})
+_VCS_CACHE_OUTCOMES = frozenset({
+    "hit", "miss", "store", "negative", "expired", "invalidated",
+})
+_VCS_DEADLINE_OUTCOMES = frozenset({"ok", "timeout", "error"})
+_BROADCAST_OUTCOMES = frozenset({"admit", "reject"})
+_BROADCAST_REASONS = frozenset({
+    "broadcast_disabled", "selector", "role", "scope",
+    "capability", "offline", "stale", "ok",
+})
+
 _PR_QUERY_OUTCOMES = frozenset({
     "ok", "error", "cache_hit", "cache_stale_fallback", "retry",
 })
@@ -59,17 +87,23 @@ def _bounded(value: Any, allowed: frozenset, default: str = "other") -> str:
     return text if text in allowed else default
 
 
-def install(registry: Any) -> None:
+def install(registry: Any) -> bool:
     global _INSTALL_REGISTRY, _UPSTREAM_PROBE, _UPSTREAM_UNAVAILABLE
     global _INTAKE_MERGE, _INTAKE_AUTOCLOSE, _PR_BASE_REJECTED
     global _NPM_REGISTRY_PROBE
     global _BRANCH_GUARD_PR_QUERY, _BROWSER_DEPENDENCY_PROBE
     global _BROWSER_CACHE_RESOLVE, _ENGINE_FAILURE_CLASSIFIED
     global _ENGINE_ANOMALY, _ENGINE_FAILOVER
-    from prometheus_client import Counter
+    global _DELIVERY_MODE_RESOLVED, _TASK_VERDICT_COUNTER
+    global _VCS_READBACK_CACHE, _VCS_READBACK_DEADLINE, _VCS_READBACK_DURATION
+    global _BROADCAST_ADMISSION
+    try:
+        from prometheus_client import Counter, Histogram
+    except ImportError:
+        return False
 
     if _INSTALL_REGISTRY is registry and _UPSTREAM_PROBE is not None:
-        return
+        return True
     try:
         _UPSTREAM_PROBE = Counter(
             "grape_upstream_repo_probe_total",
@@ -119,9 +153,65 @@ def install(registry: Any) -> None:
             "grape_engine_failover_total",
             "Engine crash / backend failover decisions (PR #5206 A13).",
             ["outcome", "engine_crash"], registry=registry)
+        _DELIVERY_MODE_RESOLVED = Counter(
+            "grape_runtime_delivery_mode_resolved_total",
+            "Delivery mode resolution outcomes by mode and outcome.",
+            ["mode", "outcome"], registry=registry)
+        _TASK_VERDICT_COUNTER = Counter(
+            "grape_runtime_task_verdict_total",
+            "Task verdict outcomes by verdict and outcome.",
+            ["verdict", "outcome"], registry=registry)
+        _VCS_READBACK_CACHE = Counter(
+            "grape_runtime_vcs_readback_cache_total",
+            "VCS readback cache outcomes by cache and outcome.",
+            ["cache", "outcome"], registry=registry)
+        _VCS_READBACK_DEADLINE = Counter(
+            "grape_runtime_vcs_readback_deadline_total",
+            "VCS readback deadline outcomes.",
+            ["outcome"], registry=registry)
+        _VCS_READBACK_DURATION = Histogram(
+            "grape_runtime_vcs_readback_duration_seconds",
+            "VCS readback lookup duration in seconds.",
+            registry=registry)
+        _BROADCAST_ADMISSION = Counter(
+            "grape_runtime_broadcast_admission_total",
+            "Broadcast admission outcomes by outcome and reason.",
+            ["outcome", "reason"], registry=registry)
     except ValueError:
         pass
     _INSTALL_REGISTRY = registry
+    return True
+
+
+def reset_for_tests() -> None:
+    global _INSTALL_REGISTRY, _UPSTREAM_PROBE, _UPSTREAM_UNAVAILABLE
+    global _INTAKE_MERGE, _INTAKE_AUTOCLOSE, _PR_BASE_REJECTED
+    global _NPM_REGISTRY_PROBE
+    global _BRANCH_GUARD_PR_QUERY, _BROWSER_DEPENDENCY_PROBE
+    global _BROWSER_CACHE_RESOLVE, _ENGINE_FAILURE_CLASSIFIED
+    global _ENGINE_ANOMALY, _ENGINE_FAILOVER
+    global _DELIVERY_MODE_RESOLVED, _TASK_VERDICT_COUNTER
+    global _VCS_READBACK_CACHE, _VCS_READBACK_DEADLINE, _VCS_READBACK_DURATION
+    global _BROADCAST_ADMISSION
+    _INSTALL_REGISTRY = None
+    _UPSTREAM_PROBE = None
+    _UPSTREAM_UNAVAILABLE = None
+    _INTAKE_MERGE = None
+    _INTAKE_AUTOCLOSE = None
+    _PR_BASE_REJECTED = None
+    _NPM_REGISTRY_PROBE = None
+    _BRANCH_GUARD_PR_QUERY = None
+    _BROWSER_DEPENDENCY_PROBE = None
+    _BROWSER_CACHE_RESOLVE = None
+    _ENGINE_FAILURE_CLASSIFIED = None
+    _ENGINE_ANOMALY = None
+    _ENGINE_FAILOVER = None
+    _DELIVERY_MODE_RESOLVED = None
+    _TASK_VERDICT_COUNTER = None
+    _VCS_READBACK_CACHE = None
+    _VCS_READBACK_DEADLINE = None
+    _VCS_READBACK_DURATION = None
+    _BROADCAST_ADMISSION = None
 
 
 def record_upstream_probe(repo_key: str, outcome: str) -> None:
@@ -238,4 +328,53 @@ def record_engine_failover(outcome: str, engine_crash: bool) -> None:
         _ENGINE_FAILOVER,
         outcome=_bounded(outcome, _ENGINE_FAILOVER_OUTCOMES),
         engine_crash="true" if engine_crash else "false",
+    )
+
+
+def record_delivery_mode(mode: Any, outcome: Any) -> None:
+    _inc(
+        _DELIVERY_MODE_RESOLVED,
+        mode=_bounded(mode, _DELIVERY_MODES, "unknown"),
+        outcome=_bounded(outcome, _DELIVERY_OUTCOMES, "error"),
+    )
+
+
+def record_task_verdict(verdict: Any, outcome: Any) -> None:
+    _inc(
+        _TASK_VERDICT_COUNTER,
+        verdict=_bounded(verdict, _VERDICT_LABELS, "unknown"),
+        outcome=_bounded(outcome, _VERDICT_OUTCOMES, "error"),
+    )
+
+
+def record_vcs_cache(cache: Any, outcome: Any) -> None:
+    _inc(
+        _VCS_READBACK_CACHE,
+        cache=_bounded(cache, _VCS_CACHES, "unknown"),
+        outcome=_bounded(outcome, _VCS_CACHE_OUTCOMES, "invalidated"),
+    )
+
+
+def record_vcs_deadline(outcome: Any) -> None:
+    _inc(
+        _VCS_READBACK_DEADLINE,
+        outcome=_bounded(outcome, _VCS_DEADLINE_OUTCOMES, "error"),
+    )
+
+
+def observe_vcs_readback_duration(seconds: float) -> None:
+    if _VCS_READBACK_DURATION is None:
+        return
+    try:
+        s = max(0.0, float(seconds))
+        _VCS_READBACK_DURATION.observe(s)
+    except (TypeError, ValueError) as exc:
+        log.debug("runtime obs vcs_duration observe skipped: %s", type(exc).__name__)
+
+
+def record_broadcast_admission(outcome: Any, reason: Any) -> None:
+    _inc(
+        _BROADCAST_ADMISSION,
+        outcome=_bounded(outcome, _BROADCAST_OUTCOMES, "reject"),
+        reason=_bounded(reason, _BROADCAST_REASONS, "unknown"),
     )

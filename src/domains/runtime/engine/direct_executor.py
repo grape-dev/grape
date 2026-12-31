@@ -1562,10 +1562,19 @@ if (_delivery_ctx or _pr_num) else "",
             and not evt.get("_pr_sub_pr_number")):
         from src.domains.runtime.engine.delivery_verify import (
             delivery_unverified_error_entry, is_a2a_entered, is_delivery_unverified,
-            not_delivered_message, verify_coding_delivery_safe)
+            not_delivered_message, record_delivery_state,
+            resolve_delivery_mode_for_task, verify_coding_delivery_safe)
+        _dm = resolve_delivery_mode_for_task(
+            {"repo_key": repo_key, "issue_id": issue_id,
+             "agent_type": "coding", "event_seq": seq},
+            payload=evt.get("payload"))
         _dv = verify_coding_delivery_safe(
             repo_key, issue_id, "coding", skill_name,
-            is_a2a_entered(evt.get("type")))
+            is_a2a_entered(evt.get("type")),
+            delivery_mode=_dm.get("delivery_mode"),
+            workdir=ws, since=started_at)
+        record_delivery_state(
+            repo_key, seq, _dv, _dm.get("delivery_mode_source") or "")
         if is_delivery_unverified(_dv):
             _dv_failed = True
             new_status = "failed"
@@ -1959,7 +1968,10 @@ if (_delivery_ctx or _pr_num) else "",
         except Exception as _e:
             log.warning(f"SRE → pending_review failed: {_e}")
 
-    if new_status == "completed" and issue_id and agent_type and not _post_error:
+    _dv_stay_waiting = bool(_dv and _dv.get("waiting")
+                            and _dv.get("handoff") != "pending-review")
+    if (new_status == "completed" and issue_id and agent_type and not _post_error
+            and not _dv_stay_waiting):
         try:
             from src.domains.runtime.issues_center import finalize_issue_to_pending_review
             _fin = finalize_issue_to_pending_review(repo_key, issue_id, agent_type, source="exec")
@@ -1968,7 +1980,9 @@ if (_delivery_ctx or _pr_num) else "",
         except Exception as _e:
             log.warning(f"Exec agent: last-node finalize to pending_review failed: {_e}")
 
-    if new_status == "completed" and issue_id and agent_type and not _post_error:
+    _dv_waiting = bool(_dv and _dv.get("waiting"))
+    if (new_status == "completed" and issue_id and agent_type and not _post_error
+            and not _dv_waiting):
         try:
             from src.domains.runtime.engine.service import run_auto_advance_hook
             _adv = run_auto_advance_hook(task_id or "", repo_key, issue_id,

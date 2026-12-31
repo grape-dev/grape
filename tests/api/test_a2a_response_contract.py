@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SRC = os.path.join(ROOT, "src", "domains", "runtime", "routes", "webhook.py")
+CONTRACT = os.path.join(ROOT, "contracts", "a2a_handoff_response.schema.json")
 A2A_SRC = os.path.join(ROOT, "src", "domains", "runtime", "a2a_dispatch.py")
 
 NORMALIZED_HELPERS = ("_a2a_guard_skip_response(", "_augment_a2a_dispatch_response(",
@@ -92,3 +94,16 @@ def test_session_source_seq_derivation_precedes_early_returns():
         "幂等命中查库早于会话兜底，命中响应拿不到 source_seq"
     assert tail.index("_a2a_guard_skip_response(") > 0, \
         "门禁跳过早于会话兜底，跳过响应拿不到 source_seq"
+
+
+def test_acceptance_semantics_fields_in_schema():
+    with open(CONTRACT, encoding="utf-8") as f:
+        schema = json.load(f)
+    props = schema["properties"]
+    assert props["accepted"]["type"] == "boolean"
+    assert props["acceptance_status"]["type"] == "string"
+    assert set(props["acceptance_status"]["enum"]) >= {
+        "accepted", "accepted_unconfirmed", "rejected", "failed"
+    }
+    assert props["event_seq"]["type"] == "integer"
+    assert props["idempotency_key"]["type"] == "string"

@@ -272,6 +272,8 @@
   "selector_reason_stale": "离线/失联",
   "selector_reason_scope": "范围不符",
   "selector_reason_capability": "能力不符",
+  "selector_reason_broadcast_disabled": "已关闭广播，不可加入引擎池",
+  "selector_broadcast_disabled": "已关闭广播，不可加入引擎池",
   "selector_preview_hit_group": "命中（可承接任务）",
   "selector_preview_offline_group": "命中但离线（恢复后可承接）",
   "selector_preview_miss_group": "未命中（不会承接本 Loop 任务）",

@@ -15,11 +15,62 @@ def test_is_applicable_card_matrix():
 
     assert is_applicable_card("coding", {}) is True
     assert is_applicable_card("coding", {"pr_number": 0}) is True
+    assert is_applicable_card("coding", {"delivery_mode": "code_pr"}) is True
+    assert is_applicable_card("coding", {"target_base_sha_not_applicable": True}) is False
+    for mode in ("workspace_artifact", "manual_publish", "deferred_pr", "dispatch_only"):
+        assert is_applicable_card("coding", {"delivery_mode": mode}) is False, mode
     assert is_applicable_card("qa", {"pr_number": 12}) is True
     assert is_applicable_card("qa", {"pull_request": {"number": 12}}) is True
     assert is_applicable_card("qa", {"pr_number": "0"}) is False
     assert is_applicable_card("vod", {"issue_number": "7177"}) is False
     assert is_applicable_card("issue", {}) is False
+
+
+def test_non_code_delivery_mode_clears_unresolved_base_sha(monkeypatch):
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
+
+    monkeypatch.setattr(
+        "src.domains.runtime.a2a_dispatch._target_branch_for_base_sha",
+        lambda *a, **k: BRANCH)
+    payload = {"issue_number": "8476", "context": "workspace artifact card",
+               "delivery_mode": "workspace_artifact", "pr_number": 0,
+               "target_base_sha": SHA_TIP,
+               "target_base_sha_unresolved": True,
+               "target_base_sha_error": "no_base_sha"}
+    evt = {"payload": payload, "issue_id": "#8476"}
+    fields = apply_a2a_sha_authority(RK, 0, "coding", evt, payload)
+
+    assert fields["target_base_sha_not_applicable"] is True
+    assert fields["target_base_sha_unresolved"] is False
+    assert fields["target_base_sha_error"] == ""
+    assert payload["target_base_sha_unresolved"] is False
+    assert payload["target_base_sha_error"] == ""
+
+
+def test_base_sha_gate_allows_not_applicable_or_non_code_mode():
+    from src.domains.runtime.pipeline.dispatch_closure import (
+        evaluate_target_base_sha_gate, is_blocking)
+
+    for payload in (
+        {"target_base_sha_unresolved": True,
+         "target_base_sha_error": "vcs_unreachable",
+         "target_base_sha_not_applicable": True},
+        {"target_base_sha_unresolved": True,
+         "target_base_sha_error": "vcs_unreachable",
+         "delivery_mode": "workspace_artifact"},
+        {"target_base_sha_unresolved": True,
+         "target_base_sha_error": "vcs_unreachable",
+         "delivery_mode": "manual_publish"},
+        {"target_base_sha_unresolved": True,
+         "target_base_sha_error": "vcs_unreachable",
+         "delivery_mode": "deferred_pr"},
+    ):
+        assert not is_blocking(evaluate_target_base_sha_gate(
+            payload, agent_name="coding")), payload
+    assert is_blocking(evaluate_target_base_sha_gate(
+        {"target_base_sha_unresolved": True,
+         "target_base_sha_error": "vcs_unreachable",
+         "delivery_mode": "code_pr"}, agent_name="coding"))
 
 
 def test_not_applicable_fields_clear_unresolved():

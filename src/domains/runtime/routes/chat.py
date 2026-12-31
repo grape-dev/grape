@@ -39,7 +39,9 @@ from fastapi.responses import StreamingResponse
 
 from pydantic import BaseModel
 
-from src.api.deps import check_repo_access, get_current_user_or_api_key, require_no_session_token
+from src.api.deps import (
+    check_repo_access, extract_api_token, get_current_user_or_api_key,
+    require_no_session_token)
 
 
 from src.domains.mgmt import public as mgmt_public
@@ -318,18 +320,49 @@ def _validate_plugins(plugins, repo_key: str = "") -> list[str]:
                     f"repo={repo_key}")
     return missing
 
-@router.get("/analyze-image")
-async def analyze_image(request: Request):
-    from urllib.parse import urlparse
-    import tempfile, urllib.request
+_ANALYZE_IMAGE_MAX_BYTES = max(1, int(
+    os.environ.get("GRAPE_CHAT_ANALYZE_IMAGE_MAX_BYTES", str(10 * 1024 * 1024))))
+_ANALYZE_IMAGE_TIMEOUT_SEC = max(1.0, float(
+    os.environ.get("GRAPE_CHAT_ANALYZE_IMAGE_TIMEOUT_SEC", "10.0")))
+_ANALYZE_IMAGE_ALLOWED_SUFFIXES = (".myhuaweicloud.com",)
 
-    raw_qs = request.url.query
-    if raw_qs.startswith("url="):
-        url = raw_qs[4:]
-    else:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "missing url parameter"})
 
-    parsed = urlparse(url)
+def _safe_env_int(name, default=0):
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_env_float(name, default=0.0):
+    try:
+        return float(os.environ.get(name, str(default)))
+    except (ValueError, TypeError):
+        return default
+
+
+_ANALYZE_IMAGE_RATE_LIMIT = _safe_env_int("GRAPE_CHAT_ANALYZE_IMAGE_RATE_LIMIT", 0)
+_ANALYZE_IMAGE_RATE_WINDOW_SEC = _safe_env_float("GRAPE_CHAT_ANALYZE_IMAGE_RATE_WINDOW_SEC", 0.0)
+_ANALYZE_RATE_LOCK = threading.Lock()
+_ANALYZE_RATE_WINDOWS = {}
+_ANALYZE_RATE_MAX_KEYS = _safe_env_int("GRAPE_CHAT_ANALYZE_RATE_MAX_KEYS", 0)
+_THUMB_CACHE_LOCK = threading.Lock()
+_THUMB_CACHE = {}
+_THUMB_CACHE_MAX = _safe_env_int("GRAPE_CHAT_THUMB_CACHE_MAX", 0)
+_LIVE_CONV_CACHE_LOCK = threading.Lock()
+_LIVE_CONV_CACHE = {}
+_LIVE_CONV_CACHE_TTL_SEC = _safe_env_float("GRAPE_CHAT_LIVE_CONV_CACHE_TTL_SEC", 0.0)
+_LIVE_CONV_CACHE_MAX = _safe_env_int("GRAPE_CHAT_LIVE_CONV_CACHE_MAX", 0)
+
+
+class _AnalyzeImageError(Exception):
+
+    def __init__(self, code: str):
+        self.code = str(code)
+        super().__init__(self.code)
+
+
+def _analyze_image_allowed_hosts() -> set:
     _allowed_hosts = set()
     try:
         from src.domains.runtime.vcs.platform_card import (
@@ -339,79 +372,319 @@ async def analyze_image(request: Request):
             if _c is None:
                 continue
             if getattr(_c, "host", ""):
-                _allowed_hosts.add(_c.host)
+                _allowed_hosts.add(str(_c.host).strip().rstrip(".").lower())
             _ib = (getattr(_c, "user_images_base", "") or "").strip()
             if _ib:
-                _h = urlparse(_ib).hostname
+                from urllib.parse import urlparse as _urlparse
+                _h = _urlparse(_ib).hostname
                 if _h:
-                    _allowed_hosts.add(_h)
+                    _allowed_hosts.add(str(_h).strip().rstrip(".").lower())
     except Exception as _e:
         log.warning(f"analyze-image: platform card allowlist unavailable: {_e}")
-    _host = (parsed.hostname or "").lower()
-    _allowed_suffixes = (".myhuaweicloud.com",)
-    if _host not in _allowed_hosts and not any(
-            _host == h or _host.endswith("." + h) for h in _allowed_hosts) \
-            and not any(_host.endswith(s) for s in _allowed_suffixes):
-        return {"error": "domain not allowed", "url": url}
+    return _allowed_hosts
 
-    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-    try:
-        urllib.request.urlretrieve(url, tmp.name)
-    except Exception as e:
-        os.unlink(tmp.name)
-        return {"error": f"download failed: {e}", "url": url}
 
-    try:
-        import importlib.util as _ilu
-        _spec = _ilu.spec_from_file_location("image_understanding",
-            os.path.join(os.path.dirname(__file__), "..", "agents", "image_understanding.py"))
-        _mod = _ilu.module_from_spec(_spec)
-        _spec.loader.exec_module(_mod)
-        desc = _mod.understand_image(tmp.name)
-    except Exception as e:
-        log.warning(f"analyze-image: understanding failed: {e}")
-        desc = ""
-    finally:
+def _host_allowed_for_analyze(host: str) -> bool:
+    name = str(host or "").strip().rstrip(".").lower()
+    if not name:
+        return False
+    allowed = _analyze_image_allowed_hosts()
+    if name in allowed or any(name == h or name.endswith("." + h) for h in allowed):
+        return True
+    return any(name.endswith(s) for s in _ANALYZE_IMAGE_ALLOWED_SUFFIXES)
+
+
+def _enforce_analyze_image_rate_limit(request: Request, user: dict) -> None:
+    if (_ANALYZE_IMAGE_RATE_LIMIT <= 0
+            or _ANALYZE_IMAGE_RATE_WINDOW_SEC <= 0
+            or _ANALYZE_RATE_MAX_KEYS <= 0):
+        return
+    from src.kernel.rate_limit import consume_sliding_window
+    limit = int(_ANALYZE_IMAGE_RATE_LIMIT)
+    window = float(_ANALYZE_IMAGE_RATE_WINDOW_SEC)
+    ip = mgmt_public.get_client_ip(request) or "unknown"
+    keys = [f"user:{user.get('id')}", f"ip:{ip}"]
+    allowed, retry_after = consume_sliding_window(
+        keys, limit=limit, window=window, store=_ANALYZE_RATE_WINDOWS,
+        lock=_ANALYZE_RATE_LOCK, max_keys=_ANALYZE_RATE_MAX_KEYS)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": 429, "message": "too many requests"},
+            headers={"Retry-After": str(retry_after)})
+
+
+def _detect_image_suffix(data: bytes):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _download_analyze_image(url: str) -> tuple:
+    from urllib.parse import urlparse as _urlparse
+    from src.kernel import endpoint_guard as _eg
+    from src.kernel import endpoint_guard_metrics as _guard_metrics
+    from src.kernel.bounded_download import BoundedDownloadError, fetch_bounded_url
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+
+    raw = str(url or "").strip()
+    with feature_span("outbound_guard.chat_analyze_image.download", {
+            "feature": "chat_analyze_image", "operation": "download"}) as span, \
+         feature_profile({"feature": "chat_analyze_image", "operation": "download"}):
         try:
-            os.unlink(tmp.name)
-        except OSError:
-            pass
+            _eg.validate_endpoint_url(raw, allow_http=True, require_public=False)
+        except _eg.EndpointGuardError as e:
+            _guard_metrics.record(
+                "chat_analyze_image", "download", "blocked", e.code)
+            if span is not None:
+                span.set_attribute("guard.outcome", "blocked")
+                span.set_attribute("guard.reason", e.code)
+            log.warning(f"analyze-image: url rejected reason={e.code}")
+            raise _AnalyzeImageError("invalid url") from None
+
+        host = (_urlparse(raw).hostname or "").lower()
+        if not _host_allowed_for_analyze(host):
+            _guard_metrics.record(
+                "chat_analyze_image", "download", "blocked", "host_not_allowed")
+            if span is not None:
+                span.set_attribute("guard.outcome", "blocked")
+                span.set_attribute("guard.reason", "host_not_allowed")
+            raise _AnalyzeImageError("domain not allowed")
+
+        try:
+            data = fetch_bounded_url(
+                raw,
+                feature="chat_analyze_image",
+                max_bytes=int(_ANALYZE_IMAGE_MAX_BYTES),
+                timeout=_ANALYZE_IMAGE_TIMEOUT_SEC,
+                user_agent="grape-chat-analyze-image/1.0",
+                resolve_kwargs={"allow_http": True, "allow_private": False,
+                                "allowed_hosts": ()},
+                clamp_timeout=True,
+                log_prefix="analyze-image",
+                allowed_log="download allowed",
+                validator=lambda payload: (
+                    None if _detect_image_suffix(payload) else "invalid_image"),
+                span=span,
+            )
+        except BoundedDownloadError as e:
+            if e.reason == "too_large":
+                raise _AnalyzeImageError("image too large") from None
+            if e.outcome == "blocked":
+                raise _AnalyzeImageError("download blocked") from None
+            if e.reason == "invalid_image":
+                raise _AnalyzeImageError("invalid image") from None
+            raise _AnalyzeImageError("download failed") from None
+        return data, _detect_image_suffix(data)
+
+
+def _understand_image_path(path: str) -> str:
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("image_understanding",
+        os.path.join(os.path.dirname(__file__), "..", "agents", "image_understanding.py"))
+    _mod = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    return _mod.understand_image(path)
+
+
+def _strip_analyze_image_access_token(raw_url: str, tokens) -> str:
+    import re as _re
+    from urllib.parse import unquote_plus as _unquote_plus
+    active = {t for t in tokens if t}
+    if not raw_url or not active:
+        return raw_url
+    parts = _re.split(r"(%26|%3F|&|\?)", raw_url, flags=_re.IGNORECASE)
+    out = parts[0]
+    pending_query_sep = False
+    for idx in range(1, len(parts), 2):
+        delim = parts[idx]
+        seg = parts[idx + 1] if idx + 1 < len(parts) else ""
+        decoded = _unquote_plus(seg)
+        key, sep, val = decoded.partition("=")
+        is_token = (bool(sep) and key.strip() == "access_token"
+                    and val.strip() in active)
+        is_query_start = delim.lower() in ("?", "%3f")
+        if is_token:
+            if is_query_start:
+                pending_query_sep = True
+            continue
+        if pending_query_sep:
+            if is_query_start:
+                pending_query_sep = False
+            else:
+                delim = "?" if delim == "&" else (
+                    "%3F" if delim.lower() == "%26" else delim)
+                pending_query_sep = False
+        out += delim + seg
+    return out
+
+
+@router.get("/analyze-image",
+            operation_id="chat_analyze_image",
+            summary="Analyze image",
+            description="Downloads and describes an allow-listed remote image for chat input.",
+            responses={
+                200: {
+                    "description": "Image analyzed successfully",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {"type": "string"},
+                                    "description": {"type": "string"},
+                                },
+                                "required": ["url", "description"],
+                            },
+                        },
+                    },
+                },
+                400: {"description": "Invalid url parameter"},
+                403: {"description": "Domain not allowed"},
+                413: {"description": "Image too large"},
+                422: {"description": "Missing or invalid url parameter"},
+                429: {"description": "Rate limit exceeded"},
+                502: {"description": "Download failed"},
+            })
+def analyze_image(request: Request,
+                  url: str = Query(..., description="Remote image URL to analyze"),
+                  user: dict = Depends(get_current_user_or_api_key)):
+    _enforce_analyze_image_rate_limit(request, user)
+
+    raw_qs = request.url.query
+    if raw_qs.startswith("url="):
+        url = raw_qs[4:]
+    if not url:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "missing url parameter"})
+    if len(request.query_params.getlist("url")) > 1:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "duplicate url parameter"})
+    tokens = {(extract_api_token(request) or "").strip()}
+    tokens.update((v or "").strip()
+                  for v in request.query_params.getlist("access_token"))
+    url = _strip_analyze_image_access_token(url, tokens)
+
+    _ANALYZE_IMAGE_ERROR_STATUS = {
+        "invalid url": 400,
+        "domain not allowed": 403,
+        "image too large": 413,
+        "download blocked": 502,
+        "invalid image": 422,
+        "download failed": 502,
+    }
+    try:
+        data, suffix = _download_analyze_image(url)
+    except _AnalyzeImageError as e:
+        _status = _ANALYZE_IMAGE_ERROR_STATUS.get(e.code, 502)
+        raise HTTPException(status_code=_status, detail={"code": _status, "message": e.code, "url": url})
+    except Exception as e:
+        log.warning(f"analyze-image: download failed error_type={type(e).__name__}")
+        raise HTTPException(status_code=502, detail={"code": 502, "message": "download failed", "url": url})
+
+    tmp_path = None
+    try:
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        tmp_path = tmp.name
+        try:
+            tmp.write(data)
+        finally:
+            tmp.close()
+        try:
+            desc = _understand_image_path(tmp_path)
+        except Exception as e:
+            log.warning(f"analyze-image: understanding failed: {type(e).__name__}: {e}")
+            desc = ""
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     return {"url": url, "description": desc or "(无法分析图片内容)"}
 
-@router.get("/image/{conv_id}/{filename}")
-def serve_chat_image(conv_id: str, filename: str, thumb: str = Query(default="")):
+
+def _chat_thumbnail_bytes(fpath: str) -> bytes:
+    try:
+        st = os.stat(fpath)
+        key = (fpath, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if key is not None and _THUMB_CACHE_MAX > 0:
+        with _THUMB_CACHE_LOCK:
+            cached = _THUMB_CACHE.get(key)
+            if cached is not None:
+                _THUMB_CACHE.pop(key)
+                _THUMB_CACHE[key] = cached
+                return cached
+    from PIL import Image as _PILImg
+    import io as _io
+    pil_img = _PILImg.open(fpath)
+    if pil_img.mode != "RGB":
+        pil_img = pil_img.convert("RGB")
+    max_dim = 300
+    w, h = pil_img.size
+    if max(w, h) > max_dim:
+        scale = max_dim / max(w, h)
+        pil_img = pil_img.resize((int(w * scale), int(h * scale)),
+                                 getattr(_PILImg, 'Resampling', _PILImg).LANCZOS)
+    buf = _io.BytesIO()
+    pil_img.save(buf, format="JPEG", quality=75, optimize=True)
+    data = buf.getvalue()
+    if key is not None and _THUMB_CACHE_MAX > 0:
+        with _THUMB_CACHE_LOCK:
+            _THUMB_CACHE.pop(key, None)
+            _THUMB_CACHE[key] = data
+            while len(_THUMB_CACHE) > _THUMB_CACHE_MAX:
+                _THUMB_CACHE.pop(next(iter(_THUMB_CACHE)))
+    return data
+
+
+@router.get("/image/{conv_id}/{filename}",
+            operation_id="chat_image_get",
+            summary="Serve chat image",
+            description="Serves a chat image belonging to a live conversation owned by the current user.",
+            responses={
+                200: {
+                    "description": "Chat image binary",
+                    "content": {
+                        "image/png": {"schema": {"type": "string", "format": "binary"}},
+                        "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+                    },
+                },
+                400: {"description": "Invalid path"},
+                404: {"description": "Image not found"},
+            })
+def serve_chat_image(conv_id: str, filename: str, thumb: str = Query(default=""),
+                     user: dict = Depends(get_current_user_or_api_key)):
     import os as _os
     from fastapi.responses import FileResponse, Response
     _grape_root = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))))
     import re as _re
     if not _re.match(r'^[a-zA-Z0-9_\-]+$', conv_id) or not _re.match(r'^[a-zA-Z0-9_\-]+\.(png|jpg|jpeg)$', filename):
         raise HTTPException(status_code=400, detail="Invalid path")
+    _require_live_conversation_cached(conv_id, user, "对话未找到")
     fpath = _os.path.join(_grape_root, "data", "chat_images", conv_id, filename)
     if not _os.path.isfile(fpath):
         raise HTTPException(status_code=404, detail="Image not found")
 
+    _headers = {"Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff"}
     if thumb == "1":
         try:
-            from PIL import Image as _PILImg
-            import io as _io
-            pil_img = _PILImg.open(fpath)
-            if pil_img.mode != "RGB":
-                pil_img = pil_img.convert("RGB")
-            max_dim = 300
-            w, h = pil_img.size
-            if max(w, h) > max_dim:
-                scale = max_dim / max(w, h)
-                pil_img = pil_img.resize((int(w * scale), int(h * scale)), getattr(_PILImg, 'Resampling', _PILImg).LANCZOS)
-            buf = _io.BytesIO()
-            pil_img.save(buf, format="JPEG", quality=75, optimize=True)
-            return Response(content=buf.getvalue(), media_type="image/jpeg",
-                            headers={"Cache-Control": "public, max-age=86400"})
+            return Response(content=_chat_thumbnail_bytes(fpath),
+                            media_type="image/jpeg", headers=_headers)
         except Exception:
             pass
 
     _mt = "image/jpeg" if fpath.lower().endswith((".jpg", ".jpeg")) else "image/png"
-    return FileResponse(fpath, media_type=_mt, headers={"Cache-Control": "public, max-age=86400"})
+    return FileResponse(fpath, media_type=_mt, headers=_headers)
 
 @router.get("/conversations", operation_id="chat_conversations", summary="List conversations", description="Lists conversations (optionally filtered by repo_key).")
 def list_conversations(repo_key: str = Query(default=""), user: dict = Depends(require_no_session_token)):
@@ -450,6 +723,32 @@ def _require_live_conversation(conv_id: str, user: dict, not_found: str = "对�
     return conv
 
 
+def _require_live_conversation_cached(conv_id: str, user: dict, not_found: str = "对话不存在") -> None:
+    if _LIVE_CONV_CACHE_MAX <= 0 or _LIVE_CONV_CACHE_TTL_SEC <= 0:
+        _require_live_conversation(conv_id, user, not_found)
+        return
+    key = (str(conv_id), str(user["id"]))
+    now = time.monotonic()
+    with _LIVE_CONV_CACHE_LOCK:
+        expires_at = _LIVE_CONV_CACHE.get(key)
+        if expires_at is not None and expires_at > now:
+            return
+    _require_live_conversation(conv_id, user, not_found)
+    with _LIVE_CONV_CACHE_LOCK:
+        if len(_LIVE_CONV_CACHE) >= _LIVE_CONV_CACHE_MAX:
+            expired = [k for k, exp in _LIVE_CONV_CACHE.items() if exp <= now]
+            for k in expired:
+                _LIVE_CONV_CACHE.pop(k, None)
+            while len(_LIVE_CONV_CACHE) >= _LIVE_CONV_CACHE_MAX:
+                _LIVE_CONV_CACHE.pop(next(iter(_LIVE_CONV_CACHE)))
+        _LIVE_CONV_CACHE[key] = now + _LIVE_CONV_CACHE_TTL_SEC
+
+
+def _invalidate_live_conversation_cache(conv_id: str, user_id) -> None:
+    with _LIVE_CONV_CACHE_LOCK:
+        _LIVE_CONV_CACHE.pop((str(conv_id), str(user_id)), None)
+
+
 @router.delete("/conversations/{conv_id}", operation_id="chat_conversations_delete", summary="Delete conversation", description="Soft-deletes a conversation (records operator/time); its messages and workspace are kept for recovery.")
 @audited
 def remove_conversation(conv_id: str, user: dict = Depends(require_no_session_token)):
@@ -461,6 +760,7 @@ def remove_conversation(conv_id: str, user: dict = Depends(require_no_session_to
         raise HTTPException(status_code=500, detail={"code": 500, "message": "删除失败，请重试"})
     if not soft_delete_conversation(conv_id, user["id"]):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "对话未找到"})
+    _invalidate_live_conversation_cache(conv_id, user["id"])
     return {"message": "对话已删除"}
 
 class EnsureIssueConvBody(BaseModel):

@@ -110,12 +110,14 @@ grape-skills / grape-template / grape-test / grape-website）的 PR 执行门禁
 grape tasks complete --json '{
   "result_text": "结论：PR #{PR_NUMBER} grape架构守护审查完成（规则 2.0）：{APPROVED / APPROVED WITH CONDITIONS / BLOCKED}（N BLOCKED / N Critical / N Medium / N Informational）。\n动作：拉取 PR 材料 + 3 只读脚本取证 + 7 Gate + 2.0 规则（16 条）双轨审查 + PR 评论发布报告（comment id=XXXX）{+ Medium 置 pending-review}。\n摘要：一句话概括审查结论与合入建议。",
   "next_step": "a2a_coding",
+  "verdict": "{pass|pass_with_mustfix|blocked|fail}",
   "actions": ["拉取 PR 材料", "脚本取证", "逐 Gate + 2.0 规则审查", "发布审查报告", "Medium 置 pending-review（如有）"],
   "conclusion": "PR #{PR_NUMBER} 审查完成：{结论 + 合入建议}，{整改/后续}",
   "artifacts": ["PR #{PR_NUMBER} 评论 comment id=XXXX"],
   "issue_summary": "PR 审查完成（规则 2.0） | PR #{PR_NUMBER} {结论} | 后续 {下一步}"
 }'
 ```
+> QA 节点必须显式传 `verdict`；`blocked`/`fail` 未传 `next_hop` 时落阻塞态并阻断自动进入 `pending_review`，需同时带 `blocked_reason` 与 `resume_entry`；`already:true` 忽略。
 
 ## 参考
 

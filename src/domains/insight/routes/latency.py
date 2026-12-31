@@ -44,24 +44,12 @@ _dropped_count = 0
 
 
 def _rate_allow(key: str) -> bool:
-    now = time.time()
-    with _rate_lock:
-        dq = _rate_hits.get(key)
-        if dq is None:
-            if len(_rate_hits) >= _RATE_MAX_KEYS:
-                stale = [k for k, v in _rate_hits.items() if not v or now - v[-1] > _RATE_WINDOW]
-                for k in stale:
-                    del _rate_hits[k]
-                if len(_rate_hits) >= _RATE_MAX_KEYS:
-                    return False
-            dq = deque()
-            _rate_hits[key] = dq
-        while dq and now - dq[0] > _RATE_WINDOW:
-            dq.popleft()
-        if len(dq) >= _RATE_LIMIT:
-            return False
-        dq.append(now)
-        return True
+    from src.kernel.rate_limit import consume_sliding_window
+    allowed, _ = consume_sliding_window(
+        [key], limit=_RATE_LIMIT, window=_RATE_WINDOW,
+        store=_rate_hits, lock=_rate_lock,
+        max_keys=_RATE_MAX_KEYS, now=time.time())
+    return allowed
 
 
 def _validate_entry(e) -> dict | None:

@@ -2914,7 +2914,7 @@ def parse_agent_output_json(final_text: str) -> dict | None:
     return None
 
 
-_KNOWN_OUTPUT_FIELDS = ("actions", "conclusion", "artifacts", "next_step", "issue_summary", "test_evidence")
+_KNOWN_OUTPUT_FIELDS = ("actions", "conclusion", "artifacts", "next_step", "issue_summary", "test_evidence", "verdict", "blocked_reason", "resume_entry")
 
 
 def _is_valid_output(obj) -> bool:

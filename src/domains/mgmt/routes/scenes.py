@@ -1082,6 +1082,7 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
     unbound_nodes: list[str] = []
     low_score_nodes: list[str] = []
     degraded_nodes: list[str] = []
+    broadcast_disabled_members: list[dict] = []
     engines: list[dict] = []
     sre_unbound: bool = False  # Issue #3396：保留字段恒 False（API 兼容，禁广播特例已删）
     selector_dead_nodes: list[str] = []
@@ -1182,12 +1183,32 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             _resolved_count = len(set(int(x) for x in _visible_ids))
             # Issue #3508：逐引擎结构化健康条目（单引擎异常隔离）
             _node_entries = []
+            _broadcast_marks = {}
+            try:
+                for _bm in _rt_scenes.runtime_broadcast_member_marks(_visible_ids):
+                    _broadcast_marks[int(_bm.get("runtime_id") or 0)] = _bm
+            except Exception as _bme:
+                log.warning(f"engine-status: broadcast mark probe failed: {_bme}")
+                raise
             for _rid in _visible_ids:
                 try:
                     _entry = _engine_health_entry(_rid, str(_tag))
                 except Exception as _ee:
                     log.warning(f"engine-status: entry build failed runtime={_rid}: {_ee}")
                     continue
+                _bm = _broadcast_marks.get(int(_rid))
+                _b_ok = _bm is None
+                _entry["broadcast_enabled"] = _b_ok
+                _entry["broadcast_admissible"] = _b_ok
+                _entry["broadcast_disabled"] = not _b_ok
+                if not _b_ok:
+                    broadcast_disabled_members.append({
+                        "runtime_id": int(_rid),
+                        "name": _entry.get("name") or _bm.get("name") or "",
+                        "node": str(_tag),
+                        "reason": "broadcast_disabled",
+                        "message": _bm.get("message") or "",
+                    })
                 engines.append(_entry)
                 _node_entries.append(_entry)
             if classify_binding(_declared_count, _resolved_count) == _UNBOUND:
@@ -1236,6 +1257,7 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
 "degraded_nodes": degraded_nodes,
             "health_unavailable": bool(degraded_nodes),
             "engines": engines,
+            "broadcast_disabled_members": broadcast_disabled_members,
             "dispatch_thresholds": _thresholds,
             "threshold_source": _thresholds.get("source", "")}
 
@@ -4330,7 +4352,7 @@ def _filter_existing_engine_ids(eids) -> list:
 
 
 def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
-                               org_id: str = ""):
+                               org_id: str = "", existing_nodes: list | None = None):
     """校验场景 nodes 的引擎绑定（Issue #1208 扩展：三模式互斥 + selector L1）：
     1. 引擎 ID 必须存在（失效 ID 优雅降级——跳过而非报错，Issue #250）
     2. scope=repo 的引擎 owner_id 必须匹配当前仓库
@@ -4354,12 +4376,51 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
     过滤条件；它只约束「谁可选/可绑」（此处写侧 + 场景复制清洗），避免跨组织静默
     占用资源。因此校验失败必须在绑定入口明确提示，而不是留到派发时才暴露。
 
+    Issue #8521：启动广播关闭（broadcast_enabled=0）的引擎不可加入引擎池——
+    新建/新增成员 400 拒绝；存量场景中原本已绑定的历史非法成员 WARN 不阻断保存。
+
     校验失败抛 HTTPException(400)；失效 runtime_id 跳过（优雅降级）。
     """
     from src.kernel.session_manager import db, db_lock
     from src.kernel.repo_key import from_repo_key, repo_key_claim_fold
-    from src.domains.runtime.public import node_agent_role, validate_selector_tags
+    from src.domains.runtime.public import (
+        node_agent_role, validate_selector_tags, broadcast_member_admissible,
+    )
     _repo_norm = repo_key_claim_fold((from_repo_key(repo_key) or "").strip())
+    _existing_bound: dict[str, set] = {}
+    _pending_uid_roles: dict[str, set] = {}
+    for _en in (existing_nodes or []):
+        if not isinstance(_en, dict):
+            continue
+        _etag = node_agent_role(_en)
+        if not _etag:
+            continue
+        _bucket = _existing_bound.setdefault(_etag, set())
+        for _x in (_en.get("engine_runtime_ids") or []):
+            _ci = _coerce_engine_id(_x)
+            if _ci is not None:
+                _bucket.add(int(_ci))
+                continue
+            _ustr = str(_x or "").strip().lower()
+            if _ustr:
+                _pending_uid_roles.setdefault(_ustr, set()).add(_etag)
+        for _u in (_en.get("engine_runtime_uids") or []):
+            _ustr = str(_u or "").strip().lower()
+            if _ustr:
+                _pending_uid_roles.setdefault(_ustr, set()).add(_etag)
+    if _pending_uid_roles:
+        _all_uids = list(_pending_uid_roles)
+        try:
+            from src.domains.runtime.public import runtime_ids_by_engine_uids
+            _resolved_rids = runtime_ids_by_engine_uids(_all_uids)
+        except Exception as _ue:
+            log.warning(f"_validate_scene_engine_ids: legacy uid resolve failed: {_ue}")
+            _resolved_rids = []
+        for _u, _rid in zip(_all_uids, _resolved_rids):
+            if not _rid:
+                continue
+            for _etag in _pending_uid_roles.get(_u, set()):
+                _existing_bound.setdefault(_etag, set()).add(int(_rid))
     # Issue #5938：非个人组织场景的引擎绑定范围按 org_id 收紧（与场景复制清洗同尺）；
     # 个人组织 / 未提供 org 上下文不限制（宁放行不误杀）。
     _filter_org = ""
@@ -4430,6 +4491,20 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
             _err = validate_selector_tags(_sel_tags, scene_values=_selector_scene_values())
             if _err:
                 raise HTTPException(status_code=400, detail={"code": 400, "message": _err})
+            try:
+                from src.domains.runtime.public import selector_candidate_engines
+                _, _sel_dropped = selector_candidate_engines(
+                    {"tags": _sel_tags}, tag, repo_key=repo_key)
+                _sel_b_off = [
+                    d for d in (_sel_dropped or [])
+                    if d.get("reason") == "broadcast_disabled"]
+                if _sel_b_off:
+                    log.warning(
+                        f"_validate_scene_engine_ids: 节点 {tag} 标签池命中关闭广播引擎"
+                        f"（保存不阻断，派发侧将隔离）: "
+                        f"{[(d.get('runtime_id'), d.get('name')) for d in _sel_b_off]}")
+            except Exception as _se:
+                log.warning(f"_validate_scene_engine_ids: selector broadcast warn failed: {_se}")
         # Issue #3564：engine_priorities 仅实例绑定模式有效，键必须属于绑定引擎集合，
         # 值必须为 1..9（1 最高）；非法配置保存即拒绝，避免落库后静默失效。
         # 校验逻辑唯一真源 = pipeline_config.normalize_engine_priorities(strict=True)。
@@ -4499,6 +4574,19 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
                 log.warning(f"_validate_scene_engine_ids: 节点 {tag} 的引擎 ID {_eid} 不存在或行数据异常（已跳过）")
                 continue
             _cred_id, _scope, _owner_id = row[0] or 0, row[1] or "global", row[2] or ""
+            _b_broadcast = row[3] if len(row) > 3 else True
+            _b_name = row[4] if len(row) > 4 else ""
+            _b_ok, _b_reason = broadcast_member_admissible(
+                runtime_id=_eid, name=_b_name or "", broadcast_enabled=_b_broadcast)
+            if not _b_ok:
+                if _eid in _existing_bound.get(tag, set()):
+                    log.warning(
+                        f"_validate_scene_engine_ids: 节点 {tag} 保留历史关闭广播成员 "
+                        f"{_eid}（存量不阻断，请尽快打开广播开关或改选引擎）")
+                else:
+                    raise HTTPException(status_code=400, detail={
+                        "code": 400,
+                        "message": f"节点 {tag} 的 {_b_reason}"})
             # scope=repo 时校验仓库归属
             if _scope == "repo" and _cred_id > 0:
                 # Issue #5237：归属 = 凭据绑定集合 ∪ 主仓库（owner_id）——收口在
@@ -5721,7 +5809,8 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     _scene_naming = _extract_scene_naming(body)
     if repo_key:
         _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
-                                   user.get("org_id") or "")
+                                   user.get("org_id") or "",
+                                   existing_nodes=existing.get("nodes") or [])
         # Issue #4443：存量场景只 WARN 不阻断（灰度分级，避免卡住既有配置的日常修订）
         _validate_scene_pool_capability(nodes_json, is_new=False)
     # Issue #3508：候选范围清洗——非法/悬空引擎 ID 不落库，保存后配置真实生效
@@ -6635,7 +6724,8 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
     _validate_scene_nodes(nodes)  # Issue #5999：skill 或 soul 至少其一
     try:
         _validate_scene_engine_ids(nodes, repo_key, user.get("username") or "",
-                                   user.get("org_id") or "")
+                                   user.get("org_id") or "",
+                                   existing_nodes=existing.get("nodes") or [])
     except HTTPException:
         raise
     _validate_scene_skill_scope(nodes, repo_key, scene_id=scene_id,

@@ -522,30 +522,31 @@ def _record_fallback_metric(ok: bool, token=None) -> None:
 
 
 def _req(method: str, url: str, token: str = "", body: dict | None = None,
-         with_headers: bool = False):
+         with_headers: bool = False, timeout: "float | None" = None):
     import time as _time
     _t0 = _time.monotonic()
     _log_path = urllib.parse.urlparse(url).path or "/"
+    _timeout = upstream_timeout_seconds() if timeout is None else timeout
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     from src.kernel.ca_bundle import verify_option
     try:
         if method == "GET":
-            resp = _requests.get(url, headers=headers, timeout=upstream_timeout_seconds(),
+            resp = _requests.get(url, headers=headers, timeout=_timeout,
                                  verify=verify_option())
         elif method == "POST":
             resp = _requests.post(url, json=body, headers=headers,
-                                  timeout=upstream_timeout_seconds(), verify=verify_option())
+                                  timeout=_timeout, verify=verify_option())
         elif method == "DELETE":
             resp = _requests.delete(url, headers=headers,
-                                    timeout=upstream_timeout_seconds(), verify=verify_option())
+                                    timeout=_timeout, verify=verify_option())
         elif method == "PUT":
             resp = _requests.put(url, json=body, headers=headers,
-                                 timeout=upstream_timeout_seconds(), verify=verify_option())
+                                 timeout=_timeout, verify=verify_option())
         elif method == "PATCH":
             resp = _requests.patch(url, json=body, headers=headers,
-                                   timeout=upstream_timeout_seconds(), verify=verify_option())
+                                   timeout=_timeout, verify=verify_option())
         else:
             raise ValueError(f"Unsupported method: {method}")
         if resp.status_code >= 400:
@@ -554,7 +555,8 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None,
             
             _retried = retry_pat_scope_403(
                 method, url, token, resp,
-                lambda _t: _req(method, url, _t, body, with_headers=with_headers))
+                lambda _t: _req(method, url, _t, body, with_headers=with_headers,
+                                timeout=timeout))
             if _retried is not None:
                 
                 
@@ -2555,7 +2557,8 @@ def _is_transient_transport_error(exc: Exception) -> bool:
 
 def _github_req_with_headers(method: str, url: str, token: str = "",
                              body: dict | None = None,
-                             _resolve_rename: bool = True) -> tuple[dict, dict]:
+                             _resolve_rename: bool = True,
+                             timeout: "float | None" = None) -> tuple[dict, dict]:
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/vnd.github+json",
@@ -2588,7 +2591,8 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
             _attempt = 1
             while True:
                 try:
-                    with _open_policy(req, timeout=upstream_timeout_seconds()) as resp:
+                    _timeout = upstream_timeout_seconds() if timeout is None else timeout
+                    with _open_policy(req, timeout=_timeout) as resp:
                         raw = _read_github_body(resp)
                         resp_headers = {str(k).lower(): str(v)
                                         for k, v in (resp.headers.items() if resp.headers else [])}
@@ -2636,9 +2640,10 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
 
 
 def _github_req(method: str, url: str, token: str = "", body: dict | None = None,
-                _resolve_rename: bool = True) -> dict:
+                _resolve_rename: bool = True, timeout: "float | None" = None) -> dict:
     data, _headers = _github_req_with_headers(method, url, token=token, body=body,
-                                              _resolve_rename=_resolve_rename)
+                                              _resolve_rename=_resolve_rename,
+                                              timeout=timeout)
     return data
 
 

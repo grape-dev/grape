@@ -1179,6 +1179,8 @@ After finishing the current task, follow the closing flow of {_closing_ref}. Cho
 
 **Case 1: The skill provides `grape tasks complete` structured closing (CLI-based skill)**
 - Calling `grape tasks complete` (structured actions/conclusion/artifacts/next_step/issue_summary) finishes the task.
+- `next_step` accepts only routing/action labels: empty, `a2a_coding`, `cross_scene_handoff`, `reply_comment`, `a2a_need_clarify`, `wait_for_dispatch`, `done`, or `a2a_<agent>`; never encode execution status in `next_step`.
+- `verdict` accepts `pass`, `pass_with_mustfix`, `blocked`, `fail`, `infra_error`, `policy_blocked`; QA nodes must pass it explicitly. `blocked`/`fail`/`infra_error`/`policy_blocked` block automatic `pending_review` and require `blocked_reason` plus `resume_entry`.
 - **Do NOT repeat the JSON block below** - the content has already been submitted to the server via complete.
 - ⚠️ If the task is already in a terminal state, an `already:true` response is normal - ignore it.
 

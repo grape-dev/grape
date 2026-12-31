@@ -164,6 +164,7 @@
   "fail_detail_load_failed": "失败详情加载失败，无法解析失败原因；可查看下方处理记录与日志排查。",
   "fail_actions": "建议操作",
   "btn_contact_human": "一键反馈",
+  "feedback_open_failed": "反馈弹窗加载失败，请刷新页面后重试",
   "back_to_requirement": "返回需求详情",
   "trace_no_engine": "无独立引擎（系统留痕）",
   "fail_retryable_hint": "该失败为上游瞬时抖动（可重试），可在状态行点「重新派发」后再执行，无需修改代码或凭据。",

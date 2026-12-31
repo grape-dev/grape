@@ -1789,12 +1789,20 @@
                 <input
                   type="checkbox"
                   :checked="engCurIds.includes(e.id)"
+                  :disabled="e.broadcast_admissible === false && !engCurIds.includes(e.id)"
                   @change="toggleEngineId(e.id)"
                 />
                 <div class="dbv-engbody">
                   <div class="dbv-engname">
                     {{ e.alias || engineDisplayName(e) }}
                     <span v-if="e.alias" class="dbv-engalias">({{ engineDisplayName(e) }})</span>
+                    <span
+                      v-if="e.broadcast_admissible === false"
+                      class="dbv-engtag"
+                      :title="e.broadcast_disabled_reason || t('selector_broadcast_disabled')"
+                      :style="{ background: '#ef4444' }"
+                      >{{ t('selector_broadcast_disabled') }}</span
+                    >
                     <span
                       v-for="tg in plainTags(e)"
                       :key="tg"
@@ -2736,6 +2744,9 @@ function engSelectorPreview(engines, selTags, agentType) {
     if (e.status && e.status !== 'online' && e.status !== 'about_to_gc') {
       return { engine: e, hit: false, reason: 'offline' }
     }
+    if (e.broadcast_admissible === false) {
+      return { engine: e, hit: false, reason: 'broadcast_disabled' }
+    }
     return { engine: e, hit: true, reason: '' }
   })
 }
@@ -2757,6 +2768,7 @@ function reasonLabel(reason) {
     stale: 'selector_reason_stale',
     scope: 'selector_reason_scope',
     capability: 'selector_reason_capability',
+    broadcast_disabled: 'selector_reason_broadcast_disabled',
   }[reason]
   return (k && t(k)) || reason || ''
 }
@@ -2768,6 +2780,7 @@ function reasonColor(reason) {
     stale: '#ff3b30',
     scope: '#8e8e93',
     capability: '#8e8e93',
+    broadcast_disabled: '#ff3b30',
   }[reason] || '#8e8e93'
 }
 function plainTags(e) {
@@ -2819,6 +2832,9 @@ function missReasonDetail(p) {
   }
   if (reason === 'capability') {
     return t('dv2.reason_cap') + vals((e.tags || []).filter(function (tt) { return String(tt).indexOf(':') < 0 })) + t('dv2.reason_cap_suffix') + (agentType || t('dv2.cur_role')) + t('dv2.reason_cap_none_all')
+  }
+  if (reason === 'broadcast_disabled') {
+    return e.broadcast_disabled_reason || t('selector_reason_broadcast_disabled')
   }
   return ''
 }
@@ -5551,7 +5567,13 @@ function toggleEngineId(id) {
   if (i >= 0) {
     engCurIds.value.splice(i, 1)
     delete engPriorities.value[String(id)]
-  } else engCurIds.value.push(id)
+  } else {
+    const eng = (agentEngines.value[engineModal.agentType] || []).find(function (e) {
+      return e.id === id
+    })
+    if (eng && eng.broadcast_admissible === false) return
+    engCurIds.value.push(id)
+  }
 }
 function setEnginePriority(id, p) {
   if (p) engPriorities.value[String(id)] = Number(p)

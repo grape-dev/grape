@@ -1840,6 +1840,35 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         if not _eng_hit:
             _eng_batch = runtime_public.query_engines_batch(repo_key, username=_uname)
             _meta_cache_put(_eng_key, _eng_batch)
+        _all_engine_ids = sorted({
+            int(e["runtime_id"])
+            for _sc in ("global", "user", "repo", "local")
+            for e in (_eng_batch.get(_sc) or [])
+            if e.get("runtime_id")
+        })
+        _broadcast_disabled_map = {}
+        if _all_engine_ids:
+            from src.domains.runtime.public import runtime_broadcast_member_marks
+            for _mark in runtime_broadcast_member_marks(_all_engine_ids):
+                _broadcast_disabled_map[int(_mark["runtime_id"])] = _mark
+
+        def _broadcast_info(_rid):
+            _mark = _broadcast_disabled_map.get(int(_rid))
+            if _mark:
+                return {
+                    "broadcast_enabled": False,
+                    "broadcast_admissible": False,
+                    "broadcast_disabled": True,
+                    "broadcast_disabled_reason": (_mark.get("message")
+                                                  or "broadcast_disabled"),
+                }
+            return {
+                "broadcast_enabled": True,
+                "broadcast_admissible": True,
+                "broadcast_disabled": False,
+                "broadcast_disabled_reason": "",
+            }
+
         for atype in all_types:
             engines = []
             for _sc in ("global", "user", "repo", "local"):
@@ -1883,7 +1912,8 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                                      "scope_label": _scope_labels.get(e.get("scope", "global"), ""),
                                      "alias": e.get("alias", ""),
                                      "sandbox_provider": ((e.get("name") or "").split(":")[2]
-                                                          if (e.get("name") or "").count(":") >= 3 else "")}
+                                                          if (e.get("name") or "").count(":") >= 3 else ""),
+                                     **_broadcast_info(e["runtime_id"])}
                                     for e in _deduped]
     except Exception as e:
         log.warning(f"dashboard agent_engines failed: {e}")

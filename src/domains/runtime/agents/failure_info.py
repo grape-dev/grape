@@ -1658,11 +1658,13 @@ def parse_failure_info(raw) -> dict:
                 # Issue #7713：上游仓库不可用诊断字段随失败原因保留。
                 "vcs_error_code", "repo_key",
                 # Issue #5362：运行时健康随失败归因保留。
-                "runtime_health"):
+                "runtime_health",
+                "verdict", "blocked_reason", "resume_entry"):
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(
-                val, MAX_MESSAGE if key in ("message", "cause", "recovery") else MAX_ACTOR)
+                val, MAX_MESSAGE if key in (
+                    "message", "cause", "recovery", "blocked_reason") else MAX_ACTOR)
     if data.get("progress") is not None and str(data.get("progress")).strip():
         out["progress"] = _clip(data.get("progress"), MAX_PROGRESS)
     # Issue #6696：worker 上下文与可恢复标记随 failure_info 读取保留。
@@ -1936,6 +1938,11 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
                    or engine_failure_secondary(error_frames=error_frames, errors=errors)),
         session_start_status=info.get("session_start_status", ""),
     )
+    for _key in ("verdict", "blocked_reason", "resume_entry"):
+        if info.get(_key):
+            finalized[_key] = _clip(
+                info.get(_key),
+                MAX_MESSAGE if _key == "blocked_reason" else MAX_ACTOR)
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
     if info.get("stack_summary"):

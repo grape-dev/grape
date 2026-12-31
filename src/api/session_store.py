@@ -41,8 +41,8 @@ def is_agent_enabled(repo_key: str, agent_type: str) -> bool:
 
 
 def get_issue_stage(repo_key: str, issue_id: str) -> dict | None:
-    stage, _read_failed = _get_issue_stage_impl(repo_key, issue_id)
-    return stage
+    from src.domains.runtime.issue_query import get_issue_stage as _impl
+    return _impl(repo_key, issue_id)
 
 
 def get_issue_stage_read(repo_key: str, issue_id: str) -> tuple[dict | None, bool]:
@@ -226,29 +226,8 @@ def _scene_uid_or_zero(value):
 
 
 def get_issue_scene(repo_key: str, issue_id: str) -> tuple:
-    import re as _re
-    _m = _re.match(r"^#?pr_\d+_(.+)$", str(issue_id or ""))
-    if _m:
-        return _m.group(1), 0
-    st = get_issue_stage(repo_key, issue_id)
-    if st and st.get("scene_id"):
-        return st["scene_id"], _scene_uid_or_zero(st.get("scene_user_id", 0))
-    _num = _issue_num_or_ident(issue_id)
-    if _num:
-        try:
-            r = rt.read_one_any("issue_card_row", (repo_key, _num))
-            if r and r[5]:
-                return r[5], _scene_uid_or_zero(r[6])
-        except Exception:
-            pass
-    try:
-        from src.domains.mgmt.user.db import get_repo_scene
-        _repo_scene = get_repo_scene(repo_key) or ""
-        if _repo_scene:
-            return _repo_scene, 0
-    except Exception:
-        pass
-    return "", 0
+    from src.domains.runtime.issue_query import get_issue_scene as _impl
+    return _impl(repo_key, issue_id)
 
 
 def get_issue_bound_scene(repo_key: str, issue_id: str) -> tuple:
