@@ -12,7 +12,6 @@ from src.api.main import app
 FROZEN: dict[str, str] = {
     "settings_engine_tags": "/api/settings/agent-runtimes/{rid}/tags",
     "settings_keys": "/api/settings/api-keys",
-    "settings_backend_agents": "/api/settings/backend-agents",
     "settings_credentials_get": "/api/settings/credentials",
     "settings_event_action_filters": "/api/settings/event-action-filters",
     "settings_execution_mode_get": "/api/settings/execution-mode",
@@ -26,7 +25,6 @@ FROZEN: dict[str, str] = {
     "settings_oauth_github_get": "/api/settings/oauth-github",
     "settings_pipeline_mode_get": "/api/settings/pipeline-mode",
     "settings_sandbox_engines": "/api/settings/sandbox-engines",
-    "settings_sandbox_platforms": "/api/settings/sandbox-platforms",
     "settings_provider_configs": "/api/settings/sandbox-provider-configs",
     "settings_sandbox_providers": "/api/settings/sandbox-providers",
     "runtime_cloud_sandboxes": "/api/runtime/cloud-sandboxes",

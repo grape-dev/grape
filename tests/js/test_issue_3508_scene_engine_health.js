@@ -140,4 +140,34 @@ check('DashboardView 节点健康匹配与后端 node_agent_role 同口径（id 
   assert.ok(!/node\.tag\s*\|\|\s*node\.id/.test(seg), '不应仍 tag 优先');
 });
 
+check('engine_reason_* 词条与 engine-status health_reason 原因码中英成对齐全', () => {
+  const codes = [
+    'heartbeat_lost',
+    'probe_failed',
+    'heartbeat_expired',
+    'low_score',
+    'consecutive_failures',
+    'health_unavailable',
+    'engine_missing',
+    'engine_unhealthy',
+  ];
+  for (const lg of ['zh', 'en']) {
+    for (const mod of ['issues', 'dashboard']) {
+      const d = JSON.parse(
+        fs.readFileSync(
+          path.join(ROOT, 'src/api/frontend/shell/locales', lg, mod + '.json'),
+          'utf8'
+        )
+      );
+      for (const code of codes) {
+        const k = 'engine_reason_' + code;
+        assert.ok(
+          d[k] && String(d[k]).trim().length,
+          `${lg}/${mod}.json 缺非空词条 ${k}`
+        );
+      }
+    }
+  }
+});
+
 console.log('\n全部通过：' + passed + ' 项检查');

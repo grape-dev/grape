@@ -228,7 +228,9 @@
     "saved": "Advanced options saved",
     "save_failed": "Save failed: {{msg}}",
     "branch_empty": "No branches available",
-    "branch_failed": "Failed to load branches: {{msg}}"
+    "branch_failed": "Failed to load branches: {{msg}}",
+    "branch_search_placeholder": "Search branches (name contains, case-insensitive)",
+    "branch_no_match": "No matching branches"
   },
   "toggle": {
     "enabled": "Enabled",

@@ -80,6 +80,25 @@ _INLINE_SECRET_RE = re.compile(
     r"([\"']?\s*[=:]\s*)([^\s,;\"'}]+)")
 _BEARER_RE = re.compile(r"(?i)\b(bearer|token)\s+([A-Za-z0-9._\-]{6,})")
 
+ENGINE_ANOMALY_ERROR_CODE = "ENGINE_EXECUTION_ANOMALY"
+ENGINE_FAILURE_CATEGORY_ENGINE_CRASH = "engine_crash"
+ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY = "model_stream_anomaly"
+ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR = "prompt_param_error"
+ENGINE_FAILURE_ACTION_REDISPATCH = "redispatch_other_runtime"
+ENGINE_FAILURE_ACTION_RETRY_ONCE = "retry_once"
+ENGINE_FAILURE_ACTION_FAIL_FAST = "fail_fast"
+
+_ENGINE_FAILURE_CATEGORIES = frozenset({
+    ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+    ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+    ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+})
+_ENGINE_FAILURE_ACTIONS = frozenset({
+    ENGINE_FAILURE_ACTION_REDISPATCH,
+    ENGINE_FAILURE_ACTION_RETRY_ONCE,
+    ENGINE_FAILURE_ACTION_FAIL_FAST,
+})
+
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
 
 _ROOT_CAUSE_SETTLE_CODES = frozenset({
@@ -103,6 +122,7 @@ PHASE_LABELS = {
     "stalled": "无进展挂起",
     "blocked_permission": "权限阻断",
     "recover": "孤儿任务回收",
+    "session": "引擎会话启动阶段",
     "cancelled": "人工终止",
     "unknown": "未知阶段",
 }
@@ -116,6 +136,18 @@ ENGINE_START_FAILURE_MESSAGE = (
     "claimed but the engine session never started "
     "(runtime_session_id empty; the worker never spawned the engine process)"
 )
+SESSION_PHASE = "session"
+SESSION_START_SPAWN_FAILED = "session_spawn_failed"
+SESSION_START_REGISTER_FAILED = "session_register_failed"
+SESSION_START_PROCESS_EXITED = "session_process_exited"
+SESSION_SPAWN_FAILED_REASON = "spawn_failed"
+SESSION_START_FAILURE_CODES = frozenset({
+    SESSION_START_SPAWN_FAILED,
+    SESSION_START_REGISTER_FAILED,
+    SESSION_START_PROCESS_EXITED,
+})
+NO_SESSION_REDISPATCH_CODE = "NO_SESSION_REDISPATCH"
+NO_SESSION_EVICT_REASON = "no_session_evict_threshold"
 
 
 def engine_start_failure_text(waited_seconds=None, threshold_seconds=None) -> str:
@@ -129,11 +161,104 @@ def engine_start_failure_text(waited_seconds=None, threshold_seconds=None) -> st
 def claim_no_session_fail_seconds() -> int:
     """无会话判死阈值：两条回收路径共用，调用时读 env，避免 import 固化后彼此分叉。"""
     return int(os.environ.get("CLAIM_NO_SESSION_FAIL_SECONDS", "90"))
-# Issue #6745：无进展挂起是独立失败形态——original task 无错误证据、事件仍在活跃时
-# 被判死，不能笼统归 ProcessExitError；error_kind 提供与 error_type 并行的机器可读码。
-def engine_never_started(runtime_session_id, last_message_at=None) -> bool:
-    return (not str(runtime_session_id or "").strip()) \
-        and not str(last_message_at or "").strip()
+
+
+def session_start_failure_entries(entries, started_at=None) -> list:
+    if isinstance(entries, str):
+        raw = entries.strip()
+        if not raw:
+            return []
+        try:
+            entries = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if isinstance(entries, dict):
+        entries = [entries]
+    if not isinstance(entries, (list, tuple)):
+        return []
+    _current_started = str(started_at or "").strip()
+    found = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        code = str(entry.get("error_code") or "").strip().lower()
+        if code not in SESSION_START_FAILURE_CODES:
+            continue
+        if _current_started:
+            if str(entry.get("started_at") or "").strip() != _current_started:
+                continue
+        found.append(entry)
+    return found
+
+
+def stamp_session_start_failures(entries, started_at) -> list:
+    if isinstance(entries, str):
+        try:
+            entries = json.loads(entries) or []
+        except (TypeError, ValueError):
+            return []
+    elif isinstance(entries, dict):
+        entries = [entries]
+    if not isinstance(entries, (list, tuple)):
+        return []
+    _started = str(started_at or "").strip()
+    if not _started:
+        return list(entries)
+    out = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            code = str(entry.get("error_code") or "").strip().lower()
+            if code in SESSION_START_FAILURE_CODES and not entry.get("started_at"):
+                entry = {**entry, "started_at": _started}
+        out.append(entry)
+    return out
+
+
+def session_start_failure_dict(entries, started_at=None) -> dict:
+    found = session_start_failure_entries(entries, started_at=started_at)
+    return dict(found[0]) if found else {}
+
+
+def session_start_failure_status(entries, started_at=None) -> str:
+    found = session_start_failure_dict(entries, started_at=started_at)
+    return str(found.get("error_code") or "").strip().lower()
+
+
+def session_start_failure_entry(code: str, message: str, *,
+                                reason: str = "") -> dict:
+    _code = str(code or "").strip().lower()
+    _reason = redact_failure_text(reason or _code, MAX_PHASE)
+    _text = redact_failure_text(message)
+    if _reason and _reason not in _text:
+        _text = f"{_reason}: {_text}" if _text else _reason
+    return {
+        "error_code": _code,
+        "phase": SESSION_PHASE,
+        "reason": _reason,
+        "message": _clip(_text, MAX_MESSAGE),
+    }
+
+
+def session_start_failure_entry_for_reason(reason: str, message: str) -> dict:
+    _reason = str(reason or "").strip()
+    _code = (SESSION_START_SPAWN_FAILED
+             if _reason == SESSION_SPAWN_FAILED_REASON
+             else SESSION_START_REGISTER_FAILED)
+    return session_start_failure_entry(_code, message, reason=_reason)
+
+
+def engine_never_started(runtime_session_id, last_message_at=None,
+                         session_start_status=None) -> bool:
+    return (not str(runtime_session_id or "").strip()
+            and not str(last_message_at or "").strip()
+            and not str(session_start_status or "").strip())
+
+
+def engine_session_never_started(runtime_session_id, last_message_at=None,
+                                 errors=None, started_at=None) -> bool:
+    return engine_never_started(
+        runtime_session_id, last_message_at,
+        session_start_failure_status(errors, started_at=started_at))
 NO_PROGRESS_HANG = "NoProgressHang"
 ERROR_KIND_NO_PROGRESS_HANG = "no_progress_hang"
 ERROR_KIND_PROCESS_EXIT = "process_exit"
@@ -562,6 +687,178 @@ def _sanitize_engines(items) -> list:
         if rec:
             out.append(rec)
     return out
+
+
+def _sanitize_state_db_probe(value) -> dict:
+    if not isinstance(value, dict) or not value:
+        return {}
+    out = {}
+    for key in ("db_exists", "backup_exists"):
+        if key in value:
+            v = _coerce_bool(value.get(key))
+            if v is not None:
+                out[key] = v
+    for key in ("db_bytes", "wal_bytes", "backup_count"):
+        v = value.get(key)
+        if v is None:
+            continue
+        try:
+            out[key] = int(v)
+        except (TypeError, ValueError):
+            import logging
+            logging.getLogger("devops-bot").warning(
+                "failure_info: invalid state_db_probe %s %r, skipping", key, v)
+    for key in ("integrity", "error", "probe_error"):
+        v = _clip(value.get(key), MAX_FIRST_FRAME)
+        if v:
+            out[key] = v
+    return out
+
+
+def _sanitize_recent_tool_call(value) -> dict:
+    if isinstance(value, dict):
+        out = {}
+        tool = _clip(value.get("tool"), MAX_ACTOR)
+        if tool:
+            out["tool"] = tool
+        inp = _clip(value.get("input"), MAX_FIRST_FRAME)
+        if inp:
+            out["input"] = inp
+        return out
+    text = _clip(value, MAX_MESSAGE)
+    return {"summary": text} if text else {}
+
+
+def _sanitize_engine_secondary_diag(value) -> dict:
+    if not isinstance(value, dict) or not value:
+        return {}
+    out = {}
+    for key in ("engine", "retry_outcome"):
+        v = _clip(value.get(key), MAX_ACTOR)
+        if v:
+            out[key] = v
+    if "signal" in value:
+        out["signal"] = _clip(value.get("signal"), MAX_ACTOR)
+    cat = str(value.get("engine_failure_category") or "").strip().lower()
+    if cat in _ENGINE_FAILURE_CATEGORIES:
+        out["engine_failure_category"] = cat
+    act = str(value.get("engine_failure_action") or "").strip().lower()
+    if act in _ENGINE_FAILURE_ACTIONS:
+        out["engine_failure_action"] = act
+    for key in ("stderr_tail", "stdout_tail"):
+        if key in value:
+            out[key] = _clip(value.get(key), MAX_MESSAGE)
+    for key in ("exit_code", "parsed_count", "text_count", "tool_count", "retry_attempt"):
+        v = value.get(key)
+        if v is None:
+            continue
+        try:
+            out[key] = int(v)
+        except (TypeError, ValueError):
+            import logging
+            logging.getLogger("devops-bot").warning(
+                "failure_info: invalid secondary %s %r, skipping", key, v)
+    probe = _sanitize_state_db_probe(value.get("state_db_probe"))
+    if probe:
+        out["state_db_probe"] = probe
+    tool = _sanitize_recent_tool_call(value.get("recent_tool_call"))
+    if tool:
+        out["recent_tool_call"] = tool
+    return out
+
+
+def _sanitize_engine_secondary(value) -> dict:
+    out = _sanitize_engine_secondary_diag(value)
+    if not out:
+        return {}
+    if isinstance(value, dict):
+        first = _sanitize_engine_secondary_diag(value.get("first_attempt"))
+        if first:
+            out["first_attempt"] = first
+    return out
+
+
+def engine_failure_records(entries=None, *, error_frames=None, errors=None) -> list:
+    seen = set()
+    records = []
+    sources = []
+    if entries is not None:
+        sources.append(entries)
+    if error_frames is not None:
+        sources.append(error_frames)
+    if errors is not None:
+        sources.append(errors)
+    for source in sources:
+        for entry in (source or []):
+            if not isinstance(entry, dict):
+                continue
+            if id(entry) in seen:
+                continue
+            seen.add(id(entry))
+            if str(entry.get("error_code") or "") != ENGINE_ANOMALY_ERROR_CODE:
+                continue
+            records.append(entry)
+    return records
+
+
+def engine_failure_record(entries=None, *, error_frames=None, errors=None):
+    records = engine_failure_records(entries, error_frames=error_frames, errors=errors)
+    return records[-1] if records else None
+
+
+def engine_failure_category(entries=None, *, error_frames=None, errors=None) -> str:
+    last = engine_failure_record(entries, error_frames=error_frames, errors=errors)
+    if not last:
+        return ""
+    cat = str(last.get("engine_failure_category") or "").strip().lower()
+    return cat if cat in _ENGINE_FAILURE_CATEGORIES else ""
+
+
+def engine_failure_secondary(*, error_frames=None, errors=None) -> dict:
+    records = engine_failure_records(error_frames=error_frames, errors=errors)
+    if not records:
+        return {}
+    last = records[-1]
+    raw = {
+        "engine": last.get("engine") or last.get("backend_name") or "",
+        "engine_failure_category": engine_failure_category(
+            error_frames=error_frames, errors=errors),
+        "engine_failure_action": last.get("engine_failure_action") or "",
+        "exit_code": last.get("exit_code"),
+        "signal": (last.get("signal") or last.get("termination_signal") or ""),
+        "state_db_probe": last.get("state_db_probe"),
+        "recent_tool_call": last.get("recent_tool_call"),
+        "parsed_count": last.get("parsed_count"),
+        "text_count": last.get("text_count"),
+        "tool_count": last.get("tool_count"),
+        "retry_outcome": last.get("retry_outcome") or "",
+        "retry_attempt": last.get("retry_attempt"),
+    }
+    for key in ("stderr_tail", "stdout_tail"):
+        if key in last:
+            raw[key] = last.get(key)
+    first_raw = last.get("first_attempt")
+    if not isinstance(first_raw, dict) and last.get("retry_attempt") is not None:
+        first_raw = dict(records[0])
+    if isinstance(first_raw, dict) and first_raw:
+        raw["first_attempt"] = first_raw
+    return _sanitize_engine_secondary(raw)
+
+
+def engine_anomaly_task_entry(entries=None, *, error_frames=None, errors=None) -> dict:
+    records = engine_failure_records(entries, error_frames=error_frames, errors=errors)
+    if not records:
+        return {}
+    last = records[-1]
+    diag = _sanitize_engine_secondary(last)
+    if not diag:
+        return {}
+    entry = {"error_code": ENGINE_ANOMALY_ERROR_CODE}
+    msg = _clip(last.get("message"), MAX_MESSAGE)
+    if msg:
+        entry["message"] = msg
+    entry.update(diag)
+    return entry
 
 
 def looks_like_failure_reason(text) -> bool:
@@ -1013,6 +1310,10 @@ def _redact_evidence_text(value) -> str:
     return _clip(text, MAX_EVIDENCE_TEXT)
 
 
+def redact_failure_text(value, limit: int = MAX_MESSAGE) -> str:
+    return _clip(_redact_evidence_text(value), limit)
+
+
 def sanitize_evidence(evidence) -> dict:
     """归一化失败证据区：只保留已知字段，文本脱敏/截断，标量原样。
 
@@ -1037,6 +1338,28 @@ def sanitize_evidence(evidence) -> dict:
         value = evidence.get(key)
         if value:
             out[key] = _redact_evidence_text(value)
+    return out
+
+
+_UPSTREAM_NUMERIC_KEYS = ("upstream_http_status", "upstream_retry_attempts",
+                          "upstream_retry_max")
+
+
+def _normalize_upstream_evidence(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    host = _clip(raw.get("upstream_gateway"), MAX_ACTOR)
+    if host:
+        out["upstream_gateway"] = host
+    for key in _UPSTREAM_NUMERIC_KEYS:
+        val = raw.get(key)
+        if val is None:
+            continue
+        try:
+            out[key] = int(val)
+        except (TypeError, ValueError):
+            continue
     return out
 
 
@@ -1066,7 +1389,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        ledger_vcs_mismatch=None, repo_key: str = "",
                        patch_delivery=None,
                        evidence=None, runtime_health: str = "",
-                       attempt=None) -> dict:
+                       attempt=None, secondary=None,
+                       timeout_snapshot=None, upstream_evidence=None,
+                       session_start_status: str = "") -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1190,6 +1515,13 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         if _cat:
             info["failure_category"] = _cat
         _layer = _clip(failure_layer, MAX_PHASE)
+        if not _layer:
+            try:
+                from src.domains.runtime.engine.failure_layers import (
+                    classify_task_failure_layer as _classify_layer)
+                _layer = _clip(_classify_layer(_ec, _message), MAX_PHASE)
+            except Exception:
+                _layer = ""
         if _layer:
             info["failure_layer"] = _layer
         _rid = _clip(request_id, MAX_ACTOR)
@@ -1237,12 +1569,48 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _rh = _clip(runtime_health, MAX_PHASE)
     if _rh:
         info["runtime_health"] = _rh
+    _sstatus = _clip(session_start_status, MAX_PHASE).lower()
+    if _sstatus:
+        info["session_start_status"] = _sstatus
     if attempt is not None:
         try:
             info["attempt"] = int(attempt)
         except (TypeError, ValueError):
             pass
+    _secondary = _sanitize_engine_secondary(secondary)
+    if _secondary:
+        info["secondary"] = _secondary
+    info.update(_normalize_timeout_snapshot(timeout_snapshot))
+    info.update(_normalize_upstream_evidence(upstream_evidence))
     return info
+
+
+def _normalize_timeout_snapshot(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    _lep = _clip(raw.get("last_effective_progress_at"), MAX_ACTOR)
+    if _lep:
+        out["last_effective_progress_at"] = _lep
+    _nodes_raw = raw.get("completed_nodes")
+    if isinstance(_nodes_raw, list):
+        _nodes = []
+        for _node in _nodes_raw[:MAX_ENGINES]:
+            _n = _clip(_node, MAX_ACTOR)
+            if _n and _n not in _nodes:
+                _nodes.append(_n)
+        out["completed_nodes"] = _nodes
+    for _key in _TIMEOUT_SNAPSHOT_NUMERIC_KEYS:
+        _val = raw.get(_key)
+        if _val is None:
+            continue
+        try:
+            _num = int(float(_val))
+        except (TypeError, ValueError):
+            continue
+        if _num >= 0:
+            out[_key] = _num
+    return out
 
 
 def _sanitize_worktree_archive(value) -> dict:
@@ -1306,6 +1674,7 @@ def parse_failure_info(raw) -> dict:
         out["worktree_archive"] = _wa
     if "recoverable" in data and data.get("recoverable") is not None:
         out["recoverable"] = bool(data.get("recoverable"))
+    out.update(_normalize_upstream_evidence(data))
     if data.get("repo_state_fault") is not None:
         out["repo_state_fault"] = bool(data.get("repo_state_fault"))
     if data.get("upstream_repo_unavailable") is not None:
@@ -1321,6 +1690,9 @@ def parse_failure_info(raw) -> dict:
         out["patch_delivery"] = data.get("patch_delivery")
     if isinstance(data.get("diagnostic"), dict) and data.get("diagnostic"):
         out["diagnostic"] = data.get("diagnostic")
+    _secondary = _sanitize_engine_secondary(data.get("secondary"))
+    if _secondary:
+        out["secondary"] = _secondary
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
                   "first_frame": MAX_FIRST_FRAME}
     for key in _ATTRIBUTION_KEYS:
@@ -1432,6 +1804,9 @@ def parse_failure_info(raw) -> dict:
     for key in _WORK_BRANCH_FAILURE_KEYS:
         if key in data:
             out[key] = _clip(data.get(key), MAX_ACTOR)
+    if data.get("session_start_status"):
+        out["session_start_status"] = _clip(
+            data.get("session_start_status"), MAX_PHASE).lower()
     return out
 
 
@@ -1557,6 +1932,9 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         evidence=info.get("evidence"),
         runtime_health=info.get("runtime_health", ""),
         attempt=info.get("attempt"),
+        secondary=(info.get("secondary")
+                   or engine_failure_secondary(error_frames=error_frames, errors=errors)),
+        session_start_status=info.get("session_start_status", ""),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
@@ -1706,6 +2084,20 @@ def _gateway_fields(error_frames=None, errors=None) -> dict:
     return {}
 
 
+def _upstream_fields(error_frames=None, errors=None) -> dict:
+    """Issue #7621：从结构化错误条目提取上游 provider 证据（网关主机/状态码/重试次数）。"""
+    keys = ("upstream_gateway", "upstream_http_status",
+            "upstream_retry_attempts", "upstream_retry_max")
+    for entry in list(error_frames or []) + list(errors or []):
+        if not isinstance(entry, dict):
+            continue
+        found = {k: entry[k] for k in keys
+                 if entry.get(k) is not None and str(entry.get(k)).strip()}
+        if found:
+            return found
+    return {}
+
+
 def _attribution_entry(errors):
     """从结构化失败条目里选出收口要落库/按码归因的那一条。
 
@@ -1807,6 +2199,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     message = resolved["message"]
     _explicit = _explicit_attribution_entry(error_frames, errors)
     _error_kind, _frame_retriable = _structured_frame_fields(error_frames)
+    _upstream = _upstream_fields(error_frames, errors)
     _frame_cls = _structured_frame_classification(error_frames)
     # 真实信号终止时帧分类描述的是 worker 死因，不是可重试的任务失败分类。
     _term_retry = (_terminated_retry_fields()
@@ -1844,7 +2237,8 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             message=(str(result or "").strip() or "引擎正常退出但无可信产出，判定为未完成"),
             exit_code=exit_code, error_class=_ec, root_cause=_root_cause,
             error_code=error_code, evidence=evidence,
-            runtime_health=runtime_health, attempt=attempt)
+            runtime_health=runtime_health, attempt=attempt,
+            secondary=engine_failure_secondary(error_frames=error_frames, errors=errors))
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _stage_evidence(errors, result)
     # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
@@ -1932,10 +2326,26 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         ledger_vcs_mismatch=_structured.get("ledger_vcs_mismatch"),
         repo_key=str(_structured.get("repo_key") or ""),
         patch_delivery=_structured.get("patch_delivery"),
-        evidence=evidence, runtime_health=runtime_health, attempt=attempt)
+        evidence=evidence, runtime_health=runtime_health, attempt=attempt,
+        secondary=engine_failure_secondary(error_frames=error_frames, errors=errors),
+        upstream_evidence=_upstream)
     _wb_attr = _work_branch_attribution(errors, error_frames)
     if _wb_attr:
         _info.update(_wb_attr)
+    _session_entry = (session_start_failure_dict(error_frames)
+                      or session_start_failure_dict(errors))
+    if _session_entry:
+        _session_code = str(_session_entry.get("error_code") or "").strip().lower()
+        _info.update({
+            "error_type": ENGINE_START_FAILURE_ERROR_TYPE,
+            "phase": SESSION_PHASE,
+            "phase_label": PHASE_LABELS.get(SESSION_PHASE, SESSION_PHASE),
+            "error_code": _session_code,
+            "session_start_status": _session_code,
+        })
+        _session_msg = redact_failure_text(_session_entry.get("message"))
+        if _session_msg:
+            _info["message"] = _session_msg
     return _info
 
 

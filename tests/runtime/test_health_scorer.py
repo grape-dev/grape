@@ -341,7 +341,7 @@ class TestHeartbeatCheck:
         with patch.object(health_scorer, '_fetch_task_stats', return_value={
                 "total": 0, "failed": 0, "completed": 0,
                 "consecutive_failures": 0, "last_status": ""}), \
-             patch.object(health_scorer, '_heartbeat_state', return_value={'alive': False, 'state': 'offline', 'reason': 'heartbeat_lost'}), \
+             patch.object(health_scorer, '_fetch_heartbeat', return_value=(False, "heartbeat_lost")), \
              patch.object(health_scorer, '_persist_score'):
             data = health_scorer._compute_and_persist(910001)
         assert data["health_score"] == 0
@@ -351,7 +351,7 @@ class TestHeartbeatCheck:
         with patch.object(health_scorer, '_fetch_task_stats', return_value={
                 "total": 10, "failed": 0, "completed": 10,
                 "consecutive_failures": 0, "last_status": "completed"}), \
-             patch.object(health_scorer, '_heartbeat_state', return_value={'alive': False, 'state': 'offline', 'reason': 'heartbeat_lost'}), \
+             patch.object(health_scorer, '_fetch_heartbeat', return_value=(False, "heartbeat_lost")), \
              patch.object(health_scorer, '_persist_score'):
             data = health_scorer._compute_and_persist(910002)
         assert data["health_score"] == 0
@@ -361,7 +361,7 @@ class TestHeartbeatCheck:
         with patch.object(health_scorer, '_fetch_task_stats', return_value={
                 "total": 0, "failed": 0, "completed": 0,
                 "consecutive_failures": 0, "last_status": ""}), \
-             patch.object(health_scorer, '_heartbeat_state', return_value={'alive': True, 'state': 'online', 'reason': ''}), \
+             patch.object(health_scorer, '_fetch_heartbeat', return_value=(True, "")), \
              patch.object(health_scorer, '_persist_score'):
             data = health_scorer._compute_and_persist(910003)
         assert data["health_score"] == 100
@@ -371,7 +371,7 @@ class TestHeartbeatCheck:
         with patch.object(health_scorer, '_fetch_task_stats', return_value={
                 "total": 10, "failed": 5, "completed": 5,
                 "consecutive_failures": 1, "last_status": "failed"}), \
-             patch.object(health_scorer, '_heartbeat_state', return_value={'alive': True, 'state': 'online', 'reason': ''}), \
+             patch.object(health_scorer, '_fetch_heartbeat', return_value=(True, "")), \
              patch.object(health_scorer, '_persist_score'):
             data = health_scorer._compute_and_persist(910004)
         assert data["health_score"] == 60
@@ -381,7 +381,7 @@ class TestHeartbeatCheck:
         with patch.object(health_scorer, '_fetch_task_stats', return_value={
                 "total": 100, "failed": 0, "completed": 100,
                 "consecutive_failures": 0, "last_status": "completed"}), \
-             patch.object(health_scorer, '_heartbeat_state', return_value={'alive': False, 'state': 'offline', 'reason': 'heartbeat_lost'}), \
+             patch.object(health_scorer, '_fetch_heartbeat', return_value=(False, "heartbeat_lost")), \
              patch.object(health_scorer, '_persist_score'):
             data = health_scorer._compute_and_persist(910005)
         assert data["health_score"] == 0
@@ -416,7 +416,7 @@ class TestHeartbeatCheck:
             mock_lock.return_value.__enter__ = MagicMock()
             mock_lock.return_value.__exit__ = MagicMock(return_value=False)
             result = health_scorer._fetch_heartbeat(910006)
-        assert result is False
+        assert result == (False, "heartbeat_lost")
 
     def test_fetch_heartbeat_fresh(self):
         from datetime import datetime, timezone
@@ -429,7 +429,7 @@ class TestHeartbeatCheck:
             mock_lock.return_value.__enter__ = MagicMock()
             mock_lock.return_value.__exit__ = MagicMock(return_value=False)
             result = health_scorer._fetch_heartbeat(910007)
-        assert result is True
+        assert result == (True, "")
 
     def test_fetch_heartbeat_stale(self):
         from datetime import datetime, timezone, timedelta
@@ -442,7 +442,7 @@ class TestHeartbeatCheck:
             mock_lock.return_value.__enter__ = MagicMock()
             mock_lock.return_value.__exit__ = MagicMock(return_value=False)
             result = health_scorer._fetch_heartbeat(910008)
-        assert result is False
+        assert result == (False, "heartbeat_expired")
 
     def test_fetch_heartbeat_local_engine_online_true(self):
         with patch.object(health_scorer, '_db') as mock_db, \
@@ -453,7 +453,7 @@ class TestHeartbeatCheck:
             mock_lock.return_value.__enter__ = MagicMock()
             mock_lock.return_value.__exit__ = MagicMock(return_value=False)
             result = health_scorer._fetch_heartbeat(910010)
-        assert result is True
+        assert result == (True, "")
 
     def test_fetch_heartbeat_local_engine_offline_false(self):
         with patch.object(health_scorer, '_db') as mock_db, \
@@ -464,7 +464,7 @@ class TestHeartbeatCheck:
             mock_lock.return_value.__enter__ = MagicMock()
             mock_lock.return_value.__exit__ = MagicMock(return_value=False)
             result = health_scorer._fetch_heartbeat(910011)
-        assert result is False
+        assert result == (False, "heartbeat_lost")
 
     def test_fetch_heartbeat_engine_not_exist(self):
         with patch.object(health_scorer, '_db') as mock_db, \
@@ -475,7 +475,7 @@ class TestHeartbeatCheck:
             mock_lock.return_value.__enter__ = MagicMock()
             mock_lock.return_value.__exit__ = MagicMock(return_value=False)
             result = health_scorer._fetch_heartbeat(910009)
-        assert result is False
+        assert result == (False, "heartbeat_lost")
 
 
 
@@ -708,7 +708,7 @@ class TestResetAmnestySameDay:
         self._insert_task(self.TIDS[0], "failed",
                           f"{reset_day}T10:00:00.000111+00:00",
                           f"{reset_day}T10:30:00.000222+00:00")
-        with patch.object(health_scorer, '_heartbeat_state', return_value={'alive': True, 'state': 'online', 'reason': ''}), \
+        with patch.object(health_scorer, '_fetch_heartbeat', return_value=(True, "")), \
              patch.object(health_scorer, '_persist_score'):
             data = health_scorer._compute_and_persist(self.RID)
         assert data["health_score"] == 100
@@ -807,7 +807,7 @@ class TestIssue498FailureDecay:
         old = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
         self._insert_task(self.TIDS[0], "failed", old, old)
 
-        with patch.object(health_scorer, '_heartbeat_state', return_value={'alive': True, 'state': 'online', 'reason': ''}), \
+        with patch.object(health_scorer, '_fetch_heartbeat', return_value=(True, "")), \
              patch.object(health_scorer, '_persist_score'):
             data = health_scorer._compute_and_persist(self.RID)
         assert data["health_score"] == 100
@@ -891,7 +891,7 @@ class TestIssue498HealthFlag:
         with patch.object(health_scorer, '_fetch_task_stats', return_value={
                 "total": 10, "failed": 0, "completed": 10,
                 "consecutive_failures": 0, "last_status": "completed"}), \
-             patch.object(health_scorer, '_heartbeat_state', return_value={'alive': False, 'state': 'offline', 'reason': 'heartbeat_lost'}), \
+             patch.object(health_scorer, '_fetch_heartbeat', return_value=(False, "heartbeat_lost")), \
              patch.object(health_scorer, '_persist_score'):
             data = health_scorer._compute_and_persist(930001)
         assert data["health_abnormal"] is True

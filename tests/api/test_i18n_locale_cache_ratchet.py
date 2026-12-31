@@ -34,7 +34,10 @@ LOCALES = SHELL / "locales"
 # (index 289 / admin 20261224-15 / register,forgot 242), fingerprint recomputed.
 # 2026-12-28（同步 dev 77d25e0f51）：dev 侧 permissions/dashboard/app 词条并入，语言包指纹变化，
 # 四页 cacheVer 再抬一档（index 296→297 / admin 20261226-2→20261228-1 / register,forgot 248→249），重算指纹。
-LOCALE_FINGERPRINT = '3058e657bbceec5a'
+# 2026-12-30（同步 dev 2823f352cd 并集）：dev 侧词条与 PR 侧 admin 云沙箱 provider 字段词条并集，语言包指纹变化，四页 cacheVer 再抬一档（index 325→326 / admin 20261229-13→-14 / register,forgot 278→279），重算指纹。
+# 2026-12-31（同步 dev ca411920a4 并集）：dev 侧词条与本 PR 词条并集成一棵树，语言包指纹变化，
+# 四页 cacheVer 再抬一档（index 326→327 / admin 20261229-14→-15 / register,forgot 279→280），重算指纹。
+LOCALE_FINGERPRINT = 'e783d7c3092543f2'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -91,11 +94,21 @@ LOCALE_FINGERPRINT = '3058e657bbceec5a'
 # 合并后 locales 指纹不变（1f0f1a78e51ef636），登记值与页面同步。
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
+# 2026-12-29（#8503 同步 dev）：收敛 oauth_error_signup_closed 并为注册页补中性提示 signup_unavailable_hint，四页 cacheVer 抬一档
+# （当前 index 320 / admin 20261229-8 / register,forgot 273），重算指纹。
+# 2026-12-30（MR #5196 评审 D1）：runtimes 补 label.repo_keys_add / toast.repo_bindings_need_one /
+# toast.repo_bindings_updated 三个缺失词条，四页 cacheVer 再抬一档
+# （index 321→322 / admin 20261229-9→-10 / register,forgot 274→275），重算指纹。
+# 2026-12-30（PR #5339 QA D1）：issues/dashboard 补 engine_reason_probe_failed /
+# engine_reason_heartbeat_expired 词条，四页 cacheVer 再抬一档
+# （index 323→324 / admin 20261229-11→-12 / register,forgot 276→277），重算指纹。
+# 2026-12-30（同步 gitcode/dev 并集）：dev 侧新增词条与 PR 侧 autopilot 分支搜索词条并集，
+# 四页 cacheVer 再抬一档（index 324→325 / admin 20261229-12→-13 / register,forgot 277→278），重算指纹。
 CACHE_VER = {
-    'index.html': ('306', '53'),
-    'admin.html': ('20261228-8', '20261114-23'),
-    'register.html': ('259', '45'),
-    'forgot.html': ('259', '45'),
+    'index.html': ('327', '53'),
+    'admin.html': ('20261229-15', '20261114-23'),
+    'register.html': ('280', '45'),
+    'forgot.html': ('280', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
@@ -262,7 +275,7 @@ def test_page_cache_ver_is_current_and_monotonic():
 
 # shell/js/i18n.js 自身的脚本缓存键：日期型版本，同样「只升不降」
 # （复审 R-1：棘轮只认纯数字，这类版本此前没有任何下界检查）
-I18N_JS_VER = ('20261120-5', '20261114-23')  # (当前, base 下界)
+I18N_JS_VER = ('20261230-1', '20261114-23')  # (当前, base 下界)
 
 
 def test_i18n_js_script_version_monotonic():

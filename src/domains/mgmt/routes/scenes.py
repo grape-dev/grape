@@ -272,6 +272,41 @@ def _require_scene_repo_write(user: dict, repo_key: str, capability: str = "repo
     check_repo_write_access(user, repo_key, capability)
 
 
+def _is_platform_admin_scene_user(user: dict) -> bool:
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user
+    return is_platform_admin_user(user)
+
+
+def _can_write_scene_repo(user: dict, repo_key: str) -> bool:
+    if not repo_key:
+        return False
+    try:
+        _require_scene_repo_read(user, repo_key)
+        _require_scene_repo_write(user, repo_key, "repo.scene.update")
+        return True
+    except HTTPException as exc:
+        if exc.status_code in (401, 403, 404):
+            log.info(f"scene repo write denied: repo={repo_key} status={exc.status_code}")
+            return False
+        raise
+
+
+def _require_market_scene_owner(user: dict, scene: dict, action: str) -> None:
+    if _is_platform_admin_scene_user(user):
+        return
+    u = user or {}
+    uid = str(u.get("id") or u.get("user_id") or "").strip()
+    owner = str((scene or {}).get("source_user_id") or "").strip()
+    if uid and uid != "0" and owner and owner not in ("0", "None") and uid == owner:
+        return
+    repo_key = str((scene or {}).get("repo_key") or "").strip()
+    if repo_key and _can_write_scene_repo(user, repo_key):
+        return
+    raise HTTPException(status_code=403, detail={
+        "code": 403, "error_code": "PERMISSION_DENIED",
+        "message": f"无权{action}他人的场景市场模板"})
+
+
 def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
     """场景 scene_id 在 repo_key 下是否存在有效 DB 行（Issue #568 二级解析触发判据）。"""
     if not scene_id:
@@ -829,13 +864,22 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     if row:
         name = row[0] or row[1] or name
         try:
-            from src.domains.runtime.public import engine_health_ok, derive_runtime_health
+            from src.domains.runtime.public import (
+                engine_health_ok, heartbeat_failure_reason)
             reachable = engine_health_ok(row[2], row[3], row[4], row[5], row[6])
             reachability = "reachable" if reachable else "unreachable"
             if not reachable:
-                _state = derive_runtime_health(row[3] or "", row[6])
-                reason = f"物理不可达（引擎状态：{_state}，心跳/探活失败）"
-                health_reason = "unreachable"
+                # Issue #6556 REQ-D14：原因码与 health_scorer 单一词表对齐——
+                # 心跳判据共用 heartbeat_failure_reason（失联 heartbeat_lost /
+                # 过期 heartbeat_expired），心跳达标却判否来自健康位或探活 →
+                # probe_failed。本机直连引擎不参与远端心跳（probe 周期长于阈值），
+                # 其 status 在线即按健康位判否归因。
+                if row[2]:
+                    health_reason = (heartbeat_failure_reason(
+                        row[3] or "", row[6]) or "probe_failed")
+                else:
+                    _online = (row[3] or "") in ("online", "active")
+                    health_reason = "probe_failed" if _online else "heartbeat_lost"
         except Exception as _he:
             # Issue #4506 复审 Optional：可达性派生失败同属健康数据缺失，
             # 必须与健康分读取失败同口径落入 degraded_nodes，不能被聚合判空。
@@ -3181,6 +3225,8 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
         raise HTTPException(status_code=403, detail={"code": 403, "message": "官方/系统场景不可编辑"})
     _require_personal_scene_owner(scene, user, "编辑")
 
+    _require_market_scene_owner(user, scene, "编辑")
+
     # Issue #955：市场场景更新同样校验节点 id 角色枚举（与 create 口径一致）
     if body.nodes:
         _validate_scene_node_roles(body.nodes)
@@ -3290,6 +3336,7 @@ def delete_market_scene(market_id: int, user: dict = Depends(require_no_session_
     if scene.get("source") == "official":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "官方/系统场景不可删除"})
     _require_personal_scene_owner(scene, user, "删除")
+    _require_market_scene_owner(user, scene, "删除")
 
     # 删除关联的图标文件
     old_files = get_uploaded_files_by_ref("scene_market", market_id)
@@ -4935,6 +4982,10 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             pr_sub = 0
             pr_disabled = True
 
+    from src.kernel.scene_custom_env import encrypt_custom_fields as _encrypt_custom_fields
+    custom_fields = _encrypt_custom_fields(custom_fields)
+    preset_fields = _encrypt_custom_fields(preset_fields)
+
     advanced_options = {
         "work_branch": work_branch,
         "custom_fields": custom_fields,
@@ -5645,6 +5696,9 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         except Exception:
             pass
 
+    if not repo_key:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
+    _require_scene_repo_read(user, repo_key)
     _require_scene_repo_write(user, repo_key, "repo.scene.update")
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
@@ -5712,10 +5766,10 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     # Issue #3943：更新路径同样校验关联仓库权限/上限；None=不更新，[]=清空。
     # 校验前移到审计/技能固化等副作用之前，避免 403 被拒请求仍落审计行。
     _linked_repos = None if body.linked_repos is None else _normalize_linked_repos(user, body.linked_repos)
+    _operator_id = str(user.get("id") or "")
     # Issue #1758/#5187: 保存即拦截——repo 级场景按名引用 owner 不可用的 user 技能拒绝 →
     # 400；与详情/派发同口径（传 scene_id + 当前操作者），owner 可用的显式绑定放行。
     if repo_key and body.nodes:
-        _operator_id = user.get("id") or 0
         _validate_scene_skill_scope(_update_nodes, repo_key, scene_id=scene_id,
                                     operator_id=_operator_id)
         # Issue #5461：插件 scope 判官（user 档需显式确认；未安装降级 plugin_pending）
@@ -5756,6 +5810,9 @@ def delete_scene(scene_id: str, user: dict = Depends(require_no_session_token), 
         except Exception:
             pass
 
+    if not repo_key:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
+    _require_scene_repo_read(user, repo_key)
     _require_scene_repo_write(user, repo_key, "repo.scene.delete")
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
@@ -6466,8 +6523,10 @@ def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str =
         opts.setdefault("custom_fields", []).append(_pf)
         existing.add(_pf["name"])
         appended += 1
+    from src.kernel.scene_custom_env import encrypt_custom_fields as _encrypt_custom_fields
     # 声明持久化，供 preset 变更/重启用
-    opts["preset_custom_fields"] = preset_decls
+    opts["preset_custom_fields"] = _encrypt_custom_fields(preset_decls)
+    opts["custom_fields"] = _encrypt_custom_fields(opts.get("custom_fields", []) or [])
 
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -6845,6 +6904,8 @@ def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
 
+    _require_scene_repo_read(user, repo_key)
+
     try:
         with db_lock:
             c = db.cursor()
@@ -6922,7 +6983,7 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
     - 高频告警：窗口内取回次数达到阈值 → 429（复用 #474 reveal 日志表计数）
     """
     from src.kernel.session_manager import db, db_lock
-    from src.kernel.scene_custom_env import normalize_custom_field
+    from src.kernel.scene_custom_env import normalize_custom_field, decrypt_secret_value
     from src.domains.mgmt.routes.settings import (
         _count_reveals_in_window, _record_reveal, _REVEAL_MAX_PER_WINDOW)
     import json as _json
@@ -6979,7 +7040,7 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"配置项 '{name}' 不存在"})
     if not target.get("is_secret"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "非密钥字段无需按需取回"})
-    value = target.get("value") or ""
+    value = decrypt_secret_value(target.get("value") or "")
     if not value:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "该配置项未配置值"})
 
@@ -7026,6 +7087,8 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         repo_key = _resolve_repo_key(repo)
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
+    _require_scene_repo_read(user, repo_key)
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
 
     # 校验 work_branch 非空（强制字段）
     if not body.work_branch or not body.work_branch.strip():
@@ -7172,6 +7235,8 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         if _f.get("name") not in _preset_decl_map:
             _f["preset"] = False
 
+    from src.kernel.scene_custom_env import encrypt_custom_fields as _encrypt_custom_fields
+    _custom_fields = _encrypt_custom_fields(_custom_fields)
     _a2a_tail_template = _normalize_handoff_declaration(
         "a2a_tail_template", body.a2a_tail_template,
         HANDOFF_TEMPLATE_VALUES, str(_old_ao.get("a2a_tail_template") or ""))

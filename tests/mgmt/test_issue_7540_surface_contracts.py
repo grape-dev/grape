@@ -120,6 +120,7 @@ def test_executions_filter_by_missing_task_returns_rows_instead_of_404(monkeypat
 def test_executions_filter_does_not_swallow_access_gate(monkeypatch, status_code):
     from src.domains.mgmt.routes import autopilot as ap
 
+    monkeypatch.setattr(ap, "_task_row_exists", lambda task_id: True)
     monkeypatch.setattr(ap, "_check_task_access",
                         lambda *a, **k: (_ for _ in ()).throw(
                             HTTPException(status_code=status_code,

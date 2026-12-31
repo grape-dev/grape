@@ -1,5 +1,7 @@
 import logging
 import os
+import threading
+import time
 
 from fastapi import HTTPException
 
@@ -29,48 +31,57 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
     _uid = str((user or {}).get("id") or "")
 
     def _attempt(token: str) -> dict:
-        res = {"state": _VCS_UNKNOWN, "role": "", "reason": "", "exc": None}
+        res = {"state": _VCS_UNKNOWN, "role": "", "reason": "", "exc": None,
+               "credential_used": ""}
+
+        def _done():
+            if getattr(token, "_pat_fb_ok", False):
+                res["credential_used"] = "oauth_fallback"
+            else:
+                res["credential_used"] = str(getattr(token, "credential_kind", "") or "oauth")
+            return res
+
         try:
             _login = vcs_user_login(provider, token)
         except _RateLimitedError:
             res["reason"] = "rate_limited"
-            return res
+            return _done()
         except HTTPException as _he:
             res["reason"] = ("no_credential" if _he.status_code in (401, 403)
                              else "upstream_error")
             res["exc"] = _he
-            return res
+            return _done()
         except Exception as _e:
             if _is_token_error(_e):
                 raise
             res["reason"] = "upstream_error"
             log.debug(f"vcs maintainer probe: login failed ({provider}): {_e}")
-            return res
+            return _done()
         if not _login:
             res["reason"] = "no_identity"
-            return res
+            return _done()
         if _login == owner:
             res["state"], res["role"] = _VCS_PASS, "owner"
-            return res
+            return _done()
         try:
             _perm = vcs_user_permission(provider, token, owner, repo_name, _login)
         except _RateLimitedError:
             res["reason"] = "rate_limited"
-            return res
+            return _done()
         except HTTPException as _he:
             res["reason"] = ("no_credential" if _he.status_code in (401, 403)
                              else "upstream_error")
             res["exc"] = _he
-            return res
+            return _done()
         except Exception as _e:
             if _is_token_error(_e):
                 raise
             res["reason"] = "upstream_error"
             log.debug(f"vcs maintainer probe: permission failed ({provider}): {_e}")
-            return res
+            return _done()
         if not _perm:
             res["reason"] = "no_permission_data"
-            return res
+            return _done()
         res["role"] = str(_perm.get("role") or "")
         _role = res["role"].lower()
         try:
@@ -80,10 +91,10 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
         _is_admin = _role in ("admin", "owner") or _lvl >= 50
         _ok = _is_admin if require_admin else bool(_perm.get("is_maintainer"))
         res["state"] = _VCS_PASS if _ok else _VCS_DENY
-        return res
+        return _done()
 
     out = {"state": _VCS_UNKNOWN, "role": "", "reason": "no_credential",
-           "provider_name": _pname, "exc": None}
+           "provider_name": _pname, "exc": None, "credential_used": ""}
     _source = "-"
     _tokens: list[tuple[str, str]] = []
 
@@ -113,7 +124,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
         if _r:
             out.update({k: v for k, v in _r.items()})
             out["provider_name"] = _pname
-            _source = "oauth"
+            _source = str(out.get("credential_used") or "oauth")
             if out["state"] != _VCS_UNKNOWN or out["reason"] == "rate_limited":
                 _log_probe()
                 return out
@@ -122,7 +133,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
         _pat = get_user_token_for(str((user or {}).get("username") or ""),
                                   user_id=_uid, provider=provider)
         if _pat:
-            _tokens.append(("pat", str(_pat)))
+            _tokens.append((str(getattr(_pat, "credential_kind", "") or "pat"), _pat))
     except Exception as _e:
         log.debug(f"vcs maintainer probe: pat unavailable ({provider}): {_e}")
 
@@ -141,7 +152,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
                 break
         out.update({k: v for k, v in _r.items()})
         out["provider_name"] = _pname
-        _source = _src
+        _source = str(out.get("credential_used") or _src)
         if _r["state"] != _VCS_UNKNOWN or _r["reason"] == "rate_limited":
             break
     _log_probe()
@@ -212,7 +223,7 @@ def _recorded_ownership(user: dict, repo_key: str) -> dict:
     if _row_org:
         out["cands"].append(_row_org)
     try:
-        out["cands"].extend(get_org_ids_by_repo_key(repo_key))
+        out["cands"].extend(_lookup_org_ids_for_repo(repo_key))
     except Exception as _e:
         out["lookup_failed"] = True
         log.warning(f"recorded ownership: org_repo_key lookup failed ({repo_key}): {_e}")
@@ -343,3 +354,45 @@ _HOST_PERMISSION_CODES = frozenset({
     "permission_denied", "webhook_permission_denied", "webhook_credential_expired",
     "webhook_permission_denied_owner",
 })
+
+
+def _lookup_org_ids_for_repo(repo_key: str) -> list[str]:
+    from src.domains.mgmt.user import org_db
+    fn = getattr(org_db, "get_org_ids_by_repo_key", None)
+    if not callable(fn):
+        return []
+    return list(org_db.call_with_strict(fn, repo_key) or [])
+
+
+def _org_owner_info(org_id: str, *, strict: bool = True) -> dict:
+    if not org_id:
+        return {}
+    from src.domains.mgmt.user import org_db
+    fn = getattr(org_db, "get_org_owner_info", None)
+    if callable(fn):
+        return org_db.call_with_strict(fn, org_id) or {}
+    with org_db.db_lock:
+        c = org_db.db.cursor()
+        c.execute("SELECT id, owner_id, COALESCE(is_personal, 0) "
+                  "FROM organization WHERE id=? LIMIT 1", (org_id,))
+        row = c.fetchone()
+    if not row:
+        return {}
+    return {"id": str(row[0] or ""), "owner_id": str(row[1] or ""),
+            "is_personal": bool(row[2])}
+
+
+# 兼容旧导入路径（实现已迁至 hosting_permission）。
+def can_repair_hosting(*args, **kwargs):
+    from src.domains.mgmt.user import hosting_permission as _hp
+    return _hp.can_repair_hosting(*args, **kwargs)
+
+
+def can_claim_orphan_hosting(*args, **kwargs):
+    from src.domains.mgmt.user import hosting_permission as _hp
+    return _hp.can_claim_orphan_hosting(*args, **kwargs)
+
+
+def clear_upstream_repo_admin_cache() -> None:
+    from src.domains.mgmt.user import hosting_permission as _hp
+    _hp.clear_upstream_repo_admin_cache()

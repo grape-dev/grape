@@ -103,7 +103,6 @@ const menu = ref(null)
 const inp = ref(null)
 const menuStyle = ref({ top: '0px', left: '0px' })
 const pid = `agss-${Math.random().toString(36).slice(2, 9)}`
-const MENU_W = 320
 const MENU_H_GUESS = 320
 
 const selectedLabel = computed(() => {
@@ -132,6 +131,9 @@ const displayItems = computed(() => {
 watch(keyword, () => {
   activeIndex.value = 0
 })
+watch(displayItems, () => {
+  if (open.value) nextTick(place)
+})
 
 function place() {
   const el = btn.value
@@ -139,10 +141,13 @@ function place() {
   const r = el.getBoundingClientRect()
   const vw = window.innerWidth || 1024
   const vh = window.innerHeight || 768
-  const width = Math.min(Math.max(r.width, 260), MENU_W, vw - 16)
+  const width = Math.min(Math.round(r.width), vw - 16)
   const left = Math.max(8, Math.min(r.left, vw - width - 8))
+  const mh = menu.value
+    ? Math.min(menu.value.scrollHeight, MENU_H_GUESS)
+    : MENU_H_GUESS
   let top = r.bottom + 4
-  if (top + MENU_H_GUESS > vh - 8) top = Math.max(8, r.top - MENU_H_GUESS - 4)
+  if (top + mh > vh - 8) top = Math.max(8, r.top - mh - 4)
   menuStyle.value = {
     top: `${Math.round(top)}px`,
     left: `${Math.round(left)}px`,
@@ -249,7 +254,7 @@ onBeforeUnmount(() => close())
 }
 .agss-menu {
   position: fixed;
-  z-index: 60;
+  z-index: 1100;
   padding: 6px;
   border: 1px solid var(--glass-border, var(--hairline));
   border-radius: 10px;
@@ -285,6 +290,9 @@ onBeforeUnmount(() => close())
   color: var(--t3);
   cursor: pointer;
   font-size: 11px;
+}
+.agss-search::-webkit-search-cancel-button {
+  display: none;
 }
 .agss-group {
   padding: 6px 10px 2px;

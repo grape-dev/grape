@@ -66,7 +66,7 @@ A scope can contain units from multiple kinds and multiple producers; producer i
 
 - Any hosted repository can have a repository scope created on first use (event, upload, or explicit publication by an authorized principal).
 - Automatic collection requires its own source configuration, but that configuration is not a prerequisite for reading, uploading, publishing, or governance of the scope.
-- Repository access is checked against the authenticated principal and the repository; organization access is checked against the principal and the organization.
+- Repository access is checked against the authenticated principal and the repository, including organizations the repository is associated with; organization access is checked against the principal and the organization.
 
 ### 3.1 Ownership of documents and cross-scope context
 
@@ -92,13 +92,13 @@ The engine persists the ACI objects as bounded rows, not as one manifest documen
 |---|---|---|
 | `t_context_scope` | `scope`, `ceiling`, `current_version`, `next_version` | One row per scope; pointer advanced by compare-and-set |
 | `t_context_version` | `scope`, `version`, `ceiling`, `manifest_hash`, `created_at` | Immutable version header; unique on `(scope, version)` |
-| `t_context_artifact` | `scope`, `version`, `unit_key`, `view`, `visibility`, `status`, `content_hash` | Unique on `(scope, version, unit_key, view)` |
+| `t_context_manifest_artifact` | `scope`, `unit_key`, `view`, `valid_from_version`, `valid_to_version`, `visibility`, `status`, `content_hash` | Version-interval rows: a version resolves rows with `valid_from_version <= version` and `valid_to_version` NULL or >= version |
 | `t_context_content` | `content_hash`, `encoding`, `content` | Content-addressed text/bytes, deduplicated across versions and scopes |
 | `t_context_search_term` | `content_hash`, `term`, `tf` | Token index over content-addressed text used by `Search`; terms are lowercased words and CJK bigrams |
 | `t_context_search_doc` | `content_hash`, `doc_len` | Document token length for BM25 ranking; shared across versions through content-addressed hashes |
-| `t_context_claim` | `scope`, `version`, `claim_id`, `unit_key`, `state`, `evidence_json` | One row per claim per version; `unit_key` binds each claim to its owning unit so `Cite` queries the unit structurally |
-| `t_context_citation` | `scope`, `version`, `citation_id`, `source_ref`, `source_hash`, `verified` | One row per citation per version |
-| `t_context_edge` | `scope`, `version`, `src`, `rel`, `dst` | Indexed by source unit for bounded navigation |
+| `t_context_manifest_claim` | `scope`, `claim_id`, `valid_from_version`, `valid_to_version`, `unit_key`, `state`, `evidence_json` | Version-interval rows across the manifest; unchanged claims keep their interval and state changes open a new interval, so `Cite` queries the unit structurally without copying every claim per version |
+| `t_context_manifest_citation` | `scope`, `citation_id`, `valid_from_version`, `valid_to_version`, `source_ref`, `source_hash`, `verified` | Version-interval rows; unchanged citations keep their interval |
+| `t_context_manifest_edge` | `scope`, `src`, `rel`, `dst`, `valid_from_version`, `valid_to_version` | Version-interval rows; indexed by source unit for bounded navigation |
 | `t_context_idem` | `scope`, `idem_key`, `payload_hash`, `version` | Unique on `(scope, idem_key)`; `payload_hash` is the idempotency digest: manifest content hash for `Publish`, canonical logical payload digest for producer facades |
 | `t_context_approval` | global `approval_id`, `scope`, `action`, `target_hash`, `requester`, `approver`, `state` | State machine transitions with compare-and-set |
 | `t_context_redaction` | `scope`, `content_hash`, `action`, `reason`, `approval_id`, `actor`, `version` | Append-only ledger |
@@ -142,6 +142,8 @@ Publish transaction order:
 8. On any failure, roll back and leave the previous state unchanged.
 
 `t_context_version` is immutable. Older versions remain readable even after a new version is published; redaction is evaluated globally against the active redaction ledger.
+
+Each version resolves to a complete logical `Manifest`: rows in the manifest tables whose `valid_from_version <= version` and `valid_to_version` is NULL or >= `version` form the artifacts, claims, citations, and edges of that version. A publish runs a merge diff against the open interval rows (the rows with `valid_to_version IS NULL`): unchanged entries keep their existing interval open, changed or removed entries close at the previous version, and new entries open at the new version. Historical versions are therefore retained in full and reconstruct to the same canonical manifest hash, while unchanged content is stored once across versions instead of being copied per version (`Verify` still recomputes `manifest_hash` over the reconstructed manifest and compares it with `t_context_version.manifest_hash`). The `t_context_manifest_*` tables are the version-interval storage; the `t_context_artifact`, `t_context_claim`, `t_context_citation`, and `t_context_edge` tables are the legacy per-version layout, migrated by the `202612300003` backfill when present. When upgrading by wiping the legacy tables, the operator first copies them to `t_context_*_copy`, drops the `t_context_*` tables, upgrades, and then restores each scope's current version into the interval tables at version 0 with the manual migration script. The storage switch is not a rolling migration: old and new layouts must not share a scope while publishing.
 
 ### 5.2 Authorization
 
@@ -205,7 +207,9 @@ Validation requires every evidence citation to be verified in the same contribut
 
 The transport-neutral protocol is `ContextKind` in `src/domains/context/aci/protocols.py`; `AgentContextInterface` combines `ContextConsumer`, `ContextProducer`, and `ContextGovernance`. The only extractor implementation in this delivery is the HTTP LLM extractor behind the extractor port; worker-task extraction is not part of the engine.
 
-The issue kind maps issue webhook events to `issue:<number>` unit keys, hashes the issue snapshot and comments, builds an extraction request, validates the model output, and produces `source`, `summary`, and `overview` artifacts for the issue unit.
+The issue kind maps issue webhook events to `issue:<number>` unit keys, hashes the issue snapshot and comments, builds an extraction request, validates the model output, and produces `source`, `summary`, `overview`, and `evidence` artifacts for the issue unit; the `evidence` artifact carries a JSON document mapping each manifest claim id to its statement, while the manifest claims reference the issue citation. Extraction validates the structured output and, when a field is missing or empty (for example a claim without a statement), sends the validation error back to the model for one bounded correction round before failing the job. Every claim statement is kept: `GRAPE_CONTEXT_LLM_MAX_CLAIMS` defaults to `0`, meaning no claim-count truncation; a positive value caps the number of claims retained. An extracted issue with no claims produces no claim entities rather than a placeholder claim without a statement.
+
+The knowledge kind produces `knowledge:<source_key>` unit keys from a generic source snapshot. Event-derived kind instances accept triggers that map a platform event to a source key; for issue-derived knowledge the close trigger maps an issue close to `issue:<number>`, and the source adapter returns a snapshot carrying `source_key` and `source_type`. The extractor validates `summary`, a free-form Markdown `overview`, and `knowledge` items with an id, statement, and optional section label, then publishes `summary`, `overview`, and `evidence` artifacts; claims reference the snapshot citation. Every knowledge statement is kept: `GRAPE_CONTEXT_LLM_MAX_KNOWLEDGE_ITEMS` defaults to `0`, meaning no item-count truncation; a positive value caps the number of knowledge items retained. Any source type can register its own source adapter under its `source_key` prefix (for example `issue:` or a future `chat:`) without changing the kind. When extraction returns an empty knowledge array, an existing unit for that source is retired rather than replaced with empty content, and an empty plan is a successful no-op that records the source hash. A snapshot without `source_key` is rejected as invalid rather than treated as empty knowledge. A `knowledge:` unit stays inside the scope it was derived for.
 
 ### 7.1 Repository context model
 
@@ -251,6 +255,8 @@ Task runtimes consume context through ACI-C rather than from Git branch state.
 - The first `Resolve` may record its version on the task for reproducibility. The task record does not store context bytes.
 - If the scope has no published version, the unit has not been generated, or the principal cannot read it, the read returns a uniform not-found result and the task continues without context; task startup does not block on generation.
 - Because the runtime reads from the platform rather than the branch, the same view does not depend on the worktree state of the task.
+
+Scope discovery is a host-level API outside ACI-C: `GET /api/context/scopes` pages the readable published scopes for the authenticated principal (`scope`, `kind`, `current_version`, `ceiling`) with a keyset cursor over the scope column. Membership candidates are resolved from repository and organization tables, and each candidate is filtered through the context policy read decision (including the authz capability check when authz is enabled); only scopes with a current published version are returned. ACI-C calls still require one explicit scope; callers may use the discovery result to drive per-scope reads or searches.
 
 ## 10. Governance
 
@@ -306,6 +312,9 @@ These constraints apply to storage and access paths, not only to tuning:
 - `Cite` loads the claims and citations needed for the requested unit.
 - Active redaction lookup is one query over the redaction ledger, not a scan of all history; the active set is cached per scope for a short TTL and invalidated by redaction commits.
 - A read does not load the whole scope, all versions, or the whole manifest.
+- Scope discovery pages a bounded candidate set: repository and organization membership candidates are resolved from their own tables and cached for a short TTL, while the published-scope lookup applies the keyset cursor and page bound to the candidates and returns only scopes with a current published version.
+- Kind ownership lookups query unit keys by prefix on the version's artifact index instead of loading every artifact in the scope.
+- Knowledge extraction triggered by an issue close runs as its own source-hash keyed job; the `knowledge:` namespace is resolved by prefix and does not add a table or a scope.
 - Read paths do not call the LLM or upstream source APIs.
 
 ### Writes
@@ -363,7 +372,7 @@ mgmt process
   ├── wiring.py              builds adapters and service
   └── adapters
         db_store   -> src/domains/mgmt/context_store.py (t_context_* rows and publish transaction)
-        policy     -> RepoPolicy -> authz domain (repo.context.read/write/review)
+        policy     -> ContextPolicy -> authz domain (repo.context.read/write/review for repo scopes, org.context.read/write/review for org scopes)
         blob       -> BlobStore over the shared storage abstraction (object/local storage); falls back to t_context_content
         source     -> IssueSourceAdapter -> VCS API for issue snapshots and comments
         extractor  -> LLMExtractor -> LLM HTTP endpoint
@@ -373,7 +382,7 @@ mgmt process
 
 Tables belong to `mgmt` in the table ownership registry while hosted there. Only adapters access mgmt storage and services.
 
-`/api/context/*` routes participate in the global authz PEP middleware and map to `repo.context.read` / `repo.context.write` / `repo.context.review`; the scope is carried in the request query or JSON body and resolves to the repository authz scope. Ingress from the event process reaches the engine through the cross-domain write channel (`cross_write`), not through a direct in-process mgmt call.
+`/api/context/*` routes participate in the global authz PEP middleware and map to `repo.context.read` / `repo.context.write` / `repo.context.review` for repository scopes and `org.context.read` / `org.context.write` / `org.context.review` for organization scopes; the scope (`repo:<provider>:<owner>/<repo>` or `org:<org_id>`) is carried in the request query or JSON body. Repository scopes resolve through repository membership and each organization associated with the repository; organization scopes resolve through organization membership and roles. Ingress from the event process reaches the engine through the cross-domain write channel (`cross_write`), not through a direct in-process mgmt call.
 
 A future move to a separate `context` process changes only:
 

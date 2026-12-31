@@ -12,6 +12,7 @@ from ..types import (
     ExecHandle, HealthStatus, UnsupportedCapability,
 )
 from src.kernel.git_limits import resolve_clone_timeout
+from src.domains.runtime.agents.common.audit import AUDIT_TEXT_MAX_LEN
 from .cloud_base import (
     CloudSandboxBase, CloudProviderBase, E2BAdapterBase,
     HEALTH_FAILURE_CHECKER, HEALTH_FAILURE_UNREACHABLE,
@@ -84,6 +85,9 @@ class DevBoxSandbox(CloudSandboxBase):
         engine_type: str = "",
         state_reporter=None,
         provider_id: "int | str" = 0,
+        task_id: str = "",
+        audit=None,
+        alert_engine=None,
     ):
         super().__init__(
             issue_id=issue_id,
@@ -94,6 +98,9 @@ class DevBoxSandbox(CloudSandboxBase):
             engine_type=engine_type,
             state_reporter=state_reporter,
             provider_id=provider_id,
+            task_id=task_id,
+            audit=audit,
+            alert_engine=alert_engine,
         )
         self._devbox = devbox_client
         self._template = template
@@ -218,6 +225,11 @@ class DevBoxSandbox(CloudSandboxBase):
         log.info(f"[devbox] disk space OK: {_avail_mb}MB available on /tmp")
 
     def run_cmd(self, cmd: str, timeout: int = 60, envs: dict | None = None) -> tuple[int, str]:
+        if self.apply_security_gate(
+                "sandbox_access", "allow",
+                detail={"op": "run_cmd",
+                        "command": (cmd or "")[:AUDIT_TEXT_MAX_LEN]}):
+            return (-1, "security circuit breaker tripped")
         handle = self._sandbox.commands.run(cmd, background=True, timeout=timeout, envs=envs or {})
         try:
             r = handle.wait(check=False)
@@ -237,6 +249,10 @@ class DevBoxSandbox(CloudSandboxBase):
 
 
     def write_file(self, path: str, content: str | bytes) -> None:
+        if self.apply_security_gate(
+                "sandbox_access", "allow", path=str(path),
+                detail={"op": "write_file"}):
+            return None
         self._sandbox.files.write(path, content)
 
     def get_home(self) -> str:
@@ -417,6 +433,12 @@ class DevBoxSandbox(CloudSandboxBase):
 
 
     def _do_run_command(self, cmd: str, **kwargs) -> ExecHandle:
+        if self.apply_security_gate(
+                "sandbox_access", "allow",
+                detail={"op": "run_command",
+                        "command": (cmd or "")[:AUDIT_TEXT_MAX_LEN]}):
+            return DevBoxExecHandle.from_result(CommandResult(
+                exit_code=-1, stdout="", stderr="security circuit breaker tripped"))
         envs = kwargs.get("envs") or {}
         cwd = kwargs.get("cwd")
         stdin = kwargs.get("stdin", False)
@@ -461,11 +483,17 @@ class DevBoxSandbox(CloudSandboxBase):
 
 
     def read_file(self, path: str) -> str:
+        if self.apply_security_gate(
+                "sandbox_access", "allow", path=str(path),
+                detail={"op": "read_file"}):
+            return ""
         if self._sandbox:
             return self._sandbox.files.read(path)
         return ""
 
     def read_file_bytes(self, path: str) -> bytes:
+        if self.security_tripped:
+            return b""
         if self._sandbox:
             return self._sandbox.files.read_bytes(path)
         return b""
@@ -488,6 +516,7 @@ class DevBoxSandbox(CloudSandboxBase):
             except Exception as _ce:
                 log.warning(f"[devbox] sandbox close failed: {_ce}")
             self._sandbox = None
+        super().cleanup()
 
 
     def configure_repo(self, *, repo_url, bot_token, work_branch, username=""):
@@ -796,6 +825,9 @@ class DevBoxProvider(CloudProviderBase):
             provider_id=coerce_provider_id(self._config.get("provider_id", 0)),
             grape_server_url=self._config.get("grape_server_url", ""),
             grape_cli_token=self._config.get("grape_cli_token", ""),
+            task_id=task_id,
+            audit=self._audit,
+            alert_engine=self._alert_engine,
         )
 
     def connect_sandbox(self, sandbox_id: str, issue_id: str = "", repo_key: str = "") -> DevBoxSandbox:
@@ -804,6 +836,8 @@ class DevBoxProvider(CloudProviderBase):
             repo_key=repo_key,
             devbox_client=self._get_client(),
             provider_id=coerce_provider_id(self._config.get("provider_id", 0)),
+            audit=self._audit,
+            alert_engine=self._alert_engine,
         )
         sb._sandbox_id = sandbox_id
         sb._do_connect(sandbox_id)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-_KINDS = ("wrapper_identity_mismatch", "skill_materialize_timeout")
+_KINDS = ("wrapper_identity_mismatch", "skill_materialize_timeout", "cgroup_attach_failed")
 
 _FAULT: Any = None
 

@@ -413,6 +413,30 @@ def test_t19_dynamic_switch_and_blocklist():
         assert patrol_mod.compensate_repo_blocked("gitcode:c/r3") is False
 
 
+def test_t19b_scan_enabled_switch_gates_auto_scan_only():
+    _meta = {}
+
+    def _fake_meta(key):
+        return _meta.get(key, "")
+
+    with patch.object(patrol_mod, "_meta_value", _fake_meta):
+        assert patrol_mod.scan_enabled() is True
+        _meta["patrol:scan_enabled"] = "false"
+        assert patrol_mod.scan_enabled() is False
+        _meta["patrol:scan_enabled"] = "banana"
+        assert patrol_mod.scan_enabled() is False
+        _meta["patrol:scan_enabled"] = "true"
+        assert patrol_mod.scan_enabled() is True
+    src = open(os.path.join(ROOT, "src", "api", "patrol.py"), encoding="utf-8").read()
+    body = src[src.find("async def patrol_loop"):src.find("def _hostname")]
+    assert 'if rc["scan_enabled"]:' in body
+    j_scan_gate = body.find('if rc["scan_enabled"]:')
+    assert body.find('if rc["compensate_enabled"]') < j_scan_gate
+    assert body.find("reclaim_stale_claimings") < j_scan_gate
+    assert body.find("reconcile_queued_a2a") < j_scan_gate
+    assert body.find("run_patrol_once", j_scan_gate) > j_scan_gate
+
+
 def test_s14_3_confirm_window_runtime_change():
     tid = "u-cw"
     with patch.object(patrol_mod, "db",
@@ -443,6 +467,23 @@ def test_s15_1_issue_terminal_excluded_from_detection():
     findings = _detect([_cand_row(tid, result_text=json.dumps({"next_step": "a2a-qa"}))],
                        terminal="")
     assert [f for f in findings if f["task_id"] == tid], "active 不拦"
+
+
+def test_s15_2_issue_terminal_always_exempts_awaiting_input():
+    with patch.object(patrol_mod, "_evidence", lambda: None), \
+         patch.object(patrol_mod, "_rt_patrol") as rt, \
+         patch("src.domains.runtime.awaiting_input.is_awaiting_input_exempt",
+               lambda *a, **k: False):
+        rt.read_one_any.return_value = ("awaiting_input",)
+        assert patrol_mod.issue_terminal(SENTINEL_REPO, "13911") == "awaiting_input", \
+            "awaiting_input 无论等待多久/是否挂问题都应跳过（不依赖 72h/pending_question 豁免判断）"
+
+
+def test_s15_3_issue_terminal_does_not_exempt_active():
+    with patch.object(patrol_mod, "_evidence", lambda: None), \
+         patch.object(patrol_mod, "_rt_patrol") as rt:
+        rt.read_one_any.return_value = ("processing",)
+        assert patrol_mod.issue_terminal(SENTINEL_REPO, "13911") == ""
 
 
 def test_s16_1_subtask_l2_key_wired():

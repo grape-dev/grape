@@ -4,7 +4,10 @@ import hashlib
 import logging
 import os
 import shutil
+import signal
 import sys
+import threading
+import time
 from typing import Any, Callable
 
 from ..api import Sandbox, SandboxProvider
@@ -14,7 +17,10 @@ from ..credential import CredentialStrategy, NullCredentialStrategy
 from ..isolation.network import NetworkIsolation, NullNetworkIsolation
 from ..isolation.resource import ResourceLimiter, NullResourceLimiter, CgroupLimiter
 from ..isolation.seccomp import SeccompProgram, NullSeccompProgram
-from ..alert import AlertEngine, NullAlertEngine
+from ..alert import (
+    AlertEngine, NullAlertEngine, SecurityCircuitBreaker,
+    get_alert_stream_hub, wrap_streaming_audit,
+)
 from src.domains.runtime.agents.common.audit import AuditListener, NullAuditLogger, AuditEvent, AuditKind
 
 from .. import env_policy
@@ -27,6 +33,9 @@ _ENGINE_PATH_CACHE: dict[str, tuple[str, ...]] = {}
 _SANDBOX_HOME_BASE = os.path.join(os.path.expanduser("~"), ".cache", "grape-sandbox")
 
 _SANDBOX_HOME = _SANDBOX_HOME_BASE
+
+BWRAP_KILL_GRACE_S = 1.0
+BWRAP_KILL_POLL_INTERVAL_S = 0.02
 
 __all__ = ["sandbox_home_for", "build_bwrap_argv", "resolve_engine_runtime_paths",
            "hermes_overlay_path", "BwrapSandbox", "BwrapProvider"]
@@ -240,11 +249,18 @@ def build_bwrap_argv(
             log.info(f"GRAPE_TASK_RW_DIRS: {_task_rw_dirs}")
         except Exception as _e:
             log.warning(f"GRAPE_TASK_RW_DIRS parse failed: {_e}")
+    _post_targets = {target for _src, target, _mode in _post_tmpfs_binds}
     for p in rw_paths:
-        if p and os.path.isdir(p):
-            if p.startswith(_real_home + "/"):
-                _post_tmpfs_binds.append((p, p, "rw"))
+        if not p:
+            continue
+        if p.startswith(_real_home + "/"):
+            if p in _seen:
                 continue
+            if os.path.exists(p) and p not in _post_targets:
+                _post_tmpfs_binds.append((p, p, "ro"))
+                _post_targets.add(p)
+            continue
+        if os.path.isdir(p):
             opts += ["--bind", p, p]
 
     _handled_targets = set()
@@ -296,8 +312,6 @@ def build_bwrap_argv(
     log.info(f"BWRAP all binds: {_all_binds}")
 
 
-    _add_git_shields(opts, cwd)
-
     _issues_idx = cwd.find("/issues/")
     if _issues_idx > 0:
         _codebase = os.path.join(cwd[:_issues_idx], "codebase")
@@ -305,6 +319,8 @@ def build_bwrap_argv(
             opts += ["--bind", _codebase, _codebase]
 
     opts += ["--bind", cwd, cwd, "--chdir", cwd]
+
+    _add_git_shields(opts, cwd)
 
     stage2_src = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stage2.py"))
     if os.path.exists(stage2_src):
@@ -314,27 +330,72 @@ def build_bwrap_argv(
     return opts
 
 
+def _shield_empty_dir() -> str:
+    path = os.path.join(_SANDBOX_HOME_BASE, ".git-shield-empty")
+    os.makedirs(path, exist_ok=True)
+    try:
+        os.chmod(path, 0o555)
+    except OSError as _e:
+        log.debug(f"chmod git shield dir failed {path}: {_e}")
+    return path
+
+
+def _shield_path(opts: list[str], path: str) -> None:
+    if not path or not os.path.exists(path):
+        return
+    if os.path.isdir(path):
+        opts += ["--ro-bind", _shield_empty_dir(), path]
+    else:
+        opts += ["--ro-bind", "/dev/null", path]
+
+
+def _resolve_common_git_dir(git_dir: str) -> str | None:
+    commondir_file = os.path.join(git_dir, "commondir")
+    if not os.path.isfile(commondir_file):
+        return None
+    try:
+        with open(commondir_file) as f:
+            raw = f.read().strip()
+    except OSError as _e:
+        log.debug(f"read git commondir failed {commondir_file}: {_e}")
+        return None
+    if not raw:
+        return None
+    if not os.path.isabs(raw):
+        raw = os.path.join(git_dir, raw)
+    return os.path.normpath(raw)
+
+
+def _git_dirs_for(worktree: str) -> list[str]:
+    git_dir = _resolve_git_dir(worktree)
+    if not git_dir or not os.path.isdir(git_dir):
+        return []
+    dirs = [git_dir]
+    common = _resolve_common_git_dir(git_dir)
+    if common and common not in dirs and os.path.isdir(common):
+        dirs.append(common)
+    return dirs
+
+
 def _add_git_shields(opts: list[str], cwd: str):
-    git_dir = _resolve_git_dir(cwd)
-    if git_dir and os.path.isdir(git_dir):
+    for git_dir in _git_dirs_for(cwd):
         for sub in ("hooks", "config"):
-            path = os.path.join(git_dir, sub)
-            if os.path.exists(path):
-                opts += ["--ro-bind", "/dev/null", path]
-    gitmodules = os.path.join(cwd, ".gitmodules")
-    if os.path.exists(gitmodules):
-        opts += ["--ro-bind", "/dev/null", gitmodules]
+            _shield_path(opts, os.path.join(git_dir, sub))
+    _shield_path(opts, os.path.join(cwd, ".gitmodules"))
 
     _issues_idx = cwd.find("/issues/")
     if _issues_idx > 0:
         _codebase = os.path.join(cwd[:_issues_idx], "codebase")
         if os.path.isdir(_codebase):
-            cb_git = os.path.join(_codebase, ".git")
-            if os.path.isdir(cb_git):
+            for git_dir in _git_dirs_for(_codebase):
                 for sub in ("hooks", "config"):
-                    path = os.path.join(cb_git, sub)
-                    if os.path.exists(path):
-                        opts += ["--ro-bind", "/dev/null", path]
+                    _shield_path(opts, os.path.join(git_dir, sub))
+            _shield_path(opts, os.path.join(_codebase, ".gitmodules"))
+
+    _real_home = os.path.expanduser("~")
+    _xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(_real_home, ".config")
+    _shield_path(opts, os.path.join(_real_home, ".gitconfig"))
+    _shield_path(opts, os.path.join(_xdg_config, "git", "config"))
 
 
 def _resolve_git_dir(cwd: str) -> str | None:
@@ -370,7 +431,7 @@ class BwrapSandbox:
                  engine_type: str = ""):
         self._network = network
         self._limiter = limiter
-        self._audit = audit
+        self._audit = wrap_streaming_audit(audit)
         self._credential = credential
         self._seccomp = seccomp
         self._alert_engine = alert_engine
@@ -382,6 +443,15 @@ class BwrapSandbox:
         self._state = SandboxState.PREPARED
         self._cleanup_paths: list[str] = []
         self._opts_cache: list[str] | None = None
+        self._processes: list[Any] = []
+        self._pgids: list[int] = []
+        self._lock = threading.RLock()
+        self._killed = False
+        self._security_breaker = None
+        if alert_engine is not None and self._task_id:
+            self._security_breaker = SecurityCircuitBreaker(
+                self._task_id, alert_engine,
+                kill=self.kill, audit=self._audit)
 
     @property
     def state(self) -> SandboxState:
@@ -401,7 +471,166 @@ class BwrapSandbox:
             self._network.stop()
             raise SandboxUnavailableError(f"resource limiter failed: {e}") from e
         self._state = SandboxState.ACTIVE
+        self._register_security_breaker()
         return self
+
+    def _register_security_breaker(self) -> None:
+        if self._security_breaker is not None and self._task_id:
+            get_alert_stream_hub().register(self._task_id, self._security_breaker)
+
+    def _unregister_security_breaker(self) -> None:
+        if self._security_breaker is not None and self._task_id:
+            get_alert_stream_hub().unregister(self._task_id, self._security_breaker)
+            self._security_breaker.close()
+
+    def register_process(self, proc) -> None:
+        pid = getattr(proc, "pid", None)
+        if pid is None and isinstance(proc, int):
+            pid = proc
+        if not pid:
+            return
+        try:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, PermissionError, OSError):
+            pgid = int(pid)
+        with self._lock:
+            if proc not in self._processes:
+                self._processes.append(proc)
+            if pgid not in self._pgids:
+                self._pgids.append(pgid)
+
+    def register_process_group(self, pgid: int) -> None:
+        if not pgid or pgid <= 1:
+            return
+        with self._lock:
+            if pgid not in self._pgids:
+                self._pgids.append(pgid)
+
+    def spawn(self, cmd, **popen_kwargs):
+        from src.domains.runtime.engine.child_process_ownership import spawn_popen
+        proc = spawn_popen(cmd, **popen_kwargs)
+        self.register_process(proc)
+        return proc
+
+    def _reap_processes(self) -> None:
+        with self._lock:
+            processes = list(self._processes)
+        for proc in processes:
+            poll = getattr(proc, "poll", None)
+            if callable(poll):
+                try:
+                    poll()
+                except Exception as e:
+                    log.debug(f"bwrap reap process failed: {e}")
+
+    def _terminate_processes(self) -> bool:
+        with self._lock:
+            pgids = list(self._pgids)
+            processes = list(self._processes)
+        if not pgids and not processes:
+            return False
+        ok = True
+        for pgid in pgids:
+            if pgid <= 1:
+                continue
+            if not self._kill_process_group(pgid):
+                ok = False
+        for proc in processes:
+            try:
+                poll = getattr(proc, "poll", None)
+                if callable(poll):
+                    if poll() is not None:
+                        continue
+                    proc.kill()
+                    poll()
+                elif callable(getattr(proc, "kill", None)):
+                    proc.kill()
+            except ProcessLookupError:
+                continue
+            except Exception as e:
+                log.warning(f"bwrap track process kill failed: {e}")
+                ok = False
+        with self._lock:
+            self._pgids = [p for p in self._pgids if self._pgid_alive(p)]
+            self._processes = [p for p in self._processes if not self._proc_gone(p)]
+        return ok
+
+    @staticmethod
+    def _proc_gone(proc) -> bool:
+        poll = getattr(proc, "poll", None)
+        if callable(poll):
+            try:
+                return poll() is not None
+            except Exception:
+                return True
+        return False
+
+    @staticmethod
+    def _pgid_alive(pgid: int) -> bool:
+        if pgid <= 1:
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def _kill_process_group(self, pgid: int) -> bool:
+        if not self._pgid_alive(pgid):
+            return True
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        except Exception as e:
+            log.warning(f"bwrap SIGTERM process group {pgid} failed: {e}")
+            return False
+        deadline = time.monotonic() + BWRAP_KILL_GRACE_S
+        while time.monotonic() < deadline:
+            self._reap_processes()
+            if not self._pgid_alive(pgid):
+                return True
+            time.sleep(BWRAP_KILL_POLL_INTERVAL_S)
+        self._reap_processes()
+        if not self._pgid_alive(pgid):
+            return True
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except Exception as e:
+            log.warning(f"bwrap SIGKILL process group {pgid} failed: {e}")
+            return False
+        deadline = time.monotonic() + BWRAP_KILL_GRACE_S
+        while time.monotonic() < deadline:
+            self._reap_processes()
+            if not self._pgid_alive(pgid):
+                return True
+            time.sleep(BWRAP_KILL_POLL_INTERVAL_S)
+        self._reap_processes()
+        return not self._pgid_alive(pgid)
+
+    def _release_filesystem(self) -> bool:
+        ok = True
+        _home = sandbox_home_for(self._engine_type, self._task_id)
+        if _home and os.path.isdir(_home):
+            try:
+                shutil.rmtree(_home)
+                log.info(f"cleaned sandbox home: {_home}")
+            except Exception as e:
+                log.warning(f"failed to clean sandbox home {_home}: {e}")
+                ok = False
+        for path in self._cleanup_paths:
+            try:
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                continue
+            except Exception as e:
+                log.warning(f"failed to clean sandbox path {path}: {e}")
+                ok = False
+        return ok
 
     def prepare_env(self, env: dict[str, str], engine_backend: "Any", resource_stack: "Any" = None) -> None:
         if self._state == SandboxState.CLEANED:
@@ -476,6 +705,11 @@ class BwrapSandbox:
                 log.warning(f"failed to clean sandbox home {_home}: {_e}")
         self._network.stop()
         self._limiter.release()
+        self._terminate_processes()
+        try:
+            self._seccomp.close()
+        except Exception as e:
+            log.warning(f"bwrap cleanup seccomp close failed: {e}")
         self._audit.log(AuditEvent(
             ts=self._now(), task_id=self._task_id,
             kind=AuditKind.SANDBOX_ACCESS, outcome="stopped",
@@ -512,15 +746,60 @@ class BwrapSandbox:
         for path in self._cleanup_paths:
             try:
                 shutil.rmtree(path, ignore_errors=True)
-            except Exception:
-                pass
+            except Exception as e:
+                log.debug(f"bwrap cleanup path failed: {e}")
         self._state = SandboxState.CLEANED
+        self._unregister_security_breaker()
 
     def is_active(self) -> bool:
         return self._state == SandboxState.ACTIVE
 
+    def ingest_security_event(self, event: dict) -> bool:
+        if self._security_breaker is None:
+            return False
+        return self._security_breaker.process_event(event)
+
     def kill(self) -> bool:
-        return True
+        with self._lock:
+            if self._killed:
+                return True
+            if self._state == SandboxState.CLEANED:
+                return False
+        ok = True
+        if not self._terminate_processes():
+            ok = False
+        try:
+            self._network.stop()
+        except Exception as e:
+            log.error(f"bwrap kill network stop failed task={self._task_id}: {e}")
+            ok = False
+        try:
+            self._limiter.release()
+        except Exception as e:
+            log.error(f"bwrap kill limiter release failed task={self._task_id}: {e}")
+            ok = False
+        try:
+            self._seccomp.close()
+        except Exception as e:
+            log.error(f"bwrap kill seccomp close failed task={self._task_id}: {e}")
+            ok = False
+        if not self._release_filesystem():
+            ok = False
+        with self._lock:
+            if ok:
+                self._killed = True
+                self._state = SandboxState.CLEANED
+        try:
+            self._audit.log(AuditEvent(
+                ts=self._now(), task_id=self._task_id,
+                kind=AuditKind.SANDBOX_ACCESS,
+                outcome="stopped" if ok else "deny",
+                detail={"action": "kill", "ok": ok}))
+        except Exception as e:
+            log.warning(f"bwrap kill audit write failed: {e}")
+        if ok:
+            self._unregister_security_breaker()
+        return ok
 
     def __exit__(self, *exc) -> None:
         self.cleanup()
@@ -563,7 +842,7 @@ class BwrapProvider:
                  credential: CredentialStrategy = NullCredentialStrategy(),
                  seccomp: SeccompProgram = NullSeccompProgram(),
                  alert_engine=None):
-        self._audit = audit
+        self._audit = wrap_streaming_audit(audit)
         self._credential = credential
         self._seccomp = seccomp
         self._alert_engine = alert_engine

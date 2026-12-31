@@ -36,6 +36,7 @@ def test_worker_package_injects_the_legacy_entry_shim():
         "src/runtime/__init__.py",
         "src/runtime/agent.py",
         "src/runtime/cloud_worker.py",
+        "src/lock.py",
     }, sorted(members)
     for arc, fp in members.items():
         assert Path(fp).is_file(), f"{arc} 缺源文件"

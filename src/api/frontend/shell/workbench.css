@@ -352,22 +352,6 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
 }
 #sidebar .wb-nav a:hover, #sidebar .wb-nav button:hover { background: var(--wb-hover); color: var(--wb-ink); }
 #sidebar .wb-nav a.act, #sidebar .wb-nav button.act { background: var(--wb-hover) !important; color: var(--wb-nav-ink) !important; font-weight: 700; }
-/* 项目设置入口对齐原型 .nav-item.nav-foot：13px/500 次文字色、选中态 600 字重 */
-#sidebar .wb-nav .wb-settings-nav a {
-  min-height: 34px;
-  color: var(--wb-muted);
-  font-size: 13px !important;
-  font-weight: 500;
-}
-#sidebar .wb-nav .wb-settings-nav a:hover {
-  background: var(--wb-hover);
-  color: var(--wb-ink);
-}
-#sidebar .wb-nav .wb-settings-nav a.act {
-  background: var(--wb-hover) !important;
-  color: var(--wb-ink) !important;
-  font-weight: 600;
-}
 .wb-icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .wb-caret {
   width: 13px;

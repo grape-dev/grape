@@ -2,8 +2,15 @@ import json
 import os
 import subprocess
 
+import pytest
+
 from src.domains.runtime.engine import session_tmpdir as st
 from src.domains.runtime.engine import task_env_file as tef
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_off(monkeypatch):
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
 
 
 def _prepare(tmp_path, task_id, engine="opencode"):

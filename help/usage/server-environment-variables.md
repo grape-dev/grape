@@ -22,7 +22,7 @@
 | `GRAPE_HOST_ENV` | 生产主机显式标记（`prod`/`production`，词边界匹配）：命中生产判据，与 `security.json` 的 `env=production`、prod DSN/库名/主机叠加；生产部署建议显式设置，作为首次启动 `security.json` 缺失/坏 JSON 时的判据兜底（last-known-good 首次无缓存时按空配置，见 key-rotation §6） | 空 | `api/security_config.py` |
 | `GRAPE_FORBID_DERIVED_CREDENTIAL_READ` | 派生只读开关（默认关；`1/true/yes/on` 开启；env 变更需重启）：开启后凭据密钥环未命中不再按 `JWT_SECRET` 派生回落（`UnknownKeyError`/凭据缺失）；须等 011 清零+未登记扫描通过后逐台 canary 开启（`--no-scan-unlisted` 不证明覆盖完整；目标 kid 材料复用/dev 公钥/DB 异常等见 credential-key-separation） | 空（关） | `domains/mgmt/auth/credential_crypto.py` |
 | `COOKIE_SECURE` | refresh_token cookie 的 Secure 标志。生产 HTTPS 必须 `true`；开发 HTTP 配 `false` | `true` | `config.py`、`api/main.py` |
-| `TRUSTED_HOSTS` | Host 白名单（逗号分隔）。OAuth redirect_uri fallback 时校验 Host header，防开放重定向；不在白名单回退首个可信 Host | 空（不校验） | `auth/providers.py` |
+| `TRUSTED_HOSTS` | Host 白名单（逗号分隔）。OAuth redirect_uri fallback 校验 Host header；全局 `webhook_url` / `server_base_url` 自动探测与 `_request_base_url` 仅采信白名单内合法 `host[:port]` 与 `http`/`https` 协议，未配置时不推导/不持久化全局 URL | 空（不自动探测全局 URL） | `auth/providers.py`、`domains/mgmt/user/db.py`、`api/middleware.py`、`api/server_common.py`、`domains/runtime/routes/runtime.py` |
 | `TRUSTED_PROXY_IPS` | 可信反向代理 IP（逗号分隔，支持 CIDR；用于客户端来源判定）。未显式配置时不采信任何 `X-Forwarded-For`（fail-closed），来源一律取 TCP 对端 | 空 | `domains/mgmt/auth/client_ip.py` |
 | `TRUSTED_PROXY_MARK` | 反代身份标记头 `X-Grape-Proxy-Mark` 的密钥。配置后，仅「对端在 `TRUSTED_PROXY_IPS` 内 且 标记头匹配」才采信 `X-Forwarded-For`；由 `deploy/install-nginx-grape-gateway.sh` 生成并同时写入 nginx 片段与 `grape.env`（env 为权威） | 空 | `domains/mgmt/auth/client_ip.py` |
 | `GRAPE_DEV_VERIFICATION_CODE` | 开发/测试固定验证码（非生产可用）；生产启用会绕过真实邮件验证码 | 空 | `config.py`、`auth/email_service.py` |

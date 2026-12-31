@@ -101,7 +101,8 @@ export function createAdminApi(tr) {
   async function api(path, opts = {}) {
     const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) }
     if (adminToken()) headers.Authorization = 'Bearer ' + adminToken()
-    const res = await fetch('/api/admin' + path, {
+    const url = path.startsWith('/api/') ? path : '/api/admin' + path
+    const res = await fetch(url, {
       ...opts,
       headers,
       body: opts.body && typeof opts.body === 'object' ? JSON.stringify(opts.body) : opts.body,
@@ -112,6 +113,18 @@ export function createAdminApi(tr) {
       // 只续一次：refresh 成功才重放原请求，失败则按「管理台会话过期」收口。
       const token = await refreshAdminToken()
       if (token) return api(path, { ...opts, _refreshed: true })
+      // Refresh failed: the stored token is stale. Clear it and tell the shell
+      // so it can show the login card instead of reporting a bare 401.
+      try {
+        globalThis.localStorage.removeItem(ADMIN_TOKEN_KEY)
+      } catch (err) {
+        globalThis.console?.debug('admin session cleanup: removeItem failed', err)
+      }
+      try {
+        globalThis.dispatchEvent(new CustomEvent('grape:admin-session-expired'))
+      } catch (err) {
+        globalThis.console?.debug('admin session cleanup: dispatch failed', err)
+      }
       const e = new Error(tr('err_session_expired'))
       e.detail = data.detail
       e.status = 401

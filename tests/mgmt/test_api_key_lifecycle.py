@@ -406,3 +406,82 @@ def test_create_api_key_rejects_past_valid_until():
     )
     assert resp.status_code == 400
     assert resp.json()["detail"]["error_code"] == "VALID_UNTIL_INVALID"
+
+
+def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
+    from src.api import authz_local
+
+    user = _make_user()
+    role_calls = []
+    grant_calls = []
+
+    scope_calls = []
+
+    def fake_effective_capabilities(*, subject, scope, credential_kind="jwt", tier="write"):
+        scope_calls.append((subject, scope))
+        return {"repo.code.read"}
+
+    def fake_upsert_role(code, org_id, payload):
+        role_calls.append((code, org_id, payload["capabilities"]))
+
+    def fake_grant(**kwargs):
+        grant_calls.append(kwargs)
+
+    monkeypatch.setattr(authz_local, "effective_capabilities", fake_effective_capabilities)
+    monkeypatch.setattr(authz_local, "upsert_role", fake_upsert_role)
+    monkeypatch.setattr(authz_local, "grant", fake_grant)
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={
+            "name": "scoped-default",
+            "valid_until": _VALID_UNTIL,
+            "grants": [{
+                "org_id": "org-1",
+                "scope": "org:org-1/repo:demo",
+                "capabilities": ["repo.code.read", "repo.code.push"],
+            }],
+        },
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["permission_status"] == "granted"
+    assert data["grant_count"] == 1
+    assert data["granted_scopes"] == ["org:org-1/repo:demo"]
+    assert scope_calls == [(f"grape:{user['id']}", "org:org-1/repo:demo")]
+    assert len(role_calls) == 1 and role_calls[0][2] == ["repo.code.read"]
+    assert len(grant_calls) == 1
+    assert grant_calls[0]["scope"] == "org:org-1/repo:demo"
+    assert grant_calls[0]["subject"] == f"key:{data['id']}"
+
+
+def test_api_key_cannot_create_key_with_grants():
+    user = _make_user()
+    bootstrap_resp = client.post(
+        "/api/settings/api-keys",
+        json={"name": "bootstrap-actor", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert bootstrap_resp.status_code == 200
+    api_headers = {"Authorization": f"Bearer {bootstrap_resp.json()['key']}"}
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={
+            "name": "escalated",
+            "valid_until": _VALID_UNTIL,
+            "grants": [{
+                "org_id": "org-1",
+                "scope": "org:org-1/repo:demo",
+                "capabilities": ["repo.code.read"],
+            }],
+        },
+        headers=api_headers,
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"]["error_code"] == "API_KEY_MANAGEMENT_REQUIRES_JWT"
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT COUNT(*) FROM api_tokens WHERE user_id=? AND name='escalated'",
+            (user["id"],),
+        ).fetchone()
+    assert row[0] == 0

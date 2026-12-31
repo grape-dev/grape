@@ -10,7 +10,7 @@ from src.api.server_common import attach_health
 
 _REPO_ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 _SYSTEMD = os.path.join(_REPO_ROOT, "deploy/systemd/grape-worker-server.service")
-_LOOPBACK = {"X-Forwarded-For": "127.0.0.1"}
+_LOOPBACK_CLIENT = ("127.0.0.1", 50000)
 
 
 @pytest.fixture()
@@ -53,13 +53,13 @@ class TestReadinessGate:
         return app
 
     def test_ready_when_not_draining(self, drain_file):
-        c = TestClient(self._app(drain_file), headers=_LOOPBACK)
+        c = TestClient(self._app(drain_file), client=_LOOPBACK_CLIENT)
         r = c.get("/readyz")
         assert r.json()["checks"].get("draining") in (None, "false")
 
     def test_not_ready_while_draining(self, drain_file):
         drain_state.begin_drain()
-        c = TestClient(self._app(drain_file), headers=_LOOPBACK)
+        c = TestClient(self._app(drain_file), client=_LOOPBACK_CLIENT)
         r = c.get("/readyz")
         assert r.status_code == 503
         body = r.json()

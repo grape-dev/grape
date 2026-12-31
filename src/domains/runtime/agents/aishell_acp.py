@@ -155,6 +155,8 @@ class AishellDshACPBackend:
             stdin=proc.stdin,
             stdout=proc.stdout,
             label=label,
+            workspace_root=cwd,
+            task_id=(env or {}).get("GRAPE_TASK_ID") or session_id,
         )
 
         event_queue: list[tuple[str, object]] = []

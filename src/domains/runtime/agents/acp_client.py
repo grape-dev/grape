@@ -13,11 +13,15 @@ from src.domains.runtime.agents.acp_tool_names import (
     resolve_tool_name,
     tool_name_from_call_id,
 )
+from src.domains.runtime.agents.policy.guard.command_rules import (
+    extract_permission_context,
+    select_permission_outcome,
+)
 from src.domains.runtime.agents.file_bytes import (
     FileByteMismatch,
-    read_text_exact,
     write_text_exact,
 )
+from src.domains.runtime.agents.workspace_read import read_workspace_file
 from src.domains.runtime.agents.sandbox.backends.api import (
     TransportTimeout, TransportClosed, ACPTransport,
 )
@@ -111,11 +115,13 @@ def _command_from_raw_input(raw) -> str:
 class _ACPSimpleClient:
 
     def __init__(self, stdin=None, stdout=None, label="", on_message=None, on_prompt_done=None, on_prompt_error=None,
-                 transport=None):
+                 transport=None, workspace_root="", task_id: str = ""):
         self.transport = transport
+        self.workspace_root = workspace_root or ""
         self.stdin = stdin
         self.stdout = stdout
         self.label = label
+        self.task_id = task_id
         self.on_message = on_message or (lambda t, c: None)
         self.on_prompt_done = on_prompt_done or (lambda r: None)
         self.on_prompt_error = on_prompt_error or (lambda e: None)
@@ -372,25 +378,14 @@ class _ACPSimpleClient:
 
         if method == "session/request_permission":
             params = raw.get("params", {})
+            if not isinstance(params, dict):
+                params = {}
             options = params.get("options", [])
-            option_id = ""
-            for opt in options:
-                kind = opt.get("kind", "")
-                if kind == "allow_once":
-                    option_id = opt.get("optionId", "")
-                    break
-                if kind == "allow_always" and opt.get("optionId") in ("allow_session", "approve_for_session"):
-                    option_id = opt.get("optionId", "")
-                    break
-            if not option_id:
-                for opt in options:
-                    if opt.get("kind", "") in ("allow_once", "allow_always"):
-                        option_id = opt.get("optionId", "")
-                        break
-
+            allowed, _reason = self._permission_policy_allows(params)
+            outcome = select_permission_outcome(options, allow=allowed)
             resp = {
                 "jsonrpc": "2.0", "id": req_id,
-                "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
+                "result": {"outcome": outcome},
             }
         else:
             resp = {
@@ -399,6 +394,19 @@ class _ACPSimpleClient:
             }
 
         self._write_response(resp)
+
+    def _permission_policy_allows(self, params: dict) -> tuple[bool, str]:
+        command, paths = extract_permission_context(params)
+        task_id = self.task_id or str(params.get("sessionId") or "")
+        try:
+            from src.domains.runtime.agents.policy import ensure_policy_manager
+            from src.domains.runtime.agents.policy.types import Decision
+            result = ensure_policy_manager().check_runtime_action(
+                command, paths=paths, task_id=task_id)
+            return result.decision is not Decision.DENY, result.reason
+        except Exception as e:
+            log.warning(f"{self.label}ACP permission policy check failed (fail-closed): {e}")
+            return False, f"policy check failed: {type(e).__name__}"
 
     def _fs_read_text_file(self, raw: dict, req_id):
         self._write_response({"jsonrpc": "2.0", "id": req_id,
@@ -409,14 +417,40 @@ class _ACPSimpleClient:
                               "error": {"code": -32601, "message": "method not found: fs/write_text_file"}})
 
     def _serve_fs_read_text_file(self, params: dict, req_id):
-        path = (params or {}).get("path") or ""
+        params = params or {}
+        path = params.get("path") or ""
         try:
-            content = read_text_exact(path)
+            info = read_workspace_file(
+                path, workspace_root=getattr(self, "workspace_root", ""))
         except Exception as e:
             self._write_response({"jsonrpc": "2.0", "id": req_id,
                                   "error": {"code": -32000, "message": f"read {path}: {e}"}})
             return
-        self._write_response({"jsonrpc": "2.0", "id": req_id, "result": {"content": content}})
+        content = info["content"]
+        line = params.get("line")
+        limit = params.get("limit")
+        if line is not None or limit is not None:
+            lines = content.splitlines(keepends=True)
+            try:
+                start = max(int(line) - 1, 0) if line is not None else 0
+            except (TypeError, ValueError):
+                start = 0
+            try:
+                end = start + max(int(limit), 0) if limit is not None else len(lines)
+            except (TypeError, ValueError):
+                end = len(lines)
+            content = "".join(lines[start:end])
+        self._write_response({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": content,
+                "_meta": {
+                    "total_lines": info["total_lines"],
+                    "file_size": info["file_size"],
+                },
+            },
+        })
 
     def _serve_fs_write_text_file(self, params: dict, req_id):
         params = params or {}
@@ -449,8 +483,9 @@ class _ACPSimpleClient:
                                   "error": {"code": -32000, "message": f"write {path}: {e}"}})
             return
         self._write_response({"jsonrpc": "2.0", "id": req_id,
-                              "result": {"bytesWritten": receipt.bytes_written,
-                                         "change": receipt.change}})
+                              "result": {"_meta": {"grape": {
+                                  "bytesWritten": receipt.bytes_written,
+                                  "change": receipt.change}}}})
 
     def _handle_notification(self, raw: dict):
         method = raw.get("method", "")

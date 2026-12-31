@@ -3,12 +3,19 @@ import shutil
 import hashlib
 
 
-def sandbox_enabled() -> bool:
+def sandbox_enabled(engine_type: str = "") -> bool:
+    """Single sandbox criterion shared with session_tmpdir/ConfigSync (#5380).
+
+    Delegates to ``config_sync.sandbox_enabled_for``: env override wins,
+    otherwise ConfigSync ``agent_sandbox`` with the per-engine override
+    (default off). Lookup failures fail closed to sandbox enabled.
+    """
     try:
-        from src.kernel.config import GRAPE_AGENT_SANDBOX
-        return bool(GRAPE_AGENT_SANDBOX)
+        from src.domains.runtime.agents.sandbox.config_sync import (
+            sandbox_enabled_for)
+        return bool(sandbox_enabled_for(engine_type))
     except Exception:
-        return False
+        return True
 
 
 def _bwrap_bin() -> str:
@@ -26,7 +33,7 @@ def build_bwrap_cmd(cwd: str, backend_name: str = "", *,
     from src.domains.runtime.engine.os_adapter import is_windows
     if is_windows():
         return None
-    if not force and not sandbox_enabled():
+    if not force and not sandbox_enabled(backend_name):
         return None
     bwrap = _bwrap_bin()
     if not bwrap:

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_track_event (
     type         VARCHAR(16) NOT NULL DEFAULT '' COMMENT '事件类型：pageview 页面浏览 / action 行为',
     app_id       VARCHAR(32) NOT NULL DEFAULT '' COMMENT '应用标识，来自上报头 x-grape-app',
     app_version  VARCHAR(32) DEFAULT '' COMMENT '客户端版本号',
+    contract_version VARCHAR(64) DEFAULT '' COMMENT '客户端面向平台契约版本，来自上报头 X-Grape-Contract-Version，空=unknown',
     channel      VARCHAR(16) DEFAULT '' COMMENT '来源渠道：web / desktop / cli',
     user_id      VARCHAR(32) DEFAULT '' COMMENT '宿主用户ID的PBKDF2伪名（32hex，不可反推，口径见 docs/track-ingest-budget.md「隐私字段」），匿名通道为空',
     org_id       VARCHAR(32) DEFAULT '' COMMENT '组织ID的PBKDF2伪名（32hex），匿名通道上报时为空',

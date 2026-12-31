@@ -190,6 +190,37 @@ def runtime_instance_name(runtime_id) -> str:
     return ""
 
 
+def _coerce_runtime_id(val) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def runtime_instance_names(runtime_ids) -> dict[int, str]:
+    """批量派生引擎 instance_name（一次扫描替代逐台查询）。"""
+    ids = []
+    for i in runtime_ids or ():
+        v = _coerce_runtime_id(i)
+        if v:
+            ids.append(v)
+    if not ids:
+        return {}
+    wanted = set(ids)
+    out: dict[int, str] = {}
+    try:
+        from src.domains.runtime import public as _rt_names
+
+        rows = _rt_names.read_all_any("runtimes_for_instance_scan") or []
+    except Exception:
+        return {rid: runtime_instance_name(rid) for rid in ids}
+    for rid, et, cid, dev, _cst in rows:
+        _rid = _coerce_runtime_id(rid)
+        if _rid in wanted and _rid not in out:
+            out[_rid] = instance_name(et, dev or "", cid or 0)
+    return out
+
+
 def scope_of_runtime(rid: int) -> str | None:
     if not rid:
         return None

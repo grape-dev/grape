@@ -276,6 +276,164 @@ _CTRL_CACHE_MAX = int(os.environ.get("GRAPE_LLM_BROKER_CACHE_MAX", "1024") or 10
 _PER_TASK_STREAMS = int(os.environ.get("GRAPE_LLM_PROXY_MAX_PER_TASK", "8") or 8)
 _TASK_STREAMS: dict[str, int] = {}
 
+_TASK_BUDGET_STATE: "OrderedDict[str, dict]" = OrderedDict()
+_TASK_BUDGET_LOCK = threading.Lock()
+_TASK_BUDGET_MAX_TRACKED = 4096
+# Approximation converting streamed bytes into token counts for budget checks.
+BUDGET_BYTES_PER_TOKEN = 4
+LLM_BUDGET_NOTIFY_TIMEOUT = 5.0
+
+
+def _budget_limits() -> dict:
+    return {
+        "requests": env_int("GRAPE_LLM_PROXY_TASK_MAX_REQUESTS", 2000, minimum=0),
+        "stream_bytes": env_int("GRAPE_LLM_PROXY_TASK_MAX_STREAM_BYTES",
+                                1024 * 1024 * 1024, minimum=0),
+        "tokens": env_int("GRAPE_LLM_PROXY_TASK_MAX_TOKENS",
+                          128 * 1024 * 1024, minimum=0),
+    }
+
+
+def _budget_state_locked(task_id: str) -> dict:
+    state = _TASK_BUDGET_STATE.get(task_id)
+    if state is None:
+        state = {
+            "requests": 0,
+            "stream_bytes": 0,
+            "tokens": 0,
+            "tripped": False,
+            "dimension": "",
+        }
+        _TASK_BUDGET_STATE[task_id] = state
+        while len(_TASK_BUDGET_STATE) > _TASK_BUDGET_MAX_TRACKED:
+            _TASK_BUDGET_STATE.popitem(last=False)
+    else:
+        _TASK_BUDGET_STATE.move_to_end(task_id)
+    return state
+
+
+def _budget_exceeded_locked(state: dict) -> str:
+    limits = _budget_limits()
+    if limits["requests"] and state["requests"] > limits["requests"]:
+        return "requests"
+    if limits["tokens"] and state["tokens"] > limits["tokens"]:
+        return "tokens"
+    if limits["stream_bytes"] and state["stream_bytes"] > limits["stream_bytes"]:
+        return "stream_bytes"
+    return ""
+
+
+def _budget_admit_request(task_id: str) -> "tuple[bool, str, bool]":
+    if not task_id:
+        return True, "", False
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("llm_budget.admit", {"dim": "requests"}), feature_profile({
+        "feature": "llm_budget",
+        "operation": "admit_request",
+        "domain": "runtime",
+    }):
+        return _budget_admit_request_impl(task_id)
+
+
+def _budget_admit_request_impl(task_id: str) -> "tuple[bool, str, bool]":
+    with _TASK_BUDGET_LOCK:
+        state = _budget_state_locked(task_id)
+        if state["tripped"]:
+            return False, state["dimension"] or "requests", False
+        state["requests"] += 1
+        dimension = _budget_exceeded_locked(state)
+        if dimension:
+            state["tripped"] = True
+            state["dimension"] = dimension
+            from src.domains.runtime.agents.sandbox.security_metrics import (
+                record_budget_exceeded,
+            )
+            record_budget_exceeded(dimension)
+            return False, dimension, True
+        return True, "", False
+
+
+def _budget_add_stream(task_id: str, nbytes: int) -> "tuple[bool, str, bool]":
+    if not task_id:
+        return True, "", False
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("llm_budget.stream", {"dim": "stream_bytes"}), feature_profile({
+        "feature": "llm_budget",
+        "operation": "add_stream",
+        "domain": "runtime",
+    }):
+        return _budget_add_stream_impl(task_id, nbytes)
+
+
+def _budget_add_stream_impl(task_id: str, nbytes: int) -> "tuple[bool, str, bool]":
+    with _TASK_BUDGET_LOCK:
+        state = _budget_state_locked(task_id)
+        if state["tripped"]:
+            return False, state["dimension"] or "stream_bytes", False
+        state["stream_bytes"] += max(0, int(nbytes or 0))
+        state["tokens"] = (state["stream_bytes"] + BUDGET_BYTES_PER_TOKEN - 1) // BUDGET_BYTES_PER_TOKEN
+        dimension = _budget_exceeded_locked(state)
+        if dimension:
+            state["tripped"] = True
+            state["dimension"] = dimension
+            from src.domains.runtime.agents.sandbox.security_metrics import (
+                record_budget_exceeded,
+            )
+            record_budget_exceeded(dimension)
+            return False, dimension, True
+        return True, "", False
+
+
+def _budget_exceeded_response(task_id: str, dimension: str) -> JSONResponse:
+    _meter_inc("REQUESTS", "budget", "429")
+    return JSONResponse(status_code=429, content={
+        "detail": "task LLM budget exceeded",
+        "error_code": "TASK_BUDGET_EXCEEDED",
+        "task_id": task_id,
+        "dimension": dimension,
+        "limit": _budget_limits().get(dimension, 0),
+    })
+
+
+def _notify_task_budget_exceeded(task_id: str, dimension: str) -> None:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("llm_budget.notify", {"dim": dimension}), feature_profile({
+        "feature": "llm_budget",
+        "operation": "notify_exceeded",
+        "domain": "runtime",
+    }):
+        _notify_task_budget_exceeded_impl(task_id, dimension)
+
+
+def _notify_task_budget_exceeded_impl(task_id: str, dimension: str) -> None:
+    log.error(f"llm-proxy task budget exceeded: task={task_id} dimension={dimension}")
+    try:
+        if _dataplane_is_external():
+            ctrl_base = (os.environ.get("GRAPE_LLM_BROKER_CONTROL_URL", "") or "").strip()
+            if not ctrl_base:
+                log.warning(f"llm-proxy budget notify skipped: no control url task={task_id}")
+                return
+            resp = httpx.post(
+                f"{ctrl_base.rstrip('/')}/api/runtime/llm-broker/budget-exceeded",
+                json={"task_id": task_id, "dimension": dimension},
+                headers={**_node_auth_headers()},
+                timeout=LLM_BUDGET_NOTIFY_TIMEOUT)
+            if resp.status_code != 200:
+                log.warning(f"llm-proxy budget notify rejected: http={resp.status_code} task={task_id}")
+            return
+        from src.domains.runtime.agents.sandbox.token import revoke_proxy_token
+        revoke_proxy_token(task_id)
+        try:
+            from src.domains.runtime.engine.service import cancel_task
+            cancel_task(task_id)
+        except Exception as e:
+            log.warning(f"llm-proxy budget cancel_task failed task={task_id}: {e}")
+    except Exception as e:
+        log.error(f"llm-proxy budget notify failed task={task_id}: {e}")
+
 
 def _cache_put(task_id: str, value: dict, ticket_fp: str = "") -> None:
     now = time.time()
@@ -612,6 +770,22 @@ async def _stream_upstream(request: Request, domain: str, path: str,
         content = await upstream.aread()
         await upstream.aclose()
         await client.aclose()
+        if upstream.status_code == 418:
+            try:
+                from src.domains.runtime.engine.model_failure import detect_cloudwaf_block
+                from src.kernel.waf_blocked_metrics import record_waf_blocked
+                _waf = detect_cloudwaf_block(
+                    content.decode("utf-8", "replace")[:2000])
+                record_waf_blocked(
+                    418, "llm_proxy", task_id=task_id,
+                    hint=_waf.get("event_id") or "")
+            except Exception as _we:
+                log.debug(f"llm-proxy waf metric skipped: {_we}")
+        _b_ok, _b_dim, _b_new = _budget_add_stream(task_id, len(content))
+        if not _b_ok:
+            if _b_new:
+                await asyncio.to_thread(_notify_task_budget_exceeded, task_id, _b_dim)
+            return _budget_exceeded_response(task_id, _b_dim)
         log.warning(
             f"llm-proxy upstream error: task={task_id} cred={cred or 'unknown'} "
             f"model={model} domain={domain} upstream={upstream.status_code} "
@@ -628,14 +802,40 @@ async def _stream_upstream(request: Request, domain: str, path: str,
     media_type = upstream.headers.get("content-type", "application/octet-stream")
 
     _bytes = 0
+    _stream_iter = upstream.aiter_raw()
+    try:
+        _first_chunk = await _stream_iter.__anext__()
+    except StopAsyncIteration:
+        _first_chunk = None
+    if _first_chunk is not None:
+        _b_ok, _b_dim, _b_new = _budget_add_stream(task_id, len(_first_chunk))
+        if not _b_ok:
+            await upstream.aclose()
+            await client.aclose()
+            if _b_new:
+                await asyncio.to_thread(_notify_task_budget_exceeded, task_id, _b_dim)
+            log.warning(f"llm-proxy stream budget exceeded: task={task_id} "
+                        f"dimension={_b_dim} bytes=0")
+            return _budget_exceeded_response(task_id, _b_dim)
 
     async def _relay():
         nonlocal _bytes
         aborted = 0
         try:
-            async for chunk in upstream.aiter_raw():
-                _bytes += len(chunk)
-                yield chunk
+            if _first_chunk is not None:
+                _bytes += len(_first_chunk)
+                yield _first_chunk
+                async for chunk in _stream_iter:
+                    _b_ok, _b_dim, _b_new = _budget_add_stream(task_id, len(chunk))
+                    if not _b_ok:
+                        aborted = 1
+                        if _b_new:
+                            await asyncio.to_thread(_notify_task_budget_exceeded, task_id, _b_dim)
+                        log.warning(f"llm-proxy stream budget exceeded: task={task_id} "
+                                    f"dimension={_b_dim} bytes={_bytes}")
+                        break
+                    _bytes += len(chunk)
+                    yield chunk
         except (asyncio.CancelledError, GeneratorExit):
             aborted = 1
             raise
@@ -745,6 +945,14 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
                     f"{request.method} /{path}")
         return JSONResponse(status_code=404, content={
             "detail": "endpoint not allowed (LLM inference & model listing only)"})
+
+    _b_ok, _b_dim, _b_new = _budget_admit_request(task_id)
+    if not _b_ok:
+        if _b_new:
+            await asyncio.to_thread(_notify_task_budget_exceeded, task_id, _b_dim)
+        log.warning(f"llm-proxy reject: task={task_id} reason=task_budget_exceeded "
+                    f"dimension={_b_dim}")
+        return _budget_exceeded_response(task_id, _b_dim)
 
     _acq = asyncio.ensure_future(_SEMAPHORE.acquire())
     _done, _pending = await asyncio.wait({_acq}, timeout=0)

@@ -848,6 +848,9 @@
                 {{ t('whitelist.save') }}
               </button>
             </div>
+            <div class="hint" id="signupEffectiveMode" :data-mode="signupEffectiveMode">
+              <b>{{ t('whitelist.current_mode') }}</b> {{ t('whitelist.mode_' + signupEffectiveMode) }}
+            </div>
             <div class="hint">{{ t('whitelist.signup_hint') }}</div>
           </div>
           <div class="card">
@@ -1088,6 +1091,7 @@ import AdminSystemLlm from './AdminSystemLlm.vue'
 import AdminAuthz from './AdminAuthz.vue'
 // 单一 refresh 入口：与 useAdminApi.js 的 401 兜底共用同一份实现（PR #4478 复审）。
 import { refreshAdminToken } from '../composables/useAdminApi.js'
+import { normalizeSignupMode } from '../lib/signup-mode.js'
 // Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
 
 const G = globalThis
@@ -1132,14 +1136,23 @@ watch(sidebarOpen, (open) => {
     G.document.body.classList.toggle('admv-sb-lock', open && sidebarNarrow.value)
   }
 })
+function onAdminSessionExpired() {
+  // 401 after a failed refresh: drop the stale session and render the login card
+  // instead of leaving the previous page in a half-broken state.
+  loggedIn.value = false
+  loginErr.value = ''
+}
+
 onMounted(() => {
   syncSidebarViewport()
   G.addEventListener('keydown', onAdminKeydown)
   G.addEventListener('resize', syncSidebarViewport)
+  G.addEventListener('grape:admin-session-expired', onAdminSessionExpired)
 })
 onUnmounted(() => {
   G.removeEventListener('keydown', onAdminKeydown)
   G.removeEventListener('resize', syncSidebarViewport)
+  G.removeEventListener('grape:admin-session-expired', onAdminSessionExpired)
   if (G.document && G.document.body) G.document.body.classList.remove('admv-sb-lock')
 })
 
@@ -1222,6 +1235,7 @@ const pagerInfo = computed(() => {
 const wl = reactive({ type: 'email', value: '', remark: '' })
 const allowSignup = ref('0')
 const signupWl = ref([])
+const signupEffectiveMode = ref(normalizeSignupMode(G.__SIGNUP_MODE__))
 const loginWlEnabled = ref('0')
 const lw = reactive({ provider: '', username: '', remark: '' })
 const loginWl = ref([])
@@ -2209,6 +2223,7 @@ function loadWhitelist() {
   api('/signup-whitelist')
     .then((d) => {
       signupWl.value = d.whitelist || []
+      if (d.signup_mode) signupEffectiveMode.value = d.signup_mode
     })
     .catch((e) => {
       toast(t('whitelist.load_failed') + ': ' + errMsg(e), false)
@@ -2247,6 +2262,7 @@ function loadAllowSignup() {
   api('/config')
     .then((d) => {
       allowSignup.value = ((d.config || {}).allow_signup || '0') === '1' ? '1' : '0'
+      if (d.signup_mode) signupEffectiveMode.value = d.signup_mode
     })
     .catch(() => {})
 }
@@ -2254,6 +2270,7 @@ function saveAllowSignup() {
   api('/allow-signup', { method: 'PUT', body: { enabled: allowSignup.value === '1' } })
     .then(() => {
       toast(t('whitelist.updated'), true)
+      loadAllowSignup()
     })
     .catch((e) => {
       toast(t('whitelist.update_failed') + ': ' + errMsg(e), false)

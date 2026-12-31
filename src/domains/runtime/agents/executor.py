@@ -4,9 +4,16 @@
 - _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
 - _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值；
 - _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC 负责 atomcode 版本探针的 3s 上限：来源=厂商 CLI 行为+实测（版本探针为本地亚秒级调用，3s 为卡死兜底；超时即回退空版本，不阻断执行）。
+- ENGINE_DIAG_TAIL_CHARS（GRAPE_ENGINE_DIAG_TAIL_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量崩溃现场 stderr/stdout 尾部所需诊断长度分布>；待决策占位（docs/issue-8330/pending-values.md）；
+- ENGINE_DIAG_STDOUT_TAIL_CHARS（GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量崩溃现场 stdout 尾部所需诊断长度分布>；待决策占位；
+- ENGINE_DIAG_TOOL_INPUT_CHARS（GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量最近工具调用输入长度>；待决策占位；
+- ENGINE_DIAG_TOOL_NAME_CHARS（GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量最近工具调用名称长度>；待决策占位；
+- ENGINE_DIAG_ERROR_CHARS（GRAPE_ENGINE_DIAG_ERROR_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需确认诊断展示字段长度约束或测量实际错误文本长度>；待决策占位；
+- GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES：未配置=跳过状态库探测；来源=五源登记：<undecided: 需测量 opencode 状态库大小分布与探测耗时>；待决策占位；
+- GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS：未配置=不传 sqlite timeout（None）；来源=五源登记：<undecided: 需测量各部署盘型下状态库探测时延>；待决策占位。
 """
 from src.kernel.user_ids import has_user_id
-import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid
+import os, subprocess, json, time, signal, contextlib, contextvars, re, shutil, tempfile, threading, uuid, random
 from typing import Any, Generator, AsyncGenerator
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.kernel.config import log
@@ -21,6 +28,18 @@ from src.kernel.prompt_untrusted import (
 )
 from src.kernel.host_identity import engine_host  # Issue #5362 F2：引擎/设备身份唯一入口
 from .base import AgentBackend
+from .failure_info import (
+    ENGINE_ANOMALY_ERROR_CODE,
+    ENGINE_FAILURE_ACTION_FAIL_FAST,
+    ENGINE_FAILURE_ACTION_REDISPATCH,
+    ENGINE_FAILURE_ACTION_RETRY_ONCE,
+    ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+    ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+    ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+    MAX_ENGINES,
+    MAX_MESSAGE,
+    signal_name_for_exit,
+)
 from .npm_global_path import finalize_agent_path
 from .opencode import OpencodeBackend
 from .codearts import CodeArtsBackend
@@ -33,6 +52,7 @@ from .aishell_acp import AishellDshACPBackend
 from .mock_acp import MockACPBackend
 from .codearts_acp import CodeArtsACPBackend
 from .sandbox import env_policy
+from ..engine.finish_reason_terms import FINISH_PROVIDER_EMPTY_RESPONSE
 from ..engine.task_env_file import ENV_FILE_GLOB, ENV_FILE_PREFIX, ENV_FILE_VAR, split_task_env
 from ..engine.child_process_ownership import (
     register_popen,
@@ -44,6 +64,11 @@ from ..engine.session_token_env import (
     audit_credential_file_event,
     ensure_auth_file_shell_shim,
     normalize_session_token_env,
+)
+from ..engine.acp_bootstrap import (
+    preflight_acp_session_token,
+    session_token_format_ok,
+    session_token_preflight_required,
 )
 
 _bwrap_fail_notified = False
@@ -76,7 +101,154 @@ def _note_bwrap_fail_once(message: str) -> None:
     log.warning(message)
 
 
+def _env_int_optional(name: str) -> "int | None":
+    """Optional positive int env: unset/invalid = no explicit measurement value.
+
+    Issue #8330 / PR #5206 B2: pending five-source evidence, see
+    docs/issue-8330/pending-values.md.  Explicit env values override the
+    structural diagnostics bounds; when unset the serialization boundary still
+    applies the existing failure_info.MAX_MESSAGE bound so diagnostics and
+    done payloads stay bounded under the default deployment.
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("invalid %s %r, feature disabled (pending measurement)", name, raw)
+        return None
+    return value if value > 0 else None
+
+
+def _truncate_tail(text: str, limit: "int | None") -> str:
+    if not limit:
+        return text
+    return text[-limit:]
+
+
+def _truncate_head(text: str, limit: "int | None") -> str:
+    if not limit:
+        return text
+    return text[:limit]
+
+
+ENGINE_DIAG_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TAIL_CHARS")
+ENGINE_DIAG_STDOUT_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS")
+ENGINE_DIAG_TOOL_INPUT_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS")
+ENGINE_DIAG_TOOL_NAME_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS")
+ENGINE_DIAG_ERROR_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_ERROR_CHARS")
+
+
+def _engine_diag_limit(configured: "int | None") -> int:
+    """Explicit env override wins; unset falls back to failure_info.MAX_MESSAGE."""
+    return int(configured) if configured else int(MAX_MESSAGE)
+
+
+def _engine_diag_tail_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TAIL_CHARS)
+
+
+def _engine_diag_stdout_tail_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_STDOUT_TAIL_CHARS)
+
+
+def _engine_diag_tool_input_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TOOL_INPUT_CHARS)
+
+
+def _engine_diag_tool_name_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TOOL_NAME_CHARS)
+
+
+def _engine_diag_error_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_ERROR_CHARS)
+
+
+def _diag_max_items() -> int:
+    return max(0, int(MAX_ENGINES))
+
+
+def _bound_diag_text(text, *, limit: int, tail: bool = False) -> str:
+    value = "" if text is None else str(text)
+    limit = max(0, int(limit))
+    if len(value) <= limit:
+        return value
+    return value[-limit:] if tail and limit else value[:limit]
+
+
+def _bound_diag_value(value, key: str = "", depth: int = 0):
+    if depth > 4:
+        return _bound_diag_text(value, limit=MAX_MESSAGE)
+    if isinstance(value, str):
+        if key == "stdout_tail":
+            return _bound_diag_text(
+                value, limit=_engine_diag_stdout_tail_limit(), tail=True)
+        if key == "stderr_tail":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tail_limit(), tail=True)
+        if key == "input":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tool_input_limit())
+        if key == "tool":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tool_name_limit())
+        if key in ("error", "probe_error", "integrity"):
+            return _bound_diag_text(
+                value, limit=_engine_diag_error_limit())
+        return _bound_diag_text(value, limit=MAX_MESSAGE)
+    if isinstance(value, dict):
+        return {k: _bound_diag_value(v, key=str(k), depth=depth + 1)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        limit = _diag_max_items()
+        items = list(value)[-limit:] if limit else []
+        return [_bound_diag_value(v, key=key, depth=depth + 1) for v in items]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _bound_diag_text(value, limit=MAX_MESSAGE)
+
+
+def _bound_diag_record(record):
+    return _bound_diag_value(record, depth=0)
+
+
+def _bound_diagnostics(records) -> list:
+    """Bound diagnostics list length and every field before serialization."""
+    if not isinstance(records, (list, tuple)):
+        return []
+    limit = _diag_max_items()
+    items = list(records)[-limit:] if limit else []
+    return [_bound_diag_value(r, depth=0) for r in items]
+_OPENCODE_STATE_PROBE_MAX_BYTES_ENV = "GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES"
+_OPENCODE_STATE_PROBE_TIMEOUT_ENV = "GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS"
+_ENGINE_PROMPT_PARAM_RE = re.compile(
+    r"(?:^|\n|\s)(?:error:\s*)?(?:unknown|invalid|unrecognized)\s+"
+    r"(?:option|argument|parameter|flag|subcommand)"
+    r"|\busage:\s+\S"
+    r"|missing\s+required\s+(?:argument|option|parameter)"
+    r"|prompt\s+(?:is\s+)?too\s+long"
+    r"|prompt\s+(?:too\s+)?(?:large|exceeds?|max(?:imum)?\s+(?:length|tokens?))",
+    re.I)
+_ENGINE_CRASH_SIGNALS = frozenset({"SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE"})
+
+#: 引擎空输出/零文本异常的日志等级与去重窗口。
+#: 该类异常落 ERROR 以便巡检检索；同键窗口内只发一条，否则同一
+#: worker/引擎/分支/退出码的重复事件会淹没巡检。
 ENGINE_ANOMALY_ERROR_CODE = "ENGINE_EXECUTION_ANOMALY"
+_FRAME_STRUCTURED_KEYS = (
+    "error_kind", "error_class", "upstream_gateway",
+    "upstream_http_status", "upstream_retry_attempts", "upstream_retry_max",
+)
+# B2 数值五源（架构守护 MR !4448 复审，Issue #7179）：
+# 五源注释（pending-values 登记：docs/issue-7179/pending-values.md）：
+#   1. 取值来源：本批 executor.py 新增，非既有配置迁移
+#   2. 上游约束：无——本服务自管
+#   3. 影响面：同键异常告警的聚合窗口=值本身（过大同键反复刷屏，过小巡检
+#      采集不到首例之外的事件）
+#   4. 回退路径：env GRAPE_ENGINE_ANOMALY_DEDUP_SECONDS 可覆盖
+#   5. 定案证据：<undecided: 需要同 worker/引擎/分支/退出码异常复发频率实测
+#      来收敛（过大淹没巡检，过小丢失重复信号）>
 ENGINE_ANOMALY_DEDUP_SECONDS = float(
     os.environ.get("GRAPE_ENGINE_ANOMALY_DEDUP_SECONDS", "300") or 300)
 _engine_anomaly_dedup_lock = threading.Lock()
@@ -114,11 +286,182 @@ def log_engine_anomaly(message: str, *, backend_name: str, exit_code,
     log.error(message)
 
 
+def _opencode_state_probe_max_bytes() -> "int | None":
+    return _env_int_optional(_OPENCODE_STATE_PROBE_MAX_BYTES_ENV)
+
+
+def _opencode_state_probe_timeout() -> "float | None":
+    raw = (os.environ.get(_OPENCODE_STATE_PROBE_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning(f"invalid {_OPENCODE_STATE_PROBE_TIMEOUT_ENV} {raw!r}, "
+                    f"probe timeout disabled (pending measurement)")
+        return None
+    if val <= 0:
+        log.warning(f"{_OPENCODE_STATE_PROBE_TIMEOUT_ENV}={val} must be positive, "
+                    f"probe timeout disabled (pending measurement)")
+        return None
+    return val
+
+
+def _probe_opencode_state_db() -> dict:
+    out: dict = {}
+    max_bytes = _opencode_state_probe_max_bytes()
+    if max_bytes is None:
+        log.debug(
+            "opencode state probe skipped: "
+            f"{_OPENCODE_STATE_PROBE_MAX_BYTES_ENV} unset "
+            "(pending measurement, docs/issue-8330/pending-values.md)")
+        return {"skipped": "unconfigured"}
+    try:
+        from src.domains.runtime.engine import opencode_state_maintenance as _oc
+        db_path = _oc.opencode_db_path()
+        backup_dir = _oc.backup_dir_default()
+    except Exception as e:
+        log.debug(f"opencode state probe path failed: {type(e).__name__}: {e}")
+        return {}
+    try:
+        out["db_exists"] = os.path.isfile(db_path)
+        out["db_bytes"] = int(os.path.getsize(db_path)) if out["db_exists"] else 0
+    except OSError as e:
+        out["db_exists"] = False
+        out["db_bytes"] = 0
+        out["error"] = _truncate_head(f"db probe failed: {e}", _engine_diag_error_limit())
+    try:
+        out["wal_bytes"] = int(os.path.getsize(db_path + "-wal"))
+    except OSError as e:
+        out["wal_bytes"] = 0
+        log.debug(f"opencode state probe wal size failed: {type(e).__name__}: {e}")
+    try:
+        out["backup_exists"] = os.path.isdir(backup_dir)
+    except OSError as e:
+        out["backup_exists"] = False
+        prev = str(out.get("error") or "")
+        out["error"] = _truncate_head(
+            (f"{prev} backup probe failed: {e}").strip(), _engine_diag_error_limit())
+    if out.get("db_exists"):
+        if int(out.get("db_bytes") or 0) > max_bytes:
+            out["integrity"] = "skipped_large"
+        else:
+            try:
+                from urllib.parse import quote
+                import sqlite3
+            except ImportError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+                return out
+            try:
+                timeout_val = _opencode_state_probe_timeout()
+                connect_kwargs = {"uri": True}
+                if timeout_val is not None:
+                    connect_kwargs["timeout"] = timeout_val
+                conn = sqlite3.connect(
+                    f"file:{quote(db_path)}?mode=ro", **connect_kwargs)
+                try:
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                finally:
+                    conn.close()
+                out["integrity"] = "ok"
+            except sqlite3.OperationalError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+            except sqlite3.DatabaseError as e:
+                out["integrity"] = _truncate_head(
+                    f"error: {type(e).__name__}: {e}", _engine_diag_error_limit())
+            except OSError as e:
+                out["probe_error"] = _truncate_head(
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
+    return out
+
+
+def _effective_signal_name(code: int, signal_name: str) -> str:
+    if signal_name:
+        return signal_name
+    if code < 0:
+        return signal_name_for_exit(code)
+    if 128 < code <= 192:
+        return signal_name_for_exit(-(code - 128))
+    return ""
+
+
+def _probe_corrupt(probe: dict) -> bool:
+    return str(probe.get("integrity") or "").strip().lower().startswith("error")
+
+
+def classify_engine_failure(*, exit_code, stderr="", errors="",
+                            parsed_count=0, text_count=0,
+                            state_db_probe=None, signal_name="",
+                            has_output=None) -> dict:
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        code = 0
+    stderr_text = str(stderr or "")
+    errors_text = str(errors or "")
+    probe = state_db_probe if isinstance(state_db_probe, dict) else {}
+    signal_text = _effective_signal_name(code, str(signal_name or ""))
+    model_output = int(parsed_count or 0) >= 1 or int(text_count or 0) > 0
+    if code < 0:
+        if signal_text in _ENGINE_CRASH_SIGNALS:
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "crash_signal"}
+        if not stderr_text.strip() and model_output:
+            return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                    "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                    "reason": "truncated_output"}
+        return {"category": "", "action": "", "reason": ""}
+    if _probe_corrupt(probe):
+        return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                "reason": "state_db_corrupt"}
+    if code > 0:
+        if signal_text in _ENGINE_CRASH_SIGNALS:
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "crash_signal"}
+        if (code == 2 and not model_output
+                and _ENGINE_PROMPT_PARAM_RE.search(f"{stderr_text}\n{errors_text}")):
+            return {"category": ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+                    "action": ENGINE_FAILURE_ACTION_FAIL_FAST,
+                    "reason": "prompt_param_error"}
+        if not stderr_text.strip():
+            if model_output:
+                return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                        "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                        "reason": "truncated_output"}
+            return {"category": ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
+                    "action": ENGINE_FAILURE_ACTION_REDISPATCH,
+                    "reason": "no_output_crash"}
+        return {"category": "", "action": "", "reason": ""}
+    if has_output is not True and int(text_count or 0) == 0:
+        return {"category": ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                "action": ENGINE_FAILURE_ACTION_RETRY_ONCE,
+                "reason": "empty_output"}
+    return {"category": "", "action": "", "reason": ""}
+
+
+def _engine_diag_fields(source, **overrides) -> dict:
+    out = {}
+    if isinstance(source, dict):
+        for key in ("stdout_tail", "stderr_tail", "signal", "state_db_probe",
+                    "recent_tool_call", "engine_failure_category",
+                    "engine_failure_action"):
+            if key in source:
+                out[key] = source.get(key)
+    out.update(overrides)
+    return out
+
+
 def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
                           parsed_count=0, text_count=0, tool_count=0,
-                          stdout_tail: str = "", termination_attr=None,
-                          retry_attempt=None, retry_outcome: str = "",
-                          side_effects: str = "") -> dict:
+                          termination_attr=None, retry_attempt=None,
+                          retry_outcome: str = "", side_effects: str = "",
+                          diagnostics=None) -> dict:
+    diag = diagnostics if isinstance(diagnostics, dict) else {}
     record = {
         "error_code": ENGINE_ANOMALY_ERROR_CODE,
         "message": message,
@@ -128,20 +471,133 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
         "parsed_count": int(parsed_count or 0),
         "text_count": int(text_count or 0),
         "tool_count": int(tool_count or 0),
+        "stdout_tail": _bound_diag_text(
+            str(diag.get("stdout_tail") or ""),
+            limit=_engine_diag_stdout_tail_limit(), tail=True),
+        "stderr_tail": _bound_diag_text(
+            str(diag.get("stderr_tail") or ""),
+            limit=_engine_diag_tail_limit(), tail=True),
+        "signal": str(diag.get("signal") or ""),
     }
-    if stdout_tail:
-        record["stdout_tail"] = str(stdout_tail)[-500:]
     if isinstance(termination_attr, dict) and termination_attr:
         record["termination_signal"] = termination_attr.get("termination_signal") or ""
         record["termination_source"] = termination_attr.get("termination_source") or "unknown"
         record["recoverable"] = bool(termination_attr.get("recoverable"))
+    state_db_probe = diag.get("state_db_probe")
+    if isinstance(state_db_probe, dict) and state_db_probe:
+        record["state_db_probe"] = state_db_probe
+    recent_tool_call = diag.get("recent_tool_call")
+    if isinstance(recent_tool_call, dict) and recent_tool_call:
+        record["recent_tool_call"] = recent_tool_call
+    engine_failure_category = str(diag.get("engine_failure_category") or "")
+    if engine_failure_category:
+        record["engine_failure_category"] = engine_failure_category
+    engine_failure_action = str(diag.get("engine_failure_action") or "")
+    if engine_failure_action:
+        record["engine_failure_action"] = engine_failure_action
     if retry_attempt is not None:
         record["retry_attempt"] = int(retry_attempt)
     if retry_outcome:
         record["retry_outcome"] = retry_outcome
     if side_effects:
         record["side_effects"] = side_effects
+    return _bound_diag_record(record)
+
+
+def _merge_completion_counts(first: dict, retry: dict | None = None) -> tuple[int, int]:
+    retry = retry or {}
+    return (int(first.get("text_count") or 0) + int(retry.get("text_count") or 0),
+            int(first.get("tool_count") or 0) + int(retry.get("tool_count") or 0))
+
+
+def _side_effects_from_counts(text_count: int, tool_count: int) -> str:
+    return "unknown" if (text_count > 0 or tool_count > 0) else "none"
+
+
+def _run_once_passthrough(run_once, session_id: str):
+    run_gen = run_once(session_id)
+    done = None
+    for evt_type, data in run_gen:
+        if evt_type == "done":
+            done = data
+        else:
+            yield (evt_type, data)
+    return done
+
+
+def _record_invalid_retry(target, first, *, backend_name: str, retry_outcome: str,
+                          side_effects: str, retry: dict | None = None,
+                          details: dict | None = None, text_count=None,
+                          tool_count=None, retry_attempt=1) -> dict:
+    if text_count is None:
+        text_count = first.get("text_count") or 0
+    if tool_count is None:
+        tool_count = first.get("tool_count") or 0
+    record = engine_anomaly_record(
+        message=(f"{backend_name} invalid completion (exit=0, empty text)"
+                 f" - auto-retry {retry_outcome}"
+                 + (f", side_effects={side_effects}" if side_effects else "")),
+        backend_name=backend_name, exit_code=first.get("exit_code"),
+        parsed_count=first.get("parsed_count"),
+        text_count=text_count, tool_count=tool_count,
+        diagnostics={"stdout_tail": (first.get("stdout_tail")
+                                     or first.get("text") or "")},
+        retry_attempt=retry_attempt, retry_outcome=retry_outcome,
+        side_effects=side_effects)
+    if retry is not None:
+        record["first_text_count"] = int(first.get("text_count") or 0)
+        record["first_tool_count"] = int(first.get("tool_count") or 0)
+        record["retry_text_count"] = int(retry.get("text_count") or 0)
+        record["retry_tool_count"] = int(retry.get("tool_count") or 0)
+        record["retry_exit_code"] = retry.get("exit_code")
+    if details:
+        record.update(details)
+    target["diagnostics"] = list(target.get("diagnostics") or []) + [record]
     return record
+
+
+def _finalize_atomcode_empty_completion(done: dict, first_invalid: dict, *,
+                                        backend_name: str, label: str,
+                                        retry_done: dict | None,
+                                        retry_outcome: str, side_effects: str,
+                                        text_total: int, tool_total: int) -> None:
+    from src.domains.runtime.engine.provider_check import (
+        extract_upstream_error_details)
+    details = extract_upstream_error_details(
+        " ".join(str(e) for e in (done.get("errors") or []))
+        + " " + (done.get("stderr") or ""))
+    if retry_outcome == "still_failed":
+        done.setdefault("errors", [])
+        log_msg = (f"{label}{backend_name} invalid completion retry failed "
+                   f"(exit={done.get('exit_code')}, side_effects={side_effects})")
+        log_kind = "atomcode_invalid_completion_retry_failed"
+    else:
+        msg = "AtomCode completed without a text response; session preserved"
+        if details:
+            msg += " (" + " ".join(
+                f"{key}={val}" for key, val in sorted(details.items())) + ")"
+        done["exit_code"] = 1
+        done.setdefault("errors", [])
+        if not any("AtomCode completed without a text response" in str(e)
+                   for e in done["errors"]):
+            done["errors"] = list(done["errors"]) + [msg]
+        frame = {"message": msg,
+                 "error_kind": FINISH_PROVIDER_EMPTY_RESPONSE,
+                 "retriable": True}
+        frame.update(details)
+        done.setdefault("error_frames", [])
+        done["error_frames"] = list(done["error_frames"]) + [frame]
+        log_msg = (f"{label}{backend_name} invalid completion still empty after retry, "
+                   f"marking terminal failure (side_effects={side_effects})")
+        log_kind = "atomcode_invalid_completion_result"
+    _record_invalid_retry(
+        done, first_invalid, backend_name=backend_name,
+        retry_outcome=retry_outcome, side_effects=side_effects,
+        retry=retry_done, details=details,
+        text_count=text_total, tool_count=tool_total,
+        retry_attempt=(1 if retry_outcome != "no-retry" else None))
+    log_engine_anomaly(log_msg, backend_name=backend_name,
+                       exit_code=done.get("exit_code"), kind=log_kind)
 
 
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
@@ -1906,9 +2362,16 @@ def _engine_startup_gate(*, label: str, backend_name: str, binary: str,
             session_id=session_id, stderr=detail, stdout_tail=[], argv=[binary])
     except Exception as exc:
         log.debug(f"{label}startup health exit evidence skipped: {exc}")
+    from src.domains.runtime.agents.failure_info import (
+        SESSION_START_SPAWN_FAILED, session_start_failure_entry)
+    _entry = session_start_failure_entry(
+        SESSION_START_SPAWN_FAILED,
+        f"{backend_name} startup health check failed: {detail}")
     return {"exit_code": -1, "text": "", "oc_session_id": session_id,
-            "errors": [f"{backend_name} startup health check failed: {detail}"],
-            "stderr": detail, "error_frames": []}
+            "errors": [_entry["message"]],
+            "stderr": detail, "error_frames": [],
+            "error_code": SESSION_START_SPAWN_FAILED,
+            "diagnostics": [_entry]}
 
 
 def _acp_exit_evidence(done: dict) -> tuple[str, list, dict]:
@@ -1983,6 +2446,8 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     _file_channel = bool(getattr(acp, "task_env_file_channel", False)
                          and callable(getattr(acp, "prepare_env", None)))
     _auth_file_channel = _backend_auth_file_channel(acp)
+    _require_token = session_token_preflight_required(env_extra, event_seq)
+    _strip_ambient_auth_env(env, env_extra, _require_token)
     if _file_channel:
         env_extra, _task_env_items = split_task_env(env_extra)
     if env_extra:
@@ -2044,8 +2509,10 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
-    _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
-                             backend_name=(getattr(backend, "name", "") or ""))
+    # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
+    _auth_contract = _check_auth_env_contract(
+        env, file_channel=_auth_file_channel, label=label,
+        backend_name=(getattr(backend, "name", "") or ""), required=_require_token)
     if _auth_file:
         ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
                                     task_id=str(env.get("GRAPE_TASK_ID") or ""))
@@ -2067,6 +2534,12 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
         return s
 
     try:
+        _gate = _session_preflight_gate(env, _require_token, _auth_contract)
+        if _gate is not None:
+            log.error(f"{label}{getattr(backend, 'name', '') or 'agent'} {_gate['reason']}")
+            yield ("done", _session_preflight_failed_done(
+                session_id, _gate["error_code"], _gate["reason"]))
+            return
         for evt_type, data in acp.stream_execute(
             prompt, cwd, session_id=session_id, env=env,
             max_exec_seconds=max_exec_seconds, agent_label=label,
@@ -2075,6 +2548,13 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 yield ("text", _redact_text(data))
             elif evt_type == "tool_use":
                 if isinstance(data, dict):
+                    _denied, _deny_reason = _runtime_tool_denial(
+                        data, str((env or {}).get("GRAPE_TASK_ID") or session_id or ""), label)
+                    if _denied:
+                        yield ("done", _policy_denied_done(
+                            session_id, f"dangerous command: {_deny_reason}",
+                            COMMAND_BLOCKED_ERROR_CODE))
+                        return
                     data["input"] = _redact_text(json.dumps(data.get("input", {}), ensure_ascii=False, default=str))
                 yield ("tool_use", data)
             elif evt_type == "tool_result":
@@ -2653,6 +3133,45 @@ def _resolve_import_failure_detail(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _apply_pnpm_store_env_contract(env: dict, *, label: str = "",
+                                   backend_name: str = "", event_seq: int = 0) -> dict:
+    """会话可写 pnpm store 注入 + 启动探活（Issue #7600）。
+
+    pnpm 默认存储根是 ``$PNPM_HOME/store``（未设时 ``~/.local/share/pnpm/store``），worker
+    上该挂载只读，`pnpm -r typecheck|test` 首次 mkdir 即 ENOENT 全批失败。任务暂存目录可写
+    且随会话清理，故按 setdefault 语义把 store/home 落到那里：显式 ``env_extra`` 值一律保留。
+    探活不可写 → 结构化告警 + 降级提示（fail-open，不阻断任务）。
+    """
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import (
+            inject_pnpm_store_env, probe_pnpm_store,
+        )
+        from src.domains.runtime.engine.dependency_check import (
+            PNPM_STORE_READONLY_DEGRADE_HINT,
+        )
+    except Exception as exc:  # noqa: BLE001 - 契约模块缺失不阻断任务
+        log.warning(f"{label}runtime env contract: pnpm store contract import failed "
+                    f"(backend={backend_name or '-'}): {exc}")
+        return env
+    try:
+        inject_pnpm_store_env(env)
+    except Exception as exc:  # noqa: BLE001 - 注入失败不阻断任务
+        log.warning(f"{label}runtime env contract: pnpm store inject failed "
+                    f"(backend={backend_name or '-'}): {exc}")
+    try:
+        _probe = probe_pnpm_store(env)
+    except Exception as exc:  # noqa: BLE001 - 探活失败不阻断任务
+        log.warning(f"{label}runtime env contract: pnpm store probe failed "
+                    f"(backend={backend_name or '-'}): {exc}")
+        return env
+    if not _probe.get("readonly"):
+        return env
+    log.warning(f"{label}runtime env contract: pnpm store not writable "
+                f"(seq={event_seq or '-'} store={_probe.get('path') or '?'} "
+                f"reason={_probe.get('reason') or 'read-only'} backend={backend_name or '-'}); "
+                f"task continues fail-open. {PNPM_STORE_READONLY_DEGRADE_HINT}")
+    return env
+
 
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
@@ -2666,7 +3185,9 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     - GRAPE_WORK_BRANCH 缺失/不一致时以场景声明为准补齐并显式告警（Issue #6419，
       见 ``_injected_wb``/``_declared_wb`` 一致性校验；查询故障经 strict=True 上抛）；
     - REPO_FULL_NAME/REPO_OWNER/REPO_NAME 逐变量 setdefault 补齐（derive_repo_identity
-      同源派生，不再以 REPO_OWNER 存在性为整块闸门）。
+      同源派生，不再以 REPO_OWNER 存在性为整块闸门）；
+    - pnpm store/home 按 setdefault 落到会话暂存目录并当场探活可写性（Issue #7600，
+      见 ``_apply_pnpm_store_env_contract``；不属于下方缺失评级集合）。
     - GRAPE_AUTH_READY 不在本函数推导：就绪标记统一由装配入口在凭据就绪后发布
       （``_publish_auth_ready``），避免同一判据多处实现、语义分叉（#6562）。
     任一必需变量仍缺失 → WARNING（只列变量名 + 引擎/agent 标签，不打印值），不阻断；
@@ -2775,6 +3296,8 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     _fill_repo_identity_env(env, repo_key=repo_key, label=label,
                             backend_name=backend_name,
                             converge=not _is_chat_context)
+    _apply_pnpm_store_env_contract(env, label=label, backend_name=backend_name,
+                                   event_seq=event_seq)
     _scope = _runtime_contract_scope(env, event_type, agent_type=_agent_type,
                                      label_kind=_runtime_label_kind(label))
     _missing, _skipped = _grade_contract_vars(env, _scope, _not_applicable,
@@ -2877,6 +3400,10 @@ def _persist_env_visibility(state: dict, backend_name: str = "") -> dict:
                 "verdict": state.get("verdict", "unknown"),
                 "backend": backend_name or "",
                 "at": int(time.time())}
+    if state.get("warning"):
+        reported["warning"] = str(state.get("warning"))
+    if state.get("missing"):
+        reported["missing"] = list(state.get("missing") or [])
     try:
         import re as _re
         base = os.environ.get("GRAPE_WORKER_CONFIG_DIR") or os.path.expanduser("~/.grape")
@@ -2911,10 +3438,33 @@ def _persist_env_visibility(state: dict, backend_name: str = "") -> dict:
     return reported
 
 
+def _strip_ambient_auth_env(env: dict, env_extra: dict | None,
+                            require_token: bool) -> None:
+    if env_extra is not None or require_token:
+        for key in ("GRAPE_SESSION_TOKEN", "GRAPE_AUTH_FILE", "GRAPE_AUTH_READY"):
+            env.pop(key, None)
+
+
 def _check_auth_env_contract(env: dict, *, file_channel: bool = False,
-                             label: str = "", backend_name: str = "") -> dict:
+                             label: str = "", backend_name: str = "",
+                             required: bool = False) -> dict:
+    """认证就绪的对外契约自检。
+
+    - 通道按后端形态判定：file 通道必须有 ``GRAPE_AUTH_FILE``；env 通道必须有
+      ``GRAPE_SESSION_TOKEN`` 且通过统一格式判据；
+    - ``GRAPE_AUTH_READY`` 必须为 ``1``（由唯一发布点 ``_publish_auth_ready`` 保证）；
+    - ``required=True`` 时缺失/无效会携带 ``warning``/``missing`` 并告警，且该结果
+      与 ``_session_preflight_gate`` 共同决定 ACP 会话是否启动。
+
+    返回诊断字典（供指标/探针消费）；不满足时 WARNING（只列变量名与引擎，不打印值）。
+    """
     channel_var = "GRAPE_AUTH_FILE" if file_channel else "GRAPE_SESSION_TOKEN"
-    channel_ok = bool((env.get(channel_var) or "").strip())
+    _channel_raw = str(env.get(channel_var) or "").strip()
+    channel_ok = bool(_channel_raw) if file_channel else session_token_format_ok(_channel_raw)
+    # 本任务到底有没有被签发凭据。父 env 的三样东西都算「签发了」的证据：
+    #   · env 通道：GRAPE_SESSION_TOKEN（dsh 只在子进程里 scrub，父进程仍可见）；
+    #   · file 通道：GRAPE_AUTH_FILE（0600 文件路径）+ GRAPE_AUTH_READY=1。
+    # 判据写成显式三通道，别再依赖「父 env 一定留着 token」这条隐式契约（QA HR-1）。
     ready = (env.get("GRAPE_AUTH_READY") or "").strip() == "1"
     has_credential = bool((env.get("GRAPE_SESSION_TOKEN") or "").strip()) or (
         bool(file_channel) and (bool((env.get("GRAPE_AUTH_FILE") or "").strip()) or ready))
@@ -2927,11 +3477,35 @@ def _check_auth_env_contract(env: dict, *, file_channel: bool = False,
     elif not channel_ok:
         verdict = "fail"
     else:
-        verdict = "unknown"
+        verdict = "unknown"   # 有文件但 READY 未发布 = 发布点异常，不据此隔离整机
+    warning = ""
+    missing_value = ""
+    if not channel_ok:
+        missing_value = channel_var
+        if required or has_credential:
+            if channel_var == "GRAPE_SESSION_TOKEN":
+                warning = ("session_token_invalid" if _channel_raw
+                           else "session_token_missing")
+            else:
+                warning = "auth_file_missing"
+    elif not ready:
+        missing_value = "GRAPE_AUTH_READY"
+        if required or has_credential:
+            warning = "auth_ready_missing"
     state = {"channel": channel_var, "channel_ok": channel_ok, "ready": ready,
              "verdict": verdict}
+    if warning:
+        state["warning"] = warning
+        if warning != "session_token_invalid":
+            state["missing"] = [missing_value]
     state = _persist_env_visibility(state, backend_name)
-    if state.get("verdict") == "ok":
+    if state.get("verdict") == "ok" and not warning:
+        return state
+    if warning:
+        log.warning(f"{label}auth env contract alert (backend={backend_name or '-'}, "
+                    f"channel={channel_var}, channel_ok={channel_ok}, ready={ready}, "
+                    f"missing={missing_value}, warning={warning}, "
+                    f"verdict={state.get('verdict')})")
         return state
     _log = log.warning if state.get("verdict") == "fail" else log.debug
     _log(f"{label}auth env contract not ok (backend={backend_name or '-'}, "
@@ -2990,8 +3564,10 @@ def _publish_auth_ready(env: dict, *, cwd: str = "", file_channel: bool = False,
             ready, reason = False, "file_unusable"
         _channel = "file"
     else:
-        ready = bool((env.get("GRAPE_SESSION_TOKEN") or "").strip())
-        reason, _channel = ("ok" if ready else "no_token"), "env"
+        _token = str(env.get("GRAPE_SESSION_TOKEN") or "").strip()
+        ready = session_token_format_ok(_token)
+        reason = "ok" if ready else ("invalid_token" if _token else "no_token")
+        _channel = "env"
     if ready:
         env["GRAPE_AUTH_READY"] = "1"
     log.debug(f"{label}auth-ready channel={_channel} ready={ready} reason={reason}")
@@ -3118,6 +3694,69 @@ def _policy_denied_done(session_id: str, message: str,
     }
 
 
+def _session_preflight_failed_done(session_id: str, error_code: str, reason: str) -> dict:
+    return {
+        "exit_code": 1,
+        "text": "",
+        "_error": reason,
+        "_error_code": error_code,
+        "error_code": error_code,
+        "errors": [reason],
+        "diagnostics": [{"message": reason, "error_code": error_code, "synthetic": True}],
+        "stderr": "",
+        "oc_session_id": session_id or "",
+    }
+
+
+def _session_preflight_gate(env: dict, required: bool,
+                            auth_contract: dict) -> dict | None:
+    """ACP/会话启动门禁：与 direct 共用 preflight 判官，但不在 worker 侧做查表校验。
+
+    worker 可能运行在独立主机且不持有服务端 session_api_tokens 存储；token 有效期与
+    轮换已由服务端 /env 同步（sync_task_session_token renew_window）保证，worker 只校验
+    注入令牌的格式与认证通道就绪。direct 在本地凭据库可用时额外汇总 verify_session_token。
+    """
+    if not required:
+        return None
+    preflight = preflight_acp_session_token(env)
+    if (preflight.get("ok")
+            and auth_contract.get("channel_ok") and auth_contract.get("ready")):
+        return None
+    code = preflight.get("error_code") or "AUTH_CHANNEL_NOT_READY"
+    reason = preflight.get("reason")
+    if not reason:
+        reason = (f"会话认证通道未就绪（channel_ok={auth_contract.get('channel_ok')}, "
+                  f"ready={auth_contract.get('ready')}），已阻止启动会话")
+    return {"error_code": code, "reason": reason}
+
+
+def _runtime_tool_denial(tool_use: dict, task_id: str, label: str = "") -> tuple[bool, str]:
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        from src.domains.runtime.agents.policy.guard.command_rules import extract_action_context
+        from src.domains.runtime.agents.policy.types import Decision
+        raw = tool_use.get("input") if isinstance(tool_use, dict) else None
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (ValueError, TypeError):
+                raw = {"command": raw}
+        title = (tool_use or {}).get("title", "") if isinstance(tool_use, dict) else ""
+        tool_name = (tool_use or {}).get("tool", "") if isinstance(tool_use, dict) else ""
+        command, paths = extract_action_context(raw, title, tool_name)
+        if not command and not paths:
+            return False, ""
+        result = ensure_policy_manager().check_runtime_action(
+            command, paths=paths, task_id=task_id)
+        if result.decision is Decision.DENY:
+            log.warning(f"{label}runtime tool denied: {result.reason}")
+            return True, result.reason
+        return False, ""
+    except Exception as e:
+        log.error(f"{label}runtime tool policy check failed (fail-closed): {type(e).__name__}")
+        return True, f"policy check failed (fail-closed): {type(e).__name__}"
+
+
 def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                        event_type: str = "", backend_name: str = "",
                        account: str = "", user_id: int = 0,
@@ -3131,6 +3770,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                        _auth_state: dict | None = None,
                        event_seq: int = 0) -> Generator:
     label = f"{agent_label} " if agent_label else ""
+    _exec_started = time.monotonic()
     try:
         from src.domains.runtime.agents.policy import ensure_policy_manager
         from src.domains.runtime.agents.policy.types import InputDecision
@@ -3181,6 +3821,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     _task_env_items: dict = {}
     if _file_channel:
         env_extra, _task_env_items = split_task_env(env_extra)
+    _require_token = session_token_preflight_required(env_extra, event_seq)
+    _strip_ambient_auth_env(env, env_extra, _require_token)
     if env_extra:
         env.update(env_extra)
     if _file_channel:
@@ -3249,8 +3891,16 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
-    _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
-                             backend_name=(getattr(backend, "name", "") or ""))
+    # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
+    _auth_contract = _check_auth_env_contract(
+        env, file_channel=_auth_file_channel, label=label,
+        backend_name=(getattr(backend, "name", "") or ""), required=_require_token)
+    _gate = _session_preflight_gate(env, _require_token, _auth_contract)
+    if _gate is not None:
+        log.error(f"{label}{getattr(backend, 'name', '') or 'agent'} {_gate['reason']}")
+        yield ("done", _session_preflight_failed_done(
+            session_id, _gate["error_code"], _gate["reason"]))
+        return
 
     _guard_path = _attach_session_tmpdir_guard(env, cwd, label)
     if _guard_path and _auth_state is not None:
@@ -3269,9 +3919,15 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     agent_cmd = find_cli(backend.binary)
     if not agent_cmd:
         log.error(f"{label}{backend.name} CLI not found in PATH")
+        from src.domains.runtime.agents.failure_info import (
+            SESSION_START_SPAWN_FAILED, session_start_failure_entry)
+        _not_found_msg = f"{backend.name} not found"
         yield ("done", {
             "exit_code": -1, "text": "", "oc_session_id": session_id,
-            "errors": [f"{backend.name} not found"], "stderr": ""
+            "errors": [_not_found_msg], "stderr": "",
+            "error_code": SESSION_START_SPAWN_FAILED,
+            "diagnostics": [session_start_failure_entry(
+                SESSION_START_SPAWN_FAILED, _not_found_msg)],
         })
         return
     if is_shell_wrapper(agent_cmd):
@@ -3305,14 +3961,22 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         except Exception as _eee_e:
             log.debug(f"{label}engine exit evidence skipped: {_eee_e}")
 
-    def _run_once(use_session_id: str, attempt: int = 1):
+    def _run_once(use_session_id: str, attempt: int = 1, timeout=None):
+        _max_exec = max_exec_seconds
+        if timeout is not None:
+            try:
+                _lim = float(timeout)
+                _max_exec = (_lim if not _max_exec
+                             else min(float(_max_exec), _lim))
+            except (TypeError, ValueError):
+                pass
         _prepare = getattr(backend, "prepare_prompt", None)
         if _prepare is None:
             with contextlib.nullcontext(prompt) as invocation_prompt:
-                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, attempt=attempt)
+                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=_max_exec, prompt=prompt, attempt=attempt)
         else:
             with _prepare(prompt, cwd) as invocation_prompt:
-                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, attempt=attempt)
+                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=_max_exec, prompt=prompt, attempt=attempt)
 
 
     run_gen = _run_once(session_id)
@@ -3369,7 +4033,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 parsed_count=_first_session_run.get("parsed_count"),
                 text_count=_first_session_run.get("text_count"),
                 tool_count=_first_session_run.get("tool_count"),
-                stdout_tail=_first_session_run.get("stdout_tail", ""),
+                diagnostics=_engine_diag_fields(_first_session_run),
                 retry_attempt=1, retry_outcome=_session_outcome)
             done.setdefault("diagnostics", [])
             done["diagnostics"] = list(done["diagnostics"]) + [_session_rec]
@@ -3379,6 +4043,23 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 backend_name=backend.name, exit_code=done.get("exit_code"),
                 kind="session_retry_result")
 
+    _waf_handled = False
+    if _done_cloudwaf_block(done).get("blocked"):
+        _waf_handled = True
+        log.warning(f"{label}{backend.name} CloudWAF 418 blocked LLM response, "
+                    f"retrying in-process with session preserved")
+        _waf_budget = min(
+            _CLOUDWAF_RETRY_BUDGET_SECONDS,
+            max(0.0, float(max_exec_seconds or 0)
+                - (time.monotonic() - _exec_started)))
+        for _we, _wd in _retry_cloudwaf_once_inprocess(
+                lambda _sid, timeout=None: _run_once(_sid, timeout=timeout),
+                done, session_id, label=label, budget_seconds=_waf_budget):
+            if _we == "done":
+                done = _wd
+            else:
+                yield (_we, _wd)
+
     # ── Issue #5362：零输出瞬退受控重试（最多 1 次）──
     # 仅当「非零退出 + parsed_count==0 + stderr 空 + 耗时 <60s」时重试；有真实
     # stderr/长耗时/有帧无终态一律不重试，避免对真实错误做无效重试。
@@ -3386,6 +4067,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
     # 不重复调度；只追加 attempt 标记，usage/task_messages 由各轮自身事件流驱动。
     _zero_output_transient = (
         backend.name == "atomcode"
+        and not _waf_handled
         and done.get("error_code") == "ENGINE_EXITED_NO_OUTPUT"
         and done.get("exit_code", 0) != 0
         and (done.get("parsed_count") or 0) == 0
@@ -3422,10 +4104,14 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
     _abrupt_exit = (
         backend.name != "atomcode"
+        and not _waf_handled
         and done.get("exit_code", 0) != 0
         and not (done.get("stderr") or "").strip()
         and (done.get("parsed_count") or 0) >= 1
         and not session_missing
+        and str(done.get("engine_failure_category") or "") not in (
+            ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+            ENGINE_FAILURE_CATEGORY_ENGINE_CRASH)
     )
     if _abrupt_exit:
         _first_run = done
@@ -3455,7 +4141,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 parsed_count=_first_run.get("parsed_count"),
                 text_count=_first_run.get("text_count"),
                 tool_count=_first_run.get("tool_count"),
-                stdout_tail=_first_run.get("stdout_tail", ""),
+                diagnostics=_engine_diag_fields(
+                    _first_run,
+                    engine_failure_category=_first_run.get(
+                        "engine_failure_category", ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY),
+                    engine_failure_action=_first_run.get(
+                        "engine_failure_action", ENGINE_FAILURE_ACTION_RETRY_ONCE)),
                 termination_attr=_first_run.get("termination_attribution"),
                 retry_attempt=1, retry_outcome=_retry_outcome)
             done.setdefault("diagnostics", [])
@@ -3475,8 +4166,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 kind="abrupt_retry_result")
 
     if (model_retry_max > 0 and not session_missing and not _abrupt_exit
+            and not _waf_handled
             and done.get("exit_code", 0) != 0
-            and not (done.get("text") or "").strip()):
+            and not (done.get("text") or "").strip()
+            and str(done.get("engine_failure_category") or "")
+            != ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR):
         try:
             from src.domains.runtime.engine.model_failure import (
                 RETRYABLE_CATEGORIES, classify_model_failure, log_failure)
@@ -3516,6 +4210,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     done["errors"] = list(done.get("errors") or []) + [
                         f"recovered after transient model retry {_ra}/{model_retry_max}"]
                     break
+                if str(done.get("engine_failure_category") or "") == \
+                        ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR:
+                    break
                 try:
                     _mf_retry = classify_model_failure(
                         " ".join(done.get("errors") or []) + " " + (done.get("stderr") or ""),
@@ -3533,30 +4230,60 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
     _invalid_done = _is_invalid_completion(done)
 
-    def _record_invalid_retry(target, first, *, retry_outcome, side_effects):
-        record = engine_anomaly_record(
-            message=(f"{backend.name} invalid completion (exit=0, empty text) - "
-                     f"auto-retry {retry_outcome}"
-                     + (f", side_effects={side_effects}" if side_effects else "")),
-            backend_name=backend.name, exit_code=first.get("exit_code"),
-            parsed_count=first.get("parsed_count"),
-            text_count=first.get("text_count"),
-            tool_count=first.get("tool_count"),
-            stdout_tail=first.get("stdout_tail") or first.get("text") or "",
-            retry_attempt=1, retry_outcome=retry_outcome,
-            side_effects=side_effects)
-        target.setdefault("diagnostics", [])
-        target["diagnostics"] = list(target["diagnostics"]) + [record]
-
-    if _invalid_done and not session_missing:
-        if backend.name == "atomcode":
-            done["exit_code"] = 1
-            done.setdefault("errors", []).append("AtomCode completed without a text response; session preserved")
-            _record_engine_exit_for(done)
-            yield ("done", done)
-            return
+    if _invalid_done and not session_missing and not _waf_handled:
         _tc = done.get("text_count") or 0
         _kc = done.get("tool_count") or 0
+        if backend.name == "atomcode":
+            _first_invalid = done
+            _retry_outcome = "no-retry"
+            _retry_done = None
+            _text_total = _tc
+            _tool_total = _kc
+            _side_effects = _side_effects_from_counts(_text_total, _tool_total)
+            _recovered = False
+            if _tc == 0 and _kc == 0:
+                log_engine_anomaly(
+                    f"{label}{backend.name} invalid completion: exit=0 with 0 text/0 tool, "
+                    f"retrying once with session preserved",
+                    backend_name=backend.name, exit_code=0,
+                    kind="atomcode_invalid_completion_retry")
+                _retry_session = done.get("oc_session_id") or session_id
+                _retry_outcome = "error"
+                _side_effects = "unknown"
+                _retry_done = yield from _run_once_passthrough(
+                    _run_once, _retry_session)
+                if _retry_done is not None:
+                    _still_invalid = _is_invalid_completion(_retry_done)
+                    _retry_failed = _retry_done.get("exit_code", 0) != 0
+                    _recovered = (not _still_invalid) and not _retry_failed
+                    _retry_outcome = ("recovered" if _recovered
+                                      else ("still_invalid" if _still_invalid
+                                            else "still_failed"))
+                    _text_total, _tool_total = _merge_completion_counts(
+                        _first_invalid, _retry_done)
+                    _side_effects = _side_effects_from_counts(
+                        _text_total, _tool_total)
+                    done = _retry_done
+            if _recovered:
+                _record_invalid_retry(
+                    done, _first_invalid, backend_name=backend.name,
+                    retry_outcome=_retry_outcome,
+                    side_effects=_side_effects,
+                    retry=_retry_done,
+                    text_count=_text_total, tool_count=_tool_total)
+                done.setdefault("errors", [])
+                done["errors"] = list(done["errors"]) + [
+                    "recovered after AtomCode empty completion auto-retry "
+                    "(session preserved)"]
+                yield ("done", done)
+                return
+            _finalize_atomcode_empty_completion(
+                done, _first_invalid, backend_name=backend.name, label=label,
+                retry_done=_retry_done, retry_outcome=_retry_outcome,
+                side_effects=_side_effects, text_total=_text_total,
+                tool_total=_tool_total)
+            yield ("done", done)
+            return
         _first_invalid = done
         if _tc == 0:
             _side_effects = "unknown" if _kc > 0 else "none"
@@ -3575,6 +4302,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 _still_invalid = _is_invalid_completion(done3)
                 _outcome = "still_invalid" if _still_invalid else "recovered"
                 _record_invalid_retry(done3, _first_invalid,
+                                      backend_name=backend.name,
                                       retry_outcome=_outcome,
                                       side_effects=_side_effects)
                 if _still_invalid:
@@ -3582,6 +4310,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         "invalid completion: engine exited 0 with empty output after "
                         "one auto-retry (model stream anomaly)")
                     done3["exit_code"] = 1
+                    done3["engine_failure_category"] = ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY
+                    done3["engine_failure_action"] = ENGINE_FAILURE_ACTION_RETRY_ONCE
                     log_engine_anomaly(
                         f"{label}{backend.name} invalid completion retry still empty, "
                         f"marking terminal failure (side_effects={_side_effects})",
@@ -3597,7 +4327,10 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                          f"after {_tc} text/{_kc} tool events, no auto-retry"),
                 backend_name=backend.name, exit_code=0,
                 parsed_count=done.get("parsed_count"), text_count=_tc, tool_count=_kc,
-                stdout_tail=done.get("stdout_tail") or "",
+                diagnostics=_engine_diag_fields(
+                    done,
+                    engine_failure_category=ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
+                    engine_failure_action=ENGINE_FAILURE_ACTION_RETRY_ONCE),
                 retry_outcome="no-retry")
             done.setdefault("diagnostics", [])
             done["diagnostics"] = list(done["diagnostics"]) + [record]
@@ -3635,6 +4368,7 @@ _EXEC_CONTEXT_ANNOTATIONS = dict(
     label=str,
     new_session_id=str,
     prompt=str,
+    _recent_tool_call=object,
     step_count=int,
     use_session_id=str,
 )
@@ -3663,6 +4397,7 @@ class ExecutionContext:
         "_last_output",
         "_last_reasoning",
         "_last_tool_call",
+        "_recent_tool_call",
         "_line_queue",
         "_line_queue_lock",
         "_log_tail",
@@ -3686,6 +4421,7 @@ class ExecutionContext:
         "_rg_surv",
         "_run_started_at",
         "_sbx_on",
+        "_sbx_guard",
         "_serve_env",
         "_serve_port",
         "_serve_proc",
@@ -3794,16 +4530,53 @@ def _run_once_env(ctx):
 
     
 
+def _make_bwrap_guard(ctx):
+    task_id = str((getattr(ctx, "env", None) or {}).get("GRAPE_TASK_ID") or "").strip()
+    if not task_id:
+        return None
+    try:
+        from src.domains.runtime.agents.sandbox.backends.bwrap import BwrapSandbox
+        from src.domains.runtime.agents.sandbox.alert import AlertEngine
+        from src.domains.runtime.agents.sandbox.isolation.network import NullNetworkIsolation
+        from src.domains.runtime.agents.sandbox.isolation.resource import NullResourceLimiter
+        from src.domains.runtime.agents.sandbox.isolation.seccomp import NullSeccompProgram
+        guard = BwrapSandbox(
+            cwd=ctx.cwd, exec_backend=ctx.backend.name, task_id=task_id,
+            network=NullNetworkIsolation(), limiter=NullResourceLimiter(),
+            seccomp=NullSeccompProgram(), alert_engine=AlertEngine(),
+            engine_type="")
+        guard.__enter__()
+        return guard
+    except Exception as e:
+        log.warning(f"{ctx.label}bwrap process guard init failed: {e}")
+        return None
+
+
+def _release_sbx_guard(ctx):
+    guard = getattr(ctx, "_sbx_guard", None)
+    if guard is None:
+        return
+    ctx._sbx_guard = None
+    try:
+        guard._unregister_security_breaker()
+    except Exception as e:
+        log.debug(f"{ctx.label}bwrap process guard release failed: {e}")
+
+
 def _run_once_start(ctx):
     yield from ()
     _rg_surv = ctx._rg_surv
     _sbx_on = ctx._sbx_on
     build_bwrap_cmd = ctx.build_bwrap_cmd
     ctx._cmd = [ctx.agent_cmd] + ctx.args
+    _release_sbx_guard(ctx)
     try:
-        from src.kernel.config import GRAPE_AGENT_SANDBOX as _sbx_on
-    except Exception:
-        _sbx_on = False
+        from src.domains.runtime.agents.sandbox import sandbox_enabled
+        _sbx_on = sandbox_enabled(ctx.backend.name)
+    except Exception as _sbx_e:
+        log.warning(f"{ctx.label}{ctx.backend.name} sandbox criterion import "
+                    f"failed, fail-closed to sandbox-on: {_sbx_e}")
+        _sbx_on = True
     if _sbx_on:
         try:
             from src.domains.runtime.agents.sandbox import build_bwrap_cmd
@@ -3813,17 +4586,25 @@ def _run_once_start(ctx):
                     ctx._wrap = ctx._wrap[:-1] + ["--ro-bind", ctx.invocation_prompt, ctx.invocation_prompt, "--"]
                 ctx._cmd = ctx._wrap + ctx._cmd
                 log.info(f"{ctx.label}{ctx.backend.name} sandboxed via bwrap (cwd={ctx.cwd})")
+                ctx._sbx_guard = _make_bwrap_guard(ctx)
         except Exception as _bw_e:
             _note_bwrap_fail_once(
                 f"{ctx.label}{ctx.backend.name} bwrap wrap failed, running unsandboxed: {_bw_e}")
 
     ctx._proc_env = env_policy.build_agent_env(ctx._serve_env)
 
-    ctx.proc = spawn_popen(
-        ctx._cmd,
-        stdin=ctx.stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        cwd=ctx.cwd, env=ctx._proc_env, bufsize=0, **ctx._popen_kwargs
-    )
+    if ctx._sbx_guard is not None:
+        ctx.proc = ctx._sbx_guard.spawn(
+            ctx._cmd,
+            stdin=ctx.stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=ctx.cwd, env=ctx._proc_env, bufsize=0, **ctx._popen_kwargs
+        )
+    else:
+        ctx.proc = spawn_popen(
+            ctx._cmd,
+            stdin=ctx.stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=ctx.cwd, env=ctx._proc_env, bufsize=0, **ctx._popen_kwargs
+        )
     _track_proc(ctx.proc, backend=ctx.backend.name, cwd=ctx.cwd)
     try:
         from src.domains.runtime.engine import repogit as _rg_surv
@@ -3853,8 +4634,10 @@ def _run_once_stream(ctx):
         if isinstance(entry, dict):
             text = _redact(str(entry.get("message") or ""), ctx._tokens)
             ctx.frame: dict = {"message": text}
-            if entry.get("error_kind"):
-                ctx.frame["error_kind"] = str(entry["error_kind"])
+            for _key in _FRAME_STRUCTURED_KEYS:
+                _val = entry.get(_key)
+                if _val is not None and str(_val).strip():
+                    ctx.frame[_key] = _val
             if entry.get("retriable"):
                 ctx.frame["retriable"] = True
         else:
@@ -3865,7 +4648,7 @@ def _run_once_stream(ctx):
             if not isinstance(ctx.frame, dict):
                 ctx.frame = {"message": ctx.frame}
             ctx.frame["synthetic"] = True
-            ctx.diagnostics.append(ctx.frame)
+            ctx.diagnostics.append(_bound_diag_record(ctx.frame))
         else:
             ctx.error_frames.append(ctx.frame)
     ctx._terminal_seen = False
@@ -3886,6 +4669,7 @@ def _run_once_stream(ctx):
     except Exception:
         ctx._oom_kill_baseline = None
     ctx._last_tool_call = None
+    ctx._recent_tool_call = None
     ctx._last_reasoning = None
     _reader_total = 0
     ctx._text_count = 0
@@ -3894,22 +4678,18 @@ def _run_once_stream(ctx):
         from src.domains.runtime.engine import timeout_policy as _tp
         ctx._policy = _tp.resolve_policy_for_injection(task=None, task_env=ctx.env)
         ctx._policy_silent = float(ctx._policy["silent_window"])
-        ctx._explicit_silent = ctx.env.get("AGENT_SILENT_WINDOW") or os.environ.get(
-            "AGENT_SILENT_WINDOW")
-        if ctx._explicit_silent:
-            ctx._silent_window = float(ctx._explicit_silent)
-        else:
-            ctx._silent_window = min(ctx._policy_silent, float(ctx.max_exec_seconds))
+        # Issue #6094 F3：窗口/tier 解析与云沙箱分支同源（_resolve_cloud_silent_window
+        # 单一实现，显式值经 _positive_float 归一）；心跳派生在调用侧单独处理。
+        ctx._silent_window, ctx._timeout_tier = _resolve_cloud_silent_window(
+            ctx.env, ctx.max_exec_seconds)
         ctx._heartbeat_interval = _tp.derive_heartbeat_interval(
             ctx._silent_window, ctx.env.get("RUNTIME_HEARTBEAT_INTERVAL")
             or os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
-        ctx._timeout_tier = str(ctx._policy.get("tier") or "standard")
     except Exception:
         _tp = None
-        ctx._silent_window = float(ctx.env.get("AGENT_SILENT_WINDOW",
-            os.environ.get("AGENT_SILENT_WINDOW", str(min(600, ctx.max_exec_seconds)))))
+        ctx._silent_window, ctx._timeout_tier = _resolve_cloud_silent_window(
+            ctx.env, ctx.max_exec_seconds)
         ctx._heartbeat_interval = 0.0
-        ctx._timeout_tier = "standard"
     ctx._heartbeat_enabled = ctx._heartbeat_interval >= 1.0
     ctx._last_heartbeat = time.monotonic()
     ctx._silent_extend_total = 0.0
@@ -4019,9 +4799,34 @@ def _run_once_stream_2(ctx):
                 elif ctx.et == "tool_use":
                     ctx._tool_count += 1
                     ctx._last_tool_call = time.monotonic()
+                    _tool_event = {
+                        "tool": ctx.parsed.get("tool", ""),
+                        "input": ctx.parsed.get("input", {}),
+                    }
+                    _denied, _deny_reason = _runtime_tool_denial(
+                        _tool_event,
+                        str((ctx.env or {}).get("GRAPE_TASK_ID") or ctx.new_session_id or ""),
+                        f"{ctx.label}{ctx.backend.name} ")
+                    if _denied:
+                        _safe_terminate(ctx.proc, f"{ctx.label}{ctx.backend.name}")
+                        _release_sbx_guard(ctx)
+                        yield ("done", _policy_denied_done(
+                            ctx.new_session_id, f"dangerous command: {_deny_reason}",
+                            COMMAND_BLOCKED_ERROR_CODE))
+                        return
+                    _tool_input = _redact(
+                        json.dumps(ctx.parsed.get("input", {}), ensure_ascii=False,
+                                   default=str),
+                        ctx._tokens)
+                    ctx._recent_tool_call = {
+                        "tool": _truncate_head(str(ctx.parsed.get("tool") or ""),
+                                               _engine_diag_tool_name_limit()),
+                        "input": _truncate_head(_tool_input,
+                                                _engine_diag_tool_input_limit()),
+                    }
                     yield ("tool_use", {
                         "tool": ctx.parsed.get("tool", ""),
-                        "input": _redact(json.dumps(ctx.parsed.get("input", {}), ensure_ascii=False, default=str), ctx._tokens),
+                        "input": _tool_input,
                     })
                 elif ctx.et == "step_finish":
                     if ctx.backend.name == "atomcode" and ctx.parsed.get("usage"):
@@ -4085,10 +4890,15 @@ def _run_once_stream_2(ctx):
                     ctx._silence_reason = ("silence_extend_cap_exhausted"
                                        if ctx._cap_exhausted else "no_output")
                 if ctx._can_extend:
-                    ctx._silent_extend_total += ctx.elapsed_silent
+                    _remaining_extend = max(
+                        0.0, ctx._silent_extend_cap - ctx._silent_extend_total)
+                    _extend_granted = min(ctx.elapsed_silent, _remaining_extend)
+                    ctx._silent_extend_total += _extend_granted
+                    _extend_carry = max(0.0, ctx.elapsed_silent - _extend_granted)
+                    ctx._last_output = ctx._now - _extend_carry
                     log.info(f"{ctx.label}{ctx.backend.name} silent {ctx.elapsed_silent:.0f}s but process alive, "
-                             f"extending window (long cmd/reasoning, total_extend={ctx._silent_extend_total:.0f}s)")
-                    ctx._last_output = ctx._now
+                             f"extending window (granted={_extend_granted:.0f}s, "
+                             f"total_extend={ctx._silent_extend_total:.0f}s)")
                     time.sleep(0.1)
                     continue
                 log.warning(f"{ctx.label}{ctx.backend.name} no output for {ctx._silent_window:.0f}s"
@@ -4169,9 +4979,10 @@ def _run_once_stream_2(ctx):
                     "oc_session_id": ctx.new_session_id,
                     "errors": ctx.error_events + ([ctx._timeout_txt] if ctx._timeout_txt else []),
                     "error_frames": list(ctx.error_frames),
-                    "diagnostics": list(ctx.diagnostics) + (
-                        [{"message": ctx._timeout_txt, "synthetic": True}]
-                        if ctx._timeout_txt else []),
+                    "diagnostics": _bound_diagnostics(
+                        list(ctx.diagnostics) + (
+                            [{"message": ctx._timeout_txt, "synthetic": True}]
+                            if ctx._timeout_txt else [])),
                     "stderr": _redact(ctx._stderr_tail.text(), ctx._tokens),
                     "backend": ctx.backend.name, "parsed_count": ctx._parsed_count,
                     "text_count": ctx._text_count, "tool_count": ctx._tool_count,
@@ -4180,6 +4991,7 @@ def _run_once_stream_2(ctx):
                     "timeout_tier": ctx._timeout_tier,
                 })
                 _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
+                _release_sbx_guard(ctx)
                 if ctx._serve_proc and ctx._serve_proc.poll() is None:
                     try:
                         if hasattr(os, "getpgid"):
@@ -4213,6 +5025,119 @@ def _run_once_stream_2(ctx):
     ctx._tp = _tp
     ctx.timeout_error_text = timeout_error_text
 
+
+def _executor_obs_span(name: str, attrs: dict | None = None):
+    """A13: trace span; worker closure may lack otel -> no-op, never block."""
+    try:
+        from src.kernel.otel import feature_span
+    except ImportError as _e:
+        log.debug("executor otel span unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_span(name, attrs)
+
+
+def _executor_obs_profile(labels: dict):
+    """A13: profile tags; profiling unavailable -> no-op, never block."""
+    try:
+        from src.kernel.profiling import feature_profile
+    except ImportError as _e:
+        log.debug("executor profile unavailable: %s", type(_e).__name__)
+        return contextlib.nullcontext()
+    return feature_profile(labels)
+
+
+def _record_engine_failure_classified(category: str, action: str,
+                                      reason: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import (
+            record_engine_failure_classified,
+        )
+    except ImportError as _e:
+        log.debug("engine failure metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_failure_classified(category, action, reason)
+
+
+def _record_engine_anomaly_metric(backend: str, kind: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_engine_anomaly
+    except ImportError as _e:
+        log.debug("engine anomaly metrics unavailable: %s", type(_e).__name__)
+        return
+    record_engine_anomaly(backend, kind)
+
+
+def _collect_engine_exit_diagnostics(ctx) -> dict:
+    backend_name = str(ctx.backend.name or "")
+    attrs = {"feature": "executor",
+             "operation": "engine_failure_diagnostics",
+             "backend": backend_name}
+    with _executor_obs_span("executor.engine_failure_diagnostics", attrs), \
+            _executor_obs_profile({"feature": "executor",
+                                   "operation": "engine_failure_diagnostics",
+                                   "backend": backend_name}):
+        out = _collect_engine_exit_diagnostics_impl(ctx)
+        _record_engine_failure_classified(
+            str(out.get("engine_failure_category") or ""),
+            str(out.get("engine_failure_action") or ""),
+            str(out.get("engine_failure_reason") or ""))
+        return out
+
+
+def _collect_engine_exit_diagnostics_impl(ctx) -> dict:
+    signal_name = ""
+    if isinstance(ctx._termination_attr, dict):
+        signal_name = str(ctx._termination_attr.get("termination_signal") or "")
+    if not signal_name:
+        signal_name = signal_name_for_exit(ctx._exit_code)
+    state_db_probe = (_probe_opencode_state_db()
+                      if ctx.backend.name == "opencode" else {})
+    tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
+    err_text = " ".join(str(e) for e in (ctx._final_errors or []))
+    cls = classify_engine_failure(
+        exit_code=ctx._exit_code, stderr=ctx.stderr_output,
+        errors=err_text, parsed_count=ctx._parsed_count,
+        text_count=ctx._text_count, state_db_probe=state_db_probe,
+        signal_name=signal_name)
+    return {
+        "stdout_tail": _bound_diag_text(tail_text,
+                                        limit=_engine_diag_stdout_tail_limit(),
+                                        tail=True),
+        "stderr_tail": _bound_diag_text(
+            _redact(ctx.stderr_output, ctx._tokens),
+            limit=_engine_diag_tail_limit(), tail=True),
+        "signal": signal_name,
+        "state_db_probe": state_db_probe,
+        "recent_tool_call": (ctx._recent_tool_call
+                             if isinstance(ctx._recent_tool_call, dict) else None),
+        "engine_failure_category": str(cls.get("category") or ""),
+        "engine_failure_action": str(cls.get("action") or ""),
+        "engine_failure_reason": str(cls.get("reason") or ""),
+    }
+
+
+def _append_engine_anomaly(ctx, meta: dict, *, message: str, kind: str) -> None:
+    backend_name = str(ctx.backend.name or "")
+    attrs = {"feature": "executor", "operation": "engine_anomaly",
+             "backend": backend_name, "kind": str(kind or "")}
+    with _executor_obs_span("executor.engine_anomaly", attrs), \
+            _executor_obs_profile({"feature": "executor",
+                                   "operation": "engine_anomaly",
+                                   "backend": backend_name}):
+        ctx.diagnostics.append(engine_anomaly_record(
+            message=message,
+            backend_name=ctx.backend.name, exit_code=ctx._exit_code,
+            parsed_count=ctx._parsed_count, text_count=ctx._text_count,
+            tool_count=ctx._tool_count,
+            termination_attr=ctx._termination_attr,
+            diagnostics=meta,
+            retry_outcome="no-retry"))
+        log_engine_anomaly(
+            f"{ctx.label}{ctx.backend.name} {message}",
+            backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind=kind)
+        _record_engine_anomaly_metric(backend_name, str(kind or ""))
+
+
 def _run_once_terminal(ctx):
     yield from ()
     _diag = ctx._diag
@@ -4230,6 +5155,7 @@ def _run_once_terminal(ctx):
         ctx._reader_thread.join(timeout=5)
         ctx._stderr_thread.join(timeout=2)
         _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
+        _release_sbx_guard(ctx)
         if ctx._serve_proc and ctx._serve_proc.poll() is None:
             try:
                 os.killpg(os.getpgid(ctx._serve_proc.pid), signal.SIGTERM)
@@ -4320,7 +5246,19 @@ def _run_once_terminal(ctx):
 
     def _diag(text: str) -> None:
         ctx._final_errors.append(text)
-        ctx.diagnostics.append({"message": text, "synthetic": True})
+        ctx.diagnostics.append(_bound_diag_record(
+            {"message": text, "synthetic": True}))
+
+    _engine_diag_meta: dict = {
+        "stdout_tail": "",
+        "stderr_tail": "",
+        "signal": "",
+        "state_db_probe": {},
+        "recent_tool_call": (ctx._recent_tool_call
+                             if isinstance(ctx._recent_tool_call, dict) else None),
+        "engine_failure_category": "",
+        "engine_failure_action": "",
+    }
 
     if ctx.backend.name == "atomcode":
         if not ctx._terminal_seen:
@@ -4344,28 +5282,35 @@ def _run_once_terminal(ctx):
                         f"total={_oom_ev['oom_kill_total']})")
                 else:
                     _diag("killed by SIGKILL")
+            _engine_diag_meta.update(_bound_diag_record(
+                _collect_engine_exit_diagnostics(ctx)))
+            _diag_cat = str(_engine_diag_meta.get("engine_failure_category") or "")
+            _diag_act = str(_engine_diag_meta.get("engine_failure_action") or "")
+            _tail_text = str(_engine_diag_meta.get("stdout_tail") or "")
             if not ctx.stderr_output.strip():
-                _tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
                 if ctx._log_tail:
                     _diag(
                         "agent_logs tail (last 50 lines/4KB):\n" + _tail_text)
-                ctx.diagnostics.append(engine_anomaly_record(
-                    message=(f"{ctx.backend.name} exited rc={ctx._exit_code} with empty stderr "
-                             f"(no engine last words)"),
-                    backend_name=ctx.backend.name, exit_code=ctx._exit_code,
-                    parsed_count=ctx._parsed_count, text_count=ctx._text_count,
-                    tool_count=ctx._tool_count, stdout_tail=_tail_text,
-                    termination_attr=ctx._termination_attr,
-                    retry_outcome="no-retry"))
-                log_engine_anomaly(
-                    f"{ctx.label}{ctx.backend.name} abnormal exit={ctx._exit_code} with empty stderr, "
-                    f"parsed={ctx._parsed_count} text={ctx._text_count} tool={ctx._tool_count}, "
-                    f"supplemented errors from stdout tail ({len(ctx._log_tail)} lines)",
-                    backend_name=ctx.backend.name, exit_code=ctx._exit_code, kind="empty_stderr")
+                _append_engine_anomaly(
+                    ctx, _engine_diag_meta,
+                    message=(f"abnormal exit={ctx._exit_code} with empty stderr "
+                             f"(no engine last words; parsed={ctx._parsed_count} "
+                             f"text={ctx._text_count} tool={ctx._tool_count}, "
+                             f"supplemented errors from stdout tail "
+                             f"({len(ctx._log_tail)} lines))"),
+                    kind="empty_stderr")
+            elif _diag_cat:
+                _append_engine_anomaly(
+                    ctx, _engine_diag_meta,
+                    message=(f"exited rc={ctx._exit_code} ({_diag_cat}) "
+                             f"action={_diag_act}"),
+                    kind="engine_failure")
             _diag(f"{ctx.backend.name} argv: {_argv_evidence(ctx._cmd or (), ctx.prompt or '', ctx._tokens)}")
     if ctx._completion_self_report:
         ctx._final_errors = []
         ctx.diagnostics.clear()
+        _engine_diag_meta["engine_failure_category"] = ""
+        _engine_diag_meta["engine_failure_action"] = ""
 
     if ctx.backend.name == "atomcode" and not ctx._usage_seen and ctx._usage_fallback:
         yield ("usage", ctx._usage_fallback)
@@ -4427,8 +5372,17 @@ def _run_once_terminal(ctx):
         "progress_snapshot": _redact_progress_snapshot(
             ctx._progress_snapshot, ctx._tokens),
         "error_frames": list(ctx.error_frames),
-        "diagnostics": list(ctx.diagnostics),
-        "stdout_tail": _redact("\n".join(ctx._log_tail), ctx._tokens),
+        "diagnostics": _bound_diagnostics(list(ctx.diagnostics)),
+        "stdout_tail": _bound_diag_text(
+            _redact("\n".join(ctx._log_tail), ctx._tokens),
+            limit=_engine_diag_stdout_tail_limit(), tail=True),
+        "stderr_tail": _engine_diag_meta["stderr_tail"],
+        "signal": _engine_diag_meta["signal"],
+        "state_db_probe": _bound_diag_record(_engine_diag_meta["state_db_probe"]),
+        "recent_tool_call": _bound_diag_record(
+            _engine_diag_meta["recent_tool_call"]),
+        "engine_failure_category": _engine_diag_meta["engine_failure_category"],
+        "engine_failure_action": _engine_diag_meta["engine_failure_action"],
         "termination_attribution": ctx._termination_attr,
         "backend": ctx.backend.name, "reader_total": _reader_total, "parsed_count": ctx._parsed_count,
         "text_count": ctx._text_count, "tool_count": ctx._tool_count,
@@ -4440,6 +5394,7 @@ def _run_once_terminal(ctx):
         _done_payload["phase"] = "engine_protocol"
     if _runtime_health:
         _done_payload["runtime_health"] = _runtime_health
+    _release_sbx_guard(ctx)
     yield ("done", _done_payload)
     ctx._diag = _diag
     ctx._reader_total = _reader_total
@@ -4455,11 +5410,14 @@ EXEC_CONTEXT_STAGE_FUNCS = (_run_once_env, _run_once_start, _run_once_stream,
 def _run_once_impl(use_session_id, invocation_prompt, _text_sep=None, _tokens=None, agent_cmd=None, backend=None, cwd=None, env=None, label=None, max_exec_seconds=None, prompt=None, attempt=1):
     ctx = ExecutionContext(_text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, invocation_prompt=invocation_prompt, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, use_session_id=use_session_id, attempt=attempt)
     
-    for _seg in EXEC_CONTEXT_STAGE_FUNCS:
-        yield from _seg(ctx)
-        if ctx._halt:
-            ctx._halt = False
-            return
+    try:
+        for _seg in EXEC_CONTEXT_STAGE_FUNCS:
+            yield from _seg(ctx)
+            if ctx._halt:
+                ctx._halt = False
+                return
+    finally:
+        _release_sbx_guard(ctx)
 
 
 
@@ -4570,6 +5528,29 @@ class _PtyExecHandleAdapter:
             stderr="",
         )
 
+    def poll(self):
+        if self._exit_code is not None:
+            return self._exit_code
+        inner = getattr(self._pty, "_h", None) or self._pty
+        p = getattr(inner, "poll", None)
+        if callable(p):
+            try:
+                return p()
+            except Exception:
+                pass
+        ec = getattr(inner, "exit_code", None)
+        if ec is not None and not callable(ec):
+            return ec
+        return None
+
+    @property
+    def poll_authoritative(self):
+        inner = getattr(self._pty, "_h", None) or self._pty
+        if callable(getattr(inner, "poll", None)):
+            return True
+        ec = getattr(inner, "exit_code", None)
+        return ec is not None and not callable(ec)
+
     def kill(self):
         self._pty.kill()
 
@@ -4631,7 +5612,8 @@ def _drop_long_lived_vcs_tokens(env: dict) -> None:
         env.pop(_k, None)
 
 
-def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict:
+def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "",
+                    credential: str = "") -> dict:
     from src.domains.runtime.vcs.clone_endpoint import is_vcs_token_env
     from src.kernel.vcs_token_mode import MODE_SHORT, resolve_vcs_token_mode
 
@@ -4665,7 +5647,11 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     for _k in _ACP_CONTEXT_ENV_KEYS:
         if _k in proc_env:
             env[_k] = proc_env[_k]
-    if resolve_vcs_token_mode(proc_env) != MODE_SHORT:
+    _cred = str(credential or "").strip()
+    if _cred.startswith("gcred_"):
+        _drop_long_lived_vcs_tokens(env)
+        env["GIT_BOT_TOKEN"] = _cred
+    elif resolve_vcs_token_mode(proc_env) != MODE_SHORT:
         for _k, _v in (proc_env or {}).items():
             if is_vcs_token_env(_k):
                 env[_k] = _v
@@ -4682,6 +5668,85 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     return env
 
 
+def _issue_sandbox_git_proxy(repo_full_name: str, session_key: str,
+                             label: str = "", proxy_base: str = "") -> tuple[str, str]:
+    proxy_base = (str(proxy_base or "").strip()
+                  or str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip())
+    if not proxy_base or not repo_full_name:
+        return "", ""
+    try:
+        from src.domains.mgmt.public import issue_git_credential
+        from src.kernel.repo_key import to_repo_key
+
+        repo_key = to_repo_key(str(repo_full_name))
+    except ValueError as exc:
+        log.warning(f"{label}one-shot git credential repo key invalid: {exc}")
+        return proxy_base, ""
+    try:
+        grant = issue_git_credential(
+            session_key=str(session_key or repo_full_name),
+            repo_key=repo_key,
+            agent_type="worker",
+        )
+        return proxy_base, grant
+    except (RuntimeError, OSError, TimeoutError) as exc:
+        log.warning(f"{label}one-shot git credential issue failed: {exc}")
+        return proxy_base, ""
+
+
+def _configure_cloud_repo(sandbox, *, repo_full_name: str, bot_token: str,
+                          work_branch: str, session_key: str,
+                          label: str = "") -> str:
+    from src.domains.runtime.vcs.clone_endpoint import (
+        CloneEndpointError,
+        clone_params,
+    )
+
+    repo_url = ""
+    clone_username = ""
+    try:
+        _cp = clone_params(repo_full_name, bot_token)
+        repo_url = _cp["clone_url"]
+        clone_username = _cp["username"]
+        log.info(f"{label}clone username source={_cp.get('username_source') or '-'}")
+    except CloneEndpointError as e:
+        log.error(f"{label}clone username/endpoint unresolved for {repo_full_name}: "
+                  f"code={getattr(e, 'code', '') or '-'} err={e}")
+    except Exception as e:
+        log.warning(f"{label}clone endpoint resolve failed for {repo_full_name}: {e}")
+    proxy_base = ""
+    credential = ""
+    from src.domains.runtime.agents.sandbox.backends.git_proxy import (
+        GitProxyRepoConfigurer,
+    )
+    _proxy_capable = isinstance(sandbox, GitProxyRepoConfigurer)
+    if _proxy_capable:
+        _resolver = getattr(sandbox, "_git_proxy_base", None)
+        if callable(_resolver):
+            try:
+                proxy_base = str(_resolver() or "").strip()
+            except (RuntimeError, OSError, TimeoutError) as e:
+                # Only transient resolver failures fall back to env/direct;
+                # programming errors propagate to the caller.
+                log.warning(f"{label}provider git proxy base resolve failed: {e}")
+        if not proxy_base:
+            proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
+        proxy_base, credential = _issue_sandbox_git_proxy(
+            repo_full_name, session_key, label=label, proxy_base=proxy_base)
+    _repo_kwargs = dict(
+        repo_url=repo_url,
+        bot_token=bot_token,
+        work_branch=work_branch,
+        username=clone_username,
+    )
+    # The proxy credential must be in place before the backend materializes
+    # the checkout, so the capability hook runs before configure_repo().
+    if _proxy_capable:
+        sandbox.configure_git_proxy(proxy_base, credential)
+    sandbox.configure_repo(**_repo_kwargs)
+    return credential
+
+
 def _build_cloud_sandbox_env(proc_env: dict, bot_token: str, *,
                              sandbox_creds: dict | None = None,
                              sandbox_envs: dict | None = None) -> dict:
@@ -4694,24 +5759,386 @@ def _build_cloud_sandbox_env(proc_env: dict, bot_token: str, *,
     env.update(sandbox_envs or {})
     if resolve_vcs_token_mode(proc_env) == MODE_SHORT:
         _drop_long_lived_vcs_tokens(env)
+    elif str(bot_token or "").startswith("gcred_"):
+        _drop_long_lived_vcs_tokens(env)
+        env["GIT_BOT_TOKEN"] = bot_token
     return env
+
+
+def _resolve_cloud_silent_window(proc_env, max_exec_seconds):
+    """解析静默窗口与超时档位（Issue #6094；stream_agent 与云沙箱分支同源消费）。
+
+    优先级与 stream_agent 口径一致：任务级/进程级显式 ``AGENT_SILENT_WINDOW`` >
+    ``timeout_policy`` 档位派生值（对大 max_exec_seconds 缩放）> 默认。
+    显式值一律经 ``timeout_policy.normalize_positive_float`` 归一：非法（非数值/负/NaN）
+    回落策略派生值，不再对同一非法值二次 ``float()`` 抛未捕获 ValueError（#6094 F4）。
+    返回 ``(silent_window, tier)``。
+    """
+    env = proc_env or {}
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tp
+        _positive = _tp.normalize_positive_float
+        _policy = _tp.resolve_policy(env=env)
+        _policy_silent = float(_policy["silent_window"])
+        _explicit_silent = _positive(env.get("AGENT_SILENT_WINDOW")
+            or os.environ.get("AGENT_SILENT_WINDOW"))
+        if _explicit_silent is not None:
+            _silent_window = _explicit_silent
+        else:
+            _silent_window = min(_policy_silent, float(max_exec_seconds))
+        return _silent_window, str(_policy.get("tier") or "standard")
+    except Exception as _pe:
+        log.warning(
+            f"cloud silent window policy resolve failed, degrade to default: "
+            f"{type(_pe).__name__}: {_pe}")
+        _explicit_silent = None
+        try:
+            from src.domains.runtime.engine.timeout_policy import (
+                normalize_positive_float)
+            _explicit_silent = normalize_positive_float(
+                env.get("AGENT_SILENT_WINDOW")
+                or os.environ.get("AGENT_SILENT_WINDOW"))
+        except (ImportError, AttributeError, TypeError, ValueError) as _fe:
+            log.warning(
+                "cloud silent window explicit fallback unusable: "
+                f"{type(_fe).__name__}: {_fe}")
+        if _explicit_silent is not None:
+            return _explicit_silent, "standard"
+        return float(min(_CLOUD_SILENT_TIMEOUT_DEFAULT,
+                         max_exec_seconds)), "standard"
+
+
+def _cloud_silent_timeout_seconds(env: dict | None, max_exec_seconds,
+                                  window=None) -> float:
+    if window is None:
+        window, _tier = _resolve_cloud_silent_window(env or {}, max_exec_seconds)
+    try:
+        cap = float(max_exec_seconds or 0)
+    except (TypeError, ValueError):
+        cap = 0.0
+    if cap > 0:
+        window = min(float(window), cap)
+    return float(window)
+
+
+def _cloud_silent_timeout_text(window, tier):
+    """云沙箱静默超时的失败文案（保留实际生效窗口与档位，便于归因/排障）。"""
+    return f"silent timeout after {window:.0f}s (tier={tier})"
+
+
+_CLOUD_SILENT_TIMEOUT_DEFAULT = 600.0
+_CLOUD_SILENT_HEARTBEAT_DEFAULT = 30.0
+
+
+def _silent_timeout_result(window_sec: float, elapsed_sec: float, text: str,
+                           session_id: str, sandbox_id: str, *,
+                           error_code: str = "SILENT_TIMEOUT",
+                           ctx: "dict | None" = None) -> dict:
+    _ctx = ctx if isinstance(ctx, dict) else {}
+    heartbeat_interval = _ctx.get("heartbeat_interval")
+    heartbeat_age = _ctx.get("heartbeat_age")
+    reason = str(_ctx.get("reason") or "")
+    max_exec_seconds = _ctx.get("max_exec_seconds")
+    _window = float(window_sec)
+    _shown = int(_window) if _window.is_integer() else round(_window, 1)
+    _code = str(error_code or "SILENT_TIMEOUT").upper()
+    if _code == "NO_PROGRESS":
+        _message = f"no_progress: silent timeout after {_shown}s"
+        _error_type = "NoProgressHang"
+        _error_kind = "no_progress"
+        _phase = "stalled"
+    else:
+        _code = "SILENT_TIMEOUT"
+        _message = f"silent timeout after {_shown}s"
+        _error_type = "SilentTimeout"
+        _error_kind = "silent_timeout"
+        _phase = "timeout"
+    _elapsed = round(max(0.0, float(elapsed_sec)), 1)
+    _hb_interval = (float(heartbeat_interval) if heartbeat_interval is not None
+                    else _CLOUD_SILENT_HEARTBEAT_DEFAULT)
+    _hb_age = (round(max(0.0, float(heartbeat_age)), 1)
+               if heartbeat_age is not None else None)
+    _diag = {
+        "error_code": _code,
+        "error_kind": _error_kind,
+        "message": _message,
+        "window_sec": _window,
+        "elapsed_sec": _elapsed,
+        "heartbeat_interval": _hb_interval,
+        "heartbeat_age": _hb_age,
+        "synthetic": True,
+    }
+    if reason:
+        _diag["reason"] = str(reason)[:120]
+    if max_exec_seconds is not None:
+        try:
+            _diag["max_exec_seconds"] = float(max_exec_seconds)
+        except (TypeError, ValueError):
+            pass
+    _frame = {
+        "frame_type": "error",
+        "error_code": _code,
+        "error_type": _error_type,
+        "error_kind": _error_kind,
+        "phase": _phase,
+        "message": _message,
+        "error_source": "executor_watchdog",
+        "synthetic": False,
+    }
+    return {
+        "exit_code": -1,
+        "text": text,
+        "oc_session_id": session_id,
+        "_error": _message,
+        "_error_code": _code,
+        "errors": [_message],
+        "stderr": "",
+        "sandbox_id": sandbox_id,
+        "diagnostics": [_diag],
+        "error_frames": [_frame],
+        "term_cause": "task_timeout",
+        "term_cause_detail": (f"cloud sandbox silent window {_window:.0f}s"),
+    }
+
+
+def _done_cloudwaf_block(done: dict) -> dict:
+    if not isinstance(done, dict):
+        return {"blocked": False, "event_id": ""}
+    try:
+        from src.domains.runtime.engine import model_failure as _mf
+    except Exception:
+        return {"blocked": False, "event_id": ""}
+    _explicit = str(done.get("error_code") or "").upper() == "LLM_WAF_BLOCKED"
+    _candidates = []
+    for _item in (done.get("errors") or []):
+        _candidates.append(str(_item or "")[:2000])
+    for _frame in (done.get("error_frames") or []):
+        if isinstance(_frame, dict):
+            _candidates.append(str(_frame.get("message") or "")[:2000])
+            _candidates.append(str(_frame.get("error_code") or ""))
+            _candidates.append(str(_frame.get("waf_event_id") or ""))
+        else:
+            _candidates.append(str(_frame or "")[:2000])
+    for _diag in (done.get("diagnostics") or []):
+        if isinstance(_diag, dict):
+            _candidates.append(str(_diag.get("message") or "")[:2000])
+            _candidates.append(str(_diag.get("error_code") or ""))
+            _candidates.append(str(_diag.get("waf_event_id") or ""))
+        else:
+            _candidates.append(str(_diag or "")[:2000])
+    _stderr = str(done.get("stderr") or "")
+    if _stderr:
+        _candidates.append(_stderr[:2000])
+    _event_id = ""
+    _hit_any = _explicit
+    for _cand in _candidates:
+        _hit = _mf.detect_cloudwaf_block(_cand)
+        if _hit.get("blocked"):
+            _hit_any = True
+        if _hit.get("event_id"):
+            _event_id = _hit["event_id"]
+            break
+    if _hit_any:
+        return {"blocked": True, "event_id": _event_id}
+    return {"blocked": False, "event_id": ""}
+
+
+def _apply_cloudwaf_blocked_done(done: dict, *, attempts: int = 0) -> dict:
+    if not isinstance(done, dict):
+        return done
+    _hit = _done_cloudwaf_block(done)
+    if not _hit.get("blocked"):
+        return done
+    _eid = _hit.get("event_id") or ""
+    _msg = (f"LLM_WAF_BLOCKED: cloudwaf 418 blocked llm-proxy request "
+            f"waf_event_id={_eid or '-'} attempts={attempts}")
+    _frame = {
+        "frame_type": "error",
+        "error_code": "LLM_WAF_BLOCKED",
+        "error_type": "LLM_WAF_BLOCKED",
+        "error_kind": "llm_waf_blocked",
+        "phase": "execution",
+        "message": _msg,
+        "error_source": "llm_proxy_waf",
+        "waf_event_id": _eid,
+        "synthetic": False,
+    }
+    _att = int(attempts or 0)
+    _diag = {
+        "error_code": "LLM_WAF_BLOCKED",
+        "message": _msg,
+        "waf_event_id": _eid,
+        "attempts": _att,
+        "retries": max(0, _att - 1),
+        "synthetic": True,
+    }
+    done["_error"] = _msg
+    done["_error_code"] = "LLM_WAF_BLOCKED"
+    done["errors"] = [_msg] + [e for e in (done.get("errors") or [])
+                               if str(e) != _msg]
+    _frames = [f for f in (done.get("error_frames") or [])
+               if not (isinstance(f, dict) and f.get("error_code") == "LLM_WAF_BLOCKED")]
+    done["error_frames"] = [_frame] + _frames
+    _diags = [d for d in (done.get("diagnostics") or [])
+              if not (isinstance(d, dict) and d.get("error_code") == "LLM_WAF_BLOCKED")]
+    done["diagnostics"] = _diags + [_diag]
+    return done
+
+
+_CLOUDWAF_RETRY_SLEEP_DEFAULT_SECONDS = 4.0
+# 来源=Issue #8538 §G 与 PR #5370 评论（comment id 215583626）：WAF 进程内最多重试 2 次、总预算 15s。
+_CLOUDWAF_RETRY_MAX = 2
+_CLOUDWAF_RETRY_BUDGET_SECONDS = 15.0
+# 派生值：每次重试至少应分得共享预算的均等份（budget / (max + 1)），无独立魔数；
+# 剩余预算不足一份时不再发起重试，与 wrapper 同源（parity 用例锁定）。
+_CLOUDWAF_RETRY_MIN_REMAINING_SECONDS = (
+    _CLOUDWAF_RETRY_BUDGET_SECONDS / (_CLOUDWAF_RETRY_MAX + 1))
+
+
+def _cloudwaf_retry_sleep_seconds() -> float:
+    raw = (os.environ.get("CLOUDWAF_RETRY_SLEEP_SECONDS") or "").strip()
+    if not raw:
+        return _CLOUDWAF_RETRY_SLEEP_DEFAULT_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return _CLOUDWAF_RETRY_SLEEP_DEFAULT_SECONDS
+
+
+def _wrapper_waf_attempts(done: dict) -> int:
+    if not isinstance(done, dict):
+        return 0
+    try:
+        _n = int(done.get("attempts") or 0)
+    except (TypeError, ValueError):
+        _n = 0
+    if _n <= 0:
+        _hay = " ".join(str(x or "") for x in [
+            done.get("_error"), *(done.get("errors") or []),
+            *(d.get("message") if isinstance(d, dict) else d
+              for d in (done.get("diagnostics") or []))])
+        _m = re.search(r"attempts=(\d+)", _hay)
+        if _m:
+            _n = int(_m.group(1))
+    return max(0, _n)
+
+
+def _retry_cloudwaf_once_inprocess(run_once_fn, done, session_id, *, label="",
+                                    max_retries: int = _CLOUDWAF_RETRY_MAX,
+                                    budget_seconds: float = _CLOUDWAF_RETRY_BUDGET_SECONDS):
+    _initial_attempts = _wrapper_waf_attempts(done)
+    if _initial_attempts > 0:
+        _effective_max = max(0, max_retries - max(0, _initial_attempts - 1))
+    else:
+        _effective_max = max_retries
+    try:
+        _prior_waf_elapsed = max(
+            0.0, float(done.get("waf_retry_elapsed_ms") or 0.0) / 1000.0)
+    except (TypeError, ValueError):
+        _prior_waf_elapsed = 0.0
+    budget_seconds = max(0.0, float(budget_seconds) - _prior_waf_elapsed)
+    _attempts = 0
+    _started = time.monotonic()
+    while _done_cloudwaf_block(done).get("blocked"):
+        if _attempts >= _effective_max:
+            break
+        _remaining = budget_seconds - (time.monotonic() - _started)
+        if _remaining <= _CLOUDWAF_RETRY_MIN_REMAINING_SECONDS:
+            break
+        _waf_sleep = _cloudwaf_retry_sleep_seconds()
+        if _waf_sleep > 0:
+            _cap = min(_waf_sleep, _remaining)
+            time.sleep(random.uniform(_cap * 0.5, _cap))
+        _remaining = budget_seconds - (time.monotonic() - _started)
+        if _remaining <= _CLOUDWAF_RETRY_MIN_REMAINING_SECONDS:
+            break
+        _attempts += 1
+        _sid = done.get("oc_session_id") or session_id or ""
+        try:
+            _gen = run_once_fn(_sid, timeout=_remaining)
+            _next_done = None
+            for _evt, _data in _gen:
+                if _evt == "done":
+                    _next_done = _data
+                else:
+                    yield (_evt, _data)
+        except Exception as _re:
+            log.warning(f"{label}cloudwaf retry failed: {_re}")
+            break
+        if _next_done is None:
+            break
+        done = _next_done
+        if not _done_cloudwaf_block(done).get("blocked"):
+            if (done.get("text") or "").strip() or done.get("exit_code", 0) == 0:
+                log.info(f"{label}cloudwaf retry recovered attempt={_attempts}")
+                break
+    if _initial_attempts > 0:
+        _final_attempts = _initial_attempts + _attempts
+    else:
+        _final_attempts = max(1, _attempts + 1)
+    yield ("done", _apply_cloudwaf_blocked_done(
+        done, attempts=_final_attempts))
+
+def _cloud_silent_policy(env: dict | None, max_exec_seconds, *,
+                         window=None, tier=None) -> dict:
+    _tenv = env if isinstance(env, dict) else {}
+    if window is None:
+        try:
+            _window, _tier = _resolve_cloud_silent_window(_tenv, max_exec_seconds)
+        except Exception:
+            _window, _tier = float(min(
+                _CLOUD_SILENT_TIMEOUT_DEFAULT,
+                float(max_exec_seconds or _CLOUD_SILENT_TIMEOUT_DEFAULT))), "standard"
+    else:
+        _window, _tier = window, tier or "standard"
+    _hb_req = _tenv.get("RUNTIME_HEARTBEAT_INTERVAL") or os.environ.get(
+        "RUNTIME_HEARTBEAT_INTERVAL")
+    _pol = {}
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tp
+        _hb = _tp.derive_heartbeat_interval(_window, _hb_req)
+        _pol = _tp.resolve_policy(env=_tenv)
+    except Exception:
+        _hb = _CLOUD_SILENT_HEARTBEAT_DEFAULT
+    try:
+        _cap = float(max_exec_seconds or 0)
+    except (TypeError, ValueError):
+        _cap = 0.0
+    _extend = _pol.get("extend_cap")
+    try:
+        _extend = float(_extend) if _extend is not None else float(_window)
+    except (TypeError, ValueError):
+        _extend = float(_window)
+    if _cap > 0:
+        _extend = min(_extend, _cap)
+    if _extend <= 0:
+        _extend = float(_window)
+    return {
+        "silent_window": float(_window),
+        "heartbeat_interval": float(_hb),
+        "extend_cap": float(_extend),
+        "tier": str(_tier or _pol.get("tier") or "standard"),
+    }
+
 
 
 def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                        label, max_exec_seconds, use_session_id):
+    _policy_task_id = str((proc_env or {}).get("GRAPE_TASK_ID") or session_id or "")
     try:
         from src.domains.runtime.agents.policy import ensure_policy_manager
         from src.domains.runtime.agents.policy.errors import CommandBlocked
         from src.domains.runtime.agents.policy.types import Decision, InputDecision
         _policy = ensure_policy_manager()
-        _input_result = _policy.check_input(prompt, task_id=session_id or "")
+        _policy_task_id = str((proc_env or {}).get("GRAPE_TASK_ID") or "").strip() or session_id or ""
+        _input_result = _policy.check_input(prompt, task_id=_policy_task_id)
         if _input_result.decision is InputDecision.DENY:
             record_untrusted_blocked()
             raise CommandBlocked(
                 f"prompt injection detected: {_input_result.detail}",
                 kind="prompt_injection")
         _acp_cmd = [getattr(backend, "binary", "agent"), "acp"]
-        _guard_result = _policy.check_command(_acp_cmd, task_id=session_id or "")
+        _guard_result = _policy.check_command(_acp_cmd, task_id=_policy_task_id)
         if _guard_result.decision is Decision.DENY:
             raise CommandBlocked(
                 f"dangerous command: {_guard_result.reason}",
@@ -4809,30 +6236,17 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
         bot_token = _fallback_bot(proc_env, repo_full_name)
     work_branch = proc_env.get("GRAPE_WORK_BRANCH", "")
 
+    _proxy_credential = ""
     if repo_full_name and bot_token:
         try:
-            from src.domains.runtime.vcs.clone_endpoint import (
-                CloneEndpointError,
-                clone_params,
-            )
-
-            _cp = clone_params(repo_full_name, bot_token)
-            repo_url = _cp["clone_url"]
-            _clone_username = _cp["username"]
-            log.info(f"{label}clone username source={_cp.get('username_source') or '-'}")
-        except CloneEndpointError as e:
-            log.error(f"{label}clone username/endpoint unresolved for {repo_full_name}: "
-                      f"code={getattr(e, 'code', '') or '-'} err={e}")
-            repo_url, _clone_username = "", ""
-        except Exception as e:
-            log.warning(f"{label}clone endpoint resolve failed for {repo_full_name}: {e}")
-            repo_url, _clone_username = "", ""
-        try:
-            sandbox.configure_repo(
-                repo_url=repo_url,
+            _proxy_credential = _configure_cloud_repo(
+                sandbox,
+                repo_full_name=repo_full_name,
                 bot_token=bot_token,
                 work_branch=work_branch,
-                username=_clone_username,
+                session_key=str(
+                    proc_env.get("GRAPE_TASK_ID") or session_id or repo_full_name),
+                label=label,
             )
         except Exception as e:
             log.error(f"{label}cloud sandbox repo ensure failed: {e}")
@@ -4899,7 +6313,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 return text
             return _redact_engine.redact(str(text)).text
 
-        _acp_envs = _build_acp_envs(_sandbox_envs, proc_env, label)
+        _acp_envs = _build_acp_envs(_sandbox_envs, proc_env, label, credential=_proxy_credential)
         _publish_cloud_auth_ready(_acp_envs, backend=backend, cwd=cwd, label=label)
 
         from src.domains.runtime.agents.sandbox.backends import get_adapter as _get_adapter
@@ -4941,6 +6355,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 session_mode="new",
                 tool_idle_timeout=_acp_tool_silent,
                 on_message=_on_message,
+                task_id=_policy_task_id,
             ):
                 if evt_type == "done":
                     full_text = evt_data.get("text", "")
@@ -4987,7 +6402,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
 
 
     _safe_env = _build_cloud_sandbox_env(
-        proc_env, bot_token,
+        proc_env, _proxy_credential or bot_token,
         sandbox_creds=getattr(sandbox, '_credentials', None) or {},
         sandbox_envs=getattr(sandbox, '_init_envs', None) or {},
     )
@@ -5020,6 +6435,15 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 log.error(f"{label}failed to read {_wrapper_name}: {_e}")
                 raise RuntimeError(f"{_wrapper_name} not found: {_e}")
             sandbox.write_file(f"/tmp/{_wrapper_name}", _wrapper_code)
+            if _wrapper_name == "acp_wrapper.py":
+                _guard_dir = _Path(__file__).parent / "policy" / "guard"
+                for _mod_name in ("command_rules.py", "command_text.py", "cloud_cli_obfuscation.py"):
+                    try:
+                        _mod_code = (_guard_dir / _mod_name).read_text()
+                    except Exception as _re_:
+                        log.error(f"{label}failed to read {_mod_name}: {_re_}")
+                        raise RuntimeError(f"{_mod_name} not found: {_re_}")
+                    sandbox.write_file(f"/tmp/{_mod_name}", _mod_code)
 
             if backend.pty_use_ndjson_common():
                 _common_path = _Path(__file__).parent / "sandbox" / "wrappers" / "_ndjson_common.py"
@@ -5105,12 +6529,27 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             return text
         return _redact_engine.redact(str(text)).text
 
+    # 流式读 stdout（脱敏后 yield）+ 静默超时窗口解析
+    # 用独立线程读 stream_stdout/iter_events，主线程轮询检查静默超时
+    # 解决 agent 完全 hang 时 for 循环不 yield 导致超时检查不触发的问题
     import queue as _queue
     import threading as _threading
 
     collected_text = []
-    _last_output = time.time()
-    _SILENT_TIMEOUT = 300
+    _last_progress = time.time()
+    _last_heartbeat = None
+    _run_started_at = time.time()
+    _silent_window, _timeout_tier = _resolve_cloud_silent_window(
+        proc_env, max_exec_seconds)
+    _cloud_policy = _cloud_silent_policy(
+        proc_env, max_exec_seconds, window=_silent_window, tier=_timeout_tier)
+    _SILENT_TIMEOUT = _cloud_silent_timeout_seconds(
+        proc_env, max_exec_seconds, window=_silent_window)
+    _CLOUD_HEARTBEAT_INTERVAL = float(_cloud_policy["heartbeat_interval"])
+    _CLOUD_EXTEND_CAP = float(_cloud_policy["extend_cap"])
+    _CLOUD_EXTEND_TOTAL = 0.0
+    _last_extend_granted = 0.0
+    _CLOUD_TIER = str(_timeout_tier or _cloud_policy.get("tier") or "standard")
     _stream_q = _queue.Queue()
     _stream_done = _threading.Event()
 
@@ -5171,6 +6610,92 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
 
     _pty_done_extracted = False
 
+    def _cloud_handle_alive():
+        if _stream_done.is_set():
+            return False
+        _poll = getattr(handle, "poll", None)
+        if callable(_poll):
+            try:
+                _res = _poll()
+                if _res is not None:
+                    return False
+                if getattr(handle, "poll_authoritative", True):
+                    return True
+            except Exception:
+                pass
+        _ec = getattr(handle, "exit_code", None)
+        if _ec is not None:
+            return False
+        _proc = getattr(handle, "_process", None) or getattr(handle, "_proc", None)
+        if _proc is not None:
+            try:
+                return _proc.poll() is None
+            except Exception:
+                pass
+        # 无法判断进程存活时不要默认 True，退回 _hb_active 判定，避免白等延长窗口。
+        return False
+
+    def _terminate_cloud_watchdog(now, *, force_max_exec=False):
+        nonlocal _CLOUD_EXTEND_TOTAL, _last_extend_granted
+        _silent_elapsed = max(0.0, now - _last_progress)
+        _total_elapsed = max(0.0, now - _run_started_at)
+        _hb_age = (None if _last_heartbeat is None
+                   else max(0.0, now - _last_heartbeat))
+        _hb_active = (_hb_age is not None
+                      and _hb_age <= _CLOUD_HEARTBEAT_INTERVAL * 1.5)
+        _alive = _cloud_handle_alive() or _hb_active
+        _cap_exhausted = _CLOUD_EXTEND_TOTAL >= _CLOUD_EXTEND_CAP
+        _reason = ""
+        if force_max_exec:
+            _can_extend = False
+            _reason = "max_exec_seconds_exceeded"
+        else:
+            try:
+                from src.domains.runtime.engine import timeout_policy as _tp_wd
+                _verdict = _tp_wd.silence_verdict(
+                    silent_elapsed=_silent_elapsed,
+                    silent_window=_SILENT_TIMEOUT,
+                    last_heartbeat_age=_hb_age,
+                    heartbeat_interval=_CLOUD_HEARTBEAT_INTERVAL,
+                    process_alive=_alive,
+                    extension_exhausted=_cap_exhausted)
+                _can_extend = bool(_verdict.get("active") and _alive
+                                   and not _cap_exhausted)
+                _reason = str(_verdict.get("reason") or "")
+            except Exception:
+                _can_extend = bool(_alive and not _cap_exhausted)
+                _reason = ("silence_extend_cap_exhausted" if _cap_exhausted
+                           else "no_output")
+        _remaining_extend = max(0.0, _CLOUD_EXTEND_CAP - _CLOUD_EXTEND_TOTAL)
+        if _can_extend and _remaining_extend > 0:
+            _last_extend_granted = min(_SILENT_TIMEOUT, _remaining_extend)
+            _CLOUD_EXTEND_TOTAL += _last_extend_granted
+            log.info(f"{label}cloud sandbox silent {_silent_elapsed:.0f}s but engine alive, "
+                     f"extending window (total_extend={_CLOUD_EXTEND_TOTAL:.0f}s)")
+            return None
+        _code = "NO_PROGRESS" if (_alive or _hb_active) else "SILENT_TIMEOUT"
+        log.warning(
+            f"{label}cloud sandbox watchdog terminating: code={_code} "
+            f"window={_SILENT_TIMEOUT:.0f}s silent={_silent_elapsed:.0f}s "
+            f"total={_total_elapsed:.0f}s heartbeat_age={_hb_age} reason={_reason}")
+        try:
+            handle.kill()
+        except Exception:
+            pass
+        _wd_out = _silent_timeout_result(
+            _SILENT_TIMEOUT, _silent_elapsed, "".join(collected_text),
+            session_id, getattr(sandbox, "_sandbox_id", ""),
+            error_code=_code,
+            ctx={"heartbeat_interval": _CLOUD_HEARTBEAT_INTERVAL,
+                 "heartbeat_age": _hb_age, "reason": _reason,
+                 "max_exec_seconds": max_exec_seconds})
+        _wd_out.update({
+            "term_cause": "task_timeout",
+            "term_cause_detail": _cloud_silent_timeout_text(
+                _SILENT_TIMEOUT, _CLOUD_TIER),
+        })
+        return _wd_out
+
     try:
         while not _stream_done.is_set():
             if _hard_deadline_hit.is_set():
@@ -5189,22 +6714,27 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                     "sandbox_id": _sb_sid,
                 })
                 return
+            _now_wd = time.time()
+            try:
+                _max_exec_v = float(max_exec_seconds or 0)
+            except (TypeError, ValueError):
+                _max_exec_v = 0.0
+            if _max_exec_v > 0 and (_now_wd - _run_started_at) >= _max_exec_v:
+                _wd_done = _terminate_cloud_watchdog(_now_wd, force_max_exec=True)
+                if _wd_done is not None:
+                    _refresh_stop.set()
+                    yield ("done", _wd_done)
+                    return
             try:
                 item = _stream_q.get(timeout=5)
             except _queue.Empty:
-                if time.time() - _last_output > _SILENT_TIMEOUT:
-                    log.warning(f"{label}cloud sandbox silent timeout {_SILENT_TIMEOUT}s, killing")
-                    try:
-                        handle.kill()
-                    except Exception:
-                        pass
-                    yield ("done", {
-                        "exit_code": -1, "text": "".join(collected_text),
-                        "oc_session_id": session_id,
-                        "errors": [f"silent timeout after {_SILENT_TIMEOUT}s"],
-                        "stderr": "",
-                        "sandbox_id": getattr(sandbox, "_sandbox_id", ""),
-                    })
+                if time.time() - _last_progress > _SILENT_TIMEOUT:
+                    _wd_done = _terminate_cloud_watchdog(time.time())
+                    if _wd_done is None:
+                        _last_progress += _last_extend_granted
+                        continue
+                    _refresh_stop.set()
+                    yield ("done", _wd_done)
                     return
                 continue
 
@@ -5216,7 +6746,20 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 evt_type = item.get("type", "")
                 if not evt_type:
                     continue
-                _last_output = time.time()
+                if evt_type == "heartbeat":
+                    _last_heartbeat = time.time()
+                    _hb_silent = max(0.0, _last_heartbeat - _last_progress)
+                    yield ("heartbeat", {
+                        "ts": round(_last_heartbeat, 3),
+                        "silent_sec": round(_hb_silent, 3),
+                        "heartbeat_interval": _CLOUD_HEARTBEAT_INTERVAL,
+                        "tier": _CLOUD_TIER,
+                        "step_count": 0,
+                        "tool_count": 0,
+                        "engine_alive": True,
+                    })
+                    continue
+                _last_progress = time.time()
 
                 if evt_type == "text":
                     content = item.get("content", "")
@@ -5226,9 +6769,30 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 elif evt_type == "reasoning":
                     yield ("reasoning", _redact_text(item.get("content", "")))
                 elif evt_type == "tool_use":
-                    yield ("tool_use", {"tool": item.get("tool", ""),
-                                        "input": item.get("input", {}),
-                                        "tool_call_id": item.get("tool_call_id", "")})
+                    _tool_event = {"tool": item.get("tool", ""),
+                                   "input": item.get("input", {}),
+                                   "tool_call_id": item.get("tool_call_id", "")}
+                    _denied, _deny_reason = _runtime_tool_denial(
+                        _tool_event, _policy_task_id, label)
+                    if _denied:
+                        try:
+                            handle.kill()
+                        except Exception as _ke:
+                            log.warning(f"{label}kill after policy deny failed: {_ke}")
+                        _refresh_stop.set()
+                        yield ("done", _policy_denied_done(
+                            session_id, f"dangerous command: {_deny_reason}",
+                            COMMAND_BLOCKED_ERROR_CODE, stderr=_deny_reason))
+                        return
+                    yield ("tool_use", _tool_event)
+                elif evt_type == "policy_decision":
+                    try:
+                        ensure_policy_manager().record_command_deny(
+                            str(item.get("reason", "")),
+                            str(item.get("command", "")),
+                            task_id=_policy_task_id)
+                    except Exception as _pe:
+                        log.warning(f"{label}policy_decision audit failed: {_pe}")
                 elif evt_type == "tool_finish":
                     yield ("tool_finish", {
                         "text": _redact_text(item.get("content", "")),
@@ -5246,6 +6810,23 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                         yield ("tool_result", _tr_text)
                 elif evt_type == "error":
                     _err_msg = _redact_text(item.get("content", ""))
+                    _err_code_item = str(item.get("error_code") or "").strip()
+                    if _done_cloudwaf_block({"text": _err_msg, "errors": [_err_msg],
+                                             "error_code": _err_code_item}).get("blocked"):
+                        log.warning(f"{label}engine CloudWAF 418 error event: {_err_msg[:200]}")
+                        _refresh_stop.set()
+                        if _redact_engine:
+                            _redact_engine.clear()
+                        _waf_done = _apply_cloudwaf_blocked_done({
+                            "exit_code": item.get("exit_code", -1) or 1,
+                            "text": "".join(collected_text),
+                            "oc_session_id": session_id,
+                            "errors": [_err_msg],
+                            "stderr": "",
+                            "sandbox_id": getattr(sandbox, "_sandbox_id", ""),
+                        })
+                        yield ("done", _waf_done)
+                        return
                     log.warning(f"{label}engine error event: {_err_msg[:200]}")
                     yield ("text", f"[engine error] {_err_msg}")
                 elif evt_type == "step_start":
@@ -5275,25 +6856,34 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                         _identity_errors.append(_problem)
                     _evidence_fields = _done_evidence(_done_errors, _identity_errors)
                     final_text = _redact_text("".join(collected_text))
+                    _done_stderr = _redact_text(str(item.get("stderr") or ""))
                     _refresh_stop.set()
                     if _redact_engine:
                         _redact_engine.clear()
                     _sandbox_id = getattr(sandbox, "_sandbox_id", "")
                     log.info(f"{label}cloud sandbox done (wrapper): exit={_done_exit}, text_len={len(final_text)}")
-                    yield ("done", {
+                    _done_payload = {
                         "exit_code": _done_exit,
                         "text": final_text,
                         "oc_session_id": _done_sid or session_id,
                         **_evidence_fields,
-                        "stderr": "",
+                        "stderr": _done_stderr,
                         "sandbox_id": _sandbox_id,
-                    })
+                    }
+                    if item.get("error_code"):
+                        _done_payload["error_code"] = item.get("error_code")
+                    if item.get("waf_retry_elapsed_ms"):
+                        _done_payload["waf_retry_elapsed_ms"] = int(
+                            item.get("waf_retry_elapsed_ms") or 0)
+                    _done_payload = _apply_cloudwaf_blocked_done(
+                        _done_payload, attempts=int(item.get("attempts") or 0))
+                    yield ("done", _done_payload)
                     return
                 else:
                     log.warning(f"{label}unknown ndjson event type: {evt_type}")
             else:
                 if item:
-                    _last_output = time.time()
+                    _last_progress = time.time()
                     _ndjson_buf[0] += item
                     while "\n" in _ndjson_buf[0]:
                         _ln, _ndjson_buf[0] = _ndjson_buf[0].split("\n", 1)

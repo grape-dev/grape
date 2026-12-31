@@ -62,9 +62,9 @@
           <!-- 动态展示平台特有字段 -->
           <!-- 动态展示平台特有字段（自动接入的 DevBox 不展示：gateway/TLS 由 AK/SK 换发链托管） -->
           <template v-if="!isAutoDevbox(selectedProvider) && selectedProvider.scope !== 'global'">
-            <template v-for="group in getProviderSchema(selectedProvider.platform).groups" :key="group.title">
+            <template v-for="group in getProviderSchema(selectedProvider.platform).groups" :key="group.title_key || group.title">
               <div v-for="field in group.fields" :key="field.name">
-                <span style="color: var(--t3)">{{ field.label }}:</span>
+                <span style="color: var(--t3)">{{ resolveFieldLabel(field) }}:</span>
                 {{ formatExtra(selectedProvider, field) }}
               </div>
             </template>
@@ -216,23 +216,23 @@
         </div>
         <!-- 动态平台专属字段 -->
         <!-- 动态平台专属字段（自动接入的 DevBox 不渲染，字段由换发链托管） -->
-        <div v-if="!isAutoDevbox(editingProvider)" v-for="group in currentPlatformSchema.groups" :key="group.title" style="border-top: 1px solid var(--b); padding-top: 10px; margin-top: 10px">
-          <label v-if="group.title" class="sbx-label">{{ group.title }}</label>
+        <div v-if="!isAutoDevbox(editingProvider)" v-for="group in currentPlatformSchema.groups" :key="group.title_key || group.title" style="border-top: 1px solid var(--b); padding-top: 10px; margin-top: 10px">
+          <label v-if="group.title_key || group.title" class="sbx-label">{{ resolveGroupTitle(group) }}</label>
           <div v-for="field in group.fields" :key="field.name" style="margin-bottom: 8px">
             <label class="sbx-label">
-              {{ field.label }}<span v-if="field.required" style="color: var(--r) !important">*</span>
+              {{ resolveFieldLabel(field) }}<span v-if="field.required" style="color: var(--r) !important">*</span>
             </label>
             <input
               v-if="field.type === 'text'"
               v-model="providerForm[field.name]"
-              :placeholder="field.placeholder"
+              :placeholder="resolveFieldPlaceholder(field)"
               autocomplete="off"
               class="sbx-input sm"
             >
             <textarea
               v-else-if="field.type === 'textarea'"
               v-model="providerForm[field.name]"
-              :placeholder="field.placeholder"
+              :placeholder="resolveFieldPlaceholder(field)"
               autocomplete="off"
               class="sbx-input mono ta"
             ></textarea>
@@ -248,9 +248,9 @@
               v-model="providerForm[field.name]"
               class="sbx-input sm"
             >
-              <option v-for="opt in field.options" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              <option v-for="opt in field.options" :key="opt.value" :value="opt.value">{{ resolveOptionLabel(opt) }}</option>
             </select>
-            <div v-if="field.help" style="font-size: 10px; color: var(--t3); line-height: 1.5; margin-top: 3px">{{ field.help }}</div>
+            <div v-if="field.help_key || field.help" style="font-size: 10px; color: var(--t3); line-height: 1.5; margin-top: 3px">{{ resolveFieldHelp(field) }}</div>
           </div>
         </div>
         <div v-if="providerForm.platform === 'cubesandbox'" style="margin-top: 12px; padding: 10px 12px; border: 1px solid var(--b); border-radius: 8px; background: var(--bg); font-size: 11px; color: var(--t3); line-height: 1.6">
@@ -353,6 +353,13 @@
 // docs todo/2026-11-13-sandbox-frontend-feature-points.md）。
 // 文案沿用原 isZh 双语内联形态（不走 locale key，避免 i18n 依赖）。
 import { repoKeyOf } from '../lib/repo-provider.js'
+import {
+  schemaFieldHelp,
+  schemaFieldLabel,
+  schemaFieldPlaceholder,
+  schemaGroupTitle,
+  schemaOptionLabel,
+} from '../composables/adminPlatformFields.js'
 
 const G = globalThis
 
@@ -450,6 +457,13 @@ export default {
     }
   },
   methods: {
+    // Vue 3 Options API 不会把顶层 ES import 暴露给模板 / this；共享 i18n
+    // 辅助函数统一经 methods 挂到实例，模板与必填校验路径共用同一入口。
+    resolveFieldLabel(field) { return schemaFieldLabel(field) },
+    resolveGroupTitle(group) { return schemaGroupTitle(group) },
+    resolveFieldPlaceholder(field) { return schemaFieldPlaceholder(field) },
+    resolveOptionLabel(opt) { return schemaOptionLabel(opt) },
+    resolveFieldHelp(field) { return schemaFieldHelp(field) },
     t(key, vars) {
       // i18n pack 按模块名分层（shell/locales/<lang>/sandbox.json → 'sandbox.'），同 ObservabilityView 的 observability. 前缀模式
       return G.I18N && G.I18N.t ? G.I18N.t('sandbox.' + key, vars) || G.I18N.t(key, vars) || key : key
@@ -665,7 +679,7 @@ export default {
           for (let fi = 0; fi < (schema.groups[gi].fields || []).length; fi++) {
             const f = schema.groups[gi].fields[fi]
             if (f.required && (!this.providerForm[f.name] || this.providerForm[f.name] === '')) {
-              alert((this.t('sbx.required_prefix')) + (f.label || f.name))
+              alert((this.t('sbx.required_prefix')) + this.resolveFieldLabel(f))
               return
             }
           }

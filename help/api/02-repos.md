@@ -88,11 +88,13 @@
 | `auto_init` | bool | 否 | 自动初始化（默认 true） |
 | `default_branch` | string | 否 | 默认分支（main） |
 | `org` | string | 否 | 组织 |
-| `host_after_create` | bool | 否 | 创建后是否托管（默认 true，显式 false 关闭） |
+| `host_after_create` | bool | 否 | 创建后是否托管 |
 
-出参：`{repo_key, full_name, ...}`
+出参：`{repo, full_name, owner, name, provider, hosted, host_status, error_code, step, host_warning, host_error, retry_count, retryable, webhook_id, webhook_verified, web_url, message}`
 
-返回：200/201；400。
+返回（Issue #8357 自动托管）：200。默认 `host_after_create=true` 建仓后自动托管：`hosted=true` 表示托管完成；托管失败仍返回 200（仓库已创建），但 `hosted=false` 且结构化给出 `host_status` / `error_code` / `step` / `host_warning`（并落库 `managed_repos`）：`WEBHOOK_URL_NOT_CONFIGURED`（`step=configure_webhook_url`）、`TOKEN_NOT_BOUND`（缺平台凭据）、`PERMISSION_DENIED`、`RATE_LIMITED`（`retryable=true`）、`REPO_NOT_FOUND`、`UPSTREAM_UNAVAILABLE`、`WEBHOOK_MISMATCH`、`HOST_FAILED`。显式 `host_after_create=false` 只建仓（`hosted=false`，无 `error_code`）。
+
+返回：400 `TOKEN_NOT_BOUND`（缺该平台个人 Token/API Key，`missing=["token"]`、`step=resolve_token`）；上游建仓失败按既有错误体返回。
 
 ---
 
@@ -142,9 +144,9 @@
 
 | 端点 | 作用 | 返回 |
 |---|---|---|
-| `POST /api/repos/{owner}/{repo}/webhook/rebuild` | 用平台候选令牌链重建 webhook 并生成验签密钥 | 200 `{repo_key, webhook_id, is_hosted, credential_complete, missing, host_status}`；400 `REPO_KEY_INVALID` / `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED`；403 `REPO_ADMIN_REQUIRED` / `NOT_REPO_OWNER` / `REPO_CREDENTIAL_REJECTED` / `REPO_CLAIM_FORBIDDEN`；404 `REPO_NOT_FOUND`；409 `REPO_MOVED` / `REPO_DELETED`；429 `REPO_CLAIM_PROBE_RATE_LIMITED`；502 `WEBHOOK_ACTION_FAILED`；503 `REPO_CLAIM_PROBE_UNAVAILABLE` |
-| `POST /api/repos/{owner}/{repo}/webhook/secret` | 同上（operation_id `repos_webhook_secret_generate`，设置页实际调 `webhook/rebuild`） | 与 `webhook/rebuild` 同码：400 `REPO_KEY_INVALID` / `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED`；403 `REPO_ADMIN_REQUIRED` / `NOT_REPO_OWNER` / `REPO_CREDENTIAL_REJECTED` / `REPO_CLAIM_FORBIDDEN`；404 `REPO_NOT_FOUND`；409 `REPO_MOVED` / `REPO_DELETED`；429 `REPO_CLAIM_PROBE_RATE_LIMITED`；502 `WEBHOOK_ACTION_FAILED`；503 `REPO_CLAIM_PROBE_UNAVAILABLE` |
-| `POST /api/repos/{owner}/{repo}/rehost` | 以当前账号重新托管并立即修复（webhook + 验签密钥一次补齐） | 200 `{repo_key, host_user_id, is_hosted, credential_complete, missing, host_status}`；400 `CREDENTIAL_TOKEN_REJECTED_UPSTREAM` / `REPO_KEY_INVALID` / `TOKEN_NOT_BOUND` / `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED`；403 `CREDENTIAL_PERMISSION_DENIED` / `NOT_REPO_OWNER` / `PERMISSION_DENIED` / `REPO_ADMIN_REQUIRED` / `REPO_CREDENTIAL_REJECTED` / `REPO_HOSTED_BY_OTHER` / `REPO_CLAIM_FORBIDDEN`；404 `REPO_NOT_FOUND` / `USER_NOT_FOUND`；409 `REPO_MOVED` / `REPO_DELETED` / `REPO_PLATFORM_AMBIGUOUS`；429 `REPO_CLAIM_PROBE_RATE_LIMITED`；502 `CREDENTIAL_VERIFY_FAILED` / `REHOST_REPAIR_FAILED` / `WEBHOOK_ACTION_FAILED`；503 `REPO_OWNERSHIP_CHECK_UNAVAILABLE` / `REPO_CLAIM_PROBE_UNAVAILABLE` |
+| `POST /api/repos/{owner}/{repo}/webhook/rebuild` | 用平台候选令牌链重建 webhook 并生成验签密钥 | 200 `{repo_key, webhook_id, is_hosted, credential_complete, missing, host_status}`；400 `REPO_KEY_INVALID` / `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED` / `TOKEN_NOT_BOUND`；403 `REPO_ADMIN_REQUIRED` / `REPO_CREDENTIAL_REJECTED` / `REPO_CLAIM_FORBIDDEN` / `REPO_HOSTED_BY_OTHER` / `REPO_UNOWNED_REQUIRES_CLAIM` / `REPO_OWNERSHIP_CHECK_UNAVAILABLE`；404 `REPO_NOT_FOUND`；409 `REPO_MOVED` / `REPO_DELETED`；502 `WEBHOOK_ACTION_FAILED`；429 `REPO_CLAIM_PROBE_RATE_LIMITED`；503 `REPO_CLAIM_PROBE_UNAVAILABLE` |
+| `POST /api/repos/{owner}/{repo}/webhook/secret` | 历史端点（设置页实际调 `webhook/rebuild`，仍走旧归属守卫） | 400 `REPO_KEY_INVALID` / `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED`；403 `REPO_ADMIN_REQUIRED` / `NOT_REPO_OWNER` / `REPO_CREDENTIAL_REJECTED` / `REPO_CLAIM_FORBIDDEN`；404 `REPO_NOT_FOUND`；409 `REPO_MOVED` / `REPO_DELETED`；502 `WEBHOOK_ACTION_FAILED`；429 `REPO_CLAIM_PROBE_RATE_LIMITED`；503 `REPO_CLAIM_PROBE_UNAVAILABLE` |
+| `POST /api/repos/{owner}/{repo}/rehost` | 以当前账号重新托管并立即修复（webhook + 验签密钥一次补齐） | 200 `{repo_key, host_user_id, is_hosted, credential_complete, missing, host_status}`；400 `CREDENTIAL_TOKEN_REJECTED_UPSTREAM` / `REPO_KEY_INVALID` / `TOKEN_NOT_BOUND` / `WEBHOOK_SECRET_NOT_APPLICABLE` / `WEBHOOK_URL_NOT_CONFIGURED`；403 `CREDENTIAL_PERMISSION_DENIED` / `NOT_REPO_OWNER` / `PERMISSION_DENIED` / `REPO_ADMIN_REQUIRED` / `REPO_CREDENTIAL_REJECTED` / `REPO_HOSTED_BY_OTHER` / `REPO_CLAIM_FORBIDDEN` / `REPO_UNOWNED_REQUIRES_CLAIM` / `REHOST_FORBIDDEN`；404 `REPO_NOT_FOUND` / `USER_NOT_FOUND`；409 `REPO_MOVED` / `REPO_DELETED` / `REPO_PLATFORM_AMBIGUOUS` / `REPO_HOST_CONFLICT`；502 `CREDENTIAL_VERIFY_FAILED` / `REHOST_REPAIR_FAILED` / `WEBHOOK_ACTION_FAILED` / `WEBHOOK_VERIFY_FAILED`；503 `REPO_OWNERSHIP_CHECK_UNAVAILABLE` / `REPO_HOST_CLAIM_FAILED`；429 `REPO_CLAIM_PROBE_RATE_LIMITED`；503 `REPO_CLAIM_PROBE_UNAVAILABLE` |
 | `POST /api/repos/{owner}/{repo}/host-request` | 通知当前托管人处理（见下条） | 400 `ALREADY_REPO_HOST` / `REPO_KEY_INVALID`；403 `NOT_REPO_VISIBLE`；404 `REPO_NOT_FOUND`；409 `REPO_NO_HOST` |
 
 这四个动作为**控制台入口**：正常使用路径要跳设置页、选托管人、看缺项清单，所以界面入口
@@ -171,8 +173,7 @@
 留下的 `host_user_id=0`）时，`/host`、`repair-host`、以及写长期凭据的
 `bot-token` / `webhook/rebuild` / `webhook/secret` / `rehost` 都要求调用者是
 ①平台管理员，或②该仓已登记归属组织的 owner/admin，或③该仓上游**仓库管理员/组织所有者**（`admin`/`owner`，普通 maintainer 不够）；
-三者都不成立 → `403 REPO_CLAIM_FORBIDDEN`；上游探测未完成（限流或故障，拿不到结论）**不等于权限不足**：
-返回 429 `REPO_CLAIM_PROBE_RATE_LIMITED` 或 503 `REPO_CLAIM_PROBE_UNAVAILABLE`，`detail` 带 `retryable:true`，文案提示稍后重试（Issue #8187）。
+三者都不成立 → `403 REPO_CLAIM_FORBIDDEN`；上游探测未完成（限流或故障，拿不到结论）**不等于权限不足**：返回 429 `REPO_CLAIM_PROBE_RATE_LIMITED` 或 503 `REPO_CLAIM_PROBE_UNAVAILABLE`，`detail` 带 `retryable:true`，文案提示稍后重试（Issue #8187）。
 **已登记归属即封口**：①或②有记录、但调用者不是该组织 owner/admin 时直接 403，**不再**触发
 上游探测——否则「仓归某组织 + 调用者恰好是该仓上游管理员」会绕过组织边界。只有①②完全
 没有记录（真无主仓）才用③。
@@ -188,10 +189,10 @@
 | 返回 | 200；未托管 404；**失败一律非 2xx**（Issue #7632：403 权限 / 409 `webhook_mismatch` / 429 限流 / 502 其它上游失败；归属不可判定时 503 `REPO_OWNERSHIP_CHECK_UNAVAILABLE`；认领探测未完成时 429 `REPO_CLAIM_PROBE_RATE_LIMITED` / 503 `REPO_CLAIM_PROBE_UNAVAILABLE` 且 `retryable:true`（Issue #8187），失败体在 `detail`，字段同 `{status, host_status, step, missing, message}`） |
 | 返回（限流，Issue #6160） | **429**（bot 维护者/权限查询限流），`error_code=RATE_LIMITED` + `retryable` + `retry_after`，响应头 `Retry-After`；webhook 查/建阶段限流同样落 429，`detail` 带 `step=query_webhook\|create_webhook`、`retryable`、`retry_after`（不再回 `200 + status:error`） |
 
-设置页「一键修复」的调用顺序是 `webhook/rebuild` → `rehost` → **`repair-host`**：
-前两者写长期凭据（bot token / 验签密钥），归属口径只认原托管人或平台管理员；
-若调用者在该仓上游是 `admin`/`owner` 但不是原托管人，前两步会 403，前端**自动降级**到
-`/repair-host`（同一套三档归属闸门 + 失败后一次上游对账）。
+设置页「一键修复」的调用顺序是 `webhook/rebuild` → **`repair-host`**（Issue #8322 起
+不再调用 `rehost`，修复不会更换托管人）：两个入口共用统一权限闸门 `_require_repair_hosting`，
+权限类错误（如他人托管、无主需认领）不会重复请求第二步，前端直接提示当前托管人是谁；
+需要更换托管人时单独调用 `/rehost`（显式授权 + CAS + 审计）。
 
 ### 失败响应契约与探活自愈
 

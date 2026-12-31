@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from fastapi import APIRouter, Body, HTTPException, Depends, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
 from src.kernel.config import log, WORKSPACE_DIR
@@ -19,7 +20,7 @@ from src.domains.mgmt.user.repo_manager import (
     WEBHOOK_REUSE_CREATE, WEBHOOK_REUSE_REBUILD, WEBHOOK_REUSE_ERROR,
     WEBHOOK_REUSE_REUSE,
 )
-from src.api.deps import get_current_user_or_api_key, get_bot_token, get_user_token, get_user_token_with_refresh, get_user_token_for, get_user_github_token_with_refresh, require_no_session_token, require_no_session_token_or_admin, require_org_member
+from src.api.deps import get_current_user_or_api_key, get_bot_token, get_user_token, get_user_token_with_refresh, get_user_token_for, get_user_github_token_with_refresh, require_admin, require_no_session_token, require_no_session_token_or_admin, require_org_member
 from src.api.oauth_token import with_oauth_token
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 
@@ -43,7 +44,20 @@ from src.domains.mgmt.user.repo_ownership import (
     _repo_takeover_override,
     _vcs_tier_enabled,
 )
+from src.domains.mgmt.user.hosting_permission import (
+    can_claim_orphan_hosting,
+    can_repair_hosting,
+)
+from src.domains.mgmt.user.hosting_repair import (
+    _repair_denied_message,
+    _repair_preserve_host_user_id,
+    _require_repair_hosting,
+    _token_for_user_provider,
+)
 from src.kernel.vcs_token_metrics import record_auth_failure_safe
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
+from src.kernel.agent_identity_metrics import observe as _observe_agent_identity
 from src.domains.mgmt.user.org_db import transfer_managed_repo_to_org
 from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username, repo_has_bot_credential, resolve_managed_repo_key
 from src.domains.mgmt.user.repo_naming import validate_repo_name
@@ -61,7 +75,32 @@ from src.kernel.markdown_truncate import DEFAULT_SUMMARY_CHARS, truncate_markdow
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
 
-REPOS_CACHE_TTL = 1800  
+REPOS_CACHE_TTL = 1800  # 列表缓存/角色快照过期阈值（既有配置，30 分钟）
+
+
+def _vcs_snapshot_fresh(at: str, *, now=None, ttl: int = REPOS_CACHE_TTL) -> bool:
+    """docs/issue-8322/spec.md 第 144 行：vcs_role 快照过期不得继续放行。"""
+    raw = str(at or "").strip()
+    if not raw:
+        return False
+    parsed = None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        try:
+            parsed = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    cur = now or datetime.now(timezone.utc)
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=timezone.utc)
+    try:
+        age = (cur - parsed).total_seconds()
+    except Exception:
+        return False
+    return age <= ttl
 
 
 
@@ -107,6 +146,13 @@ REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 
 PROBE_STALE_BATCH_DEFAULT = 2
 PROBE_STALE_BATCH_MAX = 20
+def _env_nonneg_int(name: str) -> int:
+    try:
+        raw = str(os.environ.get(name, "") or "").strip()
+        value = int(raw) if raw else 0
+        return value if value > 0 else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def _resolve_probe_stale_batch(raw=None) -> int:
@@ -592,11 +638,61 @@ def _schedule_member_refresh(user: dict, providers: list[str]) -> bool:
     return True
 
 
+def vcs_role_is_host(provider: str, role: str, state: str) -> bool:
+    if str(state or "").lower() != "ok":
+        return False
+    from src.domains.mgmt.vcs.capabilities import role_allows_host
+
+    return role_allows_host(provider, role)
+
+
+def _repo_vcs_role_allows(provider: str, role: str, state: str, is_admin: bool,
+                          vcs_role_at: str = "", *, predicate, now=None) -> bool:
+    _state = str(state or "").lower()
+    if _state == "ok":
+        if not _vcs_snapshot_fresh(vcs_role_at, now=now):
+            return False
+        return bool(predicate(provider, role))
+    if _state in ("denied", "unknown", "none"):
+        return False
+    return bool(is_admin)
+
+
+def _repo_vcs_can_host(provider: str, role: str, state: str, is_admin: bool,
+                       vcs_role_at: str = "", *, now=None) -> bool:
+    from src.domains.mgmt.vcs.capabilities import role_allows_host
+
+    return _repo_vcs_role_allows(provider, role, state, is_admin, vcs_role_at,
+                                 predicate=role_allows_host, now=now)
+
+
+def _repo_vcs_is_repo_admin(provider: str, role: str, state: str, is_admin: bool,
+                            vcs_role_at: str = "", *, now=None) -> bool:
+    from src.domains.mgmt.vcs.capabilities import role_allows_admin
+
+    return _repo_vcs_role_allows(provider, role, state, is_admin, vcs_role_at,
+                                 predicate=role_allows_admin, now=now)
+
+
+def _repo_vcs_snapshots(user_id: int) -> dict:
+    try:
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
+            c.execute("SELECT repo_key, COALESCE(vcs_role,''), COALESCE(vcs_role_state,''), "
+                      "COALESCE(vcs_role_at,'') FROM user_repos WHERE user_id=?", (user_id,))
+            return {row[0]: (row[1] or "", row[2] or "", row[3] or "")
+                    for row in c.fetchall()}
+    except Exception as exc:
+        log.warning(f"_repo_vcs_snapshots failed user={user_id}: {exc}")
+        return {}
+
+
 def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = "") -> list[dict]:
     from src.kernel.repo_key import to_repo_key
     from src.domains.mgmt.repo_visibility import org_managed_repos
     repos = list(repos)
     favorites = user_db.get_user_repo_favorites(user_id) if user_id else {}
+    _vcs_snapshots = _repo_vcs_snapshots(user_id) if user_id else {}
     managed = {}
     managed_org = {}
     managed_org_name = {}
@@ -741,6 +837,13 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         if in_managed and repo_org_id and org_id and repo_org_id != org_id:
             continue
 
+        _prov = repo_key.split(":", 1)[0] if ":" in repo_key else ""
+        _snap = _vcs_snapshots.get(repo_key)
+        _vcs_role = (_snap[0] if _snap else str(r.get("vcs_role") or ""))
+        _vcs_state = (_snap[1] if _snap else str(r.get("vcs_role_state") or ""))
+        _vcs_at = (_snap[2] if _snap else str(r.get("vcs_role_at") or ""))
+        _can_host = _repo_vcs_can_host(_prov, _vcs_role, _vcs_state, is_admin, _vcs_at)
+        _is_repo_admin = _repo_vcs_is_repo_admin(_prov, _vcs_role, _vcs_state, is_admin, _vcs_at)
         role = "Admin" if is_admin else "Member"
         result.append({
             "repo_key": repo_key,
@@ -751,6 +854,11 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "description": r.get("description", ""),
             "role": role,
             "can_host": bool(is_admin),
+            "can_host_by_role": bool(_can_host),
+            "is_repo_admin": bool(_is_repo_admin),
+            "vcs_role": _vcs_role,
+            "vcs_role_state": _vcs_state,
+            "vcs_role_at": _vcs_at,
             "in_managed": in_managed,
             "is_joined": in_managed,
             "is_hosted": hosted,
@@ -1206,7 +1314,7 @@ def _ensure_and_list_local_demo_repos(request: Request | None, user: dict, org_i
     if not rows:
         return []
     return [
-        {**row, "is_local_demo": True, "can_host": False}
+        {**row, "is_local_demo": True, "can_host": False, "can_host_by_role": False}
         for row in _filter_repos(uid, rows, org_id=org_id, q=q)
         if row["in_managed"] and not row["is_hosted"]
     ]
@@ -1780,14 +1888,12 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         
         
         
-        import secrets as _secrets
         _repo_key = to_repo_key(full_name, provider=provider)
         _create_global_bot_token = _hcfg["bot_token"]
         _use_path_b = resolve_use_path_b(_hcfg, _create_global_bot_token)
         
         _owner_webhook = _owner_webhook_mode(_hcfg, _use_path_b)
-        _webhook_secret = resolve_hosting_webhook_secret(
-            generate=lambda: _secrets.token_urlsafe(32))
+        _webhook_secret = _new_webhook_secret() if _owner_webhook else ""
         _retry_delays = _HOST_AFTER_CREATE_RETRY_DELAYS
         _max_attempts = len(_retry_delays) + 1
         _attempts = 0
@@ -1977,49 +2083,21 @@ def _bound_repo_bot_username(repo_key: str, bot_token: str,
 
 
 def _try_github_bot_collaborator(user_token: str, bot_token: str, bot_username: str,
-                                 owner: str, repo: str) -> dict:
+                                 owner: str, repo: str, provider: str = "github") -> dict:
     if not bot_token or not bot_username:
         return {"bot_collaborator_needed": True, "bot_username": "", "bot_status": "not_configured"}
-
     try:
-        from src.domains.mgmt.user.repo_manager import add_github_collaborator, accept_github_invite, get_github_repo_permissions
-
-        
-        perms = get_github_repo_permissions(bot_token, owner, repo)
-        if perms and (perms.get("admin") or perms.get("maintain") or perms.get("push")):
-            log.info(f"GitHub bot {bot_username} has sufficient permissions in {owner}/{repo}: {perms}")
-            return {"bot_collaborator_needed": False, "bot_username": bot_username, "bot_status": "ok"}
-
-        
-        if user_token:
-            added = add_github_collaborator(user_token, owner, repo, bot_username, "push")
-            if added:
-                perms_after = get_github_repo_permissions(bot_token, owner, repo)
-                if perms_after and (perms_after.get("admin") or perms_after.get("maintain") or perms_after.get("push")):
-                    log.info(f"GitHub bot {bot_username} permissions upgraded to {perms_after}")
-                    return {"bot_collaborator_needed": False, "bot_username": bot_username, "bot_status": "ok"}
-
-                accepted = accept_github_invite(bot_token, owner, repo)
-                if accepted:
-                    perms_final = get_github_repo_permissions(bot_token, owner, repo)
-                    if perms_final and (perms_final.get("admin") or perms_final.get("maintain") or perms_final.get("push")):
-                        log.info(f"GitHub bot {bot_username} permissions after accept: {perms_final}")
-                        return {"bot_collaborator_needed": False, "bot_username": bot_username, "bot_status": "ok"}
-
-                log.info(f"GitHub bot {bot_username} invite sent but accept/perm not effective (accepted={accepted})")
-                return {"bot_collaborator_needed": True, "bot_username": bot_username,
-                        "bot_status": "invite_pending",
-                        "bot_invite_url": f"https://github.com/{owner}/{repo}/settings/access"}
-            else:
-                return {"bot_collaborator_needed": True, "bot_username": bot_username,
-                        "bot_status": "add_failed",
-                        "bot_invite_url": f"https://github.com/{owner}/{repo}/settings/access"}
-        else:
-            return {"bot_collaborator_needed": True, "bot_username": bot_username,
-                    "bot_status": "insufficient_permission" if (perms and perms.get("pull")) else "not_configured",
-                    "bot_invite_url": f"https://github.com/{owner}/{repo}/settings/access"}
+        from src.domains.mgmt.user.repo_manager import ensure_bot_maintainer
+        out = ensure_bot_maintainer(provider, owner, repo, bot_token, bot_username, user_token)
+        if out.get("ok"):
+            return {"bot_collaborator_needed": False, "bot_username": bot_username,
+                    "bot_status": "ok"}
+        return {"bot_collaborator_needed": True, "bot_username": bot_username,
+                "bot_status": str(out.get("bot_status") or "insufficient_permission"),
+                "access_level": int(out.get("access_level") or 0)}
     except Exception as e:
-        log.warning(f"_try_github_bot_collaborator: error (bot_token may be invalid): {e}")
+        log.warning(f"_try_github_bot_collaborator: error "
+                    f"({type(e).__name__})")
         return {"bot_collaborator_needed": True, "bot_username": bot_username, "bot_status": "error"}
 
 
@@ -2099,6 +2177,30 @@ def _host_owner_conflict(repo_key: str, user: dict, org_id: str = "") -> None:
             "message": "该仓库已由其他组织托管；如需转移请先在原组织解除托管"})
 
 
+def _raise_unless_host_probe_allowed(res, *, deny_message: str,
+                                     fail_message: str, error_code: str) -> None:
+    if not isinstance(res, dict):
+        res = {}
+    state = str(res.get("state") or "").lower()
+    if state in ("allowed", "pass", "ok"):
+        return
+    if state in ("denied", "deny"):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": deny_message})
+    if int(res.get("upstream_status") or 0) == 429:
+        retry_after = _vcs_error_map.default_retry_after_seconds()
+        raise HTTPException(
+            status_code=429,
+            detail=_host_rate_limited_detail(
+                "host_precheck", RuntimeError("rate limited (429)"),
+                message=_vcs_error_map.rate_limited_message(retry_after),
+                retry_after=retry_after, step="precheck_permission"),
+            headers={"Retry-After": str(retry_after)})
+    raise HTTPException(status_code=502, detail={
+        "code": 502, "error_code": error_code, "message": fail_message})
+
+
 def _gitlab_host_precheck(provider: str, owner: str, repo_name: str, api_token: str) -> None:
     from src.domains.mgmt.vcs import create_provider
 
@@ -2121,6 +2223,23 @@ def _gitlab_host_precheck(provider: str, owner: str, repo_name: str, api_token: 
             "code": 502, "error_code": "GITLAB_IDENTITY_FAILED",
             "message": "无法获取当前用户身份"})
     if login.lower() == str(owner or "").lower():
+        return
+    _probe = getattr(prov, "is_upstream_repo_admin", None)
+    if callable(_probe):
+        try:
+            _res = _probe(api_token, owner, repo_name, login) or {}
+        except Exception as e:  # 兼容 provider 直接抛出
+            log.warning(f"host_repo gitlab admin probe failed ({owner}/{repo_name}): {e}")
+            if _classify_host_error(e) == "rate_limited":
+                raise _host_failure_exception("gitlab_permission", e, "rate_limited")
+            raise HTTPException(status_code=502, detail={
+                "code": 502, "error_code": "GITLAB_PERMISSION_CHECK_FAILED",
+                "message": "无法读取该 GitLab 仓库的成员权限"})
+        _raise_unless_host_probe_allowed(
+            _res,
+            deny_message="无权限托管该仓库：需要仓库管理员权限",
+            fail_message="无法读取该仓库的成员权限",
+            error_code="HOST_PERMISSION_CHECK_FAILED")
         return
     try:
         perm = prov.get_collaborator_permission(api_token, owner, repo_name, login) or {}
@@ -2164,23 +2283,44 @@ def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
         if current_user == owner:
             is_admin = True
         else:
-            def _check_admin(token, _owner=owner, _repo=repo_name, _cu=current_user):
-                
-                
-                import urllib.parse as _up
-                _perm_url = f"{_v5_base}/repos/{_owner}/{_up.quote(_repo, safe='')}/collaborators/{_up.quote(_cu, safe='')}/permission"
-                _data = _req("GET", _perm_url, token)
-                _access_level = 0
-                try:
-                    _access_level = int(_data.get("access_level", 0) or 0)
-                except (TypeError, ValueError):
-                    pass
-                if _access_level >= 40:
+            _prov_pre = None
+            try:
+                from src.domains.mgmt.vcs import create_provider as _cp_pre
+                _prov_pre = _cp_pre(provider)
+            except Exception as exc:
+                log.warning(f"host_repo provider factory failed ({provider}): {exc}")
+                if _classify_host_error(exc) == "rate_limited":
+                    raise _host_failure_exception("precheck_permission", exc,
+                                                  "rate_limited")
+                raise HTTPException(status_code=502, detail={
+                    "code": 502, "error_code": "HOST_PERMISSION_CHECK_FAILED",
+                    "message": "无法读取该仓库的成员权限"})
+            _port = getattr(_prov_pre, "is_upstream_repo_admin", None)
+            if callable(_port):
+                def _check_admin(token, _owner=owner, _repo=repo_name, _cu=current_user):
+                    res = _port(token, _owner, _repo, _cu) or {}
+                    _raise_unless_host_probe_allowed(
+                        res,
+                        deny_message="无权限托管该仓库：需要仓库管理员权限",
+                        fail_message="无法读取该仓库的成员权限",
+                        error_code="HOST_PERMISSION_CHECK_FAILED")
                     return True
-                if str(_data.get("permission", "") or "").lower() == "admin":
-                    return True
-                _perm = _data.get("permissions") or {}
-                return bool(_perm.get("admin")) if isinstance(_perm, dict) else False
+            else:
+                def _check_admin(token, _owner=owner, _repo=repo_name, _cu=current_user):
+                    import urllib.parse as _up
+                    _perm_url = f"{_v5_base}/repos/{_owner}/{_up.quote(_repo, safe='')}/collaborators/{_up.quote(_cu, safe='')}/permission"
+                    _data = _req("GET", _perm_url, token)
+                    _access_level = 0
+                    try:
+                        _access_level = int(_data.get("access_level", 0) or 0)
+                    except (TypeError, ValueError):
+                        pass
+                    if _access_level >= 40:
+                        return True
+                    if str(_data.get("permission", "") or "").lower() == "admin":
+                        return True
+                    _perm = _data.get("permissions") or {}
+                    return bool(_perm.get("admin")) if isinstance(_perm, dict) else False
             is_admin = with_oauth_token(user, provider, _check_admin)
 
         if not is_admin:
@@ -2235,13 +2375,65 @@ def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
         raise HTTPException(status_code=502, detail=_host_502_detail("gitcode_user", e))
 
 
-def _gitcode_webhook_502_detail(code: int, owner: str = "", repo_name: str = "") -> dict:
+def _credential_subject_for(token, *, use_path_b: bool = False,
+                            vcs_source: str = "") -> str:
+    kind = str(getattr(token, "credential_kind", "") or "")
+    if kind in ("pat", "oauth"):
+        return "user_token"
+    if use_path_b:
+        return "user_token"
+    if (vcs_source or "").strip() == "rc":
+        return "repo_bot"
+    return "global_bot"
+
+
+def _pat_fallback_state_for(token) -> str:
+    outcome = str(getattr(token, "_pat_fb_outcome", "") or "")
+    if outcome in ("ok", "failed", "unavailable"):
+        return {"ok": "succeeded", "failed": "failed",
+                "unavailable": "unavailable"}[outcome]
+    if getattr(token, "_pat_fb_attempted", False):
+        return "succeeded" if getattr(token, "_pat_fb_ok", False) else "failed"
+    return "not_attempted"
+
+
+def _token_401_rejected(token, message: str = "") -> bool:
+    if str(getattr(token, "_pat_fb_status", "") or "") == "401" \
+            and not getattr(token, "_pat_fb_ok", False):
+        return True
+    text = str(message or "")
+    return "Token 已过期" in text or "凭据已失效" in text
+
+
+_GITCODE_401_MESSAGES = {
+    "user_token": ("用户 GitCode 凭据/PAT 已失效，请更新或删除该 PAT，"
+                   "或重新登录/授权 GitCode 后重试"),
+    "repo_bot": "仓库级机器人凭据已失效，请重新托管以重建机器人凭据后重试",
+    "global_bot": "全局 bot 不可用（令牌失效或无权限），请检查平台全局 bot 配置后重试",
+}
+
+
+def _credential_401_message(token, *, use_path_b: bool = False,
+                            vcs_source: str = "") -> str:
+    subject = _credential_subject_for(token, use_path_b=use_path_b,
+                                      vcs_source=vcs_source)
+    return _GITCODE_401_MESSAGES.get(subject, _GITCODE_401_MESSAGES["user_token"])
+
+
+def _gitcode_webhook_502_detail(code: int, owner: str = "", repo_name: str = "",
+                                *, credential: str = "",
+                                fallback_state: str = "") -> dict:
     if code == 401:
-        return {
+        subject = credential or "user_token"
+        detail = {
             "code": 502, "error_code": "WEBHOOK_TOKEN_INVALID",
-            "message": "GitCode 登录已失效，请重新绑定/登录 GitCode 后重试",
+            "message": _GITCODE_401_MESSAGES.get(subject, _GITCODE_401_MESSAGES["user_token"]),
             "host_status": "webhook_missing", "missing": ["webhook"], "step": "create_webhook",
+            "failed_credential": subject,
         }
+        if fallback_state:
+            detail["oauth_fallback"] = fallback_state
+        return detail
     _target = f"{owner}/{repo_name}" if owner and repo_name else "该仓库"
     return {
         "code": 502, "error_code": "REPO_NOT_FOUND",
@@ -2722,7 +2914,22 @@ def _rc_bot_permission_state(provider: str, bot_token: str, owner: str, repo_nam
     if _state == "denied":
         return "invalid"
     if _state == "ok":
-        return "valid" if _res.get("is_maintainer") else "invalid"
+        _writer = _res.get("is_writer")
+        if _writer is None:
+            _role = str(_res.get("role") or "").lower()
+            try:
+                _level = int(_res.get("access_level") or 0)
+            except (TypeError, ValueError):
+                _level = 0
+            from src.domains.mgmt.user.repo_manager import (
+                _BOT_AGENT_WRITE_ACCESS_LEVEL,
+                _BOT_AGENT_WRITE_ROLES,
+            )
+            _writer = (bool(_res.get("is_maintainer"))
+                       or _level >= _BOT_AGENT_WRITE_ACCESS_LEVEL
+                       or _role in _BOT_AGENT_WRITE_ROLES
+                       or _role in ("write", "developer"))
+        return "valid" if _writer else "invalid"
     return "unknown"
 
 
@@ -2842,6 +3049,87 @@ def _apply_credential_gate(_repo_key: str, _payload: dict, *,
     if _mark_fn:
         _mark_fn("")
     return _finalize(_repo_key, _payload) if _finalize else None
+
+
+def _audit_agent_identity_event(repo_key: str, provider: str, agent_identity: str,
+                               credential_level: str, user_id="", reason: str = "") -> None:
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        event = ("repo_agent_identity_resolved" if agent_identity == "bot"
+                 else "repo_agent_identity_fallback")
+        log_audit(event, user_id=str(user_id or ""), operator_id=str(user_id or ""),
+                  detail={"repo_key": repo_key, "provider": provider,
+                          "agent_identity": agent_identity,
+                          "credential_level": credential_level,
+                          "reason": reason or ""})
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断托管
+        log.warning(f"audit agent identity failed repo={repo_key}: {e}")
+
+
+def _new_webhook_secret() -> str:
+    """#5374: per-repo random webhook secret, never the bot token."""
+    import secrets
+    return secrets.token_urlsafe(32)
+
+
+def _persist_repo_bot_binding(repo_key: str, bot_username: str, bot_token: str) -> bool:
+    from src.domains.mgmt.user.db import (
+        set_repo_bot_credential_encrypted, update_managed_repo_bot_username)
+    update_managed_repo_bot_username(repo_key, bot_username)
+    set_repo_bot_credential_encrypted(repo_key, bot_token)
+    return True
+
+
+def _raise_bot_permission_required(repo_key: str, provider: str, step: str, *,
+                                   access_level: int = 0,
+                                   credential_level: str = "global_bot",
+                                   mark=None) -> None:
+    from fastapi import HTTPException
+    from src.domains.mgmt.auth.audit import log_audit
+    try:
+        log_audit("bot_permission_required", detail={
+            "repo_key": repo_key, "provider": provider,
+            "step": step,
+            "access_level": int(access_level or 0),
+            "credential_level": credential_level,
+            "agent_identity": "blocked"})
+    except Exception as e:
+        log.warning(f"bot permission audit failed repo={repo_key} provider={provider}: {e}")
+    if mark is not None:
+        _bot_text = ("仓库机器人已配置但凭据不可用"
+                     if credential_level in ("rc_bot", "repo_bot")
+                     else "全局机器人已配置但凭据不可用")
+        mark("bot_missing", "check_bot", _bot_text)
+    raise HTTPException(
+        status_code=409,
+        detail={"error_code": "bot_permission_required",
+                "host_status": "bot_missing",
+                "missing": ["bot"],
+                "step": step})
+
+
+def _ensure_bot_identity_for_hosting(repo_key: str, owner: str, repo_name: str,
+                                     global_bot_token: str, global_bot_username: str,
+                                     owner_token: str, provider: str, accept_fn=None,
+                                     *, credential_level: str = "global_bot",
+                                     persist: bool = True) -> dict:
+    """Configured bot must be maintainer; failure is explicit block."""
+    from src.domains.mgmt.user.repo_manager import ensure_bot_maintainer
+
+    out = ensure_bot_maintainer(
+        provider, owner, repo_name, global_bot_token,
+        global_bot_username, owner_token, accept_fn=accept_fn) or {}
+    if not out.get("ok"):
+        _step = str(out.get("bot_status") or out.get("reason") or "invite")
+        _raise_bot_permission_required(
+            repo_key, provider, _step,
+            access_level=int(out.get("access_level") or 0),
+            credential_level=credential_level)
+    if persist:
+        _persist_repo_bot_binding(repo_key, global_bot_username, global_bot_token)
+    return {"bot_username": global_bot_username,
+            "access_level": int(out.get("access_level") or 0),
+            "identity": "bot"}
 
 
 @router.post("/host", operation_id="repos_host", summary="Host repository", description="Registers an existing repository for hosting: creates the webhook and sets up the repo bot.",
@@ -3010,8 +3298,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                  f"repo={_rk_resolve} degraded={list(_cred.degraded)}")
     elif (_legacy_user_token
           and credential_error_code_for(_cred)
-          in (CredentialErrorCode.TOKEN_MISSING.value,
-              CredentialErrorCode.TOKEN_DECRYPT_FAILED.value)):
+          == CredentialErrorCode.TOKEN_MISSING.value):
         log.info(f"host_repo: credential resolver miss "
                  f"error_code={credential_error_code_for(_cred)}, "
                  f"fallback user token repo={_rk_resolve}")
@@ -3137,7 +3424,25 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _gh_rc_val = _validate_and_maybe_invalidate_rc(
                 provider, api_token, owner, repo_name, _gh_bot_username,
                 repo_key, "host_repo GitHub")
-            if not _gh_rc_val.get("usable"):
+            if _gh_rc_val.get("usable"):
+                from src.domains.mgmt.user.repo_manager import bot_is_maintainer
+                _gh_rc_maint = False
+                try:
+                    _gh_rc_maint = bot_is_maintainer(
+                        provider, api_token, owner, repo_name, _gh_bot_username)
+                except Exception:
+                    _gh_rc_maint = False
+                if not _gh_rc_maint:
+                    _gh_bot_result = _try_github_bot_collaborator(
+                        _owner_token, api_token, _gh_bot_username,
+                        owner, repo_name, provider=provider)
+                    if _gh_bot_result.get("bot_status") != "ok":
+                        _raise_bot_permission_required(
+                            repo_key, provider,
+                            str(_gh_bot_result.get("bot_status") or "verify"),
+                            access_level=int(_gh_bot_result.get("access_level") or 0),
+                            credential_level="rc_bot")
+            else:
                 _gh_state = str(_gh_rc_val.get("state") or "")
                 log.warning(f"host_repo GitHub: repo-level bot credential not usable "
                             f"repo={repo_key} state={_gh_state} "
@@ -3156,16 +3461,21 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         else:
             _gh_bot_username = gh_bot_username
 
-        
+        from src.kernel.token_resolver import agent_credential_requires_bot
+        _gh_bot_required = agent_credential_requires_bot(provider)
+        if _gh_bot_required and not (_gh_bot_token and _gh_bot_username):
+            _raise_bot_permission_required(
+                repo_key, provider, "credentials_unavailable",
+                credential_level="global_bot", mark=_gh_mark)
+
         _gh_use_path_b = not _gh_bot_token
-        import secrets as _secrets
         from src.domains.mgmt.user.db import (
             clear_managed_repo_webhook_token as _clear_gh_webhook_token,
             get_webhook_secret as _gh_stored_secret_of)
         
         
         _gh_owner_webhook = _owner_webhook_mode(_hcfg, _gh_use_path_b)
-        _gh_webhook_secret = _secrets.token_urlsafe(32) if _gh_owner_webhook else ""
+        _gh_webhook_secret = _new_webhook_secret() if _gh_owner_webhook else ""
         _gh_hook_token = ""
 
         try:
@@ -3227,6 +3537,52 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                         "message": "无权限托管该 GitHub 仓库：请使用该仓库所有者的凭据，或授予机器人管理员权限后再试",
                     })
 
+            _bot_result = {"bot_collaborator_needed": False}
+            _gh_agent_identity = "owner"
+            _gh_credential_level = "user"
+            if _gh_bot_token and _gh_bot_username:
+                if _gh_source != "rc":
+                    _bot_result = _try_github_bot_collaborator(
+                        _owner_token, _gh_bot_token, _gh_bot_username,
+                        owner, repo_name, provider=provider)
+                    if _bot_result.get("bot_status") != "ok":
+                        _raise_bot_permission_required(
+                            repo_key, provider,
+                            str(_bot_result.get("bot_status") or "verify"),
+                            access_level=int(_bot_result.get("access_level") or 0),
+                            credential_level="global_bot")
+                    _persist_repo_bot_binding(
+                        repo_key, _gh_bot_username, _gh_bot_token)
+                    _bot_result = {"bot_collaborator_needed": False,
+                                   "bot_username": _gh_bot_username,
+                                   "bot_status": "ok"}
+                    _gh_use_path_b = False
+                else:
+                    _bot_result = {"bot_collaborator_needed": False,
+                                   "bot_username": _gh_bot_username,
+                                   "bot_status": "ok"}
+                _gh_agent_identity = "bot"
+                _gh_credential_level = ("rc_bot" if _gh_source == "rc"
+                                        else "global_bot")
+            if _gh_agent_identity != "bot":
+                _gh_mark("partial", "agent_identity_owner",
+                         "未配置全局机器人，使用仓库所有者身份")
+                try:
+                    from src.domains.mgmt.auth.audit import log_audit as _gh_log_owner
+                    _gh_log_owner("repo_agent_identity_fallback",
+                                  user_id=str(user.get("id") or ""),
+                                  operator_id=str(user.get("id") or ""),
+                                  detail={"repo_key": repo_key, "provider": provider,
+                                          "agent_identity": "owner",
+                                          "credential_level": "user",
+                                          "reason": "global_bot_not_configured"})
+                except Exception as e:
+                    log.warning(f"host_repo: owner fallback audit failed repo={repo_key}: {e}")
+            _audit_agent_identity_event(
+                repo_key, provider, _gh_agent_identity, _gh_credential_level,
+                user_id=user.get("id") or "",
+                reason="" if _gh_agent_identity == "bot" else "global_bot_not_configured")
+
             _find_hook = _hcfg["find_webhook"]
             if _gh_source == "rc":
                 
@@ -3259,32 +3615,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 _hook_rebuilt = _reuse_rebuilt(_gh_reuse)
                 
             if existing_id:
-                
-                _bot_result = {"bot_collaborator_needed": False}
-                
-                
-                if not _gh_use_path_b and _gh_source != "rc":
-                    _bot_result = _try_github_bot_collaborator(_owner_token, _gh_bot_token, _gh_bot_username, owner, repo_name)
-                    
-                    
-                    if _bot_result.get("bot_status") in ("error", "invite_pending", "add_failed"):
-                        log.warning(f"host_repo GitHub: bot status={_bot_result.get('bot_status')}, falling back to path B")
-                        _gh_use_path_b = True
-                        _gh_webhook_secret = _secrets.token_urlsafe(32)
-                        _gh_mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
-                        
-                        
-                        
-                        if existing_id:
-                            try:
-                                _hcfg["remove_webhook"](_path_b_owner_token(), owner, repo_name, existing_id)
-                                existing_id = None
-                                log.info("host_repo GitHub A→B: removed old webhook for rebuild")
-                            except Exception as _re:
-                                log.warning(f"host_repo GitHub A→B: remove old webhook failed: {_re}")
-                                
-                                _gh_use_path_b = False
-                                _gh_webhook_secret = ""
                 if existing_id:
                     
                     
@@ -3295,7 +3625,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                                 _hcfg["db_bot_token_field"]: ("" if _gh_use_path_b else _gh_bot_token)},
                                              bot_username=(_gh_bot_username if not _gh_use_path_b else ""), org_id=_org_id,
                                              host_user_id=(user["id"] if _gh_use_path_b else 0), webhook_secret=_gh_webhook_secret,
-                                             
                                              webhook_url=webhook_url)
                     if _gh_owner_webhook:
                         
@@ -3308,24 +3637,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                          "webhook_verified": _gh_reuse.get("verified"), **_bot_result},
                         _mark_fn=_gh_mark, _finalize=_finalize_host_write)
 
-            
-            _bot_result = {"bot_collaborator_needed": False}
-            
-            if not _gh_use_path_b and _gh_source != "rc":
-                _bot_result = _try_github_bot_collaborator(_owner_token, _gh_bot_token, _gh_bot_username, owner, repo_name)
-                
-                
-                if _bot_result.get("bot_status") in ("error", "invite_pending", "add_failed"):
-                    log.warning(f"host_repo GitHub: bot status={_bot_result.get('bot_status')}, falling back to path B")
-                    _gh_use_path_b = True
-                    _gh_webhook_secret = _secrets.token_urlsafe(32)
-                    _gh_mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
-            
-            
-            
+            # 建 webhook 是仓库管理员动作，必须用仓库所有者令牌：GitHub 只允许仓库
+            # admin 管理 webhook，而平台机器人通常只有 push（POST /hooks 返回 404）。
+            # 密钥固定用随机值，绝不复用令牌本身——令牌刷新/重新登录后验签不能失效。
             _gh_hook_token = _path_b_owner_token()
             if not _gh_webhook_secret:
-                _gh_webhook_secret = _secrets.token_urlsafe(32)
+                _gh_webhook_secret = _new_webhook_secret()
             hook_id = _hcfg["setup_webhook"](
                 _gh_hook_token, owner, repo_name, webhook_url,
                 **_hcfg["setup_webhook_kwargs"](_gh_webhook_secret, _gh_hook_token, True))
@@ -3340,7 +3657,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                         _hcfg["db_bot_token_field"]: ("" if _gh_use_path_b else _gh_bot_token)},
                                      bot_username=(_gh_bot_username if not _gh_use_path_b else ""), org_id=_org_id,
                                      host_user_id=(user["id"] if _gh_use_path_b else 0), webhook_secret=_gh_webhook_secret,
-                                     
                                      webhook_url=webhook_url)
             if _gh_owner_webhook:
                 
@@ -3399,8 +3715,19 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         _rc_val = _validate_and_maybe_invalidate_rc(
             provider, api_token, owner, repo_name, _rc_user, repo_key, "host")
         if _rc_val.get("usable"):
+            from src.domains.mgmt.user.repo_manager import bot_is_maintainer
+            _rc_maint = False
+            try:
+                _rc_maint = bot_is_maintainer(provider, api_token, owner, repo_name, _rc_user)
+            except Exception:
+                _rc_maint = False
+            if not _rc_maint:
+                _mark("partial", "invite_bot", "")
+                _ensure_bot_identity_for_hosting(
+                    repo_key, owner, repo_name, api_token, _rc_user,
+                    _owner_token, provider, credential_level="rc_bot")
             _bot_usable = True
-            log.info(f"host: repo bound to repo-level bot (source=rc) and permission "
+            log.info(f"host: repo bound to repo-level bot (source=rc) and maintenance "
                      f"verified, skip global bot invite {owner}/{repo_name}")
         else:
             _rc_state = str(_rc_val.get("state") or "")
@@ -3430,13 +3757,41 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         
         webhook_token = _path_b_owner_token()
         
-        import secrets as _secrets
-        _webhook_secret = _secrets.token_urlsafe(32)
+        _webhook_secret = _new_webhook_secret()
     else:
         
         webhook_token = global_bot_token
-        
-        _webhook_secret = resolve_hosting_webhook_secret()
+        _webhook_secret = ""
+        if webhook_token and global_bot_username:
+            from src.domains.mgmt.user.repo_manager import (bot_is_maintainer,
+                                                            ensure_bot_maintainer)
+            _wh_maint = False
+            try:
+                _wh_maint = bot_is_maintainer(
+                    provider, webhook_token, owner, repo_name, global_bot_username)
+            except Exception:
+                _wh_maint = False
+            if not _wh_maint:
+                _wh_out = ensure_bot_maintainer(
+                    provider, owner, repo_name, webhook_token,
+                    global_bot_username, _owner_token) or {}
+                if not _wh_out.get("ok"):
+                    if _token_401_rejected(_owner_token):
+                        _mark("partial", "invite_bot",
+                              _GITCODE_401_MESSAGES["user_token"])
+                        raise HTTPException(
+                            status_code=502,
+                            detail=_gitcode_webhook_502_detail(
+                                401, owner, repo_name,
+                                credential=_credential_subject_for(
+                                    _owner_token, use_path_b=_use_path_b,
+                                    vcs_source=_vcs_source),
+                                fallback_state=_pat_fallback_state_for(_owner_token)))
+                    _raise_bot_permission_required(
+                        repo_key, provider,
+                        str(_wh_out.get("bot_status") or _wh_out.get("reason") or "verify"),
+                        access_level=int(_wh_out.get("access_level") or 0),
+                        credential_level="global_bot")
 
     
     
@@ -3476,7 +3831,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         
         
         
-        import secrets as _secrets
         
         
         
@@ -3497,82 +3851,68 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 _vcs_source = ""
                 _bot_usable = False
                 _mark("partial", "rebind_bot", "仓库级机器人凭据已失效，已重新邀请机器人")
-        
-        if not _bot_usable and global_bot_token and global_bot_username and _owner_token:
+        from src.kernel.token_resolver import agent_credential_requires_bot
+        _global_bot_required = agent_credential_requires_bot(provider)
+        _global_bot_ready = bool(global_bot_token and global_bot_username)
+        if not _bot_usable and _global_bot_required and not _global_bot_ready:
+            _raise_bot_permission_required(
+                repo_key, provider, "credentials_unavailable",
+                credential_level="global_bot")
+        if not _bot_usable and _global_bot_ready and _owner_token:
             _mark("partial", "invite_bot", "")
-            ok, add_err = add_collaborator(_owner_token, owner, repo_name, global_bot_username, "maintainer")
-            if ok:
-                _bot_usable = True
-            if not ok:
-                
-                try:
-                    bot_perm = get_member_permission(global_bot_token, owner, repo_name, global_bot_username)
-                    access_level = (bot_perm or {}).get("access_level", 0) or 0
-                except _RateLimitedError as _rl:
-                    log.warning(f"host: perm check rate-limited (non-fatal), mark bot_missing: {_rl}")
-                    _retry_after = _upstream_retry_after(_rl)
-                    _rl_text = _host_rate_limited_text(_rl)
-                    _mark("bot_missing", "check_bot", _rl_text)
+            try:
+                _ensure_bot_identity_for_hosting(
+                    repo_key, owner, repo_name, global_bot_token,
+                    global_bot_username, _owner_token, provider,
+                    accept_fn=lambda _t, _o, _r: accept_invite_for_repo(_t, _o, _r, provider))
+            except HTTPException as _bhe:
+                _bd = getattr(_bhe, "detail", None)
+                if (isinstance(_bd, dict)
+                        and _bd.get("error_code") == "bot_permission_required"
+                        and _token_401_rejected(_owner_token)):
+                    _mark("partial", "invite_bot", _GITCODE_401_MESSAGES["user_token"])
                     raise HTTPException(
-                        status_code=429,
-                        detail=_host_rate_limited_detail(
-                            "check_bot", _rl, message=_rl_text,
-                            retry_after=_retry_after, step="check_bot",
-                            host_status="bot_missing", missing=["bot"]),
-                        headers={"Retry-After": str(_retry_after)})
-                except Exception:
-                    
-                    log.warning(f"host: path A get_member_permission failed, falling back to path B")
-                    _use_path_b = True
-                    webhook_token = _path_b_owner_token()
-                    _webhook_secret = _secrets.token_urlsafe(32)
-                    _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
-                else:
-                    if access_level >= 40:
-                        _bot_usable = True
-                        log.info(f"host: add_collaborator failed but bot {global_bot_username} already maintainer (access_level={access_level}) in {owner}/{repo_name}, continue")
-                    else:
-                        
-                        log.warning(f"host: bot access_level={access_level} < 40, falling back to path B")
-                        _use_path_b = True
-                        webhook_token = _path_b_owner_token()
-                        _webhook_secret = _secrets.token_urlsafe(32)
-                        _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
-
-            
-            
-            
-            if not accept_invite_for_repo(global_bot_token, owner, repo_name):
-                log.warning(f"host: no invite to accept for {owner}/{repo_name}, bot may already be member")
-
-            if not _use_path_b:
-                
-                try:
-                    bot_perm = get_member_permission(global_bot_token, owner, repo_name, global_bot_username)
-                    access_level = (bot_perm or {}).get("access_level", 0) or 0
-                    if access_level < 40:
-                        
-                        log.warning(f"host: bot perm check inconclusive (level={access_level}), falling back to path B")
-                        _use_path_b = True
-                        webhook_token = _path_b_owner_token()
-                        _webhook_secret = _secrets.token_urlsafe(32)
-                        _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
-                except _RateLimitedError as _rl:
-                    
-                    log.warning(f"host: perm check rate-limited (continue): {_rl}")
-                except Exception:
-                    
-                    log.warning(f"host: path A perm check failed, falling back to path B")
-                    _use_path_b = True
-                    webhook_token = _path_b_owner_token()
-                    _webhook_secret = _secrets.token_urlsafe(32)
-                    _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
-
+                        status_code=502,
+                        detail=_gitcode_webhook_502_detail(
+                            401, owner, repo_name,
+                            credential=_credential_subject_for(
+                                _owner_token, use_path_b=_use_path_b,
+                                vcs_source=_vcs_source),
+                            fallback_state=_pat_fallback_state_for(_owner_token)))
+                raise
+            _bot_usable = True
+        if not _bot_usable and _global_bot_ready:
+            _raise_bot_permission_required(
+                repo_key, provider, "owner_token", credential_level="global_bot")
         elif not _bot_usable:
-            
-            
-            log.warning(f"host: no usable bot flow for {owner}/{repo_name} "
-                        f"(owner_token_missing or invalid rc), skip bot invite")
+            log.info(f"host: no global bot configured for {provider}; "
+                     f"allow explicit owner identity for {owner}/{repo_name}")
+
+        if _bot_usable and _vcs_source == "rc":
+            _credential_level = "rc_bot"
+        elif _bot_usable:
+            _credential_level = "global_bot"
+        else:
+            _credential_level = "user"
+        _agent_identity = "bot" if _bot_usable else "owner"
+        if _agent_identity != "bot":
+            _mark("partial", "agent_identity_owner",
+                  "未配置全局机器人，使用仓库所有者身份")
+            try:
+                from src.domains.mgmt.auth.audit import log_audit as _log_owner
+                _log_owner("repo_agent_identity_fallback",
+                           user_id=str(user.get("id") or ""),
+                           operator_id=str(user.get("id") or ""),
+                           detail={"repo_key": repo_key, "provider": provider,
+                                   "agent_identity": "owner",
+                                   "credential_level": "user",
+                                   "reason": "global_bot_not_configured"})
+            except Exception as e:
+                log.warning(f"create_new_repo: owner fallback audit failed repo={repo_key}: {e}")
+        _audit_agent_identity_event(
+            repo_key, provider, _agent_identity, _credential_level,
+            user_id=user.get("id") or "",
+            reason="" if _bot_usable else "global_bot_not_configured")
 
         
         
@@ -3586,9 +3926,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             log.warning(f"host: query existing webhook failed: {_fe}")
             _fe_code = _classify_host_failure(
                 _fe, _hcfg.get("webhook_dialect", ""), use_path_b=_use_path_b)
+            _fe_status = _upstream_status_code(_fe)
             from src.domains.mgmt.user.db import set_host_status as _shs
             _shs(repo_key, "webhook_missing", "query_webhook",
-                 _host_error_text_for(_fe_code, _fe))
+                 _credential_401_message(webhook_token, use_path_b=_use_path_b,
+                                         vcs_source=_vcs_source)
+                 if _fe_status == 401 else _host_error_text_for(_fe_code, _fe))
             
             
             _post_failure_reconcile(repo_key, provider, owner, repo_name,
@@ -3596,12 +3939,18 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             
             
             
-            _fe_status = _upstream_status_code(_fe)
             # Issue #5993 能力位（原 #7632 的方言分支收敛）：gitee_v5 家族的
             # 401/404 上报可操作 502 详情，读 hcfg 能力位（卡派生），不写方言二元分支。
             if _hcfg.get("webhook_query_40x_detail") and _fe_status in (401, 404):
-                raise HTTPException(status_code=502,
-                                    detail=_gitcode_webhook_502_detail(_fe_status, owner, repo_name))
+                raise HTTPException(
+                    status_code=502,
+                    detail=_gitcode_webhook_502_detail(
+                        _fe_status, owner, repo_name,
+                        credential=_credential_subject_for(
+                            webhook_token, use_path_b=_use_path_b,
+                            vcs_source=_vcs_source),
+                        fallback_state=(_pat_fallback_state_for(webhook_token)
+                                        if _fe_status == 401 else "")))
             if _fe_code in _HOST_PERMISSION_CODES or _fe_code == "rate_limited":
                 raise _host_failure_exception("query_webhook", _fe, _fe_code)
             raise HTTPException(status_code=502, detail={
@@ -3635,14 +3984,16 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                      bot_username=_bot_db_fields(_hcfg, usable=_bot_usable)[1],
                                      org_id=_org_id,
                                      host_user_id=(user["id"] if (_use_path_b and _vcs_source != "rc") else 0), webhook_secret=_webhook_secret,
-                                     
                                      webhook_url=webhook_url)
             return _apply_credential_gate(
                 repo_key, {"message": ("仓库已托管（已重建 webhook）" if _hook_rebuilt
                                        else "仓库已托管（复用已有 webhook）"),
                            "webhook_id": existing_id,
-                           "webhook_verified": _reuse.get("verified")},
-                _mark_fn=_mark, _finalize=_finalize_host_write)
+                           "webhook_verified": _reuse.get("verified"),
+                           "agent_identity": _agent_identity,
+                           "credential_level": _credential_level},
+                _mark_fn=(None if _agent_identity != "bot" else _mark),
+                _finalize=_finalize_host_write)
 
         
         try:
@@ -3660,13 +4011,25 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _codes = _re.findall(r"\((\d{3})\)", _msg)
             _code = int(_codes[0]) if _codes else 0
             _mark("webhook_missing", "create_webhook",
-                  _host_error_text("permission_denied" if _code in (401, 403) else "repo_not_found" if _code == 404 else "webhook_failed"))
+                  _credential_401_message(webhook_token, use_path_b=_use_path_b,
+                                          vcs_source=_vcs_source)
+                  if _code == 401 else _host_error_text(
+                      "permission_denied" if _code == 403 else
+                      "repo_not_found" if _code == 404 else "webhook_failed"))
             
             
             _post_failure_reconcile(repo_key, provider, owner, repo_name,
                                     webhook_token, webhook_url, _msg[:_ERR_TEXT_MAX])
             if _code in (401, 404):
-                raise HTTPException(status_code=502, detail=_gitcode_webhook_502_detail(_code, owner, repo_name))
+                raise HTTPException(
+                    status_code=502,
+                    detail=_gitcode_webhook_502_detail(
+                        _code, owner, repo_name,
+                        credential=_credential_subject_for(
+                            webhook_token, use_path_b=_use_path_b,
+                            vcs_source=_vcs_source),
+                        fallback_state=(_pat_fallback_state_for(webhook_token)
+                                        if _code == 401 else "")))
             raise
         
         from src.domains.runtime.onboarding import cleanup_stale_repo_data
@@ -3679,12 +4042,14 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                  bot_username=_bot_db_fields(_hcfg, usable=_bot_usable)[1],
                                  org_id=_org_id,
                                  host_user_id=(user["id"] if (_use_path_b and _vcs_source != "rc") else 0), webhook_secret=_webhook_secret,
-                                 
                                  webhook_url=webhook_url)
         return _apply_credential_gate(
             repo_key, {"message": "仓库托管成功", "webhook_id": hook_id,
-                       "web_url": _repo_web_url(repo_key)},
-            _mark_fn=_mark, _finalize=_finalize_host_write)
+                       "web_url": _repo_web_url(repo_key),
+                       "agent_identity": _agent_identity,
+                       "credential_level": _credential_level},
+            _mark_fn=(None if _agent_identity != "bot" else _mark),
+            _finalize=_finalize_host_write)
     except HTTPException:
         raise
     except Exception as e:
@@ -3910,11 +4275,18 @@ def get_repo_host_failure(owner: str, repo: str,
     if provider:
         _keys = [to_repo_key(f"{owner}/{repo}", provider=provider)]
     else:
-        
-        _keys = ([_rk] if _rk else []) + list(_cands or [])
-        for _k in repo_key_candidates(f"{owner}/{repo}"):
-            if _k not in _keys:
-                _keys.append(_k)
+        _raw_keys = ([_rk] if _rk else []) + list(_cands or [])
+        _raw_keys.extend(repo_key_candidates(f"{owner}/{repo}"))
+        _keys = []
+        _seen_keys = set()
+        for _k in _raw_keys:
+            if not _k:
+                continue
+            _norm_k = to_repo_key(_k)
+            if _norm_k in _seen_keys:
+                continue
+            _seen_keys.add(_norm_k)
+            _keys.append(_k)
 
     _managed_hits = [_k for _k in _keys if _managed_exists(_k)]
     if not provider and len(_managed_hits) > 1:
@@ -3926,6 +4298,8 @@ def get_repo_host_failure(owner: str, repo: str,
         })
     if _managed_hits:
         _k = _managed_hits[0]
+        from src.api.deps import check_repo_access
+        check_repo_access(user, _k)
         _d = _get_host_detail(_k)
         return {"repo_key": _k, "registered": True,
                 "host_status": _d.get("status", ""), "host_step": _d.get("step", ""),
@@ -3945,10 +4319,18 @@ def get_repo_host_failure(owner: str, repo: str,
         })
     if _failure_hits:
         _f = _failure_hits[0]
+        from src.domains.mgmt.repo_hosting import is_repo_hosted
+        if is_repo_hosted(_f["repo_key"]):
+            from src.api.deps import check_repo_access
+            check_repo_access(user, _f["repo_key"])
         return {"repo_key": _f["repo_key"], "registered": False,
                 "host_status": _f["status"], "host_step": _f["step"],
                 "host_error": _f["error"], "updated_at": _f["updated_at"]}
     _fallback = _keys[0] if _keys else to_repo_key(f"{owner}/{repo}", provider=provider)
+    from src.domains.mgmt.repo_hosting import is_repo_hosted
+    if is_repo_hosted(_fallback):
+        from src.api.deps import check_repo_access
+        check_repo_access(user, _fallback)
     return {"repo_key": _fallback, "registered": False, "host_status": "",
             "host_step": "", "host_error": "", "updated_at": ""}
 
@@ -4017,49 +4399,18 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             raise
         log.info(f"repair_host: unregistered repo {repo_key} enters claim gate")
 
-    
-    
-    
-    
-    try:
-        from src.domains.mgmt.user.db import get_managed_repo_owner_row_strict
-        _row = get_managed_repo_owner_row_strict(repo_key) or {}
-        _row_uid = str(_row.get("host_user_id") or "")
-        _me = str(user.get("id") or "")
-        if _row_uid in ("", "0", "None"):
-            
-            
-            
-            if not _claim_allowed(user, repo_key):
-                _raise_claim_forbidden(user, repo_key)
-            log.info(f"repair_host: {repo_key} passed claim gate (no host recorded)")
-        elif _row_uid != _me and not _repo_takeover_override(user, repo_key):
-            
-            
-            _repair_login = str(_row.get("host_login") or "").strip() or "另一位用户"
-            if _repair_login == "另一位用户":
-                try:
-                    from src.domains.mgmt.user.db import get_host_vcs_username
-                    _repair_login = get_host_vcs_username(repo_key) or "另一位用户"
-                except Exception:  
-                    pass
-            raise HTTPException(status_code=403, detail={
-                "code": 403, "error_code": "REPO_HOSTED_BY_OTHER",
-                "message": f"该仓库已由 {_repair_login} 托管，修复托管会变更归属；"
-                           "需要该仓上游仓库管理员或组织所有者（admin/owner）操作",
-                "host_user": _repair_login})
-    except HTTPException:
-        raise
-    except Exception as _re:  
-        log.warning(f"repair_host: ownership gate lookup failed ({repo_key}): {_re}")
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "error_code": "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
-            "message": "暂时无法确认该仓库的托管归属，请稍后重试修复",
-            "retryable": True})
+    _require_repair_hosting(user, repo_key, "修复托管", api_token=api_token)
+
+    # 托管修复需求：修复托管不改托管归属——路径 A 写回时显式保留现有 host_user_id，
+    # 避免 add_managed_repo 在传入 bot token 时把它清空（也会误清 rehost 刚设的托管人）。
+    _preserve_host_user_id = _repair_preserve_host_user_id(repo_key)
 
     _cfg = get_hosting_provider_config(_provider)
     bot_token = _cfg["bot_token"]
     bot_username = _cfg["bot_username"]
+    _rc_bot_ready = False
+    _rc_bot_token = ""
+    _rc_bot_username = ""
 
     
     
@@ -4068,36 +4419,69 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     
     
     
+    _rc_token = ""
+    _rc_user = ""
     try:
         from src.domains.mgmt.public import repo_credential_value as _rc_read
         from src.domains.mgmt.user.db import get_managed_repo_bot_username as _rc_user_read
+        from src.domains.mgmt.user.repo_manager import (
+            validate_repo_bot_credential as _validate_rc_readonly,
+            bot_is_maintainer,
+            ensure_bot_maintainer,
+        )
         _rc_token = _rc_read(repo_key, "bot") or ""
         if _rc_token:
             _rc_user = _rc_user_read(repo_key) or ""
-            _rc_val = _validate_and_maybe_invalidate_rc(
-                _provider, _rc_token, owner, repo, _rc_user, repo_key, "repair_host")
+            _rc_val = _validate_rc_readonly(
+                _provider, _rc_token, owner, repo, _rc_user)
+            _rc_state = str(_rc_val.get("state") or "")
             if not _rc_val.get("usable"):
-                _rc_state = str(_rc_val.get("state") or "")
-                log.warning(f"repair_host: repo-level bot credential not usable "
-                            f"repo={repo_key} state={_rc_state} "
+                log.warning(f"repair_host: repo-level bot credential not usable; "
+                            f"keep credential repo={repo_key} state={_rc_state} "
                             f"reason={_rc_val.get('reason')} "
-                            f"http={_rc_val.get('http_code')} -> repair")
+                            f"http={_rc_val.get('http_code')}")
                 _mark("partial", "validate_rc_bot",
                       _host_error_text("credential_invalid_auto_fixable"
                                        if _rc_state == "invalid"
                                        else "upstream_unavailable"))
-    except Exception as _rc_val_err:  
-        log.warning(f"repair_host: validate repo bot credential skipped: {_rc_val_err}")
+            else:
+                _rc_maint = False
+                try:
+                    _rc_maint = bot_is_maintainer(
+                        _provider, _rc_token, owner, repo, _rc_user)
+                except Exception:
+                    _rc_maint = False
+                if not _rc_maint:
+                    _out = ensure_bot_maintainer(
+                        _provider, owner, repo, _rc_token, _rc_user, api_token) or {}
+                    if not _out.get("ok"):
+                        _raise_bot_permission_required(
+                            repo_key, _provider,
+                            str(_out.get("bot_status") or _out.get("reason") or "verify"),
+                            access_level=int(_out.get("access_level") or 0),
+                            credential_level="rc_bot",
+                            mark=lambda *a, **k: _mark(
+                                "bot_missing", "check_rc_bot",
+                                "仓库机器人已配置但凭据不可用"))
+                    _rc_maint = True
+                if _rc_maint:
+                    _rc_bot_ready = True
+                    _rc_bot_token = _rc_token
+                    _rc_bot_username = _rc_user
+    except HTTPException:
+        raise
+    except Exception as _rc_val_err:  # noqa: BLE001 - 校验失败不阻断修复主流程
+        log.warning(f"repair_host: validate repo bot credential skipped: {type(_rc_val_err).__name__}")
 
     
     
-    _use_path_b = resolve_use_path_b(_cfg, bot_token)
+    _effective_bot_token = _rc_bot_token if _rc_bot_ready else bot_token
+    _effective_bot_username = _rc_bot_username if _rc_bot_ready else bot_username
+    _use_path_b = resolve_use_path_b(_cfg, _effective_bot_token)
     
     
     _owner_webhook = _owner_webhook_mode(_cfg, _use_path_b)
-    import secrets as _secrets
-    _webhook_secret = resolve_hosting_webhook_secret(
-        generate=lambda: _secrets.token_urlsafe(32))
+    _webhook_secret = resolve_hosting_webhook_secret(generate=_new_webhook_secret)
 
     
     webhook_url = get_webhook_url()
@@ -4129,13 +4513,25 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     from src.domains.mgmt.user.db import _rebuild_webhook_url_for_provider as _rebuild_wh_url
     webhook_url = _rebuild_wh_url(webhook_url, _provider)
 
-    
-    bot_ok = True if _use_path_b else False
-    if not _use_path_b:
-        
-        from src.domains.mgmt.user.repo_manager import bot_is_maintainer, invite_bot_collaborator
+    from src.kernel.token_resolver import agent_credential_requires_bot
+
+    def _repair_mark(_status, _step, _msg):
+        _mark(_status, _step, _msg)
+
+    _global_bot_required = agent_credential_requires_bot(_provider)
+    _global_bot_ready = bool(bot_token and bot_username)
+    if _rc_bot_ready:
+        bot_ok = True
+        _repair_agent_identity = "bot"
+        _repair_credential_level = "rc_bot"
+    elif _global_bot_required and not _global_bot_ready:
+        _raise_bot_permission_required(
+            repo_key, _provider, "credentials_unavailable",
+            credential_level="global_bot", mark=_repair_mark)
+    elif _global_bot_ready:
         try:
-            bot_ok = bot_is_maintainer(_provider, bot_token, owner, repo, bot_username)
+            _ensure_bot_identity_for_hosting(
+                repo_key, owner, repo, bot_token, bot_username, api_token, _provider)
         except _RateLimitedError as _rl:
             _retry_after = _upstream_retry_after(_rl)
             _rl_text = _host_rate_limited_text(_rl)
@@ -4147,36 +4543,30 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                     retry_after=_retry_after, step="check_bot",
                     host_status="bot_missing", missing=["bot"]),
                 headers={"Retry-After": str(_retry_after)})
-        except Exception:
-            bot_ok = False
-
-        
-        if not bot_ok:
-            try:
-                invite_bot_collaborator(_provider, api_token, bot_token, owner, repo, bot_username)
-            except Exception as _ie:
-                
-                log.warning(f"repair_host {_provider}: bot invite failed: {_ie}")
-                bot_ok = False
-            else:
-                try:
-                    bot_ok = bot_is_maintainer(_provider, bot_token, owner, repo, bot_username)
-                except _RateLimitedError:
-                    bot_ok = False
-                except Exception:
-                    bot_ok = False
-            if not bot_ok:
-                
-                log.warning(f"repair_host: path A bot failed, falling back to path B for {owner}/{repo}")
-                _use_path_b = True
-                _wh_token = api_token
-                _webhook_secret = _secrets.token_urlsafe(32)
-                _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
-                
+        bot_ok = True
+        _repair_agent_identity = "bot"
+        _repair_credential_level = "global_bot"
+    else:
+        bot_ok = False
+        _repair_agent_identity = "owner"
+        _repair_credential_level = "user"
+        _mark("partial", "agent_identity_owner",
+              "未配置全局机器人，使用仓库所有者身份")
+        try:
+            from src.domains.mgmt.auth.audit import log_audit as _repair_log_owner
+            _repair_log_owner("repo_agent_identity_fallback",
+                              user_id=str(user.get("id") or ""),
+                              operator_id=str(user.get("id") or ""),
+                              detail={"repo_key": repo_key, "provider": _provider,
+                                      "agent_identity": "owner",
+                                      "credential_level": "user",
+                                      "reason": "global_bot_not_configured"})
+        except Exception as e:
+            log.warning(f"repair_host: owner fallback audit failed repo={repo_key}: {e}")
 
     
     
-    _wh_token = api_token if _owner_webhook else bot_token
+    _wh_token = api_token if _owner_webhook else _effective_bot_token
     
     
     _wh_password = _webhook_password_for_entry(_webhook_secret)
@@ -4234,7 +4624,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         _wh_password = _webhook_password_for_entry(_webhook_secret)
         
         _hook_rebuilt = _reuse_rebuilt(_reuse)
-        if _reuse["action"] == WEBHOOK_REUSE_ERROR:
+        if _reuse.get("action") == WEBHOOK_REUSE_ERROR:
             _mark("webhook_mismatch", "webhook_mismatch",
                   _host_error_text("webhook_mismatch"))
             log.warning(f"repair_host: webhook reuse failed ({_reuse['reason']}) "
@@ -4253,10 +4643,21 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     if not hid:
         try:
             hid = _setup_fn(_wh_token, owner, repo, webhook_url,
-                            **_cfg["setup_webhook_kwargs"](_wh_password, bot_token, _owner_webhook))
+                            **_cfg["setup_webhook_kwargs"](_wh_password, _effective_bot_token, _owner_webhook))
             _audit_hook_created(repo_key, _provider, hid, user.get("id") or 0,
                                 entry="repair_host",
                                 after_rebuild=_hook_rebuilt)
+            # 新建后回读上游确认 webhook 真实存在且 id 一致，结果写入 webhook_verified。
+            try:
+                _readback_id = _find_fn(_wh_token, owner, repo, webhook_url)
+                _reuse["verified"] = bool(hid and _readback_id == hid)
+                if not _reuse["verified"]:
+                    _reuse["missing"] = ["webhook"]
+            except Exception as _verify_exc:
+                log.warning(f"repair_host: verify created webhook failed "
+                            f"({owner}/{repo} hook={hid}): {_verify_exc}")
+                _reuse["verified"] = False
+                _reuse["missing"] = ["webhook"]
         except Exception as _we:
             log.warning(f"repair_host: create webhook failed: {_we}")
             _we_code = _classify_host_failure(
@@ -4288,24 +4689,55 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     
     try:
         from src.domains.mgmt.user.db import add_managed_repo
-        
-        _db_wh_token = ""  
+        # owner 模式（路径 B / github_web）写空串（不写 stale 用户 token），验签依赖 webhook_secret
+        _db_wh_token = "" if _owner_webhook else _wh_token
+        _bot_tok_db, _bot_name_db = _bot_db_fields(_cfg, usable=bot_ok)
+        if _rc_bot_ready:
+            _bot_tok_db = _rc_bot_token
+            _bot_name_db = _rc_bot_username
         _db_kwargs = {
             "webhook_id": hid,
-            "bot_username": (bot_username if not _use_path_b else ""),
-            "host_user_id": (user["id"] if _use_path_b else 0),
+            "bot_username": _bot_name_db,
             "webhook_secret": _webhook_secret,
+            "host_user_id": _preserve_host_user_id,
             
             "webhook_url": webhook_url,
             _cfg["db_token_field"]: _db_wh_token,
-            _cfg["db_bot_token_field"]: (bot_token if not _use_path_b else ""),
+            _cfg["db_bot_token_field"]: _bot_tok_db,
         }
         add_managed_repo(repo_key, owner, repo, **_db_kwargs)
+        _audit_agent_identity_event(
+            repo_key, _provider, _repair_agent_identity, _repair_credential_level,
+            user_id=user.get("id") or "", reason="" if bot_ok else "bot_not_maintainer")
+        if not _owner_webhook:
+            from src.domains.mgmt.user.db import clear_managed_repo_webhook_secret as _clear_secret
+            if not _clear_secret(repo_key, actor_user_id=user.get("id") or 0):
+                _mis = _host_error_text("webhook_mismatch")
+                set_host_status(repo_key, "webhook_mismatch", "clear_webhook_secret", _mis)
+                return {"status": "error", "host_status": "webhook_mismatch",
+                        "missing": ["webhook"], "step": "clear_webhook_secret",
+                        "webhook_id": hid,
+                        "message": "托管未修复：库内旧验签密钥未清除，投递仍会 403，请稍后重试修复"}
     except Exception as _e:
         log.warning(f"repair_host: write back webhook_id failed: {_e}")
-    set_host_status(repo_key, "")
-    return {"status": "ok", "host_status": "", "missing": [], "step": "done", "webhook_id": hid,
+    if _reuse.get("verified") is False or (_reuse.get("missing") or []):
+        _v_missing = list(_reuse.get("missing") or ["webhook"]) or ["webhook"]
+        _mark("webhook_missing", "verify_webhook",
+              _host_error_text("webhook_failed"))
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "error_code": "WEBHOOK_VERIFY_FAILED",
+            "message": "webhook 构建结果未通过验证，托管未修复",
+            "status": "error", "host_status": "webhook_missing",
+            "missing": _v_missing, "step": "verify_webhook",
+            "webhook_verified": False, "webhook_id": hid})
+    _final_host_status = "" if _repair_agent_identity == "bot" else "partial"
+    set_host_status(repo_key, _final_host_status,
+                    "" if not _final_host_status else "agent_identity_owner",
+                    "" if not _final_host_status else "未配置全局机器人，使用仓库所有者身份")
+    return {"status": "ok", "host_status": _final_host_status, "missing": [], "step": "done", "webhook_id": hid,
             "webhook_verified": _reuse.get("verified"),
+            "agent_identity": _repair_agent_identity,
+            "credential_level": _repair_credential_level,
             "message": "托管已修复（webhook 已就绪）" if _use_path_b else "托管已修复（bot 已加入成员，webhook 已就绪）"}
 
 
@@ -4360,6 +4792,22 @@ def _wait_managed_meta_refresh(timeout: float = 0) -> bool:
 
 def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> None:
     _managed_meta_refresh_mod.schedule(user, repos)
+
+
+def _derived_agent_identity(repo_key: str, has_bot: bool, hosted: bool,
+                            blocked_keys: set) -> str:
+    if repo_key in blocked_keys:
+        return "blocked"
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        from src.kernel.token_resolver import global_bot_configured
+        _prov = parse_repo_key(repo_key or "")[0]
+        if has_bot or (_prov and global_bot_configured(_prov)):
+            return "bot"
+    except Exception:
+        if has_bot:
+            return "bot"
+    return "owner" if hosted else ""
 
 
 @router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
@@ -4424,6 +4872,15 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         _bot_cred_map = user_db.repo_has_bot_credential_bulk(_repo_keys)
     except Exception as _bce:  
         log.warning(f"list_managed_repos bot credential bulk failed: {_bce}")
+    try:
+        _blocked_identity = {
+            b["repo_key"] for b in user_db.get_path_b_blocked_repos(
+                user_id=str(user.get("id") or ""), org_id=org_id,
+                personal_org=_personal_org)
+        }
+    except Exception as _bid:
+        log.warning(f"list_managed_repos blocked identity lookup failed: {_bid}")
+        _blocked_identity = set()
     for r in repos:
         _st = _cred_states.get(r["repo_key"])
         if _st is not None:
@@ -4486,7 +4943,9 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         
         "has_bot_token": bool(_bot_cred_map.get(r["repo_key"], False)),
         "host_status": _cred_flags[r["repo_key"]]["host_status"],
-        
+        "agent_identity": _derived_agent_identity(
+            r["repo_key"], bool(_bot_cred_map.get(r["repo_key"], False)),
+            bool(r.get("host_user_id")), _blocked_identity),
         "push_credential_health": _cred_flags[r["repo_key"]].get("push_credential_health", ""),
         "expires_at": _cred_flags[r["repo_key"]].get("expires_at", ""),
         "checked_at": _cred_flags[r["repo_key"]].get("checked_at", ""),
@@ -5227,6 +5686,14 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
                         provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                         repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
                         user: dict = Depends(require_no_session_token)):
+    return _bind_repo_host_user_flow(owner, repo_name, body, provider, repo_key, user)
+
+
+def _bind_repo_host_user_flow(owner: str, repo_name: str,
+                              body: HostUserBindBody | None = None,
+                              provider: str = "", repo_key: str = "",
+                              user: dict | None = None, *,
+                              authorization: dict | None = None):
     from src.domains.mgmt.user.db import (
         resolve_managed_repo_key, managed_repo_exists,
         set_managed_repo_host_user, reconcile_credential_host_status,
@@ -5248,10 +5715,13 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         raise HTTPException(status_code=404, detail={
             "code": 404, "error_code": "REPO_NOT_FOUND",
             "message": f"仓库 {owner}/{repo_name} 未在平台托管，请先托管后再补绑托管人"})
-    _require_repo_bot_token_owner(user, repo_key, "补绑")
+    if authorization is None:
+        _require_repo_bot_token_owner(user, repo_key, "补绑")
     _provider, _, _ = parse_repo_key(repo_key)
     _me = str(user.get("id") or "")
     _target = (body.host_user_id.strip() if body and body.host_user_id else _me) or _me
+    if authorization is not None:
+        _target = _me
     if _target != _me and str(user.get("role") or "") != "admin":
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "PERMISSION_DENIED",
@@ -5305,7 +5775,22 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         raise HTTPException(status_code=502, detail={
             "code": 502, "error_code": "CREDENTIAL_VERIFY_FAILED",
             "message": "暂时无法校验该账号的凭据（上游不可达），请稍后重试"})
-    if not set_managed_repo_host_user(repo_key, _target):
+    if authorization is not None:
+        from src.domains.mgmt.user.db import update_managed_repo_host_user_cas
+        _host_res = update_managed_repo_host_user_cas(
+            repo_key, _target, authorization.get("old_host_user_id", ""))
+        if _host_res == "not_found":
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "error_code": "REPO_NOT_FOUND", "message": "仓库未找到"})
+        if _host_res == "conflict":
+            raise HTTPException(status_code=409, detail={
+                "code": 409, "error_code": "REPO_HOST_CONFLICT",
+                "message": "托管归属已发生变化，请重新确认权限后再托管"})
+        if _host_res == "error":
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "REPO_HOST_CLAIM_FAILED",
+                "message": "托管人写入失败，请稍后重试", "retryable": True})
+    elif not set_managed_repo_host_user(repo_key, _target):
         raise HTTPException(status_code=404, detail={
             "code": 404, "error_code": "REPO_NOT_FOUND", "message": "仓库未找到"})
     
@@ -5324,9 +5809,12 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
     except Exception as _che:  
         log.warning(f"bind_repo_host_user: clear credential health failed: {_che}")
     state = reconcile_credential_host_status(repo_key) or {}
+    _bind_detail = {"repo_key": repo_key, "host_user_id": _target,
+                    "verified_credential": True}
+    if authorization is not None:
+        _bind_detail["authorization"] = str(authorization.get("reason_code") or "")
     log_audit("repos_host_user_bind", user_id=user["id"], operator_id=user["id"],
-              detail={"repo_key": repo_key, "host_user_id": _target,
-                      "verified_credential": True})
+              detail=_bind_detail)
     return {
         "message": "托管人已补绑",
         "repo_key": repo_key,
@@ -5537,7 +6025,7 @@ def rebuild_repo_webhook_action(owner: str, repo_name: str,
                                 repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
                                 user: dict = Depends(require_no_session_token)):
     _rk = _resolve_repo_action_key(owner, repo_name, provider, repo_key)
-    _require_repo_bot_token_owner(user, _rk, "重建 webhook")
+    _require_repair_hosting(user, _rk, "重建 webhook")
     return _run_webhook_action(_rk, "rebuild", user)
 
 
@@ -5570,9 +6058,29 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
                                   provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                   repo_key: str = Query("", description="目标仓库键 <provider>:<owner>/<repo>（同名仓跨平台精确匹配，可空）"),
                                   user: dict = Depends(require_no_session_token)):
-    
-    _bound = bind_repo_host_user(owner, repo_name, None, provider, repo_key, user)
+    _rk0 = _resolve_repo_action_key(owner, repo_name, provider, repo_key)
+    _rehost_decision = _require_repair_hosting(user, _rk0, "重新托管", allow_claim=True)
+    if _rehost_decision.get("allowed") and not any(
+            a in ("rehost", "claim") for a in (_rehost_decision.get("allowed_actions") or [])):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "REHOST_FORBIDDEN",
+            "message": "当前身份仅可修复托管，不能更换托管人",
+            "required_action": "grant_repo_admin"})
+    _old_host_user_id = str((_rehost_decision or {}).get("host_user_id") or "")
+    _bound = _bind_repo_host_user_flow(
+        owner, repo_name, None, provider, repo_key, user,
+        authorization={"old_host_user_id": _old_host_user_id,
+                       "reason_code": str(_rehost_decision.get("reason_code") or "")})
     _rk = str((_bound or {}).get("repo_key") or "")
+    try:
+        log_audit("repos_rehost_self", user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  detail={"repo_key": _rk,
+                          "old_host_user_id": _old_host_user_id,
+                          "new_host_user_id": str((_bound or {}).get("host_user_id") or ""),
+                          "authorization": str((_rehost_decision or {}).get("reason_code") or "")})
+    except Exception as _ra:
+        log.warning(f"repos rehost audit failed repo={_rk}: {_ra}")
     from src.kernel.repo_key import parse_repo_key
     _provider, _owner, _name = parse_repo_key(_rk)
     from src.domains.mgmt.user.webhook_alignment import rebuild_managed_webhook
@@ -5585,10 +6093,6 @@ def rehost_repo_with_current_user(owner: str, repo_name: str,
         if getattr(e, "error_code", "") == "WEBHOOK_SECRET_NOT_APPLICABLE":
             try:
                 repair_host(_owner, _name, provider=_provider, user=user)
-                
-                
-                from src.domains.mgmt.user.db import set_managed_repo_host_user
-                set_managed_repo_host_user(_rk, str(user.get("id") or ""))
             except HTTPException:
                 raise
             except Exception as _re:  
@@ -5690,11 +6194,14 @@ def get_deploy_url(owner: str, repo_name: str, user: dict = Depends(require_no_s
     
     
     from src.domains.mgmt.user.db import resolve_managed_repo_key
+    from src.api.deps import check_repo_access
     repo_key = resolve_managed_repo_key(_strip_provider_prefix(owner), repo_name)
     with db_lock:
         c = db.cursor()
         c.execute("SELECT deploy_url FROM managed_repos WHERE repo_key=?", (repo_key,))
         row = c.fetchone()
+    if row:
+        check_repo_access(user, repo_key)
     return {"deploy_url": (row[0] if row else "") or ""}
 
 

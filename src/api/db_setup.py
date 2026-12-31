@@ -20,6 +20,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
     _OBS_LOG_SIGNATURES_DDL,
+    OBS_REPO_PIPELINE_SNAPSHOT_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_DASHBOARD_LAYOUTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
@@ -618,6 +619,7 @@ _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
     ("grape_t_obs_dashboard_layouts", _OBS_DASHBOARD_LAYOUTS_DDL),
     ("grape_t_obs_log_signatures", _OBS_LOG_SIGNATURES_DDL),
+    ("grape_t_obs_repo_pipeline_snapshot", OBS_REPO_PIPELINE_SNAPSHOT_DDL),
 ])
 
 _NEW_TABLES.extend([
@@ -640,9 +642,10 @@ _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
 from src.domains.mgmt.schema_ddl import _CONTEXT_DDL, _CONTEXT_INDEXES  # noqa: E402
 _CONTEXT_TABLE_NAMES = (
-    "t_context_scope", "t_context_version", "t_context_artifact", "t_context_content",
+    "t_context_scope", "t_context_version", "t_context_manifest_artifact", "t_context_content",
     "t_context_search_term", "t_context_search_doc",
-    "t_context_claim", "t_context_citation", "t_context_edge", "t_context_idem",
+    "t_context_manifest_claim", "t_context_manifest_citation", "t_context_manifest_edge",
+    "t_context_idem",
     "t_context_approval", "t_context_redaction", "t_context_audit", "t_context_access",
     "t_context_staged",
     "t_context_source_hash", "t_context_job", "t_context_delivery",
@@ -3879,6 +3882,16 @@ def _now_iso() -> str:
     return _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime())
 
 
+def _self_heal_system_llm_credentials_table(conn=None) -> None:
+    try:
+        from src.domains.mgmt.migrations.system_llm_credentials_table import (
+            ensure_table as _ensure_system_llm_credentials_table,
+        )
+        _ensure_system_llm_credentials_table(conn=conn)
+    except Exception as e:
+        log.warning(f"schema self-heal (system llm credentials) failed: {e}")
+
+
 def run_pending_migrations() -> None:
     _warn_missing_migration_owner_if_multi_db("pending")
     _ensure_migration_session_lock_timeout()
@@ -3887,6 +3900,7 @@ def run_pending_migrations() -> None:
     except Exception as e:
         log.warning(f"run_pending_migrations 执行器异常，退回全量 _run_all_migrations: {e}")
         _run_all_migrations()
+    _self_heal_system_llm_credentials_table()
     verify_migration_targets()
     try:
         _backfill_missing_migration_reports()
@@ -7236,6 +7250,12 @@ from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
 )
 
 register_migration(**_M_ENCRYPT_REPO_SECRETS)
+
+from src.domains.mgmt.migrations.encrypt_plugin_credential_vault import (
+    MIGRATION as _M_ENCRYPT_PLUGIN_VAULT,
+)
+
+register_migration(**_M_ENCRYPT_PLUGIN_VAULT)
 
 from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
     MIGRATION as _M_SCRUB_RETIRED_SECRETS,
@@ -12662,6 +12682,7 @@ from src.domains.runtime.migrations.events_pr_number_column import (
 register_migration(**_M_EVENTS_PR_NUMBER)
 
 
+
 from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     add_opencode_metrics_columns as _fn_opencode_metrics_columns,
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,
@@ -12734,7 +12755,6 @@ register_migration(
     domains=("mgmt",),
     fn=migrate_audit_operator_width,
 )
-
 
 
 def _fn_create_obs_dashboard_layouts() -> None:
@@ -12869,6 +12889,11 @@ register_migration(
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
 )
 
+from src.domains.insight.migrations.obs_repo_pipeline_snapshot_table import (
+    MIGRATION as _M_OBS_REPO_PIPELINE_SNAPSHOT_TABLE,
+)
+register_migration(**_M_OBS_REPO_PIPELINE_SNAPSHOT_TABLE)
+
 from src.domains.mgmt.migrations.feedback_voice_columns import (
     add_feedback_voice_columns as _fn_feedback_voice_columns,
     verify_feedback_voice_columns as _postcheck_feedback_voice_columns,
@@ -12880,4 +12905,63 @@ register_migration(
     domains=("mgmt",),
     fn=_fn_feedback_voice_columns,
     post_check=_postcheck_feedback_voice_columns,
+)
+from src.domains.insight.migrations.track_event_contract_version_column import (
+    add_track_event_contract_version_column as _fn_track_event_contract_version_column,
+    verify_track_event_contract_version_column as _postcheck_track_event_contract_version_column,
+)
+register_migration(
+    version="202612280003",
+    name="track-event-contract-version-column",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_track_event_contract_version_column,
+    post_check=_postcheck_track_event_contract_version_column,
+)
+
+from src.domains.mgmt.migrations.system_llm_credentials_table import (
+    MIGRATION as _M_SYSTEM_LLM_CREDENTIALS,
+)
+register_migration(**_M_SYSTEM_LLM_CREDENTIALS)
+
+from src.domains.mgmt.migrations.context_scope_indexes import (
+    MIGRATION as _M_CONTEXT_SCOPE_INDEXES,
+)
+register_migration(**_M_CONTEXT_SCOPE_INDEXES)
+from src.domains.mgmt.migrations.context_manifest_intervals import (
+    ensure_context_manifest_intervals as _fn_context_manifest_intervals,
+    verify_context_manifest_intervals as _post_context_manifest_intervals,
+)
+register_migration(
+    version="202612300003",
+    name="context-manifest-intervals",
+    kind="backfill",
+    domains=("mgmt",),
+    fn=_fn_context_manifest_intervals,
+    post_check=_post_context_manifest_intervals,
+)
+
+# ===== Issue #7793：关键字搜索 FTS/FULLTEXT 索引（202612230009）=====
+# issues_list / issues_mine 的 q 与 events_search* 的关键字过滤此前走 %kw% LIKE
+# 全表扫描；SQLite 建 FTS5 trigram 虚拟表 + 同步触发器，MySQL 建 FULLTEXT 索引，
+# 两方言均补 events(repo_key, agent_type, seq) 限定事件检索范围。
+from src.domains.runtime.migrations.search_fts_indexes import (  # noqa: E402
+    MIGRATION as _M_SEARCH_FTS_INDEXES,
+)
+register_migration(**_M_SEARCH_FTS_INDEXES)
+
+from src.domains.runtime.migrations.credential_reject_state import (
+    MIGRATION as _M_CREDENTIAL_REJECT_STATE,
+)
+register_migration(**_M_CREDENTIAL_REJECT_STATE)
+
+from src.domains.mgmt.migrations.autopilot_orphan_task_owner import (
+    run as _fn_autopilot_orphan_task_owner,
+)
+register_migration(
+    version="202612300002",
+    name="issue7130-autopilot-orphan-task-owner-backfill",
+    kind="backfill",
+    domains=("mgmt",),
+    fn=_fn_autopilot_orphan_task_owner,
 )

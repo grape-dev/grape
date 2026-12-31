@@ -3,6 +3,9 @@
 
 数值来源（Issue #4921 B2 台账）：
 - _SWEEP_BG_INTERVAL 默认 2s：来源=五源登记：<undecided: 缺孤儿 sweep 合并批频率与 /proc 扫描耗时实测>；待决策占位，非最终策略值；env GRAPE_SWEEP_BG_INTERVAL_SEC 可覆盖。
+- _CREDENTIAL_RETRY_SCHEDULE_DEFAULT 退避表 60/300/900/1800s：来源=Issue #8051 需求举例（1/5/15/30 分钟）；env RUNTIME_CREDENTIAL_RETRY_SCHEDULE 可覆盖。
+- RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS：未配置/非法=不重试（单次尝试，fail-closed）；来源=五源登记：<undecided: 缺网关 403 持续时长分布与恢复容忍度业务要求>；待决策占位，非最终策略值；env 配置正整数时生效，登记见 docs/issue-8051/pending-values.md。
+- RUNTIME_CREDENTIAL_RESET_POLL_SECONDS：未配置/非法=单次 whoami 检查后不轮询（仍被阻断则退出，fail-closed）；来源=五源登记：<undecided: 缺管理端重置到 worker 恢复的时延容忍度测量/要求>；待决策占位，非最终策略值；env 配置正数时轮询，登记见 docs/issue-8051/pending-values.md。
 """
 
 from src.kernel.user_ids import has_user_id
@@ -36,14 +39,25 @@ _CODEARTS_ALLOW_PERMS = [
     {"permission": "dotfile", "pattern": "*", "action": "ask"},
 ]
 
-from src.kernel.config import log, CHAT_CWD_BASE, log_context
+from src.kernel.config import log, CHAT_CWD_BASE, log_context, env_int
 from src.kernel.security_audit import strip_keyring_local_admin_env
-from src.domains.runtime.engine.client import CredentialRevokedError
+from src.domains.runtime.engine.client import (
+    CredentialRevokedError,
+    is_credential_rejection_text,
+)
 from src.domains.runtime.engine.metrics_collect import (
     _unix_metrics_psutil_fill, _windows_metrics_fallback, disk_capacity_snapshot,
 )
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
-from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
+from src.domains.runtime.engine.acp_bootstrap import (
+    SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS,
+    SESSION_TOKEN_PREFLIGHT_RETRIES,
+    _is_spawn_failure,
+    preflight_acp_session_token,
+    session_token_preflight_required,
+)
+# Issue #6187：探活缺省间隔的唯一来源（worker 周期探测 / server 新鲜窗口 / insight
+# 探活循环共用）——两侧缺省漂移会让「新鲜窗口(2×间隔) 短于间隔」重现 #700 healthy 抖动。
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
 from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
 from src.domains.runtime.engine import obs_counter as _obs_counter_mod
@@ -69,6 +83,155 @@ _credential_revoked = asyncio.Event()
 
 RUNTIME_CREDENTIAL_INVALID = "RUNTIME_CREDENTIAL_INVALID"
 CREDENTIAL_STATE_FILENAME = "worker-credential-state.json"
+CREDENTIAL_STATE_VERSION = 2
+
+_CREDENTIAL_RETRY_SCHEDULE_DEFAULT = (60.0, 300.0, 900.0, 1800.0)
+
+
+def _credential_retry_limit() -> int:
+    # B2 pending value: unset/invalid env disables retries (single attempt)
+    # instead of imposing an unmeasured cap. See docs/issue-8051/pending-values.md.
+    return env_int(
+        "RUNTIME_CREDENTIAL_RETRY_MAX_ATTEMPTS",
+        0,
+        minimum=0, maximum=20,
+        why="worker credential gateway 403 retry attempt cap (unset=no retry, pending measurement)")
+
+
+def _credential_retry_schedule() -> tuple:
+    raw = (os.environ.get("RUNTIME_CREDENTIAL_RETRY_SCHEDULE") or "").strip()
+    if not raw:
+        return _CREDENTIAL_RETRY_SCHEDULE_DEFAULT
+    vals = []
+    for part in raw.split(","):
+        part = part.strip()
+        try:
+            val = float(part)
+        except (TypeError, ValueError):
+            log.warning(f"RUNTIME_CREDENTIAL_RETRY_SCHEDULE={raw!r} not numeric, "
+                        f"using default {list(_CREDENTIAL_RETRY_SCHEDULE_DEFAULT)}")
+            return _CREDENTIAL_RETRY_SCHEDULE_DEFAULT
+        if val <= 0:
+            log.warning(f"RUNTIME_CREDENTIAL_RETRY_SCHEDULE={raw!r} contains "
+                        f"non-positive value, using default "
+                        f"{list(_CREDENTIAL_RETRY_SCHEDULE_DEFAULT)}")
+            return _CREDENTIAL_RETRY_SCHEDULE_DEFAULT
+        vals.append(val)
+    return tuple(vals) if vals else _CREDENTIAL_RETRY_SCHEDULE_DEFAULT
+
+
+def _credential_retry_delay(attempt: int) -> float:
+    sched = _credential_retry_schedule()
+    idx = min(max(int(attempt), 0), len(sched) - 1)
+    return float(sched[idx])
+
+
+def _credential_reset_poll_interval() -> float | None:
+    # B2 pending value: unset/invalid env disables unbounded polling; callers
+    # fail closed after one whoami check. See docs/issue-8051/pending-values.md.
+    raw = (os.environ.get("RUNTIME_CREDENTIAL_RESET_POLL_SECONDS") or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        log.warning(f"RUNTIME_CREDENTIAL_RESET_POLL_SECONDS={raw!r} not numeric; "
+                    "polling disabled (pending measurement)")
+        return None
+    if val <= 0:
+        log.warning(f"RUNTIME_CREDENTIAL_RESET_POLL_SECONDS={raw!r} non-positive; "
+                    "polling disabled (pending measurement)")
+        return None
+    return val
+
+
+def _credential_state_is_legacy(state: dict) -> bool:
+    try:
+        return int((state or {}).get("state_version") or 1) < CREDENTIAL_STATE_VERSION
+    except (TypeError, ValueError):
+        return True
+
+
+def _parse_credential_time(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1]
+    try:
+        dt = _datetime.datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_datetime.timezone.utc)
+    return dt
+
+
+def _credential_reset_supersedes(whoami: dict) -> bool:
+    reset_at = (whoami or {}).get("credential_state_reset_at")
+    reset_dt = _parse_credential_time(reset_at)
+    if reset_dt is None:
+        return False
+    rejected_at = (whoami or {}).get("credential_rejected_at")
+    rejected_dt = _parse_credential_time(rejected_at)
+    if rejected_dt is None:
+        return True
+    return reset_dt >= rejected_dt
+
+
+def _register_http_status(client) -> tuple[int, str]:
+    err = getattr(client, "last_http_error", None) or {}
+    try:
+        status = int(err.get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    return status, str(err.get("text") or "")
+
+
+def _register_rejection_kind(status: int, text: str) -> str:
+    if status == 401:
+        return "credential_rejected"
+    if status == 403:
+        return ("credential_rejected"
+                if is_credential_rejection_text(text) else "gateway_403")
+    return "ok"
+
+
+def _credential_gateway_retry_pending(client, now: float) -> bool:
+    due = getattr(client, "_credential_gateway_403_next_at", None)
+    if due is None:
+        return False
+    try:
+        return float(now) < float(due)
+    except (TypeError, ValueError):
+        return False
+
+
+def _note_gateway_403(client, *, now: float, reregister_interval: float,
+                      error_text: str = "") -> tuple:
+    attempts = int(getattr(client, "_credential_gateway_403_attempts", 0) or 0) + 1
+    client._credential_gateway_403_attempts = attempts
+    limit = _credential_retry_limit()
+    if attempts <= limit:
+        delay = _credential_retry_delay(attempts - 1)
+        client._credential_gateway_403_next_at = float(now) + delay
+        log.warning(
+            f"register blocked by gateway HTTP 403 (no terminal credential marker; "
+            f"attempt {attempts}/{limit}), retrying in {delay:.0f}s: "
+            f"{str(error_text or '')[:120]}")
+        return attempts, delay
+    delay = float(reregister_interval)
+    client._credential_gateway_403_next_at = float(now) + delay
+    log.warning(
+        f"register blocked by gateway HTTP 403; retry limit {limit} reached, "
+        f"falling back to periodic re-register in {delay:.0f}s: "
+        f"{str(error_text or '')[:120]}")
+    return attempts, delay
+
+
+def _reset_gateway_403_retry(client) -> None:
+    client._credential_gateway_403_attempts = 0
+    client._credential_gateway_403_next_at = None
 
 
 def _own_install_dir() -> str:
@@ -100,9 +263,10 @@ def _note_credential_invalid(client, device_name, installed, *, reason: str) -> 
         return False
     _engines = [str((e or {}).get("name") or "") for e in (installed or [])
                 if (e or {}).get("name")]
-    _now = _datetime.datetime.now(_datetime.timezone.utc).isoformat() + "Z"
+    _now = _datetime.datetime.now(_datetime.timezone.utc).isoformat().replace("+00:00", "Z")
     _state = {"token_hash": _h, "prefix": token[:10], "device_name": device_name or "",
-              "engines": _engines, "reason": reason, "marked_at": _now}
+              "engines": _engines, "reason": reason, "marked_at": _now,
+              "state_version": CREDENTIAL_STATE_VERSION}
     try:
         _path = _credential_state_path()
         _path.parent.mkdir(parents=True, exist_ok=True)
@@ -150,18 +314,65 @@ def _clear_credential_terminal() -> None:
         log.debug(f"credential terminal state clear failed: {_ce}")
 
 
+def _retire_revoked_credential(reason: str) -> bool:
+    from src.domains.runtime.engine.worker_retire import retire_unit
+    retired = retire_unit(f"credential revoked ({reason})")
+    if not retired:
+        log.error(f"credential revoked ({reason}): worker unit was not retired; "
+                  f"manual stop required")
+    return retired
+
+
 def _startup_credential_guard(token: str) -> dict | None:
     _st = _credential_terminal_state_for(token)
     if _st:
+        if _credential_state_is_legacy(_st):
+            log.info(
+                f"{RUNTIME_CREDENTIAL_INVALID} legacy startup marker detected "
+                f"(marked_at={_st.get('marked_at')}, reason={_st.get('reason')}); "
+                f"clearing legacy marker and allowing one registration probe")
+            _clear_credential_terminal()
+            return None
         print(f"RUNTIME_TOKEN rejected previously ({_st.get('reason')}, marked at "
-              f"{_st.get('marked_at')}); worker exiting without register. Re-issue "
-              f"the credential and update RUNTIME_TOKEN, or remove "
+              f"{_st.get('marked_at')}); worker waiting for credential state reset. "
+              f"Re-issue the credential and update RUNTIME_TOKEN, or reset the device "
+              f"credential state from the console, or remove "
               f"{_credential_state_path()} to force one retry.", file=sys.stderr)
         log.error(
             f"{RUNTIME_CREDENTIAL_INVALID} startup blocked: token_prefix={token[:10]}... "
             f"was rejected at {_st.get('marked_at')} (reason={_st.get('reason')}); "
             f"no register attempt made")
     return _st
+
+
+async def _wait_for_credential_reset(client, marker: dict, *, sleep=None) -> None:
+    _sleep = asyncio.sleep if sleep is None else sleep
+    interval = _credential_reset_poll_interval()
+    while True:
+        try:
+            info = await client.whoami()
+        except CredentialRevokedError:
+            raise
+        except Exception as _re:
+            log.warning(f"credential state reset check failed: {_re}")
+            info = {}
+        if _credential_reset_supersedes(info or {}):
+            log.info("credential reject state was reset by administrator; "
+                     "clearing local marker and resuming registration")
+            return
+        if interval is None:
+            log.warning(
+                f"{RUNTIME_CREDENTIAL_INVALID} startup still blocked by local marker "
+                f"(marked_at={marker.get('marked_at')}); "
+                "RUNTIME_CREDENTIAL_RESET_POLL_SECONDS unset/invalid "
+                "(pending measurement), polling disabled; exiting fail-closed")
+            raise CredentialRevokedError(
+                "credential reset poll interval unconfigured; startup blocked")
+        log.warning(
+            f"{RUNTIME_CREDENTIAL_INVALID} startup still blocked by local marker "
+            f"(marked_at={marker.get('marked_at')}); waiting {interval:.0f}s for "
+            f"administrator credential-state reset")
+        await _sleep(interval)
 
 import collections as _collections
 import time as _time_mod
@@ -347,6 +558,29 @@ def _close_proc_pipes(proc, label: str = "") -> None:
                 pass
     except Exception:
         pass
+
+
+def _cleanup_probe_resources(proc, tmp_dir: str = "") -> None:
+    try:
+        if proc:
+            try:
+                _terminate_proc_tree(proc, grace=5.0)
+            except Exception as _te:
+                log.debug(f"probe proc cleanup failed: {type(_te).__name__}: {_te}")
+            try:
+                _close_proc_pipes(proc)
+            except Exception as _ce:
+                log.debug(f"probe proc pipe cleanup failed: {type(_ce).__name__}: {_ce}")
+            try:
+                _release_popen(proc)
+            except Exception as _re:
+                log.debug(f"probe proc release failed: {type(_re).__name__}: {_re}")
+    finally:
+        if tmp_dir:
+            try:
+                _shutil.rmtree(tmp_dir, ignore_errors=True)
+            except Exception as _ce:
+                log.debug(f"probe temp cwd cleanup skipped: {type(_ce).__name__}: {_ce}")
 
 
 class _ProbeIOTimeout(RuntimeError):
@@ -1047,15 +1281,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         return {"status": "fail", "latency": latency, "error": str(e)[:200],
                 "retryable": False}
     finally:
-        if proc:
-            _terminate_proc_tree(proc, grace=5.0)
-            _close_proc_pipes(proc)
-            _release_popen(proc)
-        if _probe_cwd_is_temp and _probe_cwd:
-            try:
-                _shutil.rmtree(_probe_cwd, ignore_errors=True)
-            except Exception as _ce:
-                log.debug(f"probe temp cwd cleanup skipped: {type(_ce).__name__}: {_ce}")
+        _cleanup_probe_resources(proc, _probe_cwd if _probe_cwd_is_temp else "")
 
 
 
@@ -1070,6 +1296,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
 
     start = _time_mod.time()
     proc = None
+    _probe_cwd = ""
     try:
         proc = _spawn_popen(
             [agent_cmd, "serve", "--acp"],
@@ -1195,10 +1422,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
         latency = round(_time_mod.time() - start, 1)
         return {"status": "fail", "latency": latency, "error": str(e)[:200]}
     finally:
-        if proc:
-            _terminate_proc_tree(proc, grace=5.0)
-            _close_proc_pipes(proc)
-            _release_popen(proc)
+        _cleanup_probe_resources(proc, _probe_cwd)
 
 
 
@@ -1250,6 +1474,12 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
 
         _next_id = [0]
 
+        def _reject_undeclared(raw: dict) -> None:
+            if "method" in raw and "id" in raw:
+                _send({"jsonrpc": "2.0", "id": raw["id"],
+                       "error": {"code": -32601,
+                                 "message": f"method not found: {raw.get('method', '')}"}})
+
         def _rpc(method: str, params: dict | None, timeout: float) -> tuple[dict | None, str | None]:
             _next_id[0] += 1
             rid = _next_id[0]
@@ -1274,6 +1504,9 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
                     raw = _json.loads(item)
                 except _json.JSONDecodeError:
                     continue
+                if "method" in raw:
+                    _reject_undeclared(raw)
+                    continue
                 if raw.get("id") != rid:
                     continue
                 if "error" in raw:
@@ -1285,7 +1518,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
         result, err = _rpc("initialize", {
             "protocolVersion": 1,
             "clientInfo": {"name": "grape-probe", "version": "0.1.0"},
-            "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+            "clientCapabilities": {},
         }, 30)
         if err:
             return {"status": "fail", "latency": round(_time_mod.time() - start, 1),
@@ -1341,6 +1574,9 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
                 raw = _json.loads(item)
             except _json.JSONDecodeError:
                 continue
+            if "method" in raw:
+                _reject_undeclared(raw)
+                continue
             if raw.get("id") == _prompt_id:
                 if "error" in raw:
                     return {"status": "fail", "latency": round(_time_mod.time() - start, 1),
@@ -1367,10 +1603,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
         return {"status": "fail", "latency": round(_time_mod.time() - start, 1),
                 "error": str(e)[:200]}
     finally:
-        if proc is not None:
-            _terminate_proc_tree(proc, grace=5.0)
-            _close_proc_pipes(proc)
-            _release_popen(proc)
+        _cleanup_probe_resources(proc)
 
 
 def _attach_backend_capability(result: dict, engine_name: str) -> dict:
@@ -1739,6 +1972,10 @@ async def _reregister_cycle_impl(client, installed, device_name, *, now, last_re
                      f"({(_fast_iv)}s cadence), re-registering immediately")
     if not (force or _periodic or _install_event):
         return _state
+    if force and _credential_gateway_retry_pending(client, now):
+        _state["ok"] = False
+        _state["gateway_403_backoff_pending"] = True
+        return _state
 
     _state.update({"did": True,
                    "triggered_by": "forced" if force else ("periodic" if _periodic else "install")})
@@ -1761,16 +1998,26 @@ async def _reregister_cycle_impl(client, installed, device_name, *, now, last_re
         _state["ok"] = False
         _err = getattr(client, "last_http_error", None)
         _last_status = 0
+        _last_text = ""
         if _err is not None and _err is not _prev_http_error:
             try:
                 _last_status = int((_err or {}).get("status") or 0)
             except (TypeError, ValueError):
                 _last_status = 0
-        if _last_status in (401, 403):
+            _last_text = str((_err or {}).get("text") or "")
+        _last_kind = _register_rejection_kind(_last_status, _last_text)
+        if _last_kind == "credential_rejected":
             _note_credential_invalid(client, device_name, installed,
                                      reason=f"{_last_status} credential rejected")
             raise CredentialRevokedError(f"register rejected with HTTP {_last_status}")
+        if _last_kind == "gateway_403":
+            _attempts, _delay = _note_gateway_403(
+                client, now=now, reregister_interval=_rr_iv, error_text=_last_text)
+            _state["gateway_403_attempts"] = _attempts
+            _state["gateway_403_backoff"] = _delay
     if _rr is not None:
+        _reset_gateway_403_retry(client)
+        _clear_credential_terminal()
         runtime_ids, engine_by_rid, _installed = _rr
         _state.update({"runtime_ids": runtime_ids, "engine_by_rid": engine_by_rid,
                        "installed": _installed})
@@ -1786,6 +2033,8 @@ async def _reregister_cycle_impl(client, installed, device_name, *, now, last_re
         _state["ok"] = False
     _state["last_reregister"] = now
     _state["last_fast_scan"] = now
+    if _state.get("gateway_403_backoff") is not None:
+        _state["last_reregister"] = now - _rr_iv + float(_state["gateway_403_backoff"])
     if _state.get("partial_invalid_ids"):
         _state["last_reregister"] = now - _rr_iv + min(_rr_iv, _PARTIAL_ID_REREGISTER_BACKOFF)
     from src.kernel.otel import annotate_current_span as _annotate_span
@@ -2806,15 +3055,14 @@ def backend_for_engine(engine_name: str | None = "") -> str:
 
 def _scan_local_skills() -> list[dict]:
     import os as _os
-    from src.domains.runtime.engine.os_adapter import engine_skill_dirs, extra_skill_dirs
+    from src.domains.runtime.engine.os_adapter import (
+        engine_skill_dirs, extra_skill_dirs, engine_skill_dir_keys,
+    )
 
-    engine_dirs = {
-        "hermes": engine_skill_dirs("hermes"),
-        "opencode": engine_skill_dirs("opencode"),
-        "codearts": engine_skill_dirs("codearts"),
-        "hwcloud": engine_skill_dirs("hwcloud"),
-        "aishell-dsh": engine_skill_dirs("dsh"),
-    }
+    # per-engine 专属 skill 目录（跨平台）——键由 os_adapter 统一登记表提供，
+    # 台账与详扫共用同一份键，禁止再内嵌手写副本（副本表曾漏 aishell-dsh，
+    # 见 Issue #6243 REQ-D14）。
+    engine_dirs = {k: engine_skill_dirs(k) for k in engine_skill_dir_keys()}
 
     extra_dirs = extra_skill_dirs()
 
@@ -2868,21 +3116,17 @@ def _scan_local_skills_with_detail(engine_type: str) -> list[dict]:
             skill_names = entry.get("skills") or []
             break
 
-    home = _os.path.expanduser("~")
-    engine_dirs = {
-        "hermes": [_os.path.join(home, ".hermes", "skills")],
-        "opencode": [_os.path.join(home, ".config", "opencode", "skills")],
-        "codearts": [_os.path.join(home, ".codeartsdoer", "cli-data", "system", "skills")],
-        "hwcloud": [_os.path.join(home, ".agents", "skills"),
-                    _os.path.join(home, ".hwcloud", "skills")],
-    }
-    extra = _os.environ.get("RUNTIME_EXTRA_SKILL_DIRS", "")
-    scan_dirs = list(engine_dirs.get(engine_key, []))
-    if extra:
-        for d in extra.split(":"):
-            d = d.strip()
-            if d and _os.path.isdir(d):
-                scan_dirs.append(d)
+    # 扫描根直接取 os_adapter.engine_skill_dirs 单一来源：详扫与 worker 台账
+    # 同口径，不在此维护手写副本表（副本表曾漏 opencode 的 ~/.agents/skills
+    # 与 aishell-dsh 整键，导致详扫解析不到实载技能，Issue #6243/#5235）。
+    # 额外目录复用 os_adapter.extra_skill_dirs()（os.pathsep 跨平台分隔），
+    # 禁止本地硬编码 ":"（Windows 会与 ";" 分叉）。
+    from src.domains.runtime.engine.os_adapter import (
+        engine_skill_dirs as _engine_skill_dirs,
+        extra_skill_dirs as _extra_skill_dirs,
+    )
+    scan_dirs = list(_engine_skill_dirs(engine_key))
+    scan_dirs.extend(_extra_skill_dirs())
 
     skill_details = []
     for sname in skill_names:
@@ -2981,11 +3225,17 @@ def _apply_local_worker_base_override(env: dict, task: dict, local_base: str):
         env["GRAPE_SERVER_URL"] = local_base
         log.info("local worker: single-address deploy, override GRAPE_SERVER_URL -> %s", local_base)
     _business_effective = env.get("GRAPE_SERVER_URL") or ""
-    _svc_refs = (
-        ("GRAPE_VCS_BASE_URL", "vcs", _business_base, _business_effective),
-        ("GRAPE_ISSUE_BASE_URL", "issue", _business_base, _business_effective),
-        ("GRAPE_A2A_BASE_URL", "a2a", _runtime_base, local_base),
+    from src.kernel.service_diagnostics import (
+        SERVICE_BASE_ENV_KEYS as _svc_keys,
+        SERVICE_BASE_FOLLOW as _svc_follow,
     )
+    _svc_refs = []
+    for _svc, _key in _svc_keys.items():
+        if _svc_follow.get(_svc) == "runtime":
+            _ref, _target = _runtime_base, local_base
+        else:
+            _ref, _target = _business_base, _business_effective
+        _svc_refs.append((_key, _svc, _ref, _target))
     _overridden = {}
     for _key, _svc, _ref, _target in _svc_refs:
         _val = env.get(_key) or ""
@@ -3034,8 +3284,76 @@ def take_task_term_cause(tid: str) -> dict | None:
     return _task_term_causes.pop(tid, None) if tid else None
 
 
+def register_result_term_cause(tid: str, result) -> None:
+    """done(exit<0) 上报前：执行结果机器字段转结构化 cause 登记（Issue #6094 F2）。
+
+    云沙箱静默超时等终止点在 done dict 携带 ``term_cause`` 机器字段
+    （TERM_CAUSES 之一）；此处转登记供 task_term_cause_report_prefix 优先消费，
+    文案推断退为最后兜底。非 dict / 无字段 / 非法标签 / 非负退出码一律跳过；
+    已有登记不覆盖（worker 侧终止点先到先得，如 watchdog 已登记 task_timeout）。
+    """
+    if not tid or not isinstance(result, dict):
+        return
+    try:
+        _exit = int(result.get("exit_code"))
+    except (TypeError, ValueError):
+        return
+    if _exit >= 0 or tid in _task_term_causes:
+        return
+    from src.domains.runtime.agents.failure_info import TERM_CAUSES
+    _cause = str(result.get("term_cause") or "").strip()
+    if _cause not in TERM_CAUSES:
+        return
+    _task_term_causes[tid] = {
+        "cause": _cause,
+        "detail": str(result.get("term_cause_detail") or "")[:200],
+    }
+
+
+_REPORT_TIMEOUT_STRONG_SIGNS = (
+    "timed out after", "silent timeout", "task timeout", "任务超时")
+
+
+def _infer_report_text_term_cause(exit_code, text: str = "") -> str:
+    """上报文本的受限 cause 推断（Issue #6094 F2：文案仅最后兜底）。
+
+    只认两类强证据：显式 ``cause=`` 标签（parse_term_cause 严格模式）与强超时
+    签名（timed out after / silent timeout / task timeout / 任务超时）＋原有
+    cancel/daemon 线索。弱 ``timeout`` 子串（connection timeout / 上游 RPC
+    timeout 等无关文案）不再归 task_timeout，防误归因污染超时统计。无强证据
+    返回空串（交 sandbox_evict 兜底）；非负 exit_code 一律空串。
+    """
+    try:
+        _code = int(exit_code)
+    except (TypeError, ValueError):
+        return ""
+    if _code >= 0:
+        return ""
+    from src.domains.runtime.agents.failure_info import parse_term_cause
+    _label = parse_term_cause(text)
+    if _label:
+        return _label
+    low = str(text or "").lower()
+    if any(k in low for k in _REPORT_TIMEOUT_STRONG_SIGNS):
+        return "task_timeout"
+    if "cancel" in low or "取消" in low or ("终止" in low and "人工" in low):
+        return "user_cancel"
+    if "daemon" in low or "shutdown" in low:
+        return "daemon_shutdown"
+    return ""
+
+
 def task_term_cause_report_prefix(tid: str, exit_code, text: str = "",
                                   errors=None) -> str:
+    """done(exit<0) 上报文本的 cause 前缀构造（取出即消费登记）。
+
+    - 结构化登记优先（worker 侧终止点 record / 执行结果机器字段转登记）；
+    - 无登记时文案推断仅作最后兜底并显式标注降级（且只认显式 cause= 标签与
+      强超时签名，弱 timeout 子串不归因——Issue #6094 F2）；
+    - 文本已携带 cause 标签 → 返回空串（不重复前缀）；
+    - 非负退出码一律返回空串（信号归因只对负数退出码有意义）；
+    - 无 text 时把 errors 头两条附进前缀（引擎侧归因一并上报，QA 验收：errors 可读）。
+    """
     from src.domains.runtime.agents.failure_info import build_term_cause_text
     try:
         _exit = int(exit_code)
@@ -3050,10 +3368,18 @@ def task_term_cause_report_prefix(tid: str, exit_code, text: str = "",
     if "cause=" in _joined:
         return ""
     rec = take_task_term_cause(tid) or {}
-    cause = rec.get("cause") or "unknown_termination"
+    cause = rec.get("cause")
+    _from_text = False
+    if not cause:
+        # Issue #6094：无登记时才做文案推断（最后兜底）；无强证据 → dev 兜底 unknown_termination。
+        cause = _infer_report_text_term_cause(_exit, _joined)
+        _from_text = bool(cause)
+        cause = cause or "unknown_termination"
     prefix = build_term_cause_text(cause, _exit)
     if rec.get("detail"):
         prefix += f" ({rec['detail']})"
+    elif _from_text:
+        prefix += " (inferred from error text)"
     _err_bits = [str(e or "").strip() for e in (errors or [])[:2] if str(e or "").strip()]
     if not str(text or "").strip() and _err_bits:
         prefix += " | " + "; ".join(_err_bits)
@@ -3351,14 +3677,26 @@ async def _stream_runtime_async(*args, **kwargs):
                         import time as _t
                         _t.sleep(0.001)
         except Exception as e:
+            from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure as _is_sf
+            from src.domains.runtime.agents.failure_info import (
+                SESSION_START_SPAWN_FAILED, session_start_failure_entry)
             _prefix = "engine stream crashed" if _yielded else "engine start failed"
             _reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             log.error(f"stream_runtime producer error: {_prefix}: {_reason}")
+            _msg = f"{_prefix}: {_reason}"
+            _code = ""
+            _diagnostics = []
+            if not _yielded and (_is_sf(e) or isinstance(e, OSError)):
+                _code = SESSION_START_SPAWN_FAILED
+                _diagnostics = [session_start_failure_entry(_code, _msg)]
+                _msg = _diagnostics[0]["message"]
             q.put(("done", {
-                "_error": f"{_prefix}: {_reason}",
+                "_error": _msg,
                 "exit_code": -1,
                 "text": "",
-                "errors": [f"{_prefix}: {_reason}"],
+                "errors": [_msg],
+                "_error_code": _code,
+                "diagnostics": _diagnostics,
             }))
         finally:
             q.put(sentinel)
@@ -3734,6 +4072,264 @@ def _prepare_codearts_data_dir(tid: str, cwd: str) -> str:
     return _cli_data
 
 
+def _worker_skill_bound_id_hint(task: dict) -> str:
+    from src.domains.runtime.engine.skill_materialize import skill_detail_hint
+    return skill_detail_hint(task.get("skill_id") or 0)
+
+
+def _worker_skill_repull_after_empty(task: dict, env: dict, skill_dir: str,
+                                     stage: str = "") -> bool:
+    from src.domains.runtime.engine.skill_materialize import SKILL_MD_FILENAME
+    _rp = _repull_bound_skill(task, skill_dir, str(task.get("id") or ""),
+                              stage=stage)
+    if _rp.get("status") != "ok":
+        return False
+    task["_skill_repull"] = _rp
+    task["_skill_materialize"] = {
+        "status": "recovered",
+        "detail": (f"empty {SKILL_MD_FILENAME} recovered by re-pull from "
+                   f"{_rp.get('source') or 'registry'}"),
+        "skill_dir": skill_dir,
+        "skill_id": int(task.get("skill_id") or 0),
+    }
+    env["DEVOPS_SKILLS_DIR"] = skill_dir
+    log.warning(f"[skill] empty {SKILL_MD_FILENAME} recovered by re-pull: "
+                f"source={_rp.get('source') or '-'}")
+    return True
+
+
+def _worker_skill_failure_meta(skill_meta: dict, skill_name: str) -> dict:
+    _failures = (skill_meta or {}).get("failures") or {}
+    return _failures.get(skill_name) or next(iter(_failures.values()), {})
+
+
+def _worker_skill_fallback_official(skill_meta: dict, fb_source: dict,
+                                    skill_dir: str, task: dict, env: dict) -> dict:
+    _skill_name = task.get("skill") or ""
+    _fb_info = task.get("skill_fallback") or {}
+    _fb_name = str(_fb_info.get("skill_name") or "")
+    _fb_id = int(_fb_info.get("skill_id") or 0)
+    try:
+        from src.kernel.config import resolve_official_skill_path
+        _official = resolve_official_skill_path(_skill_name)
+    except Exception as _e:
+        log.warning(f"[skill] official resolve failed: {_e}")
+        _official = ""
+    if not _official and _fb_name:
+        try:
+            from src.kernel.config import resolve_official_skill_path as _resolve
+            _official = _resolve(_fb_name)
+        except Exception as _e:
+            log.warning(f"[skill] checker resolve failed: {_e}")
+            _official = ""
+    if _official and os.path.isfile(_official):
+        from src.domains.runtime.engine.skill_materialize import materialize_skill_dir_atomic
+        _dst_name = os.path.basename(os.path.dirname(_official)) or _skill_name
+        _ok, _r = materialize_skill_dir_atomic(
+            skill_dir, _dst_name, os.path.dirname(_official),
+            meta=skill_meta,
+            skill_id=(0 if _dst_name == _skill_name else _fb_id))
+        if _ok:
+            env["DEVOPS_SKILLS_DIR"] = skill_dir
+            fb_source["skill_name"] = _dst_name
+            fb_source["scope"] = "official"
+            fb_source["skill_id"] = 0 if _dst_name == _skill_name else _fb_id
+            if _dst_name != _skill_name:
+                try:
+                    task["skill_fallback"] = {
+                        "skill_name": _dst_name, "skill_id": _fb_id}
+                except Exception:
+                    pass
+                return {"status": "fallback", "detail": (
+                    f"skill '{_skill_name}' not found; materialized official checker "
+                    f"'{_dst_name}' (fetch via `grape skills detail --skill_id {_fb_id}`) "
+                    f"at DEVOPS_SKILLS_DIR/{_dst_name}")}
+            return {"status": "fallback", "detail": "official skill package materialized"}
+        return {"status": "degraded", "detail": f"official fallback failed: {_r}"}
+    return {"status": "degraded", "detail": (
+        "official skill package not found"
+        + (f"; checker '{_fb_name}' unavailable (fetch via "
+           f"`grape skills detail --skill_id {_fb_id}`)" if _fb_name else ""))}
+
+
+def _worker_skill_fetch_obs_zip(skill_obs_url: str, task: dict) -> str | None:
+    global _OBS_FAIL_STREAK, _OBS_OK_STREAK, _OBS_FALLBACK
+    raw = _fetch_skill_zip(skill_obs_url, task_id=task.get("id", ""))
+    if raw:
+        skill_zip_b64 = _b64.b64encode(raw).decode()
+        _OBS_FAIL_STREAK = 0
+        _OBS_OK_STREAK += 1
+        if _OBS_OK_STREAK >= _OBS_FALLBACK_THRESHOLD and _OBS_FALLBACK:
+            _OBS_FALLBACK = False
+            _OBS_OK_STREAK = 0
+            log.info("[skill] OBS 直连恢复（连续 3 次成功）")
+        return skill_zip_b64
+    log.warning(f"[skill] OBS 直连+代拉均失败, task={task.get('id')} url={skill_obs_url[:60]}...")
+    _OBS_FAIL_STREAK += 1
+    _OBS_OK_STREAK = 0
+    if _OBS_FAIL_STREAK >= _OBS_FALLBACK_THRESHOLD and not _OBS_FALLBACK:
+        _OBS_FALLBACK = True
+        _OBS_FAIL_STREAK = 0
+        log.warning("[skill] OBS 直连不稳定，降级为服务端代拉（prefer_fallback）")
+    return None
+
+
+def _worker_skill_write_fallback(skill_meta: dict, skill_dir: str,
+                                 skill_name: str, reason: str, stage: str,
+                                 skill_id: int) -> None:
+    from src.domains.runtime.engine.skill_materialize import write_skill_fallback
+    _fail_meta = _worker_skill_failure_meta(skill_meta, skill_name)
+    write_skill_fallback(skill_dir, skill_name, reason, stage=stage,
+                         skill_id=skill_id,
+                         version=_fail_meta.get("version") or "",
+                         missing=_fail_meta.get("missing") or [])
+
+
+def _worker_skill_materialize_zip(task: dict, env: dict, skill_dir: str,
+                                  skill_zip_b64: str, skill_scope: str,
+                                  skill_id: int, skill_meta: dict,
+                                  fb_source: dict, notes: list) -> None:
+    from src.domains.runtime.engine.skill_materialize import (
+        materialize_skill_zip_atomic, skill_entry_unreadable,
+        skill_recovery_hint_text)
+    raw = _b64.b64decode(skill_zip_b64)
+    _ok_zip, _skills_ok, _reason = materialize_skill_zip_atomic(
+        skill_dir, raw, baseline_dir="", scope=skill_scope, meta=skill_meta,
+        skill_id=skill_id)
+    _target_skill = task.get("skill") or ""
+    if _ok_zip and _target_skill and _target_skill not in _skills_ok:
+        _fb_info = task.get("skill_fallback") or {}
+        _fb_hit = str(_fb_info.get("skill_name") or "")
+        if _fb_hit and _fb_hit in _skills_ok:
+            log.info(f"[skill] target '{_target_skill}' miss, checker '{_fb_hit}' materialized")
+            fb_source["skill_name"] = _fb_hit
+            fb_source["scope"] = "official"
+            fb_source["skill_id"] = int(_fb_info.get("skill_id") or 0)
+            notes.append(
+                f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
+                f"(fallback): skill '{_target_skill}' not found; materialized official "
+                f"checker '{_fb_hit}' for agent_type '{task.get('agent_type', '')}' "
+                f"instead (fetch via `grape skills detail --skill_id "
+                f"{_fb_info.get('skill_id', 0)}`). Read "
+                f"DEVOPS_SKILLS_DIR/{_fb_hit}/SKILL.md instead.")
+        else:
+            _ok_zip = False
+            _reason = (f"target skill '{_target_skill}' not in materialized list "
+                       f"[{', '.join(_skills_ok)}]")
+            log.warning(f"[skill] zip partial success misses target: {_reason}")
+    if _ok_zip:
+        env["DEVOPS_SKILLS_DIR"] = skill_dir
+        if _reason:
+            log.warning(f"[skill] partial zip materialize: {_reason}")
+        return
+    log.warning(f"[skill] zip materialize failed: {_reason}")
+    if (skill_entry_unreadable(skill_meta, _target_skill)
+            and _worker_skill_repull_after_empty(task, env, skill_dir, "zip_b64")):
+        return
+    _fb_status = _worker_skill_fallback_official(
+        skill_meta, fb_source, skill_dir, task, env)
+    _sid_text = f" skill_id={skill_id}" if skill_id else ""
+    notes.append(
+        f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
+        f"{_sid_text} ({_fb_status.get('status')}): zip materialize failed "
+        f"({_reason}); {_fb_status.get('detail', '')}."
+        f"{_worker_skill_bound_id_hint(task)} If skill files under this path are missing, "
+        f"recover the full skill package using the steps below. "
+        f"{skill_recovery_hint_text(_target_skill, skill_dir)}")
+    if _fb_status.get("status") == "degraded":
+        _worker_skill_write_fallback(
+            skill_meta, skill_dir, _target_skill,
+            f"zip materialize failed: {_reason}", "zip_b64", skill_id)
+
+
+def _worker_skill_materialize_files(task: dict, env: dict, skill_dir: str,
+                                    skill_scope: str, skill_id: int,
+                                    skill_meta: dict, fb_source: dict,
+                                    notes: list) -> None:
+    from src.domains.runtime.engine.skill_materialize import (
+        materialize_skill_files_atomic, materialize_skill_zip_atomic,
+        skill_entry_unreadable, skill_recovery_hint_text)
+    skill_files = json.loads(task.get("skill_files") or "{}")
+    # 引用单写格式 {"<skill>": {"__obs_key__": ...}}：内容不内联 DB，
+    # 按对象键现拉原始 zip（含二进制，优于文本物化）。老 worker 不识别此
+    # 标记时（物化出一个 __obs_key__ 文件，无害），实际任务仍走
+    # skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
+    _ref_key = _select_obs_ref_key(skill_files, task.get("skill") or "")
+    _ref_zip_ok = False
+    if _ref_key:
+        raw = _fetch_skill_zip_by_key(_ref_key, task_id=task.get("id", ""))
+        if raw:
+            _ok_ref, _inst_ref, _reason_ref = materialize_skill_zip_atomic(
+                skill_dir, raw, baseline_dir="", scope=skill_scope,
+                meta=skill_meta, skill_id=skill_id)
+            _target_ref = task.get("skill") or ""
+            if _ok_ref and (not _target_ref or _target_ref in _inst_ref):
+                _ref_zip_ok = True
+                skill_files = {}
+                log.info(f"[skill] __obs_key__ zip 物化成功: skills={_inst_ref}")
+            else:
+                log.warning(f"[skill] __obs_key__ zip 物化未命中目标技能: "
+                            f"ok={_ok_ref} installed={_inst_ref} reason={_reason_ref[:120]}")
+        else:
+            log.warning(f"[skill] __obs_key__ 拉取失败, task={task.get('id')} key={_ref_key[:60]}")
+    _per_skill = []
+    for _sn, files in skill_files.items():
+        _ok_s, _r_s = materialize_skill_files_atomic(
+            skill_dir, _sn, files or {},
+            baseline_dir="", scope=skill_scope, meta=skill_meta,
+            skill_id=skill_id)
+        _per_skill.append((_sn, _ok_s, _r_s))
+        if not _ok_s:
+            log.warning(f"[skill] skill_files materialize failed for {_sn}: {_r_s}")
+    _failed = [(_sn, _r) for _sn, _ok_f, _r in _per_skill if not _ok_f]
+    _reason = "; ".join(f"{_sn}: {_r}" for _sn, _r in _failed)
+    _ok_files = not _failed
+    if (_ok_files and not skill_files and not _ref_zip_ok
+            and (task.get("skill") or "")):
+        _ok_files = False
+        _reason = "skill obs url fetch failed and skill_files empty"
+    if _ok_files:
+        env["DEVOPS_SKILLS_DIR"] = skill_dir
+        return
+    _skill_name = task.get("skill") or ""
+    if (skill_entry_unreadable(skill_meta, _skill_name)
+            and _worker_skill_repull_after_empty(task, env, skill_dir, "skill_files")):
+        return
+    _fb_status = _worker_skill_fallback_official(
+        skill_meta, fb_source, skill_dir, task, env)
+    _sid_text = f" skill_id={skill_id}" if skill_id else ""
+    notes.append(
+        f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
+        f"{_sid_text} ({_fb_status.get('status')}): skill_files materialize "
+        f"failed ({_reason}); {_fb_status.get('detail', '')}."
+        f"{_worker_skill_bound_id_hint(task)} If skill files under this path are missing, "
+        f"recover the full skill package using the steps below. "
+        f"{skill_recovery_hint_text(_skill_name, skill_dir)}")
+    if _fb_status.get("status") == "degraded":
+        _worker_skill_write_fallback(
+            skill_meta, skill_dir, _skill_name, _reason, "skill_files", skill_id)
+
+
+def _worker_skill_update_meta(task: dict, skill_dir: str, skill_meta: dict,
+                              fb_source: dict, skill_scope: str,
+                              skill_id: int) -> None:
+    _final_skill = (fb_source.get("skill_name") or task.get("skill") or "")
+    _final_id = fb_source.get("skill_id", skill_id) if fb_source else skill_id
+    _final_scope = (fb_source.get("scope", skill_scope)
+                    if fb_source else skill_scope)
+    if _final_skill and os.path.isfile(os.path.join(
+            skill_dir, _final_skill, "SKILL.md")):
+        try:
+            from src.domains.runtime.engine.skill_materialize import (
+                build_skill_drift_and_source, skill_entry_readable)
+            if skill_entry_readable(skill_dir, _final_skill):
+                skill_meta.update(build_skill_drift_and_source(
+                    skill_dir, _final_skill, _final_id, _final_scope,
+                    task.get("agent_type") or ""))
+        except Exception as _sme:
+            log.warning(f"[skill] drift/source build failed: {_sme}")
+
+
 def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str) -> str:
     from src.domains.runtime.engine.skill_materialize import (
         emit_cli_card_pointer,
@@ -3750,9 +4346,11 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                                        task.get("agent_type") or "")
         task["_skill_materialize_meta"] = {}
         return prompt
+    _skill_id = int(task.get("skill_id") or 0)
+    _final_skill = ""
     try:
         _skill_notes = []
-        _skill_id = int(task.get("skill_id") or 0)
+        # 来源溯源 + 双向漂移校验（scope 由 skill_id 解析，失败则跳过）
         _skill_scope = str(task.get("skill_scope") or task.get("scope") or "")
         _skill_path = str(task.get("skill_path") or "")
         try:
@@ -3766,186 +4364,28 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         _skill_meta: dict = {}
         _fb_source: dict = {}
 
-        def _fallback_official_skill(_skill_dir, _task, _env) -> dict:
-            _skill_name = _task.get("skill") or ""
-            _fb_info = _task.get("skill_fallback") or {}
-            _fb_name = str(_fb_info.get("skill_name") or "")
-            _fb_id = int(_fb_info.get("skill_id") or 0)
-            try:
-                from src.kernel.config import resolve_official_skill_path
-                _official = resolve_official_skill_path(_skill_name)
-            except Exception as _e:
-                log.warning(f"[skill] official resolve failed: {_e}")
-                _official = ""
-            if not _official and _fb_name:
-                try:
-                    from src.kernel.config import resolve_official_skill_path as _resolve
-                    _official = _resolve(_fb_name)
-                except Exception as _e:
-                    log.warning(f"[skill] checker resolve failed: {_e}")
-                    _official = ""
-            if _official and os.path.isfile(_official):
-                from src.domains.runtime.engine.skill_materialize import materialize_skill_dir_atomic
-                _dst_name = os.path.basename(os.path.dirname(_official)) or _skill_name
-                _ok, _r = materialize_skill_dir_atomic(
-                    _skill_dir, _dst_name, os.path.dirname(_official))
-                if _ok:
-                    _env["DEVOPS_SKILLS_DIR"] = _skill_dir
-                    _fb_source["skill_name"] = _dst_name
-                    _fb_source["scope"] = "official"
-                    _fb_source["skill_id"] = 0 if _dst_name == _skill_name else _fb_id
-                    if _dst_name != _skill_name:
-                        try:
-                            _task["skill_fallback"] = {
-                                "skill_name": _dst_name, "skill_id": _fb_id}
-                        except Exception:
-                            pass
-                        return {"status": "fallback", "detail": (
-                            f"skill '{_skill_name}' not found; materialized official checker "
-                            f"'{_dst_name}' (fetch via `grape skills detail --skill_id {_fb_id}`) "
-                            f"at DEVOPS_SKILLS_DIR/{_dst_name}")}
-                    return {"status": "fallback", "detail": "official skill package materialized"}
-                return {"status": "degraded", "detail": f"official fallback failed: {_r}"}
-            return {"status": "degraded", "detail": (
-                f"official skill package not found"
-                + (f"; checker '{_fb_name}' unavailable (fetch via "
-                   f"`grape skills detail --skill_id {_fb_id}`)" if _fb_name else ""))}
-
         skill_obs_url = task.get("skill_obs_url") or ""
-        skill_zip_b64 = None
-        if skill_obs_url:
-            raw = _fetch_skill_zip(skill_obs_url, task_id=task.get("id", ""))
-            if raw:
-                skill_zip_b64 = _b64.b64encode(raw).decode()
-                global _OBS_FAIL_STREAK, _OBS_OK_STREAK, _OBS_FALLBACK
-                _OBS_FAIL_STREAK = 0
-                _OBS_OK_STREAK += 1
-                if _OBS_OK_STREAK >= _OBS_FALLBACK_THRESHOLD and _OBS_FALLBACK:
-                    _OBS_FALLBACK = False
-                    _OBS_OK_STREAK = 0
-                    log.info("[skill] OBS 直连恢复（连续 3 次成功）")
-            else:
-                log.warning(f"[skill] OBS 直连+代拉均失败, task={task.get('id')} url={skill_obs_url[:60]}...")
-                _OBS_FAIL_STREAK += 1
-                _OBS_OK_STREAK = 0
-                if _OBS_FAIL_STREAK >= _OBS_FALLBACK_THRESHOLD and not _OBS_FALLBACK:
-                    _OBS_FALLBACK = True
-                    _OBS_FAIL_STREAK = 0
-                    log.warning("[skill] OBS 直连不稳定，降级为服务端代拉（prefer_fallback）")
+        skill_zip_b64 = (_worker_skill_fetch_obs_zip(skill_obs_url, task)
+                         if skill_obs_url else None)
         if skill_zip_b64:
-            from src.domains.runtime.engine.skill_materialize import materialize_skill_zip_atomic
-            raw = _b64.b64decode(skill_zip_b64)
-            _ok_zip, _skills_ok, _reason = materialize_skill_zip_atomic(
-                skill_dir, raw, baseline_dir="", scope=_skill_scope, meta=_skill_meta)
-            _target_skill = task.get("skill") or ""
-            if _ok_zip and _target_skill and _target_skill not in _skills_ok:
-                _fb_info = task.get("skill_fallback") or {}
-                _fb_hit = str(_fb_info.get("skill_name") or "")
-                if _fb_hit and _fb_hit in _skills_ok:
-                    log.info(f"[skill] target '{_target_skill}' miss, checker '{_fb_hit}' materialized")
-                    _fb_source["skill_name"] = _fb_hit
-                    _fb_source["scope"] = "official"
-                    _fb_source["skill_id"] = int(_fb_info.get("skill_id") or 0)
-                    _skill_notes.append(
-                        f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
-                        f"(fallback): skill '{_target_skill}' not found; materialized official "
-                        f"checker '{_fb_hit}' for agent_type '{task.get('agent_type', '')}' "
-                        f"instead (fetch via `grape skills detail --skill_id "
-                        f"{_fb_info.get('skill_id', 0)}`). Read "
-                        f"DEVOPS_SKILLS_DIR/{_fb_hit}/SKILL.md instead.")
-                else:
-                    _ok_zip = False
-                    _reason = (f"target skill '{_target_skill}' not in materialized list "
-                               f"[{', '.join(_skills_ok)}]")
-                    log.warning(f"[skill] zip partial success misses target: {_reason}")
-            if _ok_zip:
-                env["DEVOPS_SKILLS_DIR"] = skill_dir
-                if _reason:
-                    log.warning(f"[skill] partial zip materialize: {_reason}")
-            else:
-                log.warning(f"[skill] zip materialize failed: {_reason}")
-                _fb_status = _fallback_official_skill(skill_dir, task, env)
-                _skill_notes.append(
-                    f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
-                    f"({_fb_status.get('status')}): zip materialize failed ({_reason}); "
-                    f"{_fb_status.get('detail', '')}. If skill files under this path are "
-                    f"missing, recover the full skill package using the steps below. "
-                    f"{skill_recovery_hint_text(_target_skill, skill_dir)}")
-                if _fb_status.get("status") == "degraded":
-                    write_skill_fallback(skill_dir, _target_skill,
-                                         f"zip materialize failed: {_reason}",
-                                         stage="zip_b64")
+            _worker_skill_materialize_zip(
+                task, env, skill_dir, skill_zip_b64, _skill_scope,
+                _skill_id, _skill_meta, _fb_source, _skill_notes)
         else:
-            from src.domains.runtime.engine.skill_materialize import materialize_skill_files_atomic
-            skill_files = json.loads(task.get("skill_files") or "{}")
-            # 引用单写格式 {"<skill>": {"__obs_key__": ...}}：内容不内联 DB，
-            # 按对象键现拉原始 zip（含二进制，优于文本物化）。老 worker 不识别此
-            # 标记时（物化出一个 __obs_key__ 文件，无害），实际任务仍走
-            # skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
-            _ref_key = _select_obs_ref_key(skill_files, task.get("skill") or "")
-            if _ref_key:
-                raw = _fetch_skill_zip_by_key(_ref_key, task_id=task.get("id", ""))
-                if raw:
-                    from src.domains.runtime.engine.skill_materialize import materialize_skill_zip_atomic
-                    _ok_ref, _inst_ref, _reason_ref = materialize_skill_zip_atomic(
-                        skill_dir, raw, baseline_dir="", scope=_skill_scope, meta=_skill_meta)
-                    _target_ref = task.get("skill") or ""
-                    if _ok_ref and (not _target_ref or _target_ref in _inst_ref):
-                        skill_zip_b64 = _b64.b64encode(raw).decode()
-                        skill_files = {}
-                        log.info(f"[skill] __obs_key__ zip 物化成功: skills={_inst_ref}")
-                    else:
-                        log.warning(f"[skill] __obs_key__ zip 物化未命中目标技能: "
-                                    f"ok={_ok_ref} installed={_inst_ref} reason={_reason_ref[:120]}")
-                else:
-                    log.warning(f"[skill] __obs_key__ 拉取失败, task={task.get('id')} key={_ref_key[:60]}")
-            _per_skill = []
-            for _sn, files in skill_files.items():
-                _ok_s, _r_s = materialize_skill_files_atomic(
-                    skill_dir, _sn, files or {},
-                    baseline_dir="", scope=_skill_scope, meta=_skill_meta)
-                _per_skill.append((_sn, _ok_s, _r_s))
-                if not _ok_s:
-                    log.warning(f"[skill] skill_files materialize failed for {_sn}: {_r_s}")
-            _failed = [(_sn, _r) for _sn, _ok_f, _r in _per_skill if not _ok_f]
-            _reason = "; ".join(f"{_sn}: {_r}" for _sn, _r in _failed)
-            _ok_files = not _failed
-            if _ok_files and not skill_files and not skill_zip_b64 and (task.get("skill") or ""):
-                _ok_files = False
-                _reason = "skill obs url fetch failed and skill_files empty"
-            if _ok_files:
-                env["DEVOPS_SKILLS_DIR"] = skill_dir
-            else:
-                _fb_status = _fallback_official_skill(skill_dir, task, env)
-                _skill_notes.append(
-                    f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
-                    f"({_fb_status.get('status')}): skill_files materialize failed ({_reason}); "
-                    f"{_fb_status.get('detail', '')}. If skill files under this path are "
-                    f"missing, recover the full skill package using the steps below. "
-                    f"{skill_recovery_hint_text(task.get('skill') or '', skill_dir)}")
-                if _fb_status.get("status") == "degraded":
-                    write_skill_fallback(skill_dir, task.get("skill") or "",
-                                         _reason, stage="skill_files")
+            _worker_skill_materialize_files(
+                task, env, skill_dir, _skill_scope, _skill_id,
+                _skill_meta, _fb_source, _skill_notes)
         if _skill_notes:
             prompt += "".join(_skill_notes)
-        _final_skill = (_fb_source.get("skill_name") or task.get("skill") or "")
-        _final_id = _fb_source.get("skill_id", _skill_id) if _fb_source else _skill_id
-        _final_scope = (_fb_source.get("scope", _skill_scope)
-                        if _fb_source else _skill_scope)
-        if _final_skill and os.path.isfile(os.path.join(
-                skill_dir, _final_skill, "SKILL.md")):
-            try:
-                from src.domains.runtime.engine.skill_materialize import build_skill_drift_and_source
-                _skill_meta.update(build_skill_drift_and_source(
-                    skill_dir, _final_skill, _final_id, _final_scope,
-                    task.get("agent_type") or ""))
-            except Exception as _sme:
-                log.warning(f"[skill] drift/source build failed: {_sme}")
+        _worker_skill_update_meta(
+            task, skill_dir, _skill_meta, _fb_source, _skill_scope, _skill_id)
         task["_skill_materialize_meta"] = _skill_meta
+        _final_skill = (_fb_source.get("skill_name") or task.get("skill") or "")
     except Exception as e:
         log.warning(f"skill materialize failed: {e}")
         write_skill_fallback(skill_dir, task.get("skill") or "",
-                             f"materialize exception: {e}", stage="exception")
+                             f"materialize exception: {e}", stage="exception",
+                             skill_id=_skill_id)
     if env.get("DEVOPS_SKILLS_DIR") == skill_dir and _final_skill:
         prompt = emit_cli_card_pointer(prompt, skill_dir,
                                        task.get("agent_type") or "",
@@ -3958,8 +4398,10 @@ _SKILL_SAME_DIR_RE = re.compile(r"(same directory as\s+)(\S+?)(?=[;\s])")
 
 
 def _skill_root_readable(root: str, skill_name: str) -> bool:
-    return bool(root) and bool(skill_name) and os.path.isfile(
-        os.path.join(root, skill_name, "SKILL.md"))
+    if not root or not skill_name:
+        return False
+    from src.domains.runtime.engine.skill_materialize import skill_md_readable
+    return skill_md_readable(os.path.join(root, skill_name, "SKILL.md"))
 
 
 def _resolve_prompt_skill_root(env: dict, skill_dir: str, skill_name: str,
@@ -4059,11 +4501,16 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
                     f"{_authoritative_root}/{_eff_name}/SKILL.md directly.")
             return prompt
         _fallback_dir = _env_dir or skill_dir
+        try:
+            from src.domains.runtime.engine.skill_materialize import skill_detail_hint
+            _id_hint = skill_detail_hint((task or {}).get("skill_id") or 0)
+        except Exception:
+            _id_hint = ""
         prompt += (
             f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={_fallback_dir} "
             f"(degraded): skill '{_skill_name}' SKILL.md is not readable under the "
             f"injected skill path or DEVOPS_SKILLS_DIR on this worker; the injected "
-            f"path may point to a directory that was never materialized here. "
+            f"path may point to a directory that was never materialized here.{_id_hint} "
             f"Recover the full skill package using the steps below. "
             f"{skill_recovery_hint_text(_skill_name, _fallback_dir)}")
         log.warning(f"[skill] #4186 no readable SKILL.md for '{_skill_name}' "
@@ -4076,13 +4523,16 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
                 or skill_dir
             if "[Skill Materialization Notice]" not in prompt:
                 try:
+                    from src.domains.runtime.engine.skill_materialize import skill_detail_hint
                     _exc_skill = str(task.get("skill") or "").strip()
+                    _id_hint = skill_detail_hint((task or {}).get("skill_id") or 0)
                 except Exception:
                     _exc_skill = ""
+                    _id_hint = ""
                 prompt += (
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={_exc_dir} "
                     f"(degraded): prompt skill path normalization failed "
-                    f"({_e}); the injected skill path may be unreadable. "
+                    f"({_e}); the injected skill path may be unreadable.{_id_hint} "
                     f"Recover the full skill package using the steps below. "
                     f"{skill_recovery_hint_text(_exc_skill, _exc_dir)}")
         except Exception as _e2:
@@ -4091,7 +4541,7 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
 
 
 def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
-                        engine_name: str = "") -> dict:
+                        engine_name: str = "", stage: str = "") -> dict:
     from src.domains.runtime.engine.skill_materialize import (
         build_repull_fetch, repull_registered_skill)
     _name = (task.get("skill") or "").strip()
@@ -4113,7 +4563,7 @@ def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
             fetch_url=lambda _u: _fetch_skill_zip(_u, task_id=_task_id),
             fetch_key=lambda _k: _fetch_skill_zip_by_key(_k, task_id=_task_id)),
         source_dir=_path, meta=task.get("_skill_materialize_meta") or {},
-        stage="consistency_gate")
+        stage=stage or "consistency_gate")
     try:
         from src.domains.runtime.engine.transient_retry import _append_task_error
         _append_task_error(_task_id, {
@@ -4483,64 +4933,24 @@ def _backfill_task_event_type(task: dict) -> bool:
     return True
 
 
-def _session_token_verify_state(token: str, task_id: str,
-                                repo_key: str, agent_type: str) -> bool | None:
-    text = str(token or "").strip()
-    if not text:
-        return False
-    if not text.startswith("tk_"):
-        return False
-    from src.kernel.auth_sdk.auth_token import inspect_session_token, session_token_matches_task
-    try:
-        state = inspect_session_token(text)
-    except Exception as exc:
-        log.warning(f"task {task_id}: session token inspection failed: {type(exc).__name__}")
-        return None
-    status = str((state or {}).get("status") or "")
-    if status == "valid":
-        return session_token_matches_task(
-            state.get("info") or {}, task_id, repo_key, agent_type)
-    if status in ("expired", "missing", "not_session_token"):
-        return False
-    log.info(f"task {task_id}: session token verification unavailable "
-             f"(status={status or 'unknown'}); keeping token")
-    return None
-
-
-def _session_token_refresh_attempts() -> int:
-    raw = str(os.environ.get("GRAPE_SESSION_TOKEN_REFRESH_ATTEMPTS", "")).strip()
-    if not raw.isdigit() or int(raw) < 1:
-        return 1
-    return int(raw)
-
-
-def _session_token_refresh_delay_seconds() -> float:
-    raw = str(os.environ.get("GRAPE_SESSION_TOKEN_REFRESH_DELAY_SECONDS", "")).strip()
-    try:
-        value = float(raw) if raw else 0.0
-    except ValueError:
-        return 0.0
-    return value if value > 0 else 0.0
-
-
-async def _refresh_session_token_before_execution(client, tid: str, task: dict, env: dict) -> bool:
-    if not isinstance(env, dict):
-        return True
-    token = str(env.get("GRAPE_SESSION_TOKEN") or "").strip()
-    if not token:
-        return True
-    state = _session_token_verify_state(
-        token, tid, str(task.get("repo_key") or ""), str(task.get("agent_type") or ""))
-    if state is not False:
-        return True
+async def _refresh_session_token_before_execution(client, tid: str, task: dict,
+                                                   env: dict,
+                                                   fresh_env: dict | None = None,
+                                                   fresh_fetch_ok: bool = True) -> dict:
+    if not session_token_preflight_required(env, task.get("event_seq") or 0):
+        return preflight_acp_session_token(env)
     if not (task.get("repo_key") and task.get("agent_type")):
-        log.warning(f"task {tid}: session token refresh skipped; task lacks repo_key or agent_type")
-        return True
-    delay = _session_token_refresh_delay_seconds()
-    attempts = _session_token_refresh_attempts()
-    for attempt in range(attempts):
-        if delay > 0:
-            await asyncio.sleep(delay)
+        return preflight_acp_session_token(env)
+    if fresh_env is not None and fresh_fetch_ok:
+        fresh_token = str(fresh_env.get("GRAPE_SESSION_TOKEN") or "").strip()
+        if not fresh_token:
+            env.pop("GRAPE_SESSION_TOKEN", None)
+    result = preflight_acp_session_token(env)
+    for attempt in range(SESSION_TOKEN_PREFLIGHT_RETRIES):
+        if result.get("ok"):
+            break
+        await asyncio.sleep(SESSION_TOKEN_PREFLIGHT_BACKOFF_SECONDS)
+        fresh = {}
         try:
             fetch = getattr(client, "get_task_env_with_extra", None)
             if fetch is not None:
@@ -4548,26 +4958,23 @@ async def _refresh_session_token_before_execution(client, tid: str, task: dict, 
             else:
                 fresh = await client.get_task_env(tid)
         except Exception as exc:
-            log.warning(f"task {tid}: session token refresh attempt {attempt + 1} failed: {type(exc).__name__}")
+            log.warning(f"task {tid}: session token refresh attempt {attempt + 1} "
+                        f"failed: {type(exc).__name__}")
             continue
-        new_token = ""
+        token = ""
         if isinstance(fresh, dict):
-            new_token = str(fresh.get("GRAPE_SESSION_TOKEN") or "").strip()
-        if not new_token:
-            continue
-        if _session_token_verify_state(
-                new_token, tid, str(task.get("repo_key") or ""),
-                str(task.get("agent_type") or "")) is False:
-            continue
-        env["GRAPE_SESSION_TOKEN"] = new_token
-        if isinstance(task.get("env_extra"), dict):
-            task["env_extra"]["GRAPE_SESSION_TOKEN"] = new_token
-        log.info(f"task {tid}: session token refreshed before execution")
-        return True
-    env.pop("GRAPE_SESSION_TOKEN", None)
-    env.pop("GRAPE_AUTH_FILE", None)
-    log.warning(f"task {tid}: session token still invalid after refresh attempts; cleared for execution")
-    return False
+            token = str(fresh.get("GRAPE_SESSION_TOKEN") or "").strip()
+        if token:
+            env["GRAPE_SESSION_TOKEN"] = token
+            if isinstance(task.get("env_extra"), dict):
+                task["env_extra"]["GRAPE_SESSION_TOKEN"] = token
+        result = preflight_acp_session_token(env)
+    if not result.get("ok"):
+        env.pop("GRAPE_SESSION_TOKEN", None)
+        env.pop("GRAPE_AUTH_FILE", None)
+        log.warning(f"task {tid}: session token preflight still failing after refresh "
+                    f"retries: status={result.get('status')}; token channels cleared")
+    return result
 
 
 async def _execute_task_impl(client, task, engine_name: str = ""):
@@ -4661,6 +5068,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
 
     env = {}
     _fresh_env = {}
+    _fresh_fetch_ok = True
     _claim_env_extra_error = str(task.get("env_extra_error") or "")
     _env_snapshot_present = bool(task.get("env_extra")) or bool(_claim_env_extra_error)
     _snapshot_ok = False
@@ -4678,7 +5086,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         if _fresh_env:
             env.update(_fresh_env)
     except Exception:
-        _fresh_env, _env_extra_included, _ee_plain = {}, False, {}
+        _fresh_env, _fresh_fetch_ok, _env_extra_included, _ee_plain = {}, False, False, {}
     from src.domains.runtime.engine.env_extra_security import use_api_env_snapshot
     _api_snap, _use_api_snap = use_api_env_snapshot(_env_extra_included, _ee_plain)
     if _use_api_snap:
@@ -4730,7 +5138,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     except Exception as e:
         log.warning(f"task {tid} session token normalize skipped: {e}")
     try:
-        await _refresh_session_token_before_execution(client, tid, task, env)
+        await _refresh_session_token_before_execution(
+            client, tid, task, env, _fresh_env, _fresh_fetch_ok)
     except Exception as _tk_pf_err:
         log.warning(f"task {tid} session token preflight refresh failed: {_tk_pf_err}")
     try:
@@ -4751,6 +5160,17 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     _old_server_url = task.get("server_url") or ""
     _business_loop = (("127.0.0.1" in (env.get("GRAPE_SERVER_URL") or ""))
                       or ("localhost" in (env.get("GRAPE_SERVER_URL") or "")))
+    from src.kernel.prompt_builder import (
+        is_task_business_base_degraded as _is_biz_degraded,
+        recover_degraded_business_base as _recover_biz,
+    )
+    if _is_biz_degraded(env):
+        try:
+            _recovered = _recover_biz(env, _old_server_url, _rts)
+            if _recovered:
+                log.info(f"task {tid}: degraded business base recovered on worker -> {_recovered}")
+        except Exception as _rbe:
+            log.warning(f"task {tid}: degraded business base recovery skipped: {_rbe}")
     if _is_local_worker or _business_loop or _worker_server_url_reachable(_rts, _old_server_url):
         _local_base = _rts.rstrip("/") if _rts else "http://127.0.0.1:3000"
         if _local_base.startswith("https://"):
@@ -4762,8 +5182,9 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 _local_base = _local_base + ":3000"
         _apply_local_worker_base_override(env, task, _local_base)
         log.info(f"local worker: override RUNTIME_SERVER_URL/server_url -> {_local_base}")
-    _missing_svc_bases = [k for k in ("GRAPE_VCS_BASE_URL", "GRAPE_ISSUE_BASE_URL",
-                                      "GRAPE_A2A_BASE_URL") if not (env.get(k) or "").strip()]
+    from src.kernel.service_diagnostics import SERVICE_BASE_ENV_KEYS as _svc_keys
+    _missing_svc_bases = [k for k in _svc_keys.values()
+                          if not (env.get(k) or "").strip()]
     if _missing_svc_bases:
         log.warning(
             "task %s missing service base env: %s; server dispatch should inject "
@@ -4774,9 +5195,9 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # "already exists"，coding agent 拿不到 git 基线后自行在项目根外建 worktree → 权限卡死。
     # 见 coding-worktree-skill-collision.md §4.1（方案 A）。
     # P2（vcs-env-token-boundary-audit）：不再把 GIT_ASKPASS 注入 agent env——git 操作走 `grape git`。
-    # Issue #2514：基线分叉/不可达 → WorkspaceBaselineError 在此显式阻断（不静默复用错基线），
+    # 基线分叉/不可达 → WorkspaceBaselineError 在此显式阻断（不静默复用错基线），
     # 返回 _error 由 _wrap 上报 failed，任务**不进入** Agent 执行。
-    # Issue #7705：engine 会话启动前登记——同 task 已有活跃会话先收敛，失败则拒绝启动。
+    # engine 会话启动前登记——同 task 已有活跃会话先收敛，失败则拒绝启动。
     _engine_session_id = ""
     if tid:
         try:
@@ -4798,8 +5219,13 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 _res.dispose()
             except Exception:
                 pass
-            return {"_error": _sess_msg, "_error_code": "ENGINE_SESSION_CONFLICT",
-                    "_started": False}
+            from src.domains.runtime.agents.failure_info import (
+                session_start_failure_entry_for_reason)
+            _sess_entry = session_start_failure_entry_for_reason(
+                _sess_reason, _sess_msg)
+            return {"_error": _sess_entry["message"],
+                    "_error_code": _sess_entry["error_code"],
+                    "_started": False, "diagnostics": [_sess_entry]}
         _engine_session_id = str((_sess_res or {}).get("session_id") or "")
         if _engine_session_id:
             env["GRAPE_ENGINE_SESSION_ID"] = _engine_session_id
@@ -4867,7 +5293,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                                   "env_extra": env},
                 event_seq=task.get("event_seq"),
                 session_id=_engine_session_id)
-            # Issue #3752：建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
+            # 建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
             # .project-info 物化、git 操作与 GRAPE_GIT_DIR 必须同源，否则「工作区建好了、
             # 会话却还在别的目录」会再次复现本单现场。
             if _wt and os.path.abspath(_wt) != os.path.abspath(cwd):
@@ -5063,7 +5489,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             tid, task.get("repo_key", ""), task.get("agent_type", ""), e,
             issue_number=task.get("issue_id") or "")
     skill_dir = _os.path.join(cwd, ".skills")
-    # Issue #7035：工位是 git 工作树且 `.skills` 会被跟踪时改道运行时旁路目录，
+    # 工位是 git 工作树且 `.skills` 会被跟踪时改道运行时旁路目录，
     # 物化不再污染工作区；后续写入、DEVOPS_SKILLS_DIR 与 {{SKILL_DIR}} 同用此值。
     # 裁决含只读 git 子进程，放线程池执行（不在事件循环内同步跑 git）；裁决失败
     # 已在 resolve_skill_dir 内降级为原目标并记 WARNING。
@@ -5197,8 +5623,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             log.error(f"task {tid} {_svc_msg}")
             _res.dispose()
             return {"_error": _svc_msg, "_started": False,
-                    "error_code": (_SRV_DEGRADED if _is_biz_degraded(env)
-                                   else _SRV_MISSING)}
+                    "_error_code": (_SRV_DEGRADED if _is_biz_degraded(env)
+                                    else _SRV_MISSING)}
     except Exception as _sbe:
         log.warning(f"task {tid}: server base env guard skipped: {_sbe}")
     prompt = _materialize_worker_skill(task, env, prompt, skill_dir)
@@ -5540,6 +5966,37 @@ def _register_failed(ids: list[int], installed: list[dict]) -> bool:
     return (not ids) and bool(installed)
 
 
+async def _register_with_credential_retry(client, runtimes, *, device_name: str,
+                                          cli_version: str = "",
+                                          local_skills=None, sleep=None,
+                                          reregister_interval: float | None = None) -> tuple:
+    _sleep = asyncio.sleep if sleep is None else sleep
+    _installed = any(r.get("installed") for r in (runtimes or []))
+    _fallback = (float(reregister_interval)
+                 if reregister_interval is not None else _credential_retry_delay(0))
+    while True:
+        try:
+            ids, probe_url = await client.register(
+                runtimes, device_name=device_name, cli_version=cli_version,
+                local_skills=local_skills)
+        except CredentialRevokedError:
+            raise
+        _status, _text = _register_http_status(client)
+        _kind = _register_rejection_kind(_status, _text)
+        if _kind == "credential_rejected":
+            raise CredentialRevokedError(f"register rejected with HTTP {_status}")
+        if _kind != "gateway_403":
+            if ids or not _installed:
+                _reset_gateway_403_retry(client)
+            return ids, probe_url
+        _attempts, _delay = _note_gateway_403(
+            client, now=time.monotonic(),
+            reregister_interval=_fallback, error_text=_text)
+        if _attempts > _credential_retry_limit():
+            return ids, probe_url
+        await _sleep(_delay)
+
+
 async def _reregister(client, prev_installed, device_name, cli_version: str = "") -> tuple[list[int], dict, list] | None:
     from src.domains.runtime.engine.client import CredentialRevokedError
     await client.reset_session()
@@ -5573,6 +6030,12 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
         _ls = _scan_local_skills()
         _payload = installed if _register_payload is None else _register_payload
         ids, _probe = await client.register(_payload, device_name=device_name, cli_version=cli_version, local_skills=_ls)
+        _status, _text = _register_http_status(client)
+        _kind = _register_rejection_kind(_status, _text)
+        if _kind == "credential_rejected":
+            raise CredentialRevokedError(f"register rejected with HTTP {_status}")
+        if _kind == "gateway_403":
+            return None
         if ids:
             await _recover_orphans(client, ids, phase="reregister")
             engine_by_rid = _engine_by_rid_from_register(client, ids, installed, device_name)
@@ -6320,7 +6783,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 if _stderr_hint and _stderr_hint not in _err_msg:
                                     _err_msg = f"{_err_msg} | stderr: {_stderr_hint}"
                                 await _do_report("failed", _err_msg, -1,
-                                                 error_code=_result.get("_error_code"),
+                                                 error_code=(_result.get("_error_code")
+                                                              or _result.get("error_code")),
                                                  task_errors=_report_error_evidence(_result))
                         elif _result is _TIMED_OUT:
                             _ps_txt = ""
@@ -6385,8 +6849,27 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _errs = _result.get("errors") or []
                             _self_reported_error = bool(_result.get("self_reported_error"))
                             _task_errors_report = _report_error_evidence(_result)
+                            _session_exit_code = ""
+                            if (not str(_result.get("oc_session_id") or "").strip()
+                                    and _exit not in (0, None)
+                                    and not (int(_result.get("text_count") or 0)
+                                             + int(_result.get("tool_count") or 0))
+                                    and not (_result.get("error_code") or "")):
+                                from src.domains.runtime.agents.failure_info import (
+                                    SESSION_START_PROCESS_EXITED,
+                                    session_start_failure_entry)
+                                _session_exit_code = SESSION_START_PROCESS_EXITED
+                                _task_errors_report = list(_task_errors_report) + [
+                                    session_start_failure_entry(
+                                        _session_exit_code,
+                                        f"engine exited rc={_exit} before session start")]
+                            # Issue #6094 F2：执行结果携带的结构化终止原因机器字段
+                            # （云沙箱静默超时等终止点）→ 转登记，供下方
+                            # apply_term_cause_to_report 优先消费；文案推断退为兜底。
+                            register_result_term_cause(_tid, _result)
                             if _exit == 0 and not _text and _errs:
                                 await _do_report("failed", f"engine errors: {'; '.join(_errs[:3])}", _exit,
+                                                 error_code=_session_exit_code,
                                                  task_errors=_task_errors_report)
                             elif _exit != 0 and not _text:
                                 _stderr_hint = _failure_stderr_hint(_result)
@@ -6401,6 +6884,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 else:
                                     _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
                                 await _do_report("failed", _msg, _exit,
+                                                 error_code=_session_exit_code,
                                                  task_errors=_task_errors_report)
                             else:
                                 if _self_reported_error:
@@ -7132,8 +7616,7 @@ def main():
     )
     _boot_norm_session_token(os.environ)
 
-    if _startup_credential_guard(token):
-        raise SystemExit(42)
+    _credential_block_marker = _startup_credential_guard(token)
 
     try:
         from src.kernel.profiling import configure_from_env as _configure_profile
@@ -7217,6 +7700,16 @@ def main():
     async def _amain():
         nonlocal max_concurrent
         client = RuntimeClient(server, token)
+        if _credential_block_marker:
+            try:
+                await _wait_for_credential_reset(client, _credential_block_marker)
+            except CredentialRevokedError:
+                _retire_revoked_credential("whoami 401 while waiting for credential reset")
+                print("RUNTIME_TOKEN revoked (whoami 401), worker exiting. "
+                      "Reinstall with a new credential to rejoin.", file=sys.stderr)
+                log.error("credential revoked while waiting for reset, exiting (code 42)")
+                raise SystemExit(42)
+            _clear_credential_terminal()
 
         try:
             latest = await client.latest_version()
@@ -7251,12 +7744,22 @@ def main():
         except Exception as _wcr_e:
             log.debug(f"worker concurrency report build skipped: {_wcr_e}")
         try:
-            ids, probe_url = await client.register(installed, device_name=device,
-                                                   cli_version=_read_local_worker_version(),
-                                                   local_skills=_local_skills)
+            ids, probe_url = await _register_with_credential_retry(
+                client, installed, device_name=device,
+                cli_version=_read_local_worker_version(),
+                local_skills=_local_skills)
         except CredentialRevokedError:
+            _startup_err = getattr(client, "last_http_error", None) or {}
+            try:
+                _startup_status = int(_startup_err.get("status") or 0)
+            except (TypeError, ValueError):
+                _startup_status = 0
+            _startup_reason = ("403 credential rejected (startup register)"
+                               if _startup_status == 403
+                               else "401 credential revoked (startup register)")
             _note_credential_invalid(client, device, installed,
-                                     reason="401 credential revoked (startup register)")
+                                     reason=_startup_reason)
+            _retire_revoked_credential(_startup_reason)
             print("RUNTIME_TOKEN rejected (revoked or invalid), worker exiting. "
                   "Reinstall with a new credential to rejoin.", file=sys.stderr)
             log.error("register 401: credential revoked/invalid, exiting (code 42)")
@@ -7317,6 +7820,7 @@ def main():
         except CredentialRevokedError:
             _note_credential_invalid(client, device, installed,
                                      reason="credential revoked by server (run loop)")
+            _retire_revoked_credential("credential revoked by server (run loop)")
             print("RUNTIME_TOKEN revoked by server, worker exiting. "
                   "Reinstall with a new credential to rejoin.", file=sys.stderr)
             log.error("credential revoked by server, worker exiting (code 42)")

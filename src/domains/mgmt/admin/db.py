@@ -1,7 +1,9 @@
 import threading
 
-from src.kernel.session_manager import db, db_lock
 from src.kernel.config import log
+from src.kernel.owner_db import db_pair
+
+db, db_lock = db_pair("mgmt")
 
 
 def _hash_password_bcrypt(password: str) -> str:
@@ -139,7 +141,7 @@ def touch_admin_login(admin_id: int):
 
 
 def list_grape_users(page: int = 1, per_page: int = 20, q: str = "") -> dict:
-    from src.kernel.session_manager import db, db_lock
+    
     import time
     offset = (page - 1) * per_page
     try:
@@ -176,7 +178,7 @@ def list_grape_users(page: int = 1, per_page: int = 20, q: str = "") -> dict:
 
 
 def get_grape_user_detail(user_id: str) -> dict | None:
-    from src.kernel.session_manager import db, db_lock
+    
     from src.domains.mgmt.auth.grape_account_db import get_user_identities, has_password
     try:
         with db_lock:
@@ -206,7 +208,7 @@ def get_grape_user_detail(user_id: str) -> dict | None:
 
 
 def disable_grape_user(user_id: str, reason: str = "") -> bool:
-    from src.kernel.session_manager import db, db_lock
+    
     try:
         with db_lock:
             c = db.cursor()
@@ -224,7 +226,7 @@ def disable_grape_user(user_id: str, reason: str = "") -> bool:
 
 
 def restore_grape_user(user_id: str) -> bool:
-    from src.kernel.session_manager import db, db_lock
+    
     try:
         with db_lock:
             c = db.cursor()
@@ -243,7 +245,7 @@ def restore_grape_user(user_id: str) -> bool:
 
 
 def list_signup_whitelist() -> list[dict]:
-    from src.kernel.session_manager import db, db_lock
+    
     try:
         with db_lock:
             c = db.cursor()
@@ -263,7 +265,7 @@ def list_signup_whitelist() -> list[dict]:
 
 
 def add_signup_whitelist(wtype: str, value: str, remark: str = "") -> bool:
-    from src.kernel.session_manager import db, db_lock
+    
     try:
         with db_lock:
             c = db.cursor()
@@ -280,7 +282,7 @@ def add_signup_whitelist(wtype: str, value: str, remark: str = "") -> bool:
 
 
 def delete_signup_whitelist(item_id: int) -> bool:
-    from src.kernel.session_manager import db, db_lock
+    
     try:
         with db_lock:
             c = db.cursor()

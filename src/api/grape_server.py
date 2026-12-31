@@ -597,9 +597,11 @@ from src.domains.mgmt.routes import llm_broker_admin as _llm_broker_admin
 app.include_router(_llm_broker_admin.router)
 
 from src.api.git_repo_api import router as git_repo_router
+from src.api.git_repo_api import reopen_approval_router as git_repo_approval_router
 from src.api.git_proxy import router as git_proxy_router
 
 app.include_router(git_repo_router)
+app.include_router(git_repo_approval_router)
 app.include_router(git_proxy_router)
 
 from src.domains.runtime.routes import events, chat, issues, pipeline, task_logs, runtime

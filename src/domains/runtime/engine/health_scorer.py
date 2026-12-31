@@ -49,38 +49,30 @@ from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 
 
 _COUNTED_STATUSES = ("completed", "failed", "cancelled", "timeout_failed")
-_EXCLUDED_FAILURE_CATEGORIES = ("sandbox_resource",)
+from src.domains.runtime.engine.failure_accounting import (
+    PLATFORM_ENVIRONMENT_FAILURE_CATEGORY as _PLATFORM_ENVIRONMENT_FAILURE_CATEGORY,
+    is_platform_environment_failure as _is_platform_environment_failure,
+)
+_EXCLUDED_FAILURE_CATEGORIES = ("sandbox_resource", _PLATFORM_ENVIRONMENT_FAILURE_CATEGORY)
 
 _WINDOW_DAYS = int(os.environ.get("HEALTH_WINDOW_DAYS", "7"))
 _CACHE_TTL = int(os.environ.get("HEALTH_CACHE_TTL", "60"))
 _HEALTH_THRESHOLD = int(os.environ.get("HEALTH_SCORE_THRESHOLD", "30"))
-_MAX_CONSECUTIVE_FAILURES = int(os.environ.get("HEALTH_MAX_CONSECUTIVE_FAILURES", "5"))
-_HEARTBEAT_STALE_SECONDS = int(os.environ.get("HEALTH_HEARTBEAT_STALE_SECONDS", "100"))
-_HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", "15"))
-_HEARTBEAT_MISSES_THRESHOLD = int(os.environ.get("HEALTH_HEARTBEAT_MISSES_THRESHOLD", "3"))
+MAX_CONSECUTIVE_FAILURES = int(os.environ.get(
+    "HEALTH_MAX_CONSECUTIVE_FAILURES", "5"))
+_MAX_CONSECUTIVE_FAILURES = MAX_CONSECUTIVE_FAILURES
 _HEARTBEAT_PROBE_TRANSIENT_FAILS = int(os.environ.get(
     "HEALTH_PROBE_TRANSIENT_FAILS", "2"))
 
 
 def _heartbeat_stale_threshold() -> int:
-    """心跳失联阈值（秒）：`max(HEALTH_HEARTBEAT_STALE_SECONDS, interval × misses)`。
+    """心跳失联阈值（秒）——委托 `health.heartbeat_stale_threshold` 单一真源。
 
-    每次调用读取 env，便于测试与按部署调参；默认 100s 与 engine_select / health.py
-    的 `RUNTIME_STALE_SECONDS=100` 对齐。
+    Issue #6556 REQ-D14：与 `health.heartbeat_live`（mgmt 场景面）共用同一
+    判据与同一阈值源，禁止两套实现（heartbeat_scorer 与 scenes 曾各写一套）。
     """
-    try:
-        stale = int(os.environ.get("HEALTH_HEARTBEAT_STALE_SECONDS", str(_HEARTBEAT_STALE_SECONDS)))
-    except (TypeError, ValueError):
-        stale = _HEARTBEAT_STALE_SECONDS
-    try:
-        interval = float(os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", str(_HEARTBEAT_INTERVAL_SECONDS)))
-    except (TypeError, ValueError):
-        interval = _HEARTBEAT_INTERVAL_SECONDS
-    try:
-        misses = int(os.environ.get("HEALTH_HEARTBEAT_MISSES_THRESHOLD", str(_HEARTBEAT_MISSES_THRESHOLD)))
-    except (TypeError, ValueError):
-        misses = _HEARTBEAT_MISSES_THRESHOLD
-    return int(max(stale, interval * max(1, misses)))
+    from src.domains.runtime.engine.health import heartbeat_stale_threshold
+    return heartbeat_stale_threshold()
 _MIN_SAMPLES = int(os.environ.get("HEALTH_MIN_SAMPLES", "5"))
 _FAILURE_DECAY_HOURS = float(os.environ.get("HEALTH_FAILURE_DECAY_HOURS", "72"))
 
@@ -379,12 +371,8 @@ def _task_row_from_mapping(data: dict) -> _TaskStatsRow:
 
 
 def _snapshot_index_hint() -> str:
-    try:
-        from src.kernel.session_manager import _is_mysql_backend
-        if _is_mysql_backend():
-            return " FORCE INDEX (idx_tasks_status_completed_id)"
-    except Exception:
-        return ""
+    """不再强制索引：idx_tasks_status_completed_id 不含 runtime_id，
+    单引擎查询会全扫该 status 区间；交由优化器选 idx_agent_tasks_runtime_status。"""
     return ""
 
 
@@ -444,8 +432,9 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     逐行判断占用进程级 `_lock()`。MySQL 下快照读整体不持进程锁。
     异常时返回空快照。
 
-    Issue #6818：终态行按单 status 走既有 idx_tasks_status_completed_id
-    (status, completed_at, id) 键集分页（completed_at 非空键集 + 空值按 id 键集），
+    Issue #6818：终态行按单 status 键集分页（completed_at 非空键集 + 空值按 id 键集），
+    查询走 (runtime_id, status) 前缀索引 idx_agent_tasks_runtime_status（不再强制
+    idx_tasks_status_completed_id：该索引不含 runtime_id，单引擎查询会全扫该 status 区段）；
     每页独立进出快照锁（SQLite 单连接串行段按页截断），不引入新索引；聚合口径不变，
     `_aggregate_task_rows` 逐行判断不动。
     """
@@ -517,6 +506,13 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     last_failure_task_id = ""
     last_self_failure_at = ""
 
+    def _is_excluded(row):
+        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
+            return True
+        if not row.failure_category:
+            return _is_platform_environment_failure(errors=row.errors)
+        return False
+
     def _is_failed(row):
         if row.status in ("failed", "timeout_failed"):
             return True
@@ -533,7 +529,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     for raw in rows:
         row = _normalize_task_row(raw)
         _rows.append(row)
-        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
+        if _is_excluded(row):
             failed_platform += 1
             if row.completed_at and row.completed_at >= decay:
                 failed_platform_effective += 1
@@ -553,7 +549,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     for idx, row in enumerate(_rows):
         if idx >= 50:
             break
-        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
+        if _is_excluded(row):
             continue
         if _is_failed(row):
             if not last_failure_at and row.completed_at:
@@ -633,7 +629,7 @@ def _heartbeat_state(runtime_id: int) -> dict:
     """
     from src.domains.runtime.engine.health import (
         PROBE_FAILURE_STATUSES,
-        parse_dt,
+        heartbeat_failure_reason,
     )
     try:
         with _lock():
@@ -700,15 +696,13 @@ def _heartbeat_state(runtime_id: int) -> dict:
                 return {"alive": False, "state": "offline", "reason": "probe_failed"}
             return {"alive": True, "state": "online", "reason": ""}
 
-        if status not in ("online", "active"):
-            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+        _hb_reason = heartbeat_failure_reason(status, last_seen_at)
+        if _hb_reason:
+            return {"alive": False, "state": "offline", "reason": _hb_reason}
         if (healthy if healthy is not None else 0) != 1:
-            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
-        ts = parse_dt(last_seen_at or "")
-        if ts is None:
-            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
-        if (_utcnow().timestamp() - ts) > _heartbeat_stale_threshold():
-            return {"alive": False, "state": "offline", "reason": "heartbeat_expired"}
+            # 心跳/状态达标但健康位判否：归探活失败语义（dev 词表 probe_failed），
+            # 不误报 heartbeat_lost（Issue #6556 对齐 dev 分级词表）。
+            return {"alive": False, "state": "offline", "reason": "probe_failed"}
         if probe_failed:
             if concurrent:
                 return _degraded(_PROBE_CONCURRENT_STATUS)
@@ -721,26 +715,37 @@ def _heartbeat_state(runtime_id: int) -> dict:
         return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
 
 
-def _fetch_heartbeat(runtime_id: int) -> bool:
-    """可达性布尔结果（分级判定见 `_heartbeat_state`）。
+def _fetch_heartbeat(runtime_id: int, state: dict | None = None) -> tuple[bool, str]:
+    """可达性布尔结果及不可达原因（分级判定见 `_heartbeat_state`）。
 
-    瞬时探活失败 / 并发占用属 degraded：alive=True，保留原分。
+    瞬时探活失败 / 并发占用属 degraded：alive=True，保留原分（原因为空串）。
+    不可达原因沿用 `_heartbeat_state` 词表（heartbeat_lost / probe_failed /
+    heartbeat_expired 等，与 dev 现有分级一致，不制造第二套词表）。
     """
-    return bool(_heartbeat_state(runtime_id).get("alive"))
+    if not isinstance(state, dict):
+        state = _heartbeat_state(runtime_id)
+    alive = bool(state.get("alive"))
+    if alive:
+        return True, ""
+    return False, str(state.get("reason") or "").strip() or "heartbeat_lost"
 
 
 def _derive_health_flag(data: dict) -> dict:
     """Issue #498: 统一「健康异常」判定口径（后端单一事实源，前端/接口透出复用）。
 
     判定顺序（与 is_healthy 拒派口径一致）：
-    1. 心跳失联（heartbeat_alive=False）→ heartbeat_lost
+    1. 心跳不可达（heartbeat_alive=False）→ 原因码沿用 data["heartbeat_reason"]
+       （取自 `_heartbeat_state` 的分级词表：heartbeat_lost / probe_failed /
+       heartbeat_expired 等，Issue #6556）。调用方未给出原因（旧调用点/测试桩）
+       时按 heartbeat_lost。
     2. 连续失败超限且非小样本（total ≥ _MIN_SAMPLES 时 cf ≥ _MAX_CONSECUTIVE_FAILURES）
        → consecutive_failures（小样本豁免：单次偶发失败不判异常，#439/#498）
     3. 健康分 < _HEALTH_THRESHOLD → low_score
     4. 否则健康（abnormal=False, reason=''）
     """
     if data.get("heartbeat_alive") is False:
-        return {"health_abnormal": True, "health_reason": "heartbeat_lost"}
+        reason = str(data.get("heartbeat_reason") or "").strip() or "heartbeat_lost"
+        return {"health_abnormal": True, "health_reason": reason}
     total = data.get("total_tasks")
     cf = int(data.get("consecutive_failures") or 0)
     if (total is None or int(total) >= _MIN_SAMPLES) and cf >= _MAX_CONSECUTIVE_FAILURES:
@@ -1150,7 +1155,9 @@ def _compute_and_persist_impl(runtime_id: int) -> dict:
     """
     stats = _fetch_task_stats(runtime_id)
     _hb_state = _heartbeat_state(runtime_id)
-    heartbeat_alive = bool(_hb_state.get("alive"))
+    heartbeat_alive, heartbeat_reason = _fetch_heartbeat(runtime_id, _hb_state)
+    if heartbeat_alive:
+        heartbeat_reason = ""
     _probe_streak = 0
     try:
         _probe_streak = _probe_evidence_streak(runtime_id)
@@ -1172,6 +1179,7 @@ def _compute_and_persist_impl(runtime_id: int) -> dict:
         score = 0
     _flag = _derive_health_flag({
         "heartbeat_alive": heartbeat_alive,
+        "heartbeat_reason": heartbeat_reason,
         "total_tasks": stats["total"],
         "consecutive_failures": stats["consecutive_failures"],
         "health_score": score,
@@ -1216,6 +1224,8 @@ def _compute_and_persist_impl(runtime_id: int) -> dict:
         "last_failure_at": stats.get("last_failure_at", ""),
         "last_failure_task_id": stats.get("last_failure_task_id", ""),
         "heartbeat_alive": heartbeat_alive,
+        # Issue #6556：不可达的原始原因（可达时为空串），health_reason 由此派生。
+        "heartbeat_reason": heartbeat_reason,
         "window_days": _WINDOW_DAYS,
         "failure_decay_hours": _FAILURE_DECAY_HOURS,
         "updated_at": _utcnow().isoformat(),
@@ -1520,7 +1530,7 @@ def is_healthy(runtime_id: int, threshold: int | None = None,
     if not isinstance(data, dict):
         return True
     if "heartbeat_alive" in data and data.get("heartbeat_alive") is None:
-        alive = _fetch_heartbeat(runtime_id)
+        alive = _fetch_heartbeat(runtime_id)[0]
         if not alive:
             return False
         if int(data.get("health_score") or 0) < _thr and _score_row_stale(

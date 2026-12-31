@@ -14,6 +14,11 @@ from src.domains.runtime.engine import cleanup
 from src.domains.runtime.engine import session_tmpdir as st
 
 
+@pytest.fixture(autouse=True)
+def _sandbox_off(monkeypatch):
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
+
+
 def _ensure(workspace, root, task_id="t_log"):
     env = st.inject_session_tmpdir_env({}, task_id, root=str(root))
     return st.ensure_session_tmpdir(env, task_id, root=str(root), workspace=str(workspace))

@@ -49,3 +49,15 @@ export function sceneAiConfig() {
     pollMaxMs: configuredNumber(cfg.poll_max_ms),
   }
 }
+export function repoPipelineConfig() {
+  const raw = featureFlags().repo_pipeline
+  const cfg = raw && typeof raw === 'object' ? raw : {}
+  return {
+    pollMaxCount: configuredNumber(cfg.poll_max_count),
+    pollIntervalMs: configuredNumber(cfg.poll_interval_ms),
+    garbageRateAlert: configuredNumber(cfg.garbage_rate_alert),
+    garbageRateWarn: configuredNumber(cfg.garbage_rate_warn),
+    successRateGood: configuredNumber(cfg.success_rate_good),
+    successRateWarn: configuredNumber(cfg.success_rate_warn),
+  }
+}

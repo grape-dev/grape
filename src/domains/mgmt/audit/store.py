@@ -5,10 +5,17 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Callable
 
+from src.domains.mgmt.audit.serial import (
+    AUDIT_WRITE_RETRIES,
+    acquire_audit_serial,
+    audit_dialect,
+    release_audit_serial,
+    sleep_audit_retry,
+)
 from src.kernel.audit.chain import compute_hash
-from src.kernel.audit.config import WRITE_RETRIES
 from src.kernel.audit.mask import mask_detail_payload, subject_ref
 from src.kernel.audit.metrics import inc as _inc, observe as _observe
 from src.kernel.audit.model import AuditEvent
@@ -16,6 +23,8 @@ from src.kernel.ddl_safety import table_columns as _table_columns
 
 TABLE = "audit_logs"
 HASH_VERSION = 2
+_MAX_ROWS_PER_STATEMENT = 200
+_INSERT_BATCH_MAX_BYTES = 512 * 1024
 log = logging.getLogger("devops-bot")
 
 _LEGACY_COLUMNS = frozenset({
@@ -219,7 +228,8 @@ class AuditStore(_BaseStore):
                  on_error: Callable[[str, Exception], None] | None = None) -> None:
         self._conn = conn
         self._lock = lock or threading.RLock()
-        self._dialect = dialect
+        self._advisory_depth = 0
+        self._dialect = str(dialect or audit_dialect(conn) or "sqlite")
         self._hmac_secret = hmac_secret
         self._spool_dir = spool_dir
         self._on_error = on_error
@@ -231,6 +241,49 @@ class AuditStore(_BaseStore):
         self._spooled = 0
         self._table_cols: set[str] | None = None
         self._refresh_head()
+
+    @contextmanager
+    def _chain_lock(self):
+        """与 log_audit 共用 serial.py 串行锁：MySQL GET_LOCK / SQLite BEGIN IMMEDIATE。"""
+        if self._advisory_depth > 0:
+            self._advisory_depth += 1
+            try:
+                yield
+            finally:
+                self._advisory_depth -= 1
+            return
+        self._dialect = acquire_audit_serial(self._conn, self._dialect)
+        self._advisory_depth = 1
+        try:
+            yield
+        finally:
+            self._advisory_depth = 0
+            release_audit_serial(self._conn, self._dialect)
+
+    def _read_tail_unlocked(self) -> tuple[int, str]:
+        cur = self._conn.cursor()
+        try:
+            cur.execute(f"SELECT seq, curr_hash FROM {TABLE} ORDER BY seq DESC LIMIT 1")
+            row = cur.fetchone()
+            return (int(row[0]), str(row[1] or "")) if row else (0, "")
+        finally:
+            cur.close()
+
+    def _sync_tail_unlocked(self) -> None:
+        self._seq, self._last_hash = self._read_tail_unlocked()
+        self._head_ready = True
+
+    def _begin_serial_unlocked(self) -> None:
+        self._dialect = acquire_audit_serial(self._conn, self._dialect)
+
+    def _end_serial_unlocked(self) -> None:
+        release_audit_serial(self._conn, self._dialect)
+
+    def _finish_serial_without_writes_unlocked(self) -> None:
+        # SQLite acquire runs BEGIN IMMEDIATE; an empty batch must still end it.
+        if str(getattr(self, "_dialect", "") or "").lower() == "sqlite":
+            self._rollback()
+        self._end_serial_unlocked()
 
     def _available_columns(self) -> set[str]:
         if self._table_cols is not None:
@@ -306,21 +359,28 @@ class AuditStore(_BaseStore):
                     self._spool(prepared)
                     _observe("duration", time.perf_counter() - started, {"phase": "store_write"})
                     return True
-                for attempt in range(WRITE_RETRIES):
-                    row = prepared
+                row = prepared
+                for attempt in range(AUDIT_WRITE_RETRIES):
+                    locked = False
                     try:
+                        self._begin_serial_unlocked()
+                        locked = True
+                        self._sync_tail_unlocked()
                         row = self._rechain(prepared)
                         self._insert(row)
+                        self._end_serial_unlocked()
+                        locked = False
                         self._written += 1
                         _inc("write", {"result": "ok"})
                         _observe("duration", time.perf_counter() - started, {"phase": "store_write"})
                         return True
                     except Exception as exc:
                         self._rollback()
+                        if locked:
+                            self._end_serial_unlocked()
                         _inc("write", {"result": "retry"})
-                        if attempt < WRITE_RETRIES - 1:
-                            if not self._refresh_head():
-                                break
+                        if attempt < AUDIT_WRITE_RETRIES - 1:
+                            sleep_audit_retry(attempt)
                             continue
                         self._failed += 1
                         _inc("write", {"result": "failed"})
@@ -367,44 +427,51 @@ class AuditStore(_BaseStore):
             "audit.batch": len(events),
         }), feature_profile({"feature": "audit", "operation": "store_write_batch"}):
             with self._lock:
-                if not self._head_ready and not self._refresh_head():
-                    raise RuntimeError("audit chain head unavailable")
                 uids = {event.event_uid for event in events if event.event_uid}
-                existing = self._existing_event_uids_unlocked(uids)
                 pending: list[tuple[AuditEvent, dict[str, Any], str]] = []
                 duplicates = 0
                 seen: set[str] = set()
-                for event, row in zip(events, prepared):
-                    uid = event.event_uid or ""
-                    if uid and (uid in existing or uid in seen):
-                        duplicates += 1
-                        continue
-                    if uid:
-                        seen.add(uid)
-                    pending.append((event, row, uid))
-                if not pending:
-                    return 0, duplicates
+                locked = False
                 try:
-                    for _event, row, uid in pending:
-                        self._insert(self._rechain(row), commit=False)
+                    self._begin_serial_unlocked()
+                    locked = True
+                    self._sync_tail_unlocked()
+                    existing = self._existing_event_uids_unlocked(uids)
+                    for event, row in zip(events, prepared):
+                        uid = event.event_uid or ""
+                        if uid and (uid in existing or uid in seen):
+                            duplicates += 1
+                            continue
                         if uid:
-                            existing.add(uid)
-                    self._conn.commit()
-                    self._written += len(pending)
+                            seen.add(uid)
+                        pending.append((event, row, uid))
+                    if not pending:
+                        self._finish_serial_without_writes_unlocked()
+                        locked = False
+                        return 0, duplicates
+                    chained = self._chain_rows([row for _event, row, _uid in pending])
+                    self._insert_rows(chained, commit=True)
+                    self._seq = int(chained[-1]["seq"])
+                    self._last_hash = str(chained[-1]["curr_hash"] or "")
+                    self._written += len(chained)
+                    self._end_serial_unlocked()
+                    locked = False
                     _inc("write", {"result": "ok"})
                     _observe("duration", time.perf_counter() - started, {"phase": "store_write_batch"})
-                    return len(pending), duplicates
+                    return len(chained), duplicates
                 except Exception:
                     self._rollback()
-                    self._refresh_head()
-                    applied = 0
-                    for event, row, uid in pending:
-                        if self._write_prepared(row, event.event_type, event.domain or "",
-                                                dedupe_uid=uid):
-                            applied += 1
-                        else:
-                            duplicates += 1
-                    return applied, duplicates
+                    if locked:
+                        self._end_serial_unlocked()
+                applied = 0
+                for event, row, uid in (pending or [(e, r, e.event_uid or "")
+                                                    for e, r in zip(events, prepared)]):
+                    if self._write_prepared(row, event.event_type, event.domain or "",
+                                            dedupe_uid=uid):
+                        applied += 1
+                    else:
+                        duplicates += 1
+                return applied, duplicates
 
     def _rechain(self, row: dict[str, Any]) -> dict[str, Any]:
         row = dict(row)
@@ -417,6 +484,72 @@ class AuditStore(_BaseStore):
         row["prev_hash"] = self._last_hash
         row["curr_hash"] = compute_hash(version, row, self._last_hash)
         return row
+
+    def _chain_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """按当前链头一次性为整批行分配 seq/prev_hash/curr_hash（不落库）。"""
+        available = self._available_columns()
+        if not available:
+            raise RuntimeError("audit_logs columns unavailable")
+        version = HASH_VERSION if set(_V2_COLUMNS).issubset(available) else 1
+        seq = self._seq
+        last_hash = self._last_hash
+        chained: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            seq += 1
+            item["seq"] = seq
+            item["hash_version"] = version
+            item["prev_hash"] = last_hash
+            item["curr_hash"] = compute_hash(version, item, last_hash)
+            last_hash = item["curr_hash"]
+            chained.append(item)
+        return chained
+
+    def _insert_rows(self, rows: list[dict[str, Any]], *, commit: bool = True) -> None:
+        """多行 INSERT（按方言参数上限/包大小分片），把一批写入从 N 次往返压到 1~2 次。"""
+        if not rows:
+            return
+        available = self._available_columns()
+        if not available:
+            raise RuntimeError("audit_logs columns unavailable")
+        cols = [c for c in rows[0] if c in available]
+        if not cols:
+            raise RuntimeError("audit_logs columns unavailable")
+        max_params = 30000 if self._dialect == "mysql" else 900
+        rows_per_stmt = max(1, min(_MAX_ROWS_PER_STATEMENT, max_params // len(cols)))
+        row_placeholder = "(" + ",".join("?" for _ in cols) + ")"
+        cur = self._conn.cursor()
+        try:
+            with self._lock:
+                batch_rows: list[dict[str, Any]] = []
+                batch_params: list[Any] = []
+                batch_bytes = 0
+
+                def _flush() -> None:
+                    nonlocal batch_rows, batch_params, batch_bytes
+                    if not batch_rows:
+                        return
+                    sql = (f"INSERT INTO {TABLE} ({','.join(cols)}) VALUES "
+                           + ",".join(row_placeholder for _ in batch_rows))
+                    cur.execute(sql, tuple(batch_params))
+                    batch_rows = []
+                    batch_params = []
+                    batch_bytes = 0
+
+                for row in rows:
+                    params = [_encode(row[c]) for c in cols]
+                    size = sum(len(p) if isinstance(p, str) else 16 for p in params)
+                    if batch_rows and (len(batch_rows) >= rows_per_stmt
+                                       or batch_bytes + size > _INSERT_BATCH_MAX_BYTES):
+                        _flush()
+                    batch_rows.append(row)
+                    batch_params.extend(params)
+                    batch_bytes += size
+                _flush()
+                if commit:
+                    self._conn.commit()
+        finally:
+            cur.close()
 
     def _insert(self, row: dict[str, Any], *, commit: bool = True) -> None:
         available = self._available_columns()
@@ -488,7 +621,11 @@ class AuditStore(_BaseStore):
                 try:
                     row = json.loads(text)
                     event = AuditEvent.from_row(row)
-                    valid.append((text, event, self._prepare_event(event)))
+                    prepared_row = self._prepare_event(event)
+                    for _k in ("created_at", "ts_utc"):
+                        if row.get(_k):
+                            prepared_row[_k] = row[_k]
+                    valid.append((text, event, prepared_row))
                 except Exception:
                     kept.append(text)
             if not valid:
@@ -496,34 +633,41 @@ class AuditStore(_BaseStore):
                 return 0
             replayed = 0
             pending: list[tuple[str, AuditEvent, dict[str, Any], str]] = []
+            locked = False
             with self._lock:
-                if not self._head_ready and not self._refresh_head():
+                try:
+                    self._begin_serial_unlocked()
+                    locked = True
+                    self._sync_tail_unlocked()
+                    uids = {event.event_uid for _text, event, _row in valid if event.event_uid}
+                    existing = self._existing_event_uids_unlocked(uids)
+                    seen: set[str] = set()
+                    for text, event, row in valid:
+                        uid = event.event_uid or ""
+                        if uid and (uid in existing or uid in seen):
+                            replayed += 1
+                            continue
+                        if uid:
+                            seen.add(uid)
+                        pending.append((text, event, row, uid))
+                    if pending:
+                        chained = self._chain_rows([row for _text, _event, row, _uid in pending])
+                        self._insert_rows(chained, commit=True)
+                        self._seq = int(chained[-1]["seq"])
+                        self._last_hash = str(chained[-1]["curr_hash"] or "")
+                        self._written += len(chained)
+                        replayed += len(chained)
+                        self._end_serial_unlocked()
+                    else:
+                        self._finish_serial_without_writes_unlocked()
+                    locked = False
+                except Exception:
+                    self._rollback()
+                    if locked:
+                        self._end_serial_unlocked()
                     self._spooled = len(kept) + len(valid)
+                    _inc("write", {"result": "replay_failed"})
                     return 0
-                uids = {event.event_uid for _text, event, _row in valid if event.event_uid}
-                existing = self._existing_event_uids_unlocked(uids)
-                seen: set[str] = set()
-                for text, event, row in valid:
-                    uid = event.event_uid or ""
-                    if uid and (uid in existing or uid in seen):
-                        replayed += 1
-                        continue
-                    if uid:
-                        seen.add(uid)
-                    pending.append((text, event, row, uid))
-                if pending:
-                    try:
-                        for _text, _event, row, uid in pending:
-                            self._insert(self._rechain(row), commit=False)
-                            if uid:
-                                existing.add(uid)
-                        self._conn.commit()
-                        self._written += len(pending)
-                        replayed += len(pending)
-                    except Exception:
-                        self._rollback()
-                        self._refresh_head()
-                        kept.extend(text for text, _event, _row, _uid in pending)
             if kept:
                 tmp = path + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:

@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import shutil
+import socket
+import subprocess
 
 from src.domains.runtime.engine import native_arch
 from src.kernel.config import log
@@ -25,9 +28,53 @@ ENV_JDK17_HOME = "GRAPE_JDK17_HOME"
 
 JVM_ROOT = "/usr/lib/jvm"
 
+ENV_PNPM_HOME = "PNPM_HOME"
+# store 目录两套前缀都要写：pnpm 读 ``pnpm_config_*``，旧版本/部分工具链只读 npm 形态的
+# ``npm_config_*``——实测 pnpm 11 忽略 npm_config_store_dir、认 pnpm_config_store_dir。
+ENV_PNPM_STORE_DIR = "npm_config_store_dir"
+ENV_PNPM_STORE_DIR_NATIVE = "pnpm_config_store_dir"
+ENV_PNPM_STORE_DIR_KEYS = (ENV_PNPM_STORE_DIR, ENV_PNPM_STORE_DIR_NATIVE)
+ENV_PNPM_STORE_PATH = "GRAPE_PNPM_STORE_PATH"
+ENV_PNPM_STORE_READONLY = "GRAPE_PNPM_STORE_READONLY"
+ENV_PNPM_STORE_READONLY_REASON = "GRAPE_PNPM_STORE_READONLY_REASON"
+ENV_PNPM_CLI_TIMEOUT = "GRAPE_PNPM_CLI_TIMEOUT_SECONDS"
+
 MAVEN_DIRNAME = ".m2"
 MAVEN_REPO_DIRNAME = "repository"
 
+PNPM_HOME_DIRNAME = "pnpm-home"
+PNPM_STORE_DIRNAME = "pnpm-store"
+# pnpm 未设 PNPM_HOME 时的默认存储根：``~/.local/share/pnpm/store``（worker 上该挂载只读）。
+PNPM_DEFAULT_STORE_REL = os.path.join(".local", "share", "pnpm", "store")
+# pnpm CLI 探活超时：当前为待决策占位，未配置/非法时不执行外部探活（fail-closed
+# 跳过探测，避免无界等待），由调用方回退默认 store 口径。
+# 五源登记见 docs/issue-7600/pending-values.md：
+#   1. 来源：本单新增 `pnpm store path` 探活超时，非既有配置迁移
+#   2. 上游约束：pnpm 未规定 store path 探测耗时上限
+#   3. 影响面：过短→慢盘/冷启动误判超时并静默跳过探活；过长→拉长会话启动装配
+#   4. 回退路径：env GRAPE_PNPM_CLI_TIMEOUT_SECONDS 可配置（正数秒）；未配置不探活
+#   5. 定案证据：需 worker 上 pnpm store path 冷/热启动耗时分布实测来收敛（见下条五源登记）
+# 来源=五源登记：<undecided: 需要 worker 上 pnpm store path 冷/热启动耗时分布实测来收敛>；待决策占位，非最终策略值。
+
+
+def _pnpm_cli_timeout() -> float | None:
+    raw = (os.environ.get(ENV_PNPM_CLI_TIMEOUT) or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning(f"{ENV_PNPM_CLI_TIMEOUT}={raw!r} not numeric; "
+                    "pnpm store path probe skipped (pending measurement)")
+        return None
+    if val <= 0:
+        log.warning(f"{ENV_PNPM_CLI_TIMEOUT}={raw!r} non-positive; "
+                    "pnpm store path probe skipped (pending measurement)")
+        return None
+    return val
+
+# 预热依赖锚点：``repository`` = ``<MAVEN_USER_HOME>/repository``（本地仓库），
+# ``home`` = ``<MAVEN_USER_HOME>``（wrapper 发行版缓存所在）。
 SEED_SCOPE_REPOSITORY = "repository"
 SEED_SCOPE_HOME = "home"
 
@@ -62,7 +109,7 @@ def _probe_path_writable(path: str) -> tuple[bool, str]:
         os.makedirs(path, exist_ok=True)
     except OSError as e:
         return False, (e.strerror or str(e))
-    probe = os.path.join(path, f".grape-mvn-probe-{os.getpid()}")
+    probe = os.path.join(path, f".grape-cache-probe-{os.getpid()}")
     try:
         with open(probe, "w", encoding="utf-8") as fh:
             fh.write("ok")
@@ -618,9 +665,92 @@ def native_cache_dir(workdir: str, arch: str | None = None) -> str:
     return native_arch.native_cache_dir(workdir, arch)
 
 
+ENV_HOME = "HOME"
+ENV_NATIVE_CACHE_ALLOW_LOCAL = "GRAPE_NATIVE_CACHE_ALLOW_LOCAL"
+_NATIVE_FRAMEWORK_ENV_VARS = {
+    "puppeteer": ENV_PUPPETEER_CACHE_DIR,
+    "playwright": ENV_PLAYWRIGHT_BROWSERS_PATH,
+}
+_LOCAL_CACHE_TRUTHY = ("1", "true", "yes", "on", "y")
+
+
+def native_cache_host_id() -> str:
+    """Identify the host whose HOME-local browser cache would be injected."""
+    return (str(os.environ.get("GRAPE_HOSTNAME") or "").strip()
+            or (socket.gethostname() or "").strip() or "unknown")
+
+
+def _local_cache_allowed(env: dict, allow_local: bool) -> bool:
+    if allow_local:
+        return True
+    raw = str(env.get(ENV_NATIVE_CACHE_ALLOW_LOCAL) or "").strip().lower()
+    return raw in _LOCAL_CACHE_TRUTHY
+
+
+def resolve_native_framework_dir(env: dict, framework: str, *,
+                                 workdir: str = "",
+                                 host: str | None = None,
+                                 platform_id: str | None = None,
+                                 allow_local: bool = False) -> tuple[str, str]:
+    with feature_span(
+            "workspace_cache.browser_cache_resolve",
+            {"feature": "workspace_cache",
+             "operation": "browser_cache_resolve",
+             "framework": str(framework or "")}), \
+         feature_profile({"feature": "workspace_cache",
+                          "operation": "browser_cache_resolve",
+                          "framework": str(framework or "")}):
+        path, source = _resolve_native_framework_dir_impl(
+            env, framework, workdir=workdir, host=host,
+            platform_id=platform_id, allow_local=allow_local)
+        _record_browser_cache_resolve(framework, source)
+        return path, source
+
+
+def _record_browser_cache_resolve(framework: str, source: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_browser_cache_resolve
+    except ImportError as _e:
+        log.debug("browser cache resolve metrics unavailable: %s",
+                  type(_e).__name__)
+        return
+    record_browser_cache_resolve(str(framework or ""), str(source or ""))
+
+
+def _resolve_native_framework_dir_impl(
+        env: dict, framework: str, *, workdir: str = "",
+        host: str | None = None, platform_id: str | None = None,
+        allow_local: bool = False) -> tuple[str, str]:
+    env_name = _NATIVE_FRAMEWORK_ENV_VARS[framework]
+    expected = host or native_arch.host_arch()
+    existing = str(env.get(env_name) or "").strip()
+    if existing and native_arch.usable_browser_binary(
+            existing, host=expected, platform_id=platform_id):
+        return existing, "existing"
+    default_dir = ""
+    if workdir:
+        default_dir = native_arch.native_framework_cache_dirs(
+            workdir, expected)[framework]
+        if default_dir and native_arch.usable_browser_binary(
+                default_dir, host=expected, platform_id=platform_id):
+            return default_dir, "workspace"
+    # Issue #8289 / CS5-16: the HOME-local cache path is only visible on the
+    # host that runs this injection process. It must never be injected into a
+    # task env by default (tasks may run on a remote/sandbox worker); callers
+    # opt in explicitly via allow_local or GRAPE_NATIVE_CACHE_ALLOW_LOCAL.
+    if _local_cache_allowed(env, allow_local):
+        home = str(env.get(ENV_HOME) or "").strip() or None
+        local = native_arch.detect_local_browser_cache(
+            framework, home=home, host=expected, platform_id=platform_id)
+        if local:
+            return local, "local"
+    return "", "default"
+
+
 def inject_native_cache_env(env: dict, workdir: str) -> dict:
     env = env if isinstance(env, dict) else {}
-    out = {"applicable": False, "arch": "", "root": "", "dir": ""}
+    out = {"applicable": False, "arch": "", "root": "", "dir": "",
+           "playwright": "", "puppeteer": "", "sources": {}}
     if not workdir:
         return out
     arch = native_arch.host_arch()
@@ -632,8 +762,17 @@ def inject_native_cache_env(env: dict, workdir: str) -> dict:
         "root": native_cache_root(workdir),
         "dir": cache_dir,
     })
-    env[ENV_PUPPETEER_CACHE_DIR] = framework_dirs["puppeteer"]
-    env[ENV_PLAYWRIGHT_BROWSERS_PATH] = framework_dirs["playwright"]
+    for framework, env_name in _NATIVE_FRAMEWORK_ENV_VARS.items():
+        resolved, source = resolve_native_framework_dir(
+            env, framework, workdir=workdir, host=arch)
+        target = resolved or framework_dirs[framework]
+        if target:
+            env[env_name] = target
+        # CS2-04: out[framework] mirrors the value actually injected into env
+        # (including the default workspace fallback path).
+        out[framework] = target
+        out["sources"][framework] = source
+    out["sources"]["host"] = native_cache_host_id()
     return out
 
 
@@ -661,3 +800,136 @@ def maybe_inject_native_cache_env_logged(env: dict, workdir: str,
     except Exception as exc:
         log.warning(f"{tag}: native cache env inject failed: {exc}")
         return {}
+
+def _session_writable_base(env: dict) -> str:
+    """会话可写根：任务暂存目录（``ensure_session_tmpdir`` 已做可写/持久回退）。"""
+    for key in ("TASK_TMPDIR", "SESSION_DIR"):
+        val = str((env or {}).get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _ensure_dir(path: str) -> bool:
+    try:
+        os.makedirs(path, exist_ok=True)
+        return True
+    except OSError as e:
+        log.warning("pnpm store dir not creatable %s: %s", path, e)
+        return False
+
+
+def _declared_pnpm_store_path(env: dict) -> str:
+    """env 里显式声明的 store 目录（两套前缀取先有值者），未声明返回空串。
+
+    注入、解析、探活共用这一判据：新增前缀时只改 ``ENV_PNPM_STORE_DIR_KEYS``，
+    三处不会对同一 env 得出不同结论。
+    """
+    for key in ENV_PNPM_STORE_DIR_KEYS:
+        val = str((env or {}).get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def inject_pnpm_store_env(env: dict, base: str | None = None) -> dict:
+    """未显式指定时把 pnpm store / home 落到会话可写目录（Issue #7600）。
+
+    pnpm 的默认存储根是 ``$PNPM_HOME/store``（未设 PNPM_HOME 时 ``~/.local/share/pnpm``
+    ——worker 上该挂载只读），且 store 与项目不同盘时 pnpm 会自行改到项目内 ``.pnpm-store``。
+    显式 store 目录优先级最高，故两套前缀都写同一可写路径；已有显式值的键不覆盖：
+    用户只写了其中一套时，另一套补成同一个路径，避免不同 pnpm 版本读到不同 store。
+    """
+    env = env if isinstance(env, dict) else {}
+    root = (base or _session_writable_base(env)).strip()
+    declared = _declared_pnpm_store_path(env)
+    if declared:
+        for key in ENV_PNPM_STORE_DIR_KEYS:
+            env.setdefault(key, declared)
+    elif root:
+        store = os.path.join(root, PNPM_STORE_DIRNAME)
+        if _ensure_dir(store):
+            for key in ENV_PNPM_STORE_DIR_KEYS:
+                env[key] = store
+    if root and not (env.get(ENV_PNPM_HOME) or "").strip():
+        home = os.path.join(root, PNPM_HOME_DIRNAME)
+        if _ensure_dir(home):
+            env[ENV_PNPM_HOME] = home
+    return env
+
+
+def _is_windows_drive_path(val: str) -> bool:
+    """Windows 盘符绝对路径（``C:\\...`` / ``C:/...``）——POSIX ``os.path.isabs`` 不识别。"""
+    drive, rest = ntpath.splitdrive(val)
+    return bool(drive) and rest.startswith(("\\", "/"))
+
+
+def _pnpm_from_cli(env: dict) -> str:
+    """``pnpm store path``（env PATH 内可执行时）——与 pnpm 自身默认口径一致。"""
+    exe = shutil.which("pnpm", path=str((env or {}).get("PATH") or "") or None)
+    if not exe:
+        return ""
+    timeout = _pnpm_cli_timeout()
+    if timeout is None:
+        log.debug("pnpm store path probe skipped: %s unset/invalid "
+                  "(pending measurement, docs/issue-7600/pending-values.md)",
+                  ENV_PNPM_CLI_TIMEOUT)
+        return ""
+    try:
+        r = subprocess.run([exe, "store", "path"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                           timeout=timeout)
+    except Exception as e:  # noqa: BLE001 - 探活失败不阻断任务
+        log.debug("pnpm store path probe failed: %s", e)
+        return ""
+    for line in reversed((r.stdout or "").strip().splitlines()):
+        val = line.strip()
+        if val and (os.path.isabs(val) or _is_windows_drive_path(val)):
+            return val
+    return ""
+
+
+def resolve_pnpm_store_path(env: dict) -> str:
+    env = env if isinstance(env, dict) else {}
+    declared = _declared_pnpm_store_path(env)
+    if declared:
+        return declared
+    home = (env.get(ENV_PNPM_HOME) or "").strip()
+    if home:
+        return os.path.join(home, "store")
+    cli_path = _pnpm_from_cli(env)
+    if cli_path:
+        return cli_path
+    return os.path.expanduser(os.path.join("~", PNPM_DEFAULT_STORE_REL))
+
+
+def probe_pnpm_store(env: dict) -> dict:
+    """pnpm store 可写性探活（启动期，Issue #7600）。
+
+    既未声明 store/home 且 PATH 上无 pnpm 时跳过（不适用，零副作用）；解析出路径
+    （显式 store、PNPM_HOME，或 pnpm 默认）即建/删临时文件验证可写性，失败写
+    ``GRAPE_PNPM_STORE_READONLY`` 标记供装配阶段告警。
+    """
+    env = env if isinstance(env, dict) else {}
+    declared = bool(_declared_pnpm_store_path(env)
+                    or (env.get(ENV_PNPM_HOME) or "").strip())
+    out = {"applicable": False, "path": "", "readonly": False, "reason": ""}
+    if not declared and not shutil.which(
+            "pnpm", path=str(env.get("PATH") or "") or None):
+        return out
+    path = resolve_pnpm_store_path(env)
+    if not path:
+        return out
+    out["applicable"] = True
+    out["path"] = path
+    env[ENV_PNPM_STORE_PATH] = path
+    ok, why = _probe_path_writable(path)
+    if ok:
+        env.pop(ENV_PNPM_STORE_READONLY, None)
+        env.pop(ENV_PNPM_STORE_READONLY_REASON, None)
+        return out
+    out["readonly"] = True
+    out["reason"] = why
+    env[ENV_PNPM_STORE_READONLY] = "true"
+    env[ENV_PNPM_STORE_READONLY_REASON] = why
+    return out

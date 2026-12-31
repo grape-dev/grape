@@ -95,9 +95,11 @@ class TestRegister:
             set_meta_value("allow_signup", "0")
 
     def test_register_send_code_username_taken(self):
+        from src.domains.mgmt.user.db import set_meta_value
         username = "test_dup_" + uuid.uuid4().hex[:6]
         email = f"{username}@example.com"
         account = create_grape_account(username, email, "TestPass123!")
+        set_meta_value("allow_signup", "1")
         try:
             r = client.post("/api/auth/register/send-code", json={
                 "username": username, "email": f"other_{email}", "password": "TestPass123!"
@@ -105,6 +107,7 @@ class TestRegister:
             assert r.status_code == 400
             assert "占用" in r.json()["detail"]["message"]
         finally:
+            set_meta_value("allow_signup", "0")
             _cleanup_user(account["id"])
 
     def test_register_send_code_weak_password(self):
@@ -115,18 +118,28 @@ class TestRegister:
         assert r.status_code != 400 or "8" not in r.json().get("detail", {}).get("message", "")
 
     def test_register_send_code_invalid_username(self):
-        r = client.post("/api/auth/register/send-code", json={
-            "username": "ab", "email": "ab@example.com", "password": "TestPass123!"
-        })
-        assert r.status_code == 400
-        assert "3" in r.json()["detail"]["message"]
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value("allow_signup", "1")
+        try:
+            r = client.post("/api/auth/register/send-code", json={
+                "username": "ab", "email": "ab@example.com", "password": "TestPass123!"
+            })
+            assert r.status_code == 400
+            assert "3" in r.json()["detail"]["message"]
+        finally:
+            set_meta_value("allow_signup", "0")
 
     def test_register_send_code_reserved_username(self):
-        r = client.post("/api/auth/register/send-code", json={
-            "username": "admin", "email": "admin_test@example.com", "password": "TestPass123!"
-        })
-        assert r.status_code == 400
-        assert "保留" in r.json()["detail"]["message"]
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value("allow_signup", "1")
+        try:
+            r = client.post("/api/auth/register/send-code", json={
+                "username": "admin", "email": "admin_test@example.com", "password": "TestPass123!"
+            })
+            assert r.status_code == 400
+            assert "保留" in r.json()["detail"]["message"]
+        finally:
+            set_meta_value("allow_signup", "0")
 
     def test_register_verify_success(self):
         from src.domains.mgmt.user.db import set_meta_value
@@ -158,18 +171,22 @@ class TestRegister:
             set_meta_value("allow_signup", "0")
 
     def test_register_verify_wrong_code(self):
+        from src.domains.mgmt.user.db import set_meta_value
         username = "test_wrong_code_" + uuid.uuid4().hex[:6]
         email = f"{username}@example.com"
-
-        client.post("/api/auth/register/send-code", json={
-            "username": username, "email": email, "password": "TestPass123!"
-        })
-
-        r = client.post("/api/auth/register/verify", json={
-            "username": username, "email": email, "password": "TestPass123!", "code": "000000"
-        })
-        assert r.status_code == 400
-        assert "验证码" in r.json()["detail"]["message"]
+        set_meta_value("allow_signup", "1")
+        try:
+            r1 = client.post("/api/auth/register/send-code", json={
+                "username": username, "email": email, "password": "TestPass123!"
+            })
+            assert r1.status_code == 200
+            r = client.post("/api/auth/register/verify", json={
+                "username": username, "email": email, "password": "TestPass123!", "code": "000000"
+            })
+            assert r.status_code == 400
+            assert "验证码" in r.json()["detail"]["message"]
+        finally:
+            set_meta_value("allow_signup", "0")
 
 
 

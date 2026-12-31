@@ -6469,6 +6469,32 @@
             }
           }
         },
+        "x-session-token-write-fields": [
+          "assignee",
+          "body",
+          "labels",
+          "milestone_id"
+        ],
+        "x-session-token-user-only-fields": [
+          "state"
+        ],
+        "x-session-token-reopen-approval": {
+          "states": [
+            "reopen",
+            "open",
+            "opened"
+          ],
+          "status": "pending_approval",
+          "http_status": 202,
+          "response_fields": [
+            "request_id",
+            "status",
+            "approved",
+            "approve_url",
+            "expires_at"
+          ],
+          "approval": "Issue 归属人或 admin 在 approve_url 确认后，平台以该用户凭据一次性执行 reopen；未批准/超时保持 closed，agent 不接触用户令牌。"
+        },
         "security": [
           {
             "apiKey": []
@@ -7390,7 +7416,7 @@
           "git-repo"
         ],
         "summary": "Get pull request",
-        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.",
+        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape. Issue #5204: when the recorded head.sha differs from the remote head branch tip (branch deleted and re-created), head.sha is re-synced to the remote tip and a `stale` warning block is attached instead of silently returning the old snapshot. Issue #7696: source_branch/target_branch/web_url are always present on the response, derived from the upstream PR object (head.ref/base.ref/html_url, with provider-native source_branch/target_branch/web_url fallback) so get is isomorphic with the three fields pulls create returns; each field is an explicit null (never an empty string) when upstream omits it. Issue #8177: sha is also always present on the response (head.sha/sha, with GitLab diff_refs.head_sha fallback), normalized together with source_branch/target_branch/web_url through the provider inbound mapping so get matches list/create; an omitted upstream value is an explicit null. Issue #7549: resource-level 404/410 backoff by (repo, PR, caller, operation); 200 clears it, pr_missing short-circuits with X-Grape-PR-Missing until reset/rebind.",
         "operationId": "gitrepo_pulls_get",
         "parameters": [
           {
@@ -12798,7 +12824,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/agent-runtimes/{rid}": {
@@ -13427,6 +13453,80 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/settings/runtime-credentials/repo-options": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "List selectable repos for credential binding",
+        "description": "Returns the current user's visible managed repos grouped by project/org, optionally filtered to one project and annotated with the bound state of a credential.",
+        "operationId": "settings_runtime_credential_repo_options",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Org Id"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "cid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Cid"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -15167,7 +15267,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/settings/sandbox-engines": {
@@ -30466,6 +30566,79 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/context/scopes": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List readable context scopes (host discovery, paged)",
+        "operationId": "context_scopes",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/context/capabilities": {
       "get": {
         "tags": [
@@ -32846,7 +33019,8 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "List Tasks",
+        "summary": "List autopilot tasks",
+        "description": "Scheduled autopilot tasks, optionally filtered by repo_key (owner/repo or provider:owner/repo) and enabled state (0/1). Only tasks whose repository belongs to the caller are returned.",
         "operationId": "list_tasks_api_autopilot_tasks_get",
         "parameters": [
           {
@@ -32855,11 +33029,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "按仓库筛选",
+              "description": "filter by repository (owner/repo or provider:owner/repo)",
               "default": "",
               "title": "Repo Key"
             },
-            "description": "按仓库筛选"
+            "description": "filter by repository (owner/repo or provider:owner/repo)"
           },
           {
             "name": "enabled",
@@ -32874,10 +33048,10 @@
                   "type": "null"
                 }
               ],
-              "description": "按启用状态筛选 (0/1)",
+              "description": "filter by enabled state (0/1)",
               "title": "Enabled"
             },
-            "description": "按启用状态筛选 (0/1)"
+            "description": "filter by enabled state (0/1)"
           }
         ],
         "responses": {
@@ -32911,13 +33085,14 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "post": {
         "tags": [
           "autopilot"
         ],
-        "summary": "Create Task",
+        "summary": "Create an autopilot task",
+        "description": "Create a scheduled task: name, instruction or skill_name, 5-field cron, max_retry 0-10, optional engine bindings and custom fields. Returns the new task id and its next run time.",
         "operationId": "create_task_api_autopilot_tasks_post",
         "requestBody": {
           "required": true,
@@ -32960,7 +33135,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/skill-candidates": {
@@ -32968,7 +33143,8 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "List Skill Candidates",
+        "summary": "List skill candidates for an autopilot task",
+        "description": "Skill choices for a scheduled task in repo_key: that repository's skills plus official skills and the caller's own user skills. An empty repo_key returns an empty list.",
         "operationId": "list_skill_candidates_api_autopilot_skill_candidates_get",
         "parameters": [
           {
@@ -32977,11 +33153,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "当前仓库 repo_key（owner/repo 或 provider:owner/repo）",
+              "description": "repository key (owner/repo or provider:owner/repo)",
               "default": "",
               "title": "Repo Key"
             },
-            "description": "当前仓库 repo_key（owner/repo 或 provider:owner/repo）"
+            "description": "repository key (owner/repo or provider:owner/repo)"
           },
           {
             "name": "q",
@@ -32989,11 +33165,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "搜索词（skill_name/display_name/description）",
+              "description": "search term (skill_name/display_name/description)",
               "default": "",
               "title": "Q"
             },
-            "description": "搜索词（skill_name/display_name/description）"
+            "description": "search term (skill_name/display_name/description)"
           },
           {
             "name": "scope",
@@ -33001,11 +33177,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "按作用域过滤：repo / official / user；空 = 不过滤",
+              "description": "filter by scope: repo / official / user; empty = no filter",
               "default": "",
               "title": "Scope"
             },
-            "description": "按作用域过滤：repo / official / user；空 = 不过滤"
+            "description": "filter by scope: repo / official / user; empty = no filter"
           }
         ],
         "responses": {
@@ -33039,7 +33215,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/tasks/{task_id}": {
@@ -33047,7 +33223,8 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Get Task",
+        "summary": "Get one autopilot task",
+        "description": "One scheduled task by id, including its engine bindings and detached-engine hints. The caller must own the task's repository.",
         "operationId": "get_task_api_autopilot_tasks__task_id__get",
         "parameters": [
           {
@@ -33091,13 +33268,14 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "put": {
         "tags": [
           "autopilot"
         ],
-        "summary": "Update Task",
+        "summary": "Update an autopilot task",
+        "description": "Partial update of a scheduled task: only submitted fields change. Saving an empty instruction marks the task not dispatchable until an instruction is filled.",
         "operationId": "update_task_api_autopilot_tasks__task_id__put",
         "parameters": [
           {
@@ -33151,13 +33329,14 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "delete": {
         "tags": [
           "autopilot"
         ],
-        "summary": "Delete Task",
+        "summary": "Delete an autopilot task",
+        "description": "Delete a scheduled task together with its execution records.",
         "operationId": "delete_task_api_autopilot_tasks__task_id__delete",
         "parameters": [
           {
@@ -33201,7 +33380,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/tasks/{task_id}/trigger": {
@@ -33209,7 +33388,8 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Trigger Task",
+        "summary": "Trigger an autopilot task now",
+        "description": "Run one execution of the task immediately, regardless of its cron schedule. Returns 409 when the scheduler rejects the trigger.",
         "operationId": "trigger_task_api_autopilot_tasks__task_id__trigger_post",
         "parameters": [
           {
@@ -33253,7 +33433,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/executions": {
@@ -33261,8 +33441,8 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "List Executions",
-        "description": "查询执行日志（可按 task_id / status 筛选，分页）。\n\nIssue #258: 响应增加 agent_task_ids 字段（老流水线任务，通过 issue_number + repo_key 关联）。\nIssue #261: 响应增加 agent_task_id 字段（单 agent 定时任务，日志查看入口）。\nIssue #1546: 关联按 agent_task_id 直连优先，历史空值按 event_type + started_at 兜底，\n不再裸用 event_seq 反查。",
+        "summary": "List autopilot executions",
+        "description": "Execution log of scheduled tasks, optionally filtered by task_id and status and paged by limit/offset. Each row carries the linked agent task ids.",
         "operationId": "list_executions_api_autopilot_executions_get",
         "parameters": [
           {
@@ -33278,10 +33458,10 @@
                   "type": "null"
                 }
               ],
-              "description": "按任务 ID 筛选",
+              "description": "filter by task id",
               "title": "Task Id"
             },
-            "description": "按任务 ID 筛选"
+            "description": "filter by task id"
           },
           {
             "name": "status",
@@ -33296,10 +33476,10 @@
                   "type": "null"
                 }
               ],
-              "description": "按状态筛选",
+              "description": "filter by execution status",
               "title": "Status"
             },
-            "description": "按状态筛选"
+            "description": "filter by execution status"
           },
           {
             "name": "limit",
@@ -33356,7 +33536,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/executions/{exec_id}/findings": {
@@ -33364,7 +33544,8 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Get Findings",
+        "summary": "Get the findings of one execution",
+        "description": "Parsed findings of one execution: result text, summary and the finding list the run produced.",
         "operationId": "get_findings_api_autopilot_executions__exec_id__findings_get",
         "parameters": [
           {
@@ -33408,7 +33589,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/executions/{exec_id}/dispatch": {
@@ -33478,7 +33659,8 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Subscribe Task",
+        "summary": "Subscribe to task notifications",
+        "description": "Subscribe the caller to notifications for the task. Idempotent: subscribing twice keeps a single subscription.",
         "operationId": "subscribe_task_api_autopilot_tasks__task_id__subscribe_post",
         "parameters": [
           {
@@ -33522,13 +33704,14 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "delete": {
         "tags": [
           "autopilot"
         ],
-        "summary": "Unsubscribe Task",
+        "summary": "Unsubscribe from task notifications",
+        "description": "Remove the caller's subscription for the task. Idempotent: unsubscribing without a subscription still succeeds.",
         "operationId": "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete",
         "parameters": [
           {
@@ -33572,7 +33755,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/tasks/{task_id}/subscription": {
@@ -33580,7 +33763,8 @@
         "tags": [
           "autopilot"
         ],
-        "summary": "Get Subscription",
+        "summary": "Get the caller's subscription state",
+        "description": "Whether the caller is subscribed to notifications for the task.",
         "operationId": "get_subscription_api_autopilot_tasks__task_id__subscription_get",
         "parameters": [
           {
@@ -33624,7 +33808,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/autopilot/polish": {
@@ -44995,10 +45179,44 @@
             "type": "string",
             "title": "Valid Until",
             "default": ""
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/CreateApiKeyGrant"
+            },
+            "type": "array",
+            "title": "Grants",
+            "default": []
           }
         },
         "type": "object",
         "title": "CreateApiKeyBody"
+      },
+      "CreateApiKeyGrant": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "title": "Org Id"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Capabilities",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "scope"
+        ],
+        "title": "CreateApiKeyGrant"
       },
       "CreateBranchRequest": {
         "properties": {
@@ -45565,6 +45783,11 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
           }
         },
         "type": "object",
@@ -45589,6 +45812,11 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
           }
         },
         "type": "object",
@@ -50300,6 +50528,11 @@
             "title": "Repo Keys",
             "default": []
           },
+          "primary_repo_key": {
+            "type": "string",
+            "title": "Primary Repo Key",
+            "default": ""
+          },
           "cred_type": {
             "type": "string",
             "title": "Cred Type",
@@ -53756,6 +53989,7 @@
       "/api/context/resolve",
       "/api/context/restore-redaction",
       "/api/context/retire",
+      "/api/context/scopes",
       "/api/context/search",
       "/api/context/stage",
       "/api/context/upload",
@@ -53838,6 +54072,7 @@
       "/api/settings/agent-runtimes/{rid}/desired-plugins",
       "/api/settings/llm-credentials/system-status",
       "/api/settings/llm-credentials/{cred_id}/toggle",
+      "/api/settings/runtime-credentials/repo-options",
       "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
       "/api/settings/sandbox-templates/{tpl_id}/probe",
@@ -54065,11 +54300,131 @@
         "migration": "clients that branch on 4xx/5xx keep working; clients that tell users to fix their role must handle 502 as retryable upstream trouble",
         "since": "2.3.1rc1",
         "pr": "#4365"
+      },
+      {
+        "operationId": "list_tasks_api_autopilot_tasks_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "create_task_api_autopilot_tasks_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "list_skill_candidates_api_autopilot_skill_candidates_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_task_api_autopilot_tasks__task_id__get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "update_task_api_autopilot_tasks__task_id__put",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "delete_task_api_autopilot_tasks__task_id__delete",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "trigger_task_api_autopilot_tasks__task_id__trigger_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "list_executions_api_autopilot_executions_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_findings_api_autopilot_executions__exec_id__findings_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "subscribe_task_api_autopilot_tasks__task_id__subscribe_post",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
+      },
+      {
+        "operationId": "get_subscription_api_autopilot_tasks__task_id__subscription_get",
+        "field": "x-token-scope",
+        "was": "dual（tk_ 会话 token、grape_ API Key、Web JWT 均可）",
+        "now": "user_only（仅 grape_ 用户 API Key / Web JWT；tk_ 拒绝）",
+        "reason": "Issue #7130/#904：自动化任务管理面禁通用 worker 会话 token，防 IDOR；API Key 通道增加仓库归属与能力绑定校验",
+        "migration": "原 tk_ 会话调用方改用 grape_ 用户 API Key（GRAPE_API_TOKEN）或 Web JWT；dispatch/polish 保持 dual 通道不变",
+        "since": "2.3.1rc1",
+        "pr": "#5255"
       }
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 560,
+  "x-endpoint-count": 562,
   "x-groups": [
     "a2a",
     "agents",
@@ -54116,6 +54471,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6101fbae95",
-  "x-generated-at": "2026-12-29T01:17:15.629904+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-30T07:09:18.320214+00:00"
 }

@@ -1045,16 +1045,23 @@ class VcsApiClient:
 
     def list_prs(self, state: str = "all", head: str = "",
                  max_pages: int = 20, page: int = 0,
-                 per_page: int = 100) -> list | dict:
+                 per_page: int = 100,
+                 timeout: "float | None" = None) -> list | dict:
         _card = self._platform_card()
         if _card is None:
             return {"error": f"unsupported provider: {self.provider}"}
         _size = max(1, int(per_page or 100))
+
+        def _get(path):
+            if timeout is None:
+                return self._request("GET", path)
+            return self._request("GET", path, timeout=timeout)
+
         if self._dialect_is_gitlab():
             def _fetch(_page):
                 path = (f"/projects/{self._project_path}/merge_requests"
                         f"?state={state}&per_page={_size}&page={_page}")
-                return self._request("GET", path)
+                return _get(path)
         else:
             _head_val = (f"{self.owner}:{head}"
                          if getattr(_card, "pr_head_filter", "owner_ref") == "owner_ref"
@@ -1063,7 +1070,38 @@ class VcsApiClient:
             def _fetch(_page):
                 path = (f"/repos/{self.owner}/{self.repo}/pulls?state={state}"
                         f"{_head_q}&per_page={_size}&page={_page}")
-                return self._request("GET", path)
+                return _get(path)
+        if page and int(page) > 0:
+            return _fetch(int(page))
+        return paginate_pages(_fetch, page_size=_size, max_pages=max_pages)
+
+    def list_issues(self, state: str = "all", max_pages: int = 20,
+                    per_page: int = 100,
+                    timeout: int | None = None,
+                    page: int = 0) -> list | dict:
+        """分页枚举 Issue（默认 per_page 取平台列表接口上限 100）。"""
+        _card = self._platform_card()
+        if _card is None:
+            return {"error": f"unsupported provider: {self.provider}"}
+        _size = max(1, int(per_page or 100))
+
+        def _fetch(_page):
+            if self._dialect_is_gitlab():
+                path = (f"/projects/{self._project_path}/issues"
+                        f"?state={state}&per_page={_size}&page={_page}")
+            else:
+                path = (f"/repos/{self.owner}/{self.repo}/issues"
+                        f"?state={state}&per_page={_size}&page={_page}")
+            data = (self._request("GET", path) if timeout is None
+                    else self._request("GET", path, timeout=timeout))
+            if isinstance(data, dict):
+                if data.get("error"):
+                    return data
+                items = (data.get("items") or data.get("data") or data.get("list")
+                         or data.get("records") or [])
+                return items if isinstance(items, list) else []
+            return data
+
         if page and int(page) > 0:
             return _fetch(int(page))
         return paginate_pages(_fetch, page_size=_size, max_pages=max_pages)

@@ -21,6 +21,11 @@ def _reset_space_metrics(monkeypatch):
     monkeypatch.setattr(st, "_UNAVAILABLE_TOTAL", 0)
 
 
+@pytest.fixture(autouse=True)
+def _sandbox_off(monkeypatch):
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
+
+
 def _dirs(tmp_path):
     root = tmp_path / "tmp"
     root.mkdir()

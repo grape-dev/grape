@@ -36,10 +36,13 @@ def _cleanup_inst(app_id: str) -> None:
 
 @pytest.fixture(autouse=True)
 def _client():
+    from src.api import deps as _deps
     app.dependency_overrides[get_current_user] = lambda: {"id": UID, "username": USERNAME, "auth_type": "api_key"}
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": USERNAME, "auth_type": "api_key"}
-    c = TestClient(app)
-    yield c
+    with patch.object(_deps, "check_repo_access", lambda user, repo_key: None), \
+         patch.object(_deps, "check_repo_write_access", lambda *a, **kw: None):
+        c = TestClient(app)
+        yield c
     app.dependency_overrides.clear()
     with db_lock:
         c2 = db.cursor()
@@ -364,6 +367,23 @@ class TestDetail:
         data = r.json()
         assert data["events_total"] == 0
         assert len(data["recent_events"]) == 0
+
+    def test_detail_keyword_search_timeout_maps_504(self, _client, monkeypatch):
+        """events_search timeout surfaces as 504 search_timeout instead of empty 200."""
+        from src.api import deps
+        monkeypatch.setattr(deps, "check_repo_access", lambda user, repo_key: None)
+        _seed_agent_types()
+        rk = "gitcode:org/agkw6"
+        _seed_session(rk, "coding")
+        from src.domains.runtime import public as rp
+
+        def _timeout(*_a, **_k):
+            raise rp.SearchTimeoutError(0.5, "events_search")
+
+        monkeypatch.setattr(rp, "events_search", _timeout)
+        r = _client.get("/api/agents/coding/org/agkw6?keyword=issuer")
+        assert r.status_code == 504
+        assert r.json()["detail"]["code"] == "search_timeout"
 
 
     def test_detail_events_carry_trace_receipt_fields(self, _client):

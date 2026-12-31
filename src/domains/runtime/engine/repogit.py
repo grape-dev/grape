@@ -1,5 +1,5 @@
 
-import base64, contextlib, errno, glob, hashlib, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, inspect, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 from functools import partial
 from datetime import datetime, timezone
 
@@ -18,6 +18,10 @@ from src.kernel.baseline_naming import (
 )
 
 from src.kernel.config import log
+from src.domains.runtime.engine.submodule_guard import (
+    _SUBMODULE_REJECTED,
+    init_workspace_submodules,
+)
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 
 _HOSTS = {"gitcode": "gitcode.com", "github": "github.com"}
@@ -30,6 +34,8 @@ _REUSE_CLEAN_AGENTS = ("qa", "sre")
 WORKSPACE_MARKER = ".grape-workspace.json"
 WORKSPACE_LEASE = ".grape-workspace-lease.json"
 WORKSPACE_CHILDREN = ".grape-workspace-children.json"
+PR_HEAD_MARKER_KEYS = ("pr_head_available", "pr_head_ref", "pr_head_sha",
+                       "pr_head_head_check", "pr_head_hint")
 
 _DIRT_IGNORE_NAMES = (WORKSPACE_MARKER, WORKSPACE_LEASE, WORKSPACE_CHILDREN,
                       ".git-askpass.sh", ".git-askpass-wrapper.sh")
@@ -46,6 +52,14 @@ _DIRT_IGNORE_PREFIXES = (_platform_dirt_prefixes()
 _PLATFORM_ASSET_NAMES = (WORKSPACE_MARKER, ".skills", ".project-info", ".knowledge",
                          "_grape_stage2.py", ".git-askpass.sh", ".git-askpass-wrapper.sh")
 _PLATFORM_ASSET_PREFIXES = (".git-askpass", ".grape-")
+
+_GIT_HARDENING_ARGS = ("-c", "core.hooksPath=/dev/null",
+                       "-c", "core.fsmonitor=false",
+                       "-c", "core.sshCommand=false")
+
+
+def _git_command(args: list) -> list:
+    return ["git", *_GIT_HARDENING_ARGS, *args]
 
 
 _NON_WORKSPACE_DIRS = ("codebase", "artifacts")
@@ -367,13 +381,51 @@ def _marker_path(issue_dir: str) -> str:
     return os.path.join(issue_dir, WORKSPACE_MARKER)
 
 
-def _read_workspace_marker(issue_dir: str) -> dict:
+def read_workspace_marker(issue_dir: str) -> dict:
     try:
         with open(_marker_path(issue_dir), "r", encoding="utf-8") as f:
             m = json.load(f)
         return m if isinstance(m, dict) else {}
     except Exception:
         return {}
+
+
+def _read_workspace_marker(issue_dir: str) -> dict:
+    return read_workspace_marker(issue_dir)
+
+
+def workspace_marker_lock(base: str):
+    return _repo_lock(base)
+
+
+def clear_workspace_pr_head_marker(issue_dir: str, head_branch: str = "",
+                                   lock_base: str = "") -> bool:
+    if not issue_dir:
+        return False
+    path = _marker_path(issue_dir)
+    with workspace_marker_lock(lock_base or issue_dir):
+        marker = read_workspace_marker(issue_dir)
+        if not marker or not marker.get("pr_head_ref"):
+            return False
+        if head_branch and str(marker.get("pr_head_ref") or "").strip() != head_branch:
+            return False
+        for key in PR_HEAD_MARKER_KEYS:
+            marker.pop(key, None)
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".grape-workspace-",
+                                            suffix=".tmp", dir=issue_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(marker, f, ensure_ascii=False, indent=1)
+            os.replace(tmp_path, path)
+            tmp_path = ""
+            return True
+        except Exception as e:
+            log.warning(f"workspace marker pr_head clear failed {path}: {e}")
+            if tmp_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+            return False
 
 
 def read_workspace_pr_head(issue_dir: str) -> dict:
@@ -491,12 +543,15 @@ def apply_workspace_submodule_strategy(work_dir: str, strategy: str = "",
         return out
     out["applied"] = True
     if strat == SUBMODULE_STRATEGY_INIT:
-        r = _run_git(["-C", work_dir, "submodule", "update", "--init", "--recursive"],
-                     token=token, repo_key=repo_key, timeout=600)
-        out["ok"] = r is not None and r.returncode == 0
-        if not out["ok"]:
-            out["reason"] = (((r.stderr if r is not None else "") or "")
-                             or "git exec failed")[:300]
+        _gm_val = init_workspace_submodules(
+            work_dir, token=token, repo_key=repo_key,
+            run_git=_run_git, probe_timeout=_ORIGIN_PROBE_TIMEOUT,
+            update_timeout=600)
+        if not _gm_val.get("ok"):
+            out["ok"] = False
+            out["reason"] = _gm_val.get("reason") or _SUBMODULE_REJECTED
+            out["status"] = workspace_submodule_status(work_dir)
+            return out
     else:
         r = _run_git(["-C", work_dir, "submodule", "deinit", "-f", "--all"],
                      token=token, repo_key=repo_key, timeout=_GIT_TIMEOUT_SECONDS)
@@ -778,9 +833,8 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
             marker["branch"] = branch
         else:
             marker.pop("branch", None)
-        if pr_number or "pr_number" not in marker:
-            from src.kernel.pr_scope import normalize_pr_number
-            marker["pr_number"] = normalize_pr_number(pr_number)
+        from src.kernel.pr_scope import normalize_pr_number
+        marker["pr_number"] = normalize_pr_number(pr_number)
         _device = _current_device_id()
         if _device:
             marker["device"] = _device
@@ -816,6 +870,10 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                 marker["pr_head_hint"] = pr_head_hint
             else:
                 marker.pop("pr_head_hint", None)
+        else:
+            for _key in ("pr_head_available", "pr_head_ref", "pr_head_sha",
+                         "pr_head_head_check", "pr_head_hint"):
+                marker.pop(_key, None)
         if workspace_identity is not None:
             _wi = dict(workspace_identity)
             marker["workspace_identity"] = _wi
@@ -1270,7 +1328,8 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
                                active=_ACTIVE_UNSET, now: float | None = None,
                                exclude_task_id: str = "", pr_number="",
                                collect_successors: bool = False,
-                               session_id: str = "") -> dict:
+                               session_id: str = "",
+                               active_workdirs=_ACTIVE_UNSET) -> dict:
     """``workspace_in_flight`` 的单次探测详情：在飞原因与同工位 successor 任务。
 
     Issue #6508：保留现场时需要同时记录「为何推迟、由谁终态后重置」，布尔谓词无法
@@ -1286,7 +1345,10 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
     if workspace_children_live(agent_dir, now=now):
         state["reasons"].append("child_process")
     if tid:
-        active_workdirs = _active_task_workdirs(exclude_task_id=tid)
+        if active_workdirs is _ACTIVE_UNSET:
+            active_workdirs = _active_task_workdirs(exclude_task_id=tid)
+        else:
+            active_workdirs = active_workdirs or set()
     elif active_workdirs is _ACTIVE_UNSET:
         active_workdirs = _active_task_workdirs()
     if _dir_under(agent_dir, active_workdirs):
@@ -1345,7 +1407,8 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
 def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: str,
                         active=_ACTIVE_UNSET, now: float | None = None,
                         exclude_task_id: str = "", pr_number="",
-                        session_id: str = "") -> bool:
+                        session_id: str = "",
+                        active_workdirs=_ACTIVE_UNSET) -> bool:
     """统一 in-flight 谓词（cleanup/patrol 共用）：租约有效 或 DB 有活跃任务。
 
     fail-closed 口径：租约探测异常 / DB 探测失败（active=None）→ 返回 True，
@@ -1361,7 +1424,7 @@ def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: st
     return _workspace_in_flight_state(
         agent_dir, repo_key, issue_num, agent_type, active=active, now=now,
         exclude_task_id=exclude_task_id, pr_number=pr_number,
-        session_id=session_id)["in_flight"]
+        session_id=session_id, active_workdirs=active_workdirs)["in_flight"]
 
 
 def _untracked_files(issue_dir: str, token: str = "", expand_dirs: bool = False) -> list:
@@ -1426,16 +1489,24 @@ def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
         r = _run_git(["-C", issue_dir, "diff", "HEAD", "--binary"], token=token)
         if r is None or _is_git_timeout_result(r):
             raise RuntimeError("git diff HEAD failed")
+        dirty_part = ""
         if (r.stdout or "").strip():
-            parts.append("# --- git diff HEAD (tracked/staged) ---\n" + r.stdout + "\n")
+            dirty_part = "# --- git diff HEAD (tracked/staged) ---\n" + r.stdout + "\n"
+        unpushed_part = ""
         if log_range:
-            rl = _run_git(["-C", issue_dir, "log", "-p", "--binary",
+            rl = _run_git(["-C", issue_dir, "log", "-p", "--reverse", "--binary",
                            f"{log_range[0]}..{log_range[1]}"], token=token)
             if rl is None or rl.returncode != 0:
                 raise RuntimeError("git log -p failed")
             if (rl.stdout or "").strip():
-                parts.append(f"# --- unpushed commits {log_range[0]}..{log_range[1]} ---\n"
-                             + rl.stdout + "\n")
+                unpushed_part = (
+                    f"# --- unpushed commits {log_range[0]}..{log_range[1]} ---\n"
+                    + rl.stdout + "\n")
+        # unpushed commits replay before the dirty diff, which is relative to HEAD.
+        if unpushed_part:
+            parts.append(unpushed_part)
+        if dirty_part:
+            parts.append(dirty_part)
         untracked = _untracked_files(issue_dir, token=token, expand_dirs=True)
         if untracked:
             chunks, failed = [], []
@@ -1462,6 +1533,188 @@ def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
     except Exception as e:
         log.warning(f"workspace archive failed {issue_dir}: {e}")
         return ""
+
+
+_COMPLETE_ARCHIVE_PATCH_SUFFIXES = (
+    "-unpushed.patch", "-reuse-checkout-conflict.patch", "-reuse-refused.patch")
+
+
+def _is_complete_workspace_archive_patch(path: str) -> bool:
+    """含未推送提交或完整冲突快照的补丁；基础 dirty 补丁不在此列。"""
+    name = os.path.basename(str(path or ""))
+    return name.endswith(_COMPLETE_ARCHIVE_PATCH_SUFFIXES)
+
+
+def find_workspace_archive_patches(repo_key: str, issue_num, agent_type: str,
+                                    task_id: str = "") -> list[str]:
+    """定位任务归档落盘的 workspace 补丁，含未推送提交/重建冲突变体。
+
+    优先返回包含未推送提交或完整冲突快照的补丁（同时含 dirty 与 untracked 段，
+    单独回放即可恢复全部现场），基础补丁仅作兜底。
+    """
+    from src.kernel.repo_key import workspace_repo_dir
+    out: list[str] = []
+    try:
+        art_dir = os.path.join(workspace_repo_dir(repo_key), "artifacts")
+        label = _archive_workspace_label(issue_num, agent_type, task_id)
+        for suffix in ("-unpushed", "-reuse-checkout-conflict", "-reuse-refused", ""):
+            path = os.path.join(art_dir, f"workspace-{label}{suffix}.patch")
+            if os.path.isfile(path):
+                out.append(path)
+    except Exception as e:  # noqa: BLE001 - 查找失败按无归档处理
+        log.warning(f"workspace archive patch lookup failed {repo_key} "
+                    f"issue={issue_num} agent={agent_type}: {e}")
+    return out
+
+
+def workspace_resume_archive_evidence(repo_key: str, issue_num, agent_type: str,
+                                      task_id: str = "") -> dict:
+    """续跑恢复前可用的归档证据：reset 归档目录与 workspace 补丁候选。"""
+    out = {"has_archive": False, "reset_archive_dir": "",
+           "reset_archive_stale": False, "patches": []}
+    try:
+        from src.domains.runtime.engine.worktree_guard import load_reset_record
+        rec = load_reset_record(repo_key, issue_num, agent_type) or {}
+        archive_dir = str(rec.get("archive_dir") or "")
+        if archive_dir and os.path.isdir(archive_dir):
+            out["reset_archive_dir"] = archive_dir
+            out["reset_archive_stale"] = bool(rec.get("archive_stale"))
+            out["has_archive"] = True
+    except Exception as e:  # noqa: BLE001 - 记录读取失败仍尝试补丁证据
+        log.debug(f"workspace resume reset archive lookup skipped {repo_key} "
+                  f"issue={issue_num}: {e}")
+    patches = find_workspace_archive_patches(repo_key, issue_num, agent_type, task_id)
+    out["patches"] = patches
+    if patches:
+        out["has_archive"] = True
+    return out
+
+
+def restore_workspace_archive_changes(wt_dir: str, repo_key: str, issue_num,
+                                      agent_type: str, task_id: str = "",
+                                      token: str = "") -> dict:
+    """回放该 (repo, issue, agent) 归档的未提交/未跟踪改动与未推送提交快照。
+
+    先用 worktree_guard 的重置归档对账回放 dirty.patch 与 untracked 快照；对账
+    不完整时再按 workspace-*.patch 兜底。完整快照补丁（含未推送提交/冲突变体）
+    存在时失败即止，不回退基础 dirty 补丁冒充恢复成功。返回的 ok 仅在
+    现场确实回放成功时为 True，供上层区分「目录已重建」与「改动已恢复」。
+    """
+    out = {"ok": False, "source": "", "reason": "no_archive", "patch_path": "",
+           "replayed_files": [], "conflict_files": []}
+    if not wt_dir or not os.path.isdir(wt_dir):
+        out["reason"] = "no_worktree"
+        return out
+    ev = workspace_resume_archive_evidence(repo_key, issue_num, agent_type, task_id)
+    if ev.get("reset_archive_dir") and not ev.get("reset_archive_stale"):
+        try:
+            from src.domains.runtime.engine.worktree_guard import (
+                reconcile_archived_worktree_changes)
+            rr = reconcile_archived_worktree_changes(
+                wt_dir, repo_key, issue_num, agent_type, token=token) or {}
+            if rr.get("replay_ok"):
+                out.update(ok=True, source="reset_archive",
+                           reason="reset_archive_replayed",
+                           replayed_files=list(rr.get("replayed_files") or []))
+                return out
+            out["reason"] = ("reset_archive_replay_incomplete:"
+                             + str(rr.get("reason") or ""))[:200]
+            out["replayed_files"] = list(rr.get("replayed_files") or [])
+            out["conflict_files"] = list(rr.get("conflict_files") or [])
+        except Exception as e:  # noqa: BLE001 - 回放失败保留现场并继续补丁兜底
+            log.warning(f"workspace resume reset archive replay failed {wt_dir}: {e}")
+            out["reason"] = f"reset_archive_replay_error:{e}"[:200]
+    elif ev.get("reset_archive_stale"):
+        out["reason"] = "reset_archive_stale"
+    patches = list(ev.get("patches") or [])
+    complete = [p for p in patches if _is_complete_workspace_archive_patch(p)]
+    for patch_path in (complete or patches):
+        if apply_workspace_archive_patch(wt_dir, patch_path, token=token):
+            out.update(ok=True, source="workspace_patch", patch_path=patch_path,
+                       reason="workspace_patch_replayed")
+            return out
+        out["patch_path"] = patch_path
+    if patches and out["reason"] == "no_archive":
+        out["reason"] = "patch_replay_failed"
+    if not out["ok"]:
+        log.warning(f"workspace resume archive changes not restored {wt_dir} "
+                    f"repo={repo_key} issue={issue_num} agent={agent_type} "
+                    f"reason={out['reason']}")
+    return out
+
+
+_ARCHIVE_SECTION_RE = re.compile(
+    r"^# --- (git diff HEAD \(tracked/staged\)|"
+    r"unpushed commits [^\n]+|"
+    r"untracked file contents \(git diff --no-index --binary\)) ---$",
+    re.M)
+
+
+def _workspace_archive_patch_body(text: str) -> str:
+    """按回放顺序重组归档分段：未推送提交 → dirty diff（相对 HEAD）→ untracked。"""
+    matches = list(_ARCHIVE_SECTION_RE.finditer(text))
+    if not matches:
+        m = re.search(r"^diff --git ", text, flags=re.M)
+        return text[m.start():] if m else ""
+    sections = {"unpushed": [], "dirty": [], "untracked": []}
+    for i, m in enumerate(matches):
+        start = m.end()
+        if start < len(text) and text[start] == "\n":
+            start += 1
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        body = text[start:end].strip("\n")
+        if not body:
+            continue
+        marker = m.group(1)
+        if marker.startswith("unpushed commits"):
+            key = "unpushed"
+        elif marker.startswith("git diff HEAD"):
+            key = "dirty"
+        else:
+            key = "untracked"
+        sections[key].append(body + "\n")
+    return "".join(sections["unpushed"] + sections["dirty"] + sections["untracked"])
+
+
+def apply_workspace_archive_patch(wt_dir: str, patch_path: str, token: str = "") -> bool:
+    """把任务归档的 workspace-*.patch 回放到工作区（续跑恢复兜底）。
+
+    归档文件头部带 ``#`` 注释与分段说明；回放前按未推送提交→dirty→untracked
+    重排分段，整段交给 ``git apply`` 按序应用；已应用（反向校验通过）视为成功，
+    无 diff 段或应用失败返回 False（调用方保留现场并继续尝试其它候选）。
+    """
+    try:
+        if not wt_dir or not os.path.isdir(wt_dir) or not os.path.isfile(patch_path):
+            return False
+        with open(patch_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        body = _workspace_archive_patch_body(text)
+        if not body:
+            return False
+        fd, tmp = tempfile.mkstemp(prefix="grape-resume-patch-", suffix=".patch")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(body)
+            chk = _run_git(["-C", wt_dir, "apply", "--check", "--binary",
+                            "--whitespace=nowarn", tmp], token=token)
+            if chk is not None and chk.returncode == 0:
+                ap = _run_git(["-C", wt_dir, "apply", "--binary",
+                               "--whitespace=nowarn", tmp], token=token)
+                return ap is not None and ap.returncode == 0
+            rev = _run_git(["-C", wt_dir, "apply", "--reverse", "--check", "--binary",
+                            "--whitespace=nowarn", tmp], token=token)
+            if rev is not None and rev.returncode == 0:
+                return True
+            log.warning(f"repogit: workspace archive patch check failed {patch_path}")
+            return False
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError as e:
+                log.debug(f"repogit: resume patch temp cleanup skipped {tmp}: {e}")
+    except Exception as e:  # noqa: BLE001 - 归档回放失败不阻断续跑编排
+        log.warning(f"repogit: workspace archive patch apply failed {patch_path}: {e}")
+        return False
 
 
 def _platform_assets_present(issue_dir: str) -> list:
@@ -2609,7 +2862,7 @@ def ensure_feature_branch(wt_dir: str, target_branch: str, base_branch: str,
     _log = logger or log
     try:
         _r_br = subprocess.run(
-            ["git", "-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+            _git_command(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"]),
             capture_output=True, text=True, timeout=10)
         _current = (_r_br.stdout or "").strip()
         if _current and _current == target_branch:
@@ -2617,16 +2870,16 @@ def ensure_feature_branch(wt_dir: str, target_branch: str, base_branch: str,
         if _current:
             _log.warning(f"branch guard: on '{_current}', switching to {target_branch}")
         _r_co = subprocess.run(
-            ["git", "-C", wt_dir, "checkout", target_branch],
+            _git_command(["-C", wt_dir, "checkout", target_branch]),
             capture_output=True, text=True, timeout=30)
         if _r_co.returncode == 0:
             return True
         _r_co2 = subprocess.run(
-            ["git", "-C", wt_dir, "checkout", "-b", target_branch, f"origin/{base_branch}"],
+            _git_command(["-C", wt_dir, "checkout", "-b", target_branch, f"origin/{base_branch}"]),
             capture_output=True, text=True, timeout=30)
         if _r_co2.returncode != 0:
             _r_co3 = subprocess.run(
-                ["git", "-C", wt_dir, "checkout", "-b", target_branch],
+                _git_command(["-C", wt_dir, "checkout", "-b", target_branch]),
                 capture_output=True, text=True, timeout=30)
             if _r_co3.returncode != 0:
                 _log.warning(f"branch guard checkout failed {target_branch}: {(_r_co3.stderr or '')[:200]}")
@@ -2673,9 +2926,44 @@ def _transport_config_for(repo_key: str) -> "tuple[str, str]":
 _GIT_TIMEOUT_RETURN_CODE = 124
 
 
+def _credential_scope_url(repo_key: str) -> str:
+    from src.domains.runtime.vcs.platform_card import PlatformCardMissingError
+
+    if not repo_key:
+        return ""
+    try:
+        raw = clone_url_for(repo_key)
+    except (PlatformCardMissingError, ValueError) as e:
+        log.warning(f"repogit: credential scope resolve failed "
+                    f"repo_key={repo_key} code={getattr(e, 'code', '') or '-'}: {e}")
+        return ""
+    from urllib.parse import urlsplit
+    try:
+        parsed = urlsplit(str(raw or ""))
+    except ValueError as e:
+        log.debug(f"repogit: credential scope url malformed "
+                  f"repo_key={repo_key}: {e}")
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in ("http", "https") or not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError as e:
+        log.debug(f"repogit: credential scope port invalid "
+                  f"repo_key={repo_key}: {e}")
+        return ""
+    origin = f"{scheme}://{host}"
+    if port:
+        origin += f":{port}"
+    return origin + "/"
+
+
 def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
              provider: str = "", username: str = "", repo_key: str = "",
-             ca_bundle: str = "", binary: bool = False, input_text: str = ""):
+             ca_bundle: str = "", binary: bool = False, harden: bool = False,
+             input_text: str = ""):
     """执行 git；凭据/TLS 经环境（GIT_CONFIG_COUNT）注入，不进 argv、不进日志。
 
     ``input_text`` 作为 stdin 送入（`update-ref --stdin` 这类批量写入用），默认空串
@@ -2717,9 +3005,13 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
         _card_scheme, _card_ca = _transport_config_for(repo_key)
         scheme = scheme or _card_scheme
         ca_bundle = ca_bundle or _card_ca
-    cmd = ["git"] + list(args)
+    cmd = _git_command(args)
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if harden:
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_SSH_COMMAND"] = "/bin/false"
     _pairs: list[tuple[str, str]] = []
     if token:
         try:
@@ -2729,11 +3021,28 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
                       f"repo_key={repo_key} provider={provider} "
                       f"code={getattr(e, 'code', '') or '-'}: {e}")
             return None
-        _pairs.append(("http.extraHeader",
-                       f"Authorization: Basic {_auth_header}"))
+        _header_val = f"Authorization: Basic {_auth_header}"
+        if harden:
+            _scope = _credential_scope_url(repo_key)
+            if not _scope:
+                log.warning(f"repogit hardened git refused unscoped credential "
+                            f"repo_key={repo_key or '-'} args={args[:3]}")
+                return None
+            _pairs.append((f"http.{_scope}.extraHeader", _header_val))
+        else:
+            _pairs.append(("http.extraHeader", _header_val))
     if ca_bundle:
         _pairs.append(("http.sslCAInfo", str(ca_bundle)))
     _pairs.append(("http.followRedirects", "false"))
+    if harden:
+        _pairs.extend([
+            ("protocol.allow", "never"),
+            ("protocol.https.allow", "always"),
+            ("protocol.file.allow", "never"),
+            ("protocol.ext.allow", "never"),
+            ("core.hooksPath", os.devnull),
+            ("core.fsmonitor", "false"),
+        ])
     _offset = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
     for _i, (_k, _v) in enumerate(_pairs, _offset):
         env[f"GIT_CONFIG_KEY_{_i}"] = _k
@@ -4113,7 +4422,7 @@ _EMPTY_SEED_DATE = "2000-01-01T00:00:00 +0000"
 def _seed_git(base: str, args: list, env: dict):
     try:
         return subprocess.run(
-            ["git", "-C", base] + args,
+            _git_command(["-C", base] + args),
             input="" if args and args[0] == "mktree" else None,
             capture_output=True, text=True, env=env,
             timeout=_BRANCH_MIRROR_FETCH_TIMEOUT)
@@ -6454,7 +6763,7 @@ def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
     _specs = [f":(exclude){p}*" for p in _PLATFORM_ASSET_PREFIXES]
     _wtg.ensure_workspace_git_excludes(wt_dir)
     _r_add = subprocess.run(
-        ["git", "-C", wt_dir, "add", "-A", *_specs],
+        _git_command(["-C", wt_dir, "add", "-A", *_specs]),
         capture_output=True, text=True, timeout=60)
     if _r_add.returncode != 0:
         log.warning(f"stage_linked_worktree_changes: git add failed rc="
@@ -6464,7 +6773,7 @@ def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
                 "reason": "git_add_failed",
                 "error": (_r_add.stderr or "").strip()[:300], "hits": []}
     _r = subprocess.run(
-        ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
+        _git_command(["-C", wt_dir, "diff", "--cached", "--name-only"]),
         capture_output=True, text=True, timeout=30)
     if _r.returncode != 0:
         log.warning(f"stage_linked_worktree_changes: git diff --cached failed rc="
@@ -6481,7 +6790,7 @@ def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
     _remove = list(dict.fromkeys(_assets + _sensitive))
     if _remove:
         _r_reset = subprocess.run(
-            ["git", "-C", wt_dir, "reset", "-q", "--", *_remove],
+            _git_command(["-C", wt_dir, "reset", "-q", "--", *_remove]),
             capture_output=True, text=True, timeout=30)
         if _r_reset.returncode != 0:
             raise RuntimeError(
@@ -6498,7 +6807,7 @@ def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
         return {"ok": False, "has_staged": False, "staged": [], "assets": _assets,
                 "reason": "credential_detected", "hits": _cred["hits"], "error": ""}
     _r2 = subprocess.run(
-        ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
+        _git_command(["-C", wt_dir, "diff", "--cached", "--name-only"]),
         capture_output=True, text=True, timeout=30)
     if _r2.returncode != 0:
         return {"ok": False, "has_staged": False, "staged": [], "assets": _assets,
@@ -6645,6 +6954,17 @@ def _prune_worktree_registrations(base: str, token: str = "") -> int:
         return 0
     return sum(1 for line in (r.stdout or "").splitlines()
                if line.strip().lower().startswith("removing "))
+
+
+def _prune_worktrees_after_removal(base: str, token: str = "") -> None:
+    """Prune stale worktree registrations under the repo lock (#5380 QA)."""
+    if not base or not os.path.isdir(base):
+        return
+    try:
+        with _repo_lock(base):
+            _prune_worktree_registrations(base, token=token)
+    except Exception as e:
+        log.debug(f"repogit: worktree prune after removal skipped {base}: {e}")
 
 
 def _quarantine_worktree_dir(issue_dir: str, suffix: str = "") -> str:
@@ -9156,6 +9476,83 @@ def _try_baseline_recovery(repo_key: str, agent_type: str, issue_num,
     return None
 
 
+ANCHOR_TERMINAL_PR_STATES = ("closed", "merged")
+ANCHOR_QUERY_ERROR_CLASSES = ("missing", "transient", "rejected", "invalid")
+
+
+def _anchor_unbind_decision(issue_num, pr_number, pr_head_ref: str,
+                            pr_state_info: dict) -> str:
+    """Return an unbind reason only for a confirmed wrong-issue head or terminal PR.
+
+    PR state query failures (missing/transient/rejected/invalid) must keep the
+    PR-scoped workstation; they only emit a warning.
+    """
+    try:
+        from src.domains.runtime.engine.branch_guard import branch_issue_number
+    except ImportError as _hi_e:
+        log.warning(f"anchor head ownership check failed "
+                    f"issue={issue_num} pr=#{pr_number}: {_hi_e}")
+        _head_issue = ""
+    else:
+        _head_issue = branch_issue_number(pr_head_ref) if pr_head_ref else ""
+    _issue_ref = str(issue_num or "").strip().lstrip("#")
+    _state = str((pr_state_info or {}).get("state") or "").strip().lower()
+    _err = str((pr_state_info or {}).get("error_class") or "")
+    if _head_issue and _issue_ref and _head_issue != _issue_ref:
+        return "anchor_head_other_issue"
+    if _state in ANCHOR_TERMINAL_PR_STATES:
+        return f"anchor_pr_{_state}"
+    if _err in ANCHOR_QUERY_ERROR_CLASSES:
+        log.warning(f"workspace.anchor_kept issue={issue_num} pr=#{pr_number} "
+                    f"head_ref={pr_head_ref or '-'} error_class={_err} "
+                    f"(PR state query failed, keep PR workstation)")
+    return ""
+
+
+def _audit_anchor_unbind(repo_key: str, issue_num, agent_type: str,
+                         pr_number, pr_head_ref: str, reason: str) -> None:
+    try:
+        from src.domains.runtime.engine.branch_guard import _audit_anchor_change
+    except ImportError as _au_e:
+        log.warning(f"workspace.anchor_unbind audit unavailable "
+                    f"issue={issue_num} pr=#{pr_number}: {_au_e}")
+        return
+    _audit_anchor_change(
+        "unbind", repo_key=repo_key, issue=str(issue_num or ""),
+        old_head_ref=pr_head_ref, new_head_ref="",
+        reason=reason, agent=agent_type, pr_number=str(pr_number or ""))
+
+
+def _apply_anchor_unbind(repo_key: str, agent_type: str, issue_num, pr_number,
+                         pr_head_ref: str, reason: str) -> dict:
+    """Single exit applying anchor unbind state reset + audit."""
+    log.warning(f"workspace.anchor_unbound issue={issue_num} agent={agent_type} "
+                f"pr=#{pr_number} head_ref={pr_head_ref} "
+                f"reason={reason} (fallback to baseline branch)")
+    _audit_anchor_unbind(repo_key, issue_num, agent_type, pr_number,
+                         pr_head_ref, reason)
+    issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number="")
+    branch = _issue_branch(issue_num)
+    try:
+        os.makedirs(os.path.dirname(issue_dir), exist_ok=True)
+    except OSError as _ae:
+        log.warning(f"repogit unbound issue dir create failed "
+                    f"{repo_key}: {_ae}")
+    return {
+        "pr_number": "",
+        "pr_head_ref": "",
+        "pr_head_sha": "",
+        "pr_head_available": None,
+        "pr_head_mode": False,
+        "pr_head_reason": reason,
+        "delivery_ref": "",
+        "delivery_sha": "",
+        "author_pr": False,
+        "issue_dir": issue_dir,
+        "branch": branch,
+    }
+
+
 def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token: str = "",
                           work_branch: str = "", task_id: str = "",
                           strict_override=None, delivery_branch: str = "",
@@ -9269,13 +9666,18 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
     _pr_head_mode = False
     _pr_head_available = None
     _pr_head_unresolved_hint = ""
+    _pr_state_info = {}
     if _pr_dir_key(pr_number) and strict_delivery and not is_inspector_agent(agent_type):
         _pr_head_available = True
         if not _pr_head_sha:
             _prh = resolve_pr_head_from_api(repo_key, pr_number, token=token)
+            _pr_state_info = _prh
             _pr_head_sha = (_prh.get("sha") or "").strip()
             _pr_head_ref = _pr_head_ref or (_prh.get("ref") or "").strip()
             _pr_head_reason = _prh.get("reason") or ""
+        else:
+            _pr_state_info = resolve_pr_state_from_api(
+                repo_key, pr_number, token=token)
         if not _pr_head_sha:
             _pr_head_available = False
             _pr_head_reason = _pr_head_reason or "pr_head_unresolved"
@@ -9287,6 +9689,25 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
     _pr_head_ref = _pr_head_ref.strip()
     if _pr_head_ref.startswith("refs/heads/"):
         _pr_head_ref = _pr_head_ref[len("refs/heads/"):].strip()
+    if (agent_type == "coding" and _pr_dir_key(pr_number) and strict_delivery
+            and not is_inspector_agent(agent_type)):
+        _unbind_reason = _anchor_unbind_decision(
+            issue_num, pr_number, _pr_head_ref, _pr_state_info)
+        if _unbind_reason:
+            _unbound = _apply_anchor_unbind(
+                repo_key, agent_type, issue_num, pr_number,
+                _pr_head_ref, _unbind_reason)
+            pr_number = _unbound["pr_number"]
+            _pr_head_ref = _unbound["pr_head_ref"]
+            _pr_head_sha = _unbound["pr_head_sha"]
+            _pr_head_available = _unbound["pr_head_available"]
+            _pr_head_mode = _unbound["pr_head_mode"]
+            _pr_head_reason = _unbound["pr_head_reason"]
+            delivery_ref = _unbound["delivery_ref"]
+            delivery_sha = _unbound["delivery_sha"]
+            _author_pr = _unbound["author_pr"]
+            issue_dir = _unbound["issue_dir"]
+            branch = _unbound["branch"]
     # Issue #5241：PR head 提交对象拉取（远端 fetch + 本地对象/ref 写）是锁外重活，
     # 移出 `_repo_lock` 临界区；进锁后再用本地 `cat-file` 复核对象仍可用，不可用则按
     # 既有降级路径处理，不静默用 origin/main 冒充 PR head。
@@ -10255,13 +10676,15 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
         _verdict = branch_guard.check_push_allowed(
             repo_key, target_branch,
             remote_sha=remote_tip,
-            expected_remote_sha=branch_guard.load_lease_state(
-                repo_key, target_branch).get("expected_remote_sha", ""),
-            pr_state=_pr_state, local_sha=head_sha, repo_dir=base)
+            pr_state=_pr_state, local_sha=head_sha, repo_dir=base,
+            token=token)
     except Exception as e:
         return None, ("guard_blocked", f"push guard check failed: {e}"[:300],
                       getattr(e, "reason_code", "") or "")
     if not _verdict.get("allowed"):
+        if not dry_run:
+            branch_guard.apply_marker_pr_head_cleanup(
+                _verdict, base, repo_key=repo_key)
         return None, ("guard_blocked",
                       (_verdict.get("message")
                        or f"push guard blocked: {_verdict.get('reason') or ''}")[:300],
@@ -10272,11 +10695,16 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
             branch_guard.record_remote_sha(repo_key, target_branch, _refresh)
         except Exception as e:
             log.debug(f"repush: refresh lease expected skipped: {e}")
+    _fail_open = bool(_verdict.get("fail_open"))
     if dry_run:
-        return {"ok": True, "code": "dry_run", "pushed": False,
-                "reason": (f"dry-run：将推送 {target_branch} @ {head_sha[:12]}"
-                           + ("（远端为空，新建分支）" if not remote_tip
-                              else "（fast-forward）"))}, None
+        out = {"ok": True, "code": "dry_run", "pushed": False,
+               "reason": (f"dry-run：将推送 {target_branch} @ {head_sha[:12]}"
+                          + ("（远端为空，新建分支）" if not remote_tip
+                             else "（fast-forward）"))}
+        if _fail_open:
+            out.update(branch_guard.lock_store_fail_open_payload(_verdict))
+        return out, None
+    branch_guard.apply_marker_pr_head_cleanup(_verdict, base, repo_key=repo_key)
     _push = _run_git(["-C", base, "push", url,
                       f"{head_sha}:refs/heads/{target_branch}"],
                      token=token, timeout=_BUNDLE_FETCH_TIMEOUT, **_gkw)
@@ -10285,12 +10713,16 @@ def _repush_guarded_push(base, url, head_sha, target_branch, remote_tip, token,
         _code = ("non_fast_forward" if "non-fast-forward" in _err.lower()
                  else "push_failed")
         return None, (_code, _err[:300])
-    try:
-        branch_guard.record_remote_sha(repo_key, target_branch, head_sha)
-    except Exception as e:
-        log.debug(f"repush: refresh lease expected skipped: {e}")
-    return {"ok": True, "code": "ok", "pushed": True,
-            "reason": f"已推送 {target_branch} @ {head_sha[:12]}"}, None
+    if not _fail_open:
+        try:
+            branch_guard.record_remote_sha(repo_key, target_branch, head_sha)
+        except Exception as e:
+            log.debug(f"repush: refresh lease expected skipped: {e}")
+    out = {"ok": True, "code": "ok", "pushed": True,
+           "reason": f"已推送 {target_branch} @ {head_sha[:12]}"}
+    if _fail_open:
+        out.update(branch_guard.lock_store_fail_open_payload(_verdict))
+    return out, None
 
 
 def repush_archived_bundle(repo_key: str, issue_num, agent_type: str = "coding",
@@ -10752,6 +11184,9 @@ def cleanup_pr_worktree(repo_key: str, agent_type: str, pr_number,
                 except Exception:
                     pass
         shutil.rmtree(issue_dir, ignore_errors=True)
+        # Relocated gitdirs (workspace-local gitdir, default-on sandbox)
+        # leave a prunable worktree entry; prune once the dir is gone.
+        _prune_worktrees_after_removal(base, token=token)
         _drop_fidelity_baseline(issue_dir)
         removed = not os.path.isdir(issue_dir)
         if not removed:
@@ -10888,6 +11323,9 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                 except Exception:
                     pass
         shutil.rmtree(issue_dir, ignore_errors=True)
+        # Relocated gitdirs (workspace-local gitdir, default-on sandbox)
+        # leave a prunable worktree entry; prune once the dir is gone.
+        _prune_worktrees_after_removal(base, token=token)
         _drop_fidelity_baseline(issue_dir)
         removed = not os.path.isdir(issue_dir)
         if not removed:
@@ -11497,79 +11935,294 @@ def resolve_delivery_sha(base: str, branch: str, token: str = "",
     return "", ""
 
 
-def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
-                             attempts: int = 3, with_base: bool = False) -> dict:
-    """从 `pulls get` 取被审 PR 的 head sha / head ref（Issue #4842）。
+def normalize_pr_state(pr: dict, fallback_number: int = 0) -> dict:
+    raw_state = str(pr.get("state") or pr.get("status") or "").strip().lower()
+    merged = bool(pr.get("merged") or pr.get("merged_at")) or raw_state == "merged"
+    if merged:
+        state = "merged"
+    elif raw_state in ("closed", "close"):
+        state = "closed"
+    elif raw_state in ("open", "opened"):
+        state = "open"
+    else:
+        state = raw_state
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+    try:
+        number = int(pr.get("number") or pr.get("iid") or fallback_number or 0)
+    except (TypeError, ValueError):
+        number = fallback_number or 0
+    _state = pr.get("mergeable_state") if isinstance(pr.get("mergeable_state"), dict) else {}
+    return {
+        "state": state,
+        "number": number,
+        "sha": str(head.get("sha") or pr.get("sha") or "").strip(),
+        "head_ref": str(head.get("ref") or pr.get("source_branch") or "").strip(),
+        "base_sha": str(base.get("sha") or pr.get("base_sha") or "").strip(),
+        "base_ref": str(base.get("ref") or pr.get("target_branch")
+                        or pr.get("base_branch") or "").strip(),
+        "mergeable": pr.get("mergeable"),
+        "conflict_passed": pr.get("conflict_passed", _state.get("conflict_passed")),
+    }
 
-    事件 payload 不一定带 head sha（例如 A2A 只看 pr_number），物化层必须能按 PR
-    号补取。抖动类失败（network_error / upstream_error / >=500）在当前函数内做
-    **有界重试**（Issue #4842 J7）；仍失败返回
-    ``{"sha": "", "ref": "", "reason": "pr_query_failed: ..."}``，由调用方显式标记
-    ``degraded_unverified``（不得回落分支自洽后报 verified）。号码非法 / 404 /
-    鉴权失败返回 ``pr_query_rejected`` / ``invalid_pr_number``，由调用方 fail-closed。
 
-    Issue #5514：``with_base=True`` 时同一次响应额外返回 ``base_sha`` / ``base_ref``
-    （默认 False 保持存量返回结构不变，避免影响既有调用方与用例）。同一标志还返回
-    基线侧合并证据 ``mergeable`` / ``conflict_passed``（缺失为 None），供去重门禁
-    判定「head 未变但基线前进致冲突」的新证据。
-    """
-    out = {"sha": "", "ref": "", "reason": ""}
-    if with_base:
-        out.update(base_sha="", base_ref="", mergeable=None, conflict_passed=None)
+def _pr_query_error_info(payload: dict) -> dict | None:
+    err = payload.get("error") if payload.get("error") else payload.get("_error")
+    if not err:
+        return None
+    status = 0
+    ecode = str(payload.get("error_code") or "")
+    msg = ""
+    if isinstance(err, dict):
+        for _key in ("status_code", "http_status", "code"):
+            try:
+                _code = int(err.get(_key) or 0)
+            except (TypeError, ValueError):
+                _code = 0
+            if _code:
+                status = _code
+                break
+        ecode = ecode or str(err.get("error_code") or "")
+        msg = str(err.get("message") or err.get("error_message")
+                  or err.get("error") or "")
+    else:
+        msg = str(err)
+    for _key in ("status_code", "http_status"):
+        try:
+            _code = int(payload.get(_key) or 0)
+        except (TypeError, ValueError):
+            _code = 0
+        if _code:
+            status = _code
+    if not msg:
+        msg = str(err)
+    return {
+        "status": status,
+        "error_code": ecode,
+        "message": msg[:200],
+        "transient": bool(payload.get("_cli_failed"))
+        or ecode in ("network_error", "upstream_error") or status >= 500,
+    }
+
+
+def _pr_cli_error_payload(text: str) -> dict:
+    _raw = (text or "").strip()
+    if not _raw:
+        return {}
+    from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+    from src.domains.runtime.vcs.api_client import _status_to_error_code
+    _status = extract_http_status_from_exc(RuntimeError(_raw)) or 0
+    if not _status:
+        return {}
+    return {"error": _raw[:200], "http_status": _status,
+            "error_code": _status_to_error_code(_status)}
+
+
+# Timeout basis (#5380 QA F1 / numeric-source rule B2):
+# - Local measurement 2026-12-30 20:55 CST on a local dev host (aarch64,
+#   8 vCPU): `grape git-repo pulls get --owner
+#   grape-dev --repo grape --number 5380 --json-out` took 2.718s / 3.769s /
+#   1.766s / 1.766s / 1.767s over 5 runs (worst 3.769s), matching the earlier
+#   2.62s-2.87s runs; the per-attempt 8.0s default leaves >= 2x headroom.
+# - Total budget algorithm: two full attempts (2 x 8.0s) + two retry backoff
+#   sleeps (2 x 0.1s) + one worst measured CLI latency (3.769s) = 19.969s,
+#   rounded up to 20.0s. This caps pre-push hook blocking (was 3 x 30s =
+#   90s) to two full attempts plus backoff and one partial/final attempt.
+# - Floor basis: 30 cold starts of `python3 -c pass` on the same host:
+#   min 0.0242s, median 0.0250s, p95 0.0268s, max 0.0284s. Floor = 10 x
+#   p95 = 0.268s rounded up to 0.3s.
+# - CLI timeout, total budget and floor are all env-overridable at call
+#   time; both timeout knobs clamp to the configured floor, which is the
+#   single lower bound. Invalid env values warn and fall back to defaults.
+PR_QUERY_CLI_TIMEOUT_SECONDS = 8.0
+PR_STATE_QUERY_TOTAL_BUDGET_SECONDS = 20.0
+PR_QUERY_TIMEOUT_FLOOR_SECONDS = 0.3
+PR_QUERY_CLI_TIMEOUT_ENV = "GRAPE_PR_QUERY_CLI_TIMEOUT_SECONDS"
+PR_STATE_QUERY_TOTAL_BUDGET_ENV = "GRAPE_PR_STATE_QUERY_TOTAL_BUDGET_SECONDS"
+PR_QUERY_TIMEOUT_FLOOR_ENV = "GRAPE_PR_QUERY_TIMEOUT_FLOOR_SECONDS"
+
+
+def _read_positive_float_env(env_name: str, default: float) -> float:
+    import math
+    raw = (os.environ.get(env_name) or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        log.warning(f"repogit: invalid {env_name}={raw!r}, falling back to "
+                    f"default {default}s")
+        return float(default)
+    if not math.isfinite(value) or value <= 0:
+        log.warning(f"repogit: non-positive/non-finite {env_name}={raw!r}, "
+                    f"falling back to default {default}s")
+        return float(default)
+    return value
+
+
+def _pr_query_timeout_floor_seconds() -> float:
+    return _read_positive_float_env(
+        PR_QUERY_TIMEOUT_FLOOR_ENV, PR_QUERY_TIMEOUT_FLOOR_SECONDS)
+
+
+def _pr_query_timeout_setting(env_name: str, default: float) -> float:
+    value = _read_positive_float_env(env_name, default)
+    return max(_pr_query_timeout_floor_seconds(), value)
+
+
+def _pr_query_cli_timeout_seconds() -> float:
+    return _pr_query_timeout_setting(
+        PR_QUERY_CLI_TIMEOUT_ENV, PR_QUERY_CLI_TIMEOUT_SECONDS)
+
+
+def _pr_state_query_total_budget_seconds() -> float:
+    return _pr_query_timeout_setting(
+        PR_STATE_QUERY_TOTAL_BUDGET_ENV, PR_STATE_QUERY_TOTAL_BUDGET_SECONDS)
+
+
+def _query_pr_payload_via_cli(repo_key: str, pr_number: int,
+                              timeout: float | None = None) -> dict:
+    from src.kernel.repo_key import parse_repo_key
+    _provider, owner, repo = parse_repo_key(repo_key)
+    _timeout = (_pr_query_cli_timeout_seconds() if timeout is None
+                else max(_pr_query_timeout_floor_seconds(), float(timeout)))
+    r = subprocess.run(
+        ["grape", "git-repo", "pulls", "get", "--owner", owner,
+         "--repo", repo, "--number", str(pr_number), "--json-out"],
+        capture_output=True, text=True, timeout=_timeout)
+    if r.returncode != 0:
+        try:
+            payload = json.loads(r.stdout or "{}")
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict) and (payload.get("error") or payload.get("_error")):
+            return payload
+        structured = _pr_cli_error_payload(r.stderr) or _pr_cli_error_payload(r.stdout)
+        if structured:
+            return structured
+        return {"error": (r.stderr or r.stdout or "grape pulls get failed").strip()[:200],
+                "_cli_failed": True}
+    try:
+        payload = json.loads(r.stdout or "{}")
+    except Exception as e:
+        return {"error": f"unexpected response: {e}", "_cli_failed": True}
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        return payload["data"]
+    return payload if isinstance(payload, dict) else {
+        "error": "unexpected response", "_cli_failed": True}
+
+
+def _empty_pr_state() -> dict:
+    return {"found": False, "error_class": "", "state": "", "number": 0,
+            "sha": "", "head_ref": "", "base_sha": "", "base_ref": "",
+            "mergeable": None, "conflict_passed": None, "reason": ""}
+
+
+def _parse_pr_number(pr_number) -> tuple[int, str]:
     try:
         n = int(str(pr_number or "").strip().lstrip("#"))
     except (TypeError, ValueError):
-        out["reason"] = "invalid_pr_number"
-        return out
+        return 0, "invalid_pr_number"
     if n <= 0:
-        out["reason"] = "invalid_pr_number"
-        return out
+        return 0, "invalid_pr_number"
+    return n, ""
+
+
+def _pr_state_query_transport(repo_key: str, n: int, token: str = "",
+                              use_cli: bool = False,
+                              timeout: float | None = None) -> dict:
+    if use_cli:
+        return _query_pr_payload_via_cli(repo_key, n, timeout=timeout)
+    from src.domains.runtime.vcs.api_client import create_client
+    return create_client(repo_key, token).get_pr(n)
+
+
+def _classify_pr_query_result(out: dict, payload) -> tuple[str, str]:
+    """Classify one PR query payload into ok/rejected/transient."""
+    if not isinstance(payload, dict):
+        return "transient", "pr_query_failed: unexpected response"
+    err = _pr_query_error_info(payload)
+    if not err:
+        out.update(found=True, **normalize_pr_state(payload,
+                                                   fallback_number=out["number"]))
+        return "ok", ""
+    detail = (f"{err['message']} (error_code={err['error_code'] or '-'}, "
+              f"status={err['status'] or '-'})")
+    if err["transient"]:
+        return "transient", f"pr_query_failed: {detail}"
+    out["error_class"] = ("missing" if (err["status"] == 404
+                                        or err["error_code"] == "not_found")
+                          else "rejected")
+    out["reason"] = f"pr_query_rejected: {detail}"
+    return "rejected", ""
+
+
+def _fetch_pr_state_with_retries(out: dict, repo_key: str, n: int,
+                                 token: str, attempts, use_cli: bool,
+                                 budget_seconds: float | None = None) -> dict:
     _attempts = max(1, int(attempts or 1))
+    _budget = (_pr_state_query_total_budget_seconds() if budget_seconds is None
+               else float(budget_seconds))
+    _deadline = time.monotonic() + max(_pr_query_timeout_floor_seconds(), _budget)
     _last_transient = ""
     for _i in range(_attempts):
+        _remaining = _deadline - time.monotonic()
+        if _remaining <= 0:
+            break
+        _timeout = min(_pr_query_cli_timeout_seconds(), _remaining)
         try:
-            from src.domains.runtime.vcs.api_client import create_client
-            client = create_client(repo_key, token)
-            pr = client.get_pr(n)
-            if not isinstance(pr, dict):
-                _last_transient = "pr_query_failed: unexpected response"
-            elif pr.get("error"):
-                err = str(pr.get("error"))[:200]
-                _code = str(pr.get("error_code") or "")
-                try:
-                    _status = int(pr.get("status_code") or 0)
-                except (TypeError, ValueError):
-                    _status = 0
-                if _code in ("network_error", "upstream_error") or _status >= 500:
-                    _last_transient = f"pr_query_failed: {err}"
-                else:
-                    out["reason"] = (
-                        f"pr_query_rejected: {err} "
-                        f"(error_code={_code or '-'}, status={_status or '-'})")
-                    return out
-            else:
-                head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
-                sha = str(head.get("sha") or pr.get("sha") or "").strip()
-                ref = str(head.get("ref") or pr.get("source_branch") or "").strip()
-                out["sha"], out["ref"] = sha, ref
-                if with_base:
-                    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
-                    out["base_sha"] = str(base.get("sha") or pr.get("base_sha") or "").strip()
-                    out["base_ref"] = str(base.get("ref") or pr.get("target_branch")
-                                          or pr.get("base_branch") or "").strip()
-                    _state = (pr.get("mergeable_state")
-                              if isinstance(pr.get("mergeable_state"), dict) else {})
-                    out["mergeable"] = pr.get("mergeable")
-                    out["conflict_passed"] = pr.get(
-                        "conflict_passed", _state.get("conflict_passed"))
-                if not sha:
-                    out["reason"] = "no_head_sha"
-                return out
+            payload = _pr_state_query_transport(
+                repo_key, n, token=token, use_cli=use_cli,
+                timeout=_timeout if use_cli else None)
         except Exception as e:
             _last_transient = f"pr_query_failed: {e}"
+            if _i + 1 < _attempts:
+                time.sleep(max(0.0, min(0.1, _deadline - time.monotonic())))
+                continue
+            break
+        _outcome, _transient_reason = _classify_pr_query_result(out, payload)
+        if _outcome in ("ok", "rejected"):
+            return out
+        _last_transient = _transient_reason
         if _i + 1 < _attempts:
-            time.sleep(0.1)
+            time.sleep(max(0.0, min(0.1, _deadline - time.monotonic())))
+            continue
+        break
+    out["error_class"] = "transient"
     out["reason"] = _last_transient or "pr_query_failed: unknown"
+    return out
+
+
+def resolve_pr_state_from_api(repo_key: str, pr_number, token: str = "",
+                              attempts: int = 3, use_cli: bool = False) -> dict:
+    out = _empty_pr_state()
+    n, _parse_err = _parse_pr_number(pr_number)
+    if _parse_err:
+        out["error_class"] = "invalid"
+        out["reason"] = _parse_err
+        return out
+    out["number"] = n
+    return _fetch_pr_state_with_retries(
+        out, repo_key, n, token, attempts, use_cli)
+
+
+def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
+                             attempts: int = 3, with_base: bool = False) -> dict:
+    state = resolve_pr_state_from_api(repo_key, pr_number, token=token,
+                                      attempts=attempts)
+    out = {"sha": state["sha"], "ref": state["head_ref"],
+           "reason": state["reason"]}
+    if with_base:
+        out.update(base_sha=state["base_sha"], base_ref=state["base_ref"],
+                   mergeable=state["mergeable"],
+                   conflict_passed=state["conflict_passed"])
+    if state["state"]:
+        out["state"] = state["state"]
+        out["number"] = state["number"]
+    if state["error_class"]:
+        out["error_class"] = state["error_class"]
+    if state["found"] and not state["sha"]:
+        out["reason"] = "no_head_sha"
     return out
 
 

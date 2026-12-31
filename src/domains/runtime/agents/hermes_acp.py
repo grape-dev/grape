@@ -16,8 +16,6 @@ import subprocess
 
 import shutil
 
-from typing import Generator
-
 import shlex
 import select as _select_mod
 from typing import Generator, Protocol, Callable
@@ -214,9 +212,12 @@ class HermesACPBackend:
 
         _acp_cmd = [agent_cmd, "acp"]
         try:
-            from src.kernel.config import GRAPE_AGENT_SANDBOX as _sbx_on
-        except Exception:
-            _sbx_on = False
+            from src.domains.runtime.agents.sandbox import sandbox_enabled
+            _sbx_on = sandbox_enabled("hermes")
+        except Exception as _sbx_e:
+            log.warning(f"{label}hermes ACP sandbox criterion import failed, "
+                        f"fail-closed to sandbox-on: {_sbx_e}")
+            _sbx_on = True
         if _sbx_on:
             try:
                 from src.domains.runtime.agents.sandbox import build_bwrap_cmd
@@ -277,6 +278,7 @@ class HermesACPBackend:
             stdout=proc.stdout,
             label=label,
             on_message=lambda msg_type, content: None,
+            task_id=(env or {}).get("GRAPE_TASK_ID") or session_id,
         )
 
         event_queue: list[tuple[str, object]] = []
@@ -1922,6 +1924,7 @@ def _run_acp_session(
     text_idle_timeout: float = 300.0,
     tool_idle_timeout: float = 300.0,
     on_message: Callable | None = None,
+    task_id: str = "",
 ) -> Generator[tuple[str, object], None, None]:
     collected_text: list[str] = []
     new_session_id = session_id
@@ -1996,6 +1999,7 @@ def _run_acp_session(
     client = _HermesACPSimpleClient(
         transport=transport,
         label=label,
+        task_id=task_id or session_id,
         on_message=_on_message_internal,
         on_prompt_done=lambda result: (
             prompt_result.update(result),

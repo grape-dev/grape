@@ -10,12 +10,23 @@ from .base import GenericVcsProvider, VCSProvider, _require_card
 
 class GitCodeProvider(GenericVcsProvider):
 
+    # GitCode role enum admin/owner/maintainer: Issue #8322 §4.1.1 (access_level>=40).
+    _ADMIN_ACCESS_LEVEL = 40
+
     supports_fetch_archive = True
     supports_permission_probe = True
     supports_assignee_member_check = True
 
     def __init__(self):
         super().__init__(_require_card("gitcode"))
+
+    def verify_token(self, token: str) -> dict:
+        from src.domains.mgmt.user import repo_manager as _rm
+
+        info = _rm._req("GET", f"{_rm.API_BASE}/user", token)
+        if not isinstance(info, dict) or not info:
+            raise RuntimeError("GitCode token verify: empty user info")
+        return info
 
     def fetch_archive(self, owner, repo, branch="", token=""):
         from src.domains.mgmt.plugin_market.source_consistency import _gitcode_snapshot
@@ -72,6 +83,43 @@ class GitCodeProvider(GenericVcsProvider):
 
     def get_collaborator_permission(self, api_token, owner, repo, username):
         return _repos.get_member_permission(api_token, owner, repo, username)
+
+    host_roles = frozenset({"admin", "owner", "maintainer"})
+    admin_roles = frozenset({"admin", "owner", "maintainer"})
+
+    def is_upstream_repo_admin(self, api_token, owner, repo, username):
+        pre = self._upstream_admin_common(api_token, owner, username)
+        if pre is not None:
+            return pre
+        from src.domains.mgmt.user import repo_manager as _rm
+        from .base import admin_probe_status_result, structured_http_status
+        try:
+            res = _rm.get_member_permission_status(api_token, owner, repo, username)
+        except _rm._RateLimitedError:
+            return admin_probe_status_result(429)
+        except Exception as exc:
+            return admin_probe_status_result(structured_http_status(exc))
+        status = int((res or {}).get("status") or 0)
+        if status != 200:
+            return admin_probe_status_result(status)
+        data = (res or {}).get("data")
+        if not isinstance(data, dict) or not data:
+            return {"state": "unknown", "role": "", "access_level": 0,
+                    "reason": "no_permission_data", "upstream_status": 200}
+        perm = str(data.get("permission") or "").lower()
+        perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
+        role = str(data.get("role") or data.get("role_name") or "").lower()
+        try:
+            lvl = int(data.get("access_level") or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        allowed = (perm == "admin" or bool(perms.get("admin"))
+                   or lvl >= self._ADMIN_ACCESS_LEVEL
+                   or role in ("admin", "owner", "maintainer"))
+        return {"state": "allowed" if allowed else "denied",
+                "role": role or perm, "access_level": lvl,
+                "reason": "admin" if allowed else "not_repo_admin",
+                "upstream_status": 200}
 
     def list_collaborators(self, api_token, owner, repo):
         return _im._fetch_gitcode_collaborators(owner, repo, api_token)

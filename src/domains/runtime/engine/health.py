@@ -116,6 +116,70 @@ def derive_local_runtime_health(installed: bool, healthy: bool) -> str:
     return "online" if (installed and healthy) else "offline"
 
 
+def heartbeat_stale_threshold() -> int:
+    """单一心跳失联阈值（秒）：`max(stale, heartbeat_interval × misses)`。
+
+    Issue #6556 REQ-D14：`heartbeat_live`（mgmt 场景面）与
+    `health_scorer._heartbeat_state`（健康分/落库面）必须共用同一阈值源，
+    避免调参场景下同一 last_seen 在两处得出相反结论。
+    env 可调：HEALTH_HEARTBEAT_STALE_SECONDS（未设置时回退 RUNTIME_STALE_SECONDS，
+    默认 100s）、RUNTIME_HEARTBEAT_INTERVAL（默认 15s）、
+    HEALTH_HEARTBEAT_MISSES_THRESHOLD（默认 3）。
+    """
+    try:
+        stale = int(os.environ.get("HEALTH_HEARTBEAT_STALE_SECONDS") or
+                    os.environ.get("RUNTIME_STALE_SECONDS") or
+                    str(_STALE_SECONDS))
+    except (TypeError, ValueError):
+        stale = _STALE_SECONDS
+    try:
+        interval = float(os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", "15"))
+    except (TypeError, ValueError):
+        interval = 15.0
+    try:
+        misses = int(os.environ.get("HEALTH_HEARTBEAT_MISSES_THRESHOLD", "3"))
+    except (TypeError, ValueError):
+        misses = 3
+    return int(max(stale, interval * max(1, misses)))
+
+
+HEARTBEAT_REASON_LOST = "heartbeat_lost"
+HEARTBEAT_REASON_EXPIRED = "heartbeat_expired"
+
+
+def heartbeat_failure_reason(status, last_seen_at,
+                             stale_seconds: int | None = None) -> str:
+    """远端引擎心跳判定的单一判据与原因码真源。
+
+    返回空串 = 心跳存活；否则返回单一词表原因码：
+    - ``heartbeat_lost``：status 非 online/active 或无心跳记录（与 derive_runtime_health 一致）；
+    - ``heartbeat_expired``：心跳记录超过阈值（heartbeat_stale_threshold）。
+
+    Issue #6556 REQ-D14：health_scorer._heartbeat_state（健康分/落库面）与
+    mgmt scenes engine-status 均复用本函数，禁止各自维护 status/last_seen 判据。
+    """
+    if (status or "") not in ("online", "active"):
+        return HEARTBEAT_REASON_LOST
+    _ts = parse_dt(last_seen_at or "")
+    if _ts is None:
+        return HEARTBEAT_REASON_LOST
+    _stale = stale_seconds if stale_seconds is not None else heartbeat_stale_threshold()
+    if datetime.now(timezone.utc).timestamp() - _ts > _stale:
+        return HEARTBEAT_REASON_EXPIRED
+    return ""
+
+
+def heartbeat_live(status, last_seen_at, stale_seconds: int | None = None) -> bool:
+    """远端引擎「心跳存活」判定：status ∈ {online, active} + last_seen_at 在阈值内。
+
+    Issue #6556：把存活维度独立成单一真源（委托 heartbeat_failure_reason 判据），
+    供 mgmt 区分「心跳达标但健康位/探活判否（probe_failed）」与「真失联
+    （heartbeat_lost/heartbeat_expired）」。本机直连引擎不参与远端心跳
+    （见 derive_local_runtime_health）。
+    """
+    return not heartbeat_failure_reason(status, last_seen_at, stale_seconds)
+
+
 def _record_install_denied() -> None:
     try:
         from src.domains.insight.observability import record_engine_install_denied

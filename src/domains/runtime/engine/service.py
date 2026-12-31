@@ -193,7 +193,11 @@ _R16_ERROR_MESSAGES = {
 SESSION_TOKEN_ISSUE_FAILED = "SESSION_TOKEN_ISSUE_FAILED"
 SESSION_TOKEN_CONTEXT_MISSING = "SESSION_TOKEN_CONTEXT_MISSING"
 SESSION_TOKEN_REISSUE_FAILED = "SESSION_TOKEN_REISSUE_FAILED"
+SESSION_TOKEN_PREFLIGHT_FAILED = "SESSION_TOKEN_PREFLIGHT_FAILED"
 _TOKEN_DIAG_MESSAGES = {
+    SESSION_TOKEN_PREFLIGHT_FAILED: (
+        "session token preflight failed before task env dispatch; empty token is not "
+        "injected and session start is blocked"),
     SESSION_TOKEN_REISSUE_FAILED: (
         "session token reissue failed after requeue; a revoked snapshot token is "
         "removed when possible and the next execution reissues one via sync or runs "
@@ -2780,7 +2784,7 @@ def _enqueue_target_is_sandbox(runtime_id, pool_engine_ids: str = "") -> bool:
             _ids = []
     if not _ids:
         return False
-    from src.domains.runtime.engine.provider_check import _MANAGED_RUNTIME_TYPES
+    from src.domains.runtime.engine.provider_check import MANAGED_RUNTIME_TYPES
     try:
         with db_lock:
             c = _rt_db.cursor()
@@ -2788,7 +2792,7 @@ def _enqueue_target_is_sandbox(runtime_id, pool_engine_ids: str = "") -> bool:
             _rows = c.execute(
                 f"SELECT COALESCE(runtime_type,'') FROM agent_runtimes WHERE id IN ({_ph})",
                 _ids).fetchall()
-        return any(str(r[0] or "").strip().lower() in _MANAGED_RUNTIME_TYPES
+        return any(str(r[0] or "").strip().lower() in MANAGED_RUNTIME_TYPES
                    for r in _rows)
     except Exception as e:
         log.warning(f"enqueue: sandbox runtime probe failed runtime_id={runtime_id}: {e}")
@@ -7278,15 +7282,163 @@ def _requeue_session_conflict(task_id, row, expect_started_at):
         return ret
 
 
+def _ensure_resume_checkpoint(task_id: str, task: dict, repo_key: str,
+                              issue_id: str, agent_type: str) -> bool:
+    """续跑前确保 checkpoint 交接块存在，下一轮 inject_resume 可读回进度。"""
+    try:
+        from src.domains.runtime.engine.checkpoint import load_handoff, record_handoff
+        if not load_handoff(task_id):
+            record_handoff(
+                task_id, source_task_id=task_id,
+                source_session_id=str(task.get("runtime_session_id") or ""),
+                reason="service_requeue", repo_key=repo_key,
+                issue_id=issue_id, agent_type=agent_type)
+        return bool(load_handoff(task_id))
+    except Exception as e:  # noqa: BLE001 - checkpoint 缺失不阻断工作区恢复
+        log.debug(f"requeue workspace checkpoint ensure skipped task={task_id}: {e}")
+        return False
+
+
+def _resume_repo_token(repo_key: str) -> str:
+    try:
+        from src.kernel.repo import Repo
+        return Repo(repo_key).bot_token or ""
+    except Exception as e:  # noqa: BLE001 - 无凭据时由 rebuild 自行解析
+        log.debug(f"requeue workspace token resolve skipped {repo_key}: {e}")
+        return ""
+
+
+def _requeue_workspace_lease(repogit, wt_dir: str, task_id: str,
+                             agent_type: str) -> None:
+    try:
+        repogit.begin_workspace_lease(wt_dir, task_id=task_id, owner=agent_type)
+    except Exception as e:  # noqa: BLE001 - 租约失败不阻断现场保留
+        log.debug(f"requeue workspace lease re-arm skipped {wt_dir}: {e}")
+
+
+def _restore_resume_workspace(task_id: str) -> dict:
+    """Issue #7760：续跑回队前恢复上一轮未提交工作区与 checkpoint。
+
+    - 工作区仍在：保留现场并重挂执行租约（防清理/巡检在排队窗口删除）；
+    - 工作区已被终态清理：按归档证据（reset 归档或 workspace-*.patch）重建并
+      回放未提交改动/未跟踪快照/未推送提交；无归档证据不重建；
+    - restored 仅在归档改动真正回放成功时为 True。
+    """
+    out = {"ok": False, "preserved": False, "restored": False,
+           "checkpoint": False, "reason": "", "workdir": ""}
+    try:
+        task = get_task(task_id) or {}
+        if not task:
+            out["reason"] = "task_missing"
+            return out
+        repo_key = str(task.get("repo_key") or "")
+        agent_type = str(task.get("agent_type") or "")
+        issue_id = str(task.get("issue_id") or "")
+        cwd = str(task.get("cwd") or "")
+        out["checkpoint"] = _ensure_resume_checkpoint(
+            task_id, task, repo_key, issue_id, agent_type)
+        from src.domains.runtime.engine import repogit
+        if cwd and os.path.isdir(cwd):
+            _requeue_workspace_lease(repogit, cwd, task_id, agent_type)
+            out.update(ok=True, preserved=True, reason="worktree_present", workdir=cwd)
+            return out
+        if not (repo_key and agent_type):
+            out["reason"] = "no_repo_or_agent"
+            return out
+        issue_num = repogit.issue_num_from(issue_id)
+        if not issue_num:
+            out["reason"] = "no_issue_number"
+            return out
+        pr_number, work_branch = "", ""
+        env_extra = task.get("env_extra")
+        if isinstance(env_extra, dict):
+            pr_number = str(env_extra.get("PR_NUMBER") or "")
+            work_branch = str(env_extra.get("GRAPE_WORK_BRANCH") or "")
+        workdir = cwd or repogit.issue_dir_for(
+            repo_key, agent_type, issue_num, pr_number=pr_number)
+        if workdir and os.path.isdir(workdir):
+            _requeue_workspace_lease(repogit, workdir, task_id, agent_type)
+            out.update(ok=True, preserved=True,
+                       reason="worktree_present", workdir=workdir)
+            return out
+        evidence = repogit.workspace_resume_archive_evidence(
+            repo_key, issue_num, agent_type, task_id=task_id)
+        if not evidence.get("has_archive"):
+            out["reason"] = "no_archive"
+            return out
+        token = _resume_repo_token(repo_key)
+        rebuilt = repogit.rebuild_issue_workspace(
+            repo_key, agent_type, issue_num, pr_number=pr_number,
+            task_id=task_id, work_branch=work_branch, token=token)
+        if not rebuilt.get("ok"):
+            out["reason"] = ("restore_failed:"
+                             + str(rebuilt.get("error") or ""))[:200]
+            return out
+        wd = str(rebuilt.get("workdir") or "")
+        replay = repogit.restore_workspace_archive_changes(
+            wd, repo_key, issue_num, agent_type, task_id=task_id, token=token)
+        replay_ok = bool(replay.get("ok"))
+        reason = "restored_from_archive" if replay_ok else str(
+            replay.get("reason") or "restore_incomplete")
+        out.update(ok=True, restored=replay_ok, reason=reason[:200], workdir=wd)
+        if not replay_ok:
+            log.warning(f"requeue workspace restore incomplete task={task_id} "
+                        f"workdir={wd} reason={reason}")
+        return out
+    except Exception as e:  # noqa: BLE001 - 恢复失败不阻断回队
+        out["reason"] = f"restore_error:{e}"[:200]
+        log.warning(f"requeue workspace restore failed task={task_id}: {e}")
+        return out
+
+
 def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None,
                  resume_prompt: str | None = None,
                  resume_session_id: str | None = None,
+                 resume_precheck=None,
                  queue_wait: str = "",
                  bump_attempts: bool = False,
                  clear_execution: bool = False,
                  errors_extra: "list | None" = None,
                  event_result: str | None = None,
                  session_conflict: bool = False):
+    """将 dispatched/running 任务重置回 queued（客户端并发冲突跳过时回滚，避免任务悬空卡死）。
+
+    见 seq#622 教训：客户端 _run_loop 因并发槽冲突 skip 任务后，服务端任务仍停留 dispatched，
+    既不被执行也不重新排队 → 永久卡死。客户端冲突时应调本函数回滚。
+
+    `force=True`（Issue #4449 容量预检排队）：跳过 #1071 活跃度守卫。守卫的前提是
+    「任务仍在产出、回炉会打断活着的执行」；预检超限时 worker 尚未建箱、刚写的只有
+    自己的 claim/预检日志，守卫会误拒回队（recycled=False）导致任务悬在 running。
+    force 同时把 created_at 推到队尾，避免同一任务被立即重认领形成热循环。
+
+    `queue_wait`（Issue #5400）：容量预检排队路径的原因码（如 ``sandbox_capacity_queue``）。
+    该路径是「任务没跑过、只是没抢到 provider 槽位」，与真实 force-requeue（人工/重派）
+    语义不同，故：
+    - **不改写 created_at**——改写到队尾会让后建任务插队（#5400 现场失败形态），
+      FIFO/唤醒序一律按任务原始 ``created_at``；
+    - 不写 ``RECENT_FORCE_REQUEUE``（该标记只用于真实 force-requeue），改写
+      ``RECENT_QUEUE_REQUEUE``（auto-fix 守卫同样识别，窗口语义不变）；
+    - 计连续 throttle 次数，≥3 次进入停放退避（``sandbox_queue``），停止密集 claim。
+
+    `expect_started_at`（Issue #4449 审查 Required-1）：代次乐观条件（= worker
+    run_token = 认领时刻 `started_at`）。`client.requeue` 带 retries=4，响应丢失后的
+    重试可能在任务已被重新 claim 后再次回队 → 把正在跑的新一轮打回 queued。
+    传了该值即要求 `started_at` 未变，变了返回 False（不回队）。
+
+    `resume_prompt` / `resume_session_id`（Issue #5425 缺交接续跑）：续跑载荷必须与
+    回队 **同一条 UPDATE** 落库。分成「先回队、再写 prompt」两次提交时，另一进程
+    worker 可在两次提交之间 claim 任务并读到旧 prompt（旧会话结束语），续跑退化成
+    原任务重跑；同事务写死后，claim 只能看到已换好的 guidance。同时复位
+    stream_ended/self_reported，让续跑轮按「新执行」重新自报与定案。
+
+    `resume_precheck`（Issue #7760）：回队前终检回调（会话占用/交棒状态），在
+    工作区恢复前与锁内 UPDATE 前各调用一次；返回 False 则中止回队。
+
+    `bump_attempts` / `clear_execution`（Issue #6696 信号终止重派）：重派视作新一次
+    执行，`attempts+1` 并清空上一轮 exit_code/result_text/stream_ended/self_reported，
+    否则重派轮沿用旧结果且 attempts 不推进、重试上限失效。`errors_extra` 与回队同事务
+    追加结构化条目（归因/判定），`event_result` 同步写入事件 result 说明重派原因。
+    """
     _queue_wait = str(queue_wait or "").strip()
     with db_lock:
         c = _rt_db.cursor()
@@ -7307,11 +7459,20 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     from src.domains.runtime.engine.takeover import (
         EXPECT_NO_GENERATION, terminate_for_requeue_safe)
     _exp_gen = EXPECT_NO_GENERATION if row[2] in (None, "") else row[2]
+    if resume_precheck is not None and not resume_precheck():
+        return False
     terminate_for_requeue_safe(task_id, reason="service_requeue", actor="service/requeue",
                                revoke_worker=False, expected_started_at=_exp_gen)
     if session_conflict:
         return _requeue_session_conflict(task_id, row, expect_started_at)
+    if resume_prompt is not None or resume_session_id is not None:
+        try:
+            _restore_resume_workspace(task_id)
+        except Exception as _rwe:  # noqa: BLE001 - 恢复失败不阻断回队
+            log.warning(f"requeue_task: resume workspace restore failed task={task_id}: {_rwe}")
     with db_lock:
+        if resume_precheck is not None and not resume_precheck():
+            return False
         c = _rt_db.cursor()
         c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
         _rt_row = c.fetchone()
@@ -7398,12 +7559,14 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                 log.warning(f"requeue_task: mark requeue guard failed for {task_id}: {_ge}")
         if ret and errors_extra:
             try:
+                from src.domains.runtime.agents.failure_info import (
+                    stamp_session_start_failures)
                 from src.domains.runtime.engine.transient_retry import (
                     parse_task_errors, _prune_task_errors)
                 _row = c.execute("SELECT errors FROM agent_tasks WHERE id=?",
                                  (task_id,)).fetchone()
                 _entries = parse_task_errors(_row[0] if _row else None)
-                for _e in errors_extra:
+                for _e in stamp_session_start_failures(errors_extra, row[2]):
                     if _e not in _entries:
                         _entries.append(_e)
                 c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
@@ -8622,13 +8785,10 @@ def _has_termination_attribution(task_errors) -> bool:
 def _merge_engine_anomaly_summary(failure_info, task_errors):
     if not isinstance(failure_info, dict):
         return failure_info
-    from src.domains.runtime.agents.executor import ENGINE_ANOMALY_ERROR_CODE
-    records = [e for e in (task_errors or [])
-               if isinstance(e, dict)
-               and str(e.get("error_code") or "") == ENGINE_ANOMALY_ERROR_CODE]
-    if not records:
+    from src.domains.runtime.agents.failure_info import engine_failure_record
+    last = engine_failure_record(task_errors)
+    if not last:
         return failure_info
-    last = records[-1]
     if not failure_info.get("error_code"):
         failure_info["error_code"] = last.get("error_code")
     if failure_info.get("exit_code") is None and last.get("exit_code") is not None:
@@ -9293,7 +9453,8 @@ def _complete_task_post_hooks(state):
                     elif _token:
                         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
                         _post_result_to_issue(_repo, _issue_num, _post_text, _token, _agent_type,
-                                              agent_result=True, task_id=state.task_id,
+                                              repo_key=_repo_key, agent_result=True,
+                                              task_id=state.task_id,
                                               seq=state.task.get("event_seq"))
 
                 except Exception as _pe:
@@ -9301,7 +9462,8 @@ def _complete_task_post_hooks(state):
                     if _token:
                         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
                         _post_result_to_issue(_repo, _issue_num, _post_text, _token, _agent_type,
-                                              agent_result=True, task_id=state.task_id,
+                                              repo_key=_repo_key, agent_result=True,
+                                              task_id=state.task_id,
                                               seq=state.task.get("event_seq"))
 
             if _agent_type == "sre" and _issue_num and _token and not state.asb_reason:
@@ -9312,11 +9474,15 @@ def _complete_task_post_hooks(state):
                         _parent_num = _issue_num_from(_parent)
                         _sub_num = _issue_num
                         if _parent_num and _sub_num and _repo:
-                            _post_subtask_completion_to_parent(_repo, _sub_num, _parent_num, _result_text, _token)
+                            _post_subtask_completion_to_parent(
+                                _repo, _sub_num, _parent_num, _result_text, _token,
+                                repo_key=_repo_key)
                             _subs = get_subtask_issues(_repo_key, _parent)
                             _all_done = all(s.get("stage") == "done" or s.get("issue_id") == _issue_id for s in _subs)
                             if _all_done and len(_subs) > 0:
-                                _post_all_subtasks_done(_repo, _parent_num, _subs, _token)
+                                _post_all_subtasks_done(
+                                    _repo, _parent_num, _subs, _token,
+                                    repo_key=_repo_key)
                 except Exception as _se:
                     log.warning(f"complete_task subtask post failed: {_se}")
             if _issue_num and _result_text:
@@ -9648,6 +9814,27 @@ class _FinalizeClaim:
             log.debug(f"finalize claim conn close failed: {e}")
 
 
+def _stream_output_context(task: dict, fallback_text: str) -> tuple[str, dict | None]:
+    """优先返回可解析的结构化收尾产出；否则返回用于中间态判定的流文本。"""
+    from src.domains.runtime.event_store import parse_agent_output_json
+    candidates = []
+    if task.get("self_reported") == 1 and task.get("result_text"):
+        candidates.append(str(task.get("result_text") or ""))
+    if fallback_text:
+        candidates.append(str(fallback_text))
+    for text in candidates:
+        try:
+            parsed = parse_agent_output_json(text)
+        except Exception as e:  # noqa: BLE001 - 解析异常按无结构化证据
+            log.debug(f"stream output parse failed: {e}")
+            parsed = None
+        if parsed:
+            return text, parsed
+    if fallback_text:
+        return str(fallback_text), None
+    return (candidates[0] if candidates else ""), None
+
+
 def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int = 0,
                            usage: dict | None = None, task_errors=None) -> bool:
     task = get_task(task_id)
@@ -9718,6 +9905,34 @@ def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code
         else:
             _rep = _hg.check_task_handoff(task)
         if _rep.get("status") == _hg.STATUS_MISSING:
+            # Issue #7760：先识别「等待后台命令」等中间态流结束——不按已完成缺交接
+            # 启动新一轮，而是续接原任务（保留 prompt/会话/工作区）；仅真正完成且缺
+            # 交接时才进入下方交接校验回队。
+            _stream_text, _stream_structured = _stream_output_context(
+                task, fallback_text or "")
+            if _hg.is_intermediate_stream_end(
+                    _stream_text, structured_output=_stream_structured,
+                    exit_code=exit_code, task_errors=task_errors):
+                _ires = _hg.resume_intermediate_stream_end(
+                    task, dict(_rep), source="stream_end") or {}
+                try:
+                    from src.kernel.handoff_metrics import observe_resume as _obs_ir
+
+                    _obs_ir("started" if _ires.get("started")
+                            else (_ires.get("reason") or "skipped"))
+                except Exception as _obs_e:  # noqa: BLE001 - 指标失败不影响收尾
+                    log.debug(f"finalize intermediate observe_resume skipped "
+                              f"task={task_id}: {_obs_e}")
+                if _ires.get("started"):
+                    log.info(f"finalize_by_stream_end: task {task_id} intermediate stream "
+                             f"end requeued to continue original task "
+                             f"(node={_rep.get('node')})")
+                    return False
+                if _ires.get("reason") == "handoff_ok":
+                    _rep = _hg.check_task_handoff(task)
+        if _rep.get("status") == _hg.STATUS_MISSING:
+            # 缺交接不代交办：续跑一次，把交棒出口（a2a / pending_review /
+            # awaiting_input）回灌给 agent 补；不可续跑才升级告警。
             _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
             _sent = False
             if (_miss.get("attempt") or 0) == 1:
@@ -9728,8 +9943,9 @@ def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code
 
                     observe_resume("started" if _resume.get("started")
                                    else (_resume.get("reason") or "skipped"))
-                except Exception:
-                    pass
+                except Exception as _obs_e:  # noqa: BLE001 - 指标失败不影响收尾
+                    log.debug(f"finalize resume observe_resume skipped "
+                              f"task={task_id}: {_obs_e}")
                 if _resume.get("started"):
                     log.info(f"finalize_by_stream_end: task {task_id} requeued for "
                              f"handoff resume (node={_rep.get('node')})")
@@ -10146,6 +10362,23 @@ def friendly_failure_hint(task: dict | None) -> tuple[str, str]:
     for _code, _msg in _R16_ERROR_MESSAGES.items():
         if _code in _haystack:
             return "登录/授权状态失效（%s）" % _msg, "请重新授权后重试"
+    try:
+        from src.domains.runtime.engine.model_failure import (
+            detect_cloudwaf_block)
+    except Exception as _wim:
+        log.warning(f"friendly_failure_hint: import model_failure failed: {_wim}")
+        detect_cloudwaf_block = None
+    if detect_cloudwaf_block is not None:
+        try:
+            _waf = detect_cloudwaf_block(_haystack)
+            if _waf.get("blocked") or "LLM_WAF_BLOCKED" in _haystack:
+                _eid = _waf.get("event_id") or ""
+                _msg = "LLM 代理被 WAF 拦截（CloudWAF 418）"
+                if _eid:
+                    _msg += f"，WAF 事件 ID {_eid}"
+                return _msg, "请稍后重试；若持续出现请联系管理员处理 WAF 策略"
+        except Exception as _waf_err:
+            log.warning(f"friendly_failure_hint: WAF 识别失败: {_waf_err}")
     try:
         from src.domains.runtime.engine.model_failure import (
             CATEGORY_NETWORK, CATEGORY_QUOTA, CATEGORY_TIMEOUT,
@@ -10876,7 +11109,8 @@ def _fail_task_backend_session_sandbox_retry(state):
         from src.domains.runtime.engine import backend_failover as _bf
         _fo = _bf.handle_task_failure(
             state.task_id, state.task, state.error, state.exit_code,
-            error_kind=_bf.structured_empty_kind(state.task_errors))
+            error_kind=_bf.structured_empty_kind(state.task_errors),
+            task_errors=state.task_errors)
         if _fo in ("requeued", "already_requeued"):
             log.info(f"Task {state.task_id}: backend unavailable → failover {_fo}, "
                      f"skip fail_task (exit={state.exit_code})")
@@ -11280,8 +11514,42 @@ def _fail_task_skill_mismatch_converge(state):
         log.warning(f"fail_task: skill_mismatch converge failed task={state.task_id}: {_cmce}")
 
 
+def _classify_state_failure_layer(state, errors=None):
+    try:
+        from src.domains.runtime.engine.failure_layers import (
+            classify_task_failure_layer as _classify_failure_layer)
+        if errors is None:
+            errors = getattr(state, "task_errors", None) or []
+        return _classify_failure_layer(
+            str(getattr(state, "error_code", "") or ""),
+            str(getattr(state, "error", "") or ""),
+            errors)
+    except Exception as _fl_exc:
+        log.warning(f"fail_task: classify failure layer skipped: {_fl_exc}")
+        return ""
+
+
+def _dedupe_failure_entries(entries):
+    _out = []
+    _seen = set()
+    for _entry in entries:
+        if _entry in (None, "", []):
+            continue
+        try:
+            _key = json.dumps(_entry, sort_keys=True, ensure_ascii=False)
+        except Exception:
+            _key = repr(_entry)
+        if _key in _seen:
+            continue
+        _seen.add(_key)
+        _out.append(_entry)
+    return _out
+
+
 def _fail_task_errors_and_status_update(state):
     state.err_log, state.err_struct = _format_failure_error(state.error)
+    _failure_layer = _classify_state_failure_layer(state)
+    _started_at = str((state.task or {}).get("started_at") or "").strip()
     _new_err = str(state.error) if state.error else ""
     if state.err_struct is not None:
         _new_err = {"error_code": "WORKSPACE_BASELINE_MISMATCH",
@@ -11315,6 +11583,18 @@ def _fail_task_errors_and_status_update(state):
         # Issue #4767：无结构化异常对象时，worker 显式上报的 error_code 升级为
         # 结构化 errors 条目（与 TRANSIENT_RETRY_* 同构，可按 error_code 检索）。
         _new_err = {"error_code": str(state.error_code), "message": state.err_log}
+    from src.domains.runtime.agents.failure_info import (
+        SESSION_PHASE, SESSION_START_FAILURE_CODES, redact_failure_text)
+    if (isinstance(_new_err, dict)
+            and str(_new_err.get("error_code") or "").strip().lower()
+            in SESSION_START_FAILURE_CODES):
+        _session_code = str(_new_err.get("error_code") or "").strip().lower()
+        _new_err.setdefault("phase", SESSION_PHASE)
+        _new_err.setdefault("reason", _session_code)
+        _new_err["message"] = redact_failure_text(
+            _new_err.get("message") or state.err_log)
+        if _started_at:
+            _new_err.setdefault("started_at", _started_at)
     # Issue #6696：信号终止归因与重派判定落 agent_tasks.errors（只新增结构化条目）。
     _term_extra = []
     try:
@@ -11331,18 +11611,63 @@ def _fail_task_errors_and_status_update(state):
         pass
     if isinstance(state.term_rd, dict) and state.term_rd.get("entry"):
         _term_extra.append(state.term_rd["entry"])
-    _fail_errors = json.dumps((_term_extra + ([_new_err] if _new_err else [])))
+    try:
+        from src.domains.runtime.agents.failure_info import engine_anomaly_task_entry
+        _engine_entry = engine_anomaly_task_entry(state.task_errors)
+        if _engine_entry:
+            _term_extra.append(_engine_entry)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as _eae:
+        log.debug(f"_fail_task_errors_and_status_update: engine anomaly entry skipped: {_eae}")
+    except Exception as _eae:
+        log.warning(
+            f"_fail_task_errors_and_status_update: engine anomaly entry unexpected "
+            f"failure type={_eae.__class__.__name__}: {_eae}")
+    if isinstance(_new_err, dict) and _failure_layer:
+        _new_err.setdefault("failure_layer", _failure_layer)
+    _incoming = []
+    for _e in (getattr(state, "task_errors", None) or []):
+        if _e in (None, "", []):
+            continue
+        if isinstance(_e, dict):
+            _e = dict(_e)
+            if _failure_layer:
+                _e.setdefault("failure_layer", _failure_layer)
+        _incoming.append(_e)
+    _fail_errors = json.dumps(
+        _term_extra + ([_new_err] if _new_err else []) + _incoming)
     try:
         _prior = _task_errors_json(state.task_id)
         if _prior:
-            _merged = _term_extra + ([_new_err] if _new_err else []) + [
-                e for e in _prior if e != _new_err and e != str(state.error)][:4]
+            _prior_in = []
+            for _e in _prior:
+                if _e == _new_err or _e == str(state.error):
+                    continue
+                if isinstance(_e, dict):
+                    _e = dict(_e)
+                    if _failure_layer:
+                        _e.setdefault("failure_layer", _failure_layer)
+                _prior_in.append(_e)
+            _merged = (_term_extra + ([_new_err] if _new_err else [])
+                       + _incoming + _prior_in)
+            _merged = _dedupe_failure_entries(_merged)
             _fail_errors = json.dumps(_merged[:5])
     except Exception as _swallow_e:
         log.warning(f"_fail_task_errors_and_status_update: swallowed exception: {_swallow_e}")
         _record_swallowed("service._fail_task_errors_and_status_update")
     _result_text_write = (state.result_show if state.result_show is not None else "") \
         or state.err_log
+    _category_kw = {}
+    try:
+        from src.domains.runtime.engine.failure_accounting import (
+            PLATFORM_ENVIRONMENT_FAILURE_CATEGORY as _plat_env_cat,
+            is_platform_environment_failure as _is_plat_env_failure,
+        )
+        if _is_plat_env_failure(error_code=str(state.error_code or ""),
+                                errors=_fail_errors):
+            _category_kw["failure_category"] = _plat_env_cat
+    except Exception as _cate:  # noqa: BLE001 - 归因失败不阻断失败落库
+        log.warning(f"_fail_task_errors_and_status_update: failure category skipped: {_cate}")
+        _category_kw = {}
     try:
         _cap_parts = [str(state.error or ""), str(state.error_code or "")]
         if isinstance(_new_err, dict):
@@ -11362,7 +11687,7 @@ def _fail_task_errors_and_status_update(state):
         log.warning(f"fail_task: capacity probe failed {state.task_id}: {_cpe}")
     update_task_status(state.task_id, state.terminal_status, exit_code=state.exit_code,
                        result_text=_result_text_write,
-                       errors=_fail_errors)
+                       errors=_fail_errors, **_category_kw)
 
 
 def _fail_task_token_expiry_prepare(state):
@@ -11621,7 +11946,8 @@ def _fail_task_no_token_and_session_check(state):
 
 def _fail_task_terminal_log_and_baseline(state):
     state.ft = get_task(state.task_id) or {}
-    log.warning(f"Task failed: {state.task_id} agent={state.ft.get('agent_type', '')} repo={state.ft.get('repo_key', '')} issue={state.ft.get('issue_id', '') or '-'} skill={state.ft.get('skill', '')} exit={state.exit_code} outcome={state.terminal_status} err={state.err_log}")
+    _failure_layer = _classify_state_failure_layer(state)
+    log.warning(f"Task failed: {state.task_id} agent={state.ft.get('agent_type', '')} repo={state.ft.get('repo_key', '')} issue={state.ft.get('issue_id', '') or '-'} skill={state.ft.get('skill', '')} exit={state.exit_code} outcome={state.terminal_status} failure_layer={_failure_layer} err={state.err_log}")
     if state.err_struct:
         try:
             _repeat = _record_baseline_failure(
@@ -11661,6 +11987,37 @@ def _fail_task_terminal_log_and_baseline(state):
 
 
 def _fail_task_observability_and_notify(state):
+    _failure_layer = ""
+    _anomaly = "none"
+    _obs_errors = []
+    try:
+        from src.domains.runtime.engine.failure_layers import detect_failure_anomaly
+        _obs_errors = _dedupe_failure_entries(
+            list(getattr(state, "task_errors", None) or [])
+            + list(_task_errors_json(state.task_id) or []))
+        _failure_layer = _classify_state_failure_layer(state, _obs_errors)
+        _anomaly = detect_failure_anomaly(
+            _failure_layer, str(state.error_code or ""), str(state.error or ""),
+            _obs_errors)
+        from src.domains.insight.public import record_task_failure_layer
+        record_task_failure_layer(_failure_layer, _anomaly)
+    except Exception as _obs_exc:
+        log.warning(f"fail_task: failure layer metrics skipped: {_obs_exc}")
+    try:
+        if (_failure_layer == "model_waf"
+                or str(state.error_code or "").upper() == "LLM_WAF_BLOCKED"):
+            from src.kernel.waf_blocked_metrics import record_waf_blocked
+            from src.domains.runtime.engine.model_failure import detect_cloudwaf_block
+            for _cand in ([str(state.error or ""), str(state.error_code or "")]
+                          + [str((e or {}).get("message") if isinstance(e, dict) else e)
+                             for e in _obs_errors]):
+                _waf_hit = detect_cloudwaf_block(_cand[:2000])
+                if _waf_hit.get("blocked"):
+                    record_waf_blocked(418, "llm_proxy", task_id=state.task_id,
+                                       hint=_waf_hit.get("event_id") or "")
+                    break
+    except Exception as _waf_exc:
+        log.warning(f"fail_task: waf metric skipped: {_waf_exc}")
     try:
         from src.domains.insight.public import record_task_terminal, record_task_failed
         _run_s = -1
@@ -11686,7 +12043,10 @@ def _fail_task_observability_and_notify(state):
     try:
         from src.domains.insight import public as _obs_public
         _obs_public.emit_event(f"task:{state.terminal_status}", task_id=state.task_id,
-                               payload={"exit_code": state.exit_code, "error": str(state.error)[:200]})
+                               payload={"exit_code": state.exit_code,
+                                        "error": str(state.error)[:200],
+                                        "failure_layer": _failure_layer,
+                                        "failure_anomaly": _anomaly})
     except Exception:
         pass
     try:
@@ -13631,7 +13991,7 @@ def sync_task_session_token(task_id: str, force: bool = False,
             try:
                 if is_mysql:
                     row = c.execute(
-                        "SELECT repo_key, agent_type, user_id, env_extra FROM agent_tasks WHERE id=?",
+                        "SELECT repo_key, agent_type, user_id, env_extra, status FROM agent_tasks WHERE id=?",
                         (task_id,),
                     ).fetchone()
                 else:
@@ -13642,10 +14002,13 @@ def sync_task_session_token(task_id: str, force: bool = False,
                             raise _TaskTokenLockSkipped(str(e))
                         raise
                     row = c.execute(
-                        "SELECT repo_key, agent_type, user_id, env_extra FROM agent_tasks WHERE id=?",
+                        "SELECT repo_key, agent_type, user_id, env_extra, status FROM agent_tasks WHERE id=?",
                         (task_id,),
                     ).fetchone()
                 if not row:
+                    _rt_db.commit()
+                    return ""
+                if str(row[4] or "") in TASK_TERMINAL_STATUSES:
                     _rt_db.commit()
                     return ""
                 repo_key, agent_type = (row[0] or ""), (row[1] or "")
@@ -13736,6 +14099,21 @@ def sync_task_session_token(task_id: str, force: bool = False,
     finally:
         if lock_conn is not None:
             _release_task_token_lock(lock_conn, lock_name)
+
+
+def prepare_task_session_token_for_env(task_id: str, env: dict) -> str:
+    token = sync_task_session_token(task_id, renew_window=_SESSION_TOKEN_RENEW_WINDOW)
+    if token:
+        env["GRAPE_SESSION_TOKEN"] = token
+        return token
+    env.pop("GRAPE_SESSION_TOKEN", None)
+    if task_id:
+        _persist_task_diagnostic(task_id, _token_diag_entry(
+            SESSION_TOKEN_PREFLIGHT_FAILED,
+            f"session token sync returned empty for task env dispatch task={task_id}"))
+    log.error(f"task env session token preflight failed task={task_id}: "
+              "GRAPE_SESSION_TOKEN cleared and session start will be blocked")
+    return ""
 
 
 def renew_task_session_token(task_id: str, *, force: bool = True,

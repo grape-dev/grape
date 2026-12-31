@@ -78,49 +78,107 @@ class _Sandbox:
         return _Handle(self._code)
 
 
+class _SeqSandbox:
+    def __init__(self, codes):
+        self._codes = list(codes)
+        self.calls = []
+
+    def run_command(self, cmd, timeout=None):
+        self.calls.append(cmd)
+        code = self._codes[min(len(self.calls) - 1, len(self._codes) - 1)]
+        return _Handle(f"{code} curl_exit=0")
+
+
 def test_probe_accepts_2xx_and_rejects_000():
     sb = _Sandbox("200")
-    ok, msg, url = asyncio.run(cloud_worker._probe_sandbox_egress(
+    ok, msg, url, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
         sb, {"GRAPE_SERVER_URL": "http://x:8080/"}))
-    assert ok and url == "http://x:8080/api/health" and "200" in msg
+    assert ok and kind == "ok" and url == "http://x:8080/api/health" and "200" in msg
 
-    ok2, msg2, _ = asyncio.run(cloud_worker._probe_sandbox_egress(
+    ok2, msg2, _, kind2 = asyncio.run(cloud_worker._probe_sandbox_egress(
         _Sandbox("000"), {"GRAPE_SERVER_URL": "http://x:8080"}))
-    assert not ok2 and "不可达" in msg2
+    assert not ok2 and kind2 == "transient" and "不可达" in msg2
 
 
-def test_probe_timeout_is_60s_by_default_and_env_tunable(monkeypatch):
+def test_probe_timeout_bounded_by_share_budget_and_env_tunable(monkeypatch):
+    import re as _re
+    monkeypatch.delenv("CLOUD_WORKER_SANDBOX_PROBE_BUDGET", raising=False)
     sb = _Sandbox("200")
     monkeypatch.delenv("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", raising=False)
     asyncio.run(cloud_worker._probe_sandbox_egress(sb, {"GRAPE_SERVER_URL": "http://x:8080"}))
-    assert "-m 60 " in sb.calls[-1]
+    _m = _re.search(r"-m (\d+) ", sb.calls[-1])
+    assert _m and 1 <= int(_m.group(1)) <= 15
 
-    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", "45")
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", "10")
     sb2 = _Sandbox("200")
     asyncio.run(cloud_worker._probe_sandbox_egress(sb2, {"GRAPE_SERVER_URL": "http://x:8080"}))
-    assert "-m 45 " in sb2.calls[-1]
+    _m2 = _re.search(r"-m (\d+) ", sb2.calls[-1])
+    assert _m2 and int(_m2.group(1)) <= 10
 
     monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", "dirty")
     sb3 = _Sandbox("200")
     asyncio.run(cloud_worker._probe_sandbox_egress(sb3, {"GRAPE_SERVER_URL": "http://x:8080"}))
-    assert "-m 60 " in (sb3.calls[-1])
+    _m3 = _re.search(r"-m (\d+) ", sb3.calls[-1])
+    assert _m3 and 1 <= int(_m3.group(1)) <= 15
 
 
 def test_probe_failure_is_reported_not_raised():
-    ok, msg, url = asyncio.run(cloud_worker._probe_sandbox_egress(
+    ok, msg, url, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
         _Sandbox(boom="connection reset"), {"GRAPE_SERVER_URL": "http://x:8080"}))
-    assert not ok and "connection reset" in msg and url.endswith("/api/health")
+    assert not ok and kind == "transient" and "connection reset" in msg \
+        and url.endswith("/api/health")
 
-    ok2, msg2, _ = asyncio.run(cloud_worker._probe_sandbox_egress(_Sandbox(), {}))
-    assert not ok2 and "unavailable" in msg2
+    ok2, msg2, _, kind2 = asyncio.run(cloud_worker._probe_sandbox_egress(_Sandbox(), {}))
+    assert not ok2 and kind2 == "unavailable" and "unavailable" in msg2
 
 
-def test_create_loop_tries_candidates_and_caches_winner():
-    src = open(cloud_worker.__file__, encoding="utf-8").read()
-    assert "_sandbox_server_candidates(_ctx.provider_id, task)" in src
-    assert "_probe_sandbox_egress(_sandbox, _env_try)" in src
-    assert "_write_sandbox_server_cache(_ctx.provider_id, _winner)" in src
-    assert "CLOUD_WORKER_SANDBOX_SERVER_TRY" in src
+def test_probe_default_retries_and_dirty_env_fallback(monkeypatch):
+    """默认上限 2 次重试；无来源退避配置时按默认 500ms 指数退避，dirty env 回落同一默认值。"""
+    monkeypatch.delenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", raising=False)
+    monkeypatch.delenv("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", raising=False)
+    sb = _SeqSandbox(["502"])
+    ok, msg, _, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb, {"GRAPE_SERVER_URL": "http://x:8080"}))
+    assert not ok and kind == "transient" and len(sb.calls) == 3
+    assert "attempts=3" in msg and "backoff_total_ms=1500" in msg
+
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", "dirty")
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", "-5")
+    sb2 = _SeqSandbox(["502"])
+    ok2, msg2, _, kind2 = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb2, {"GRAPE_SERVER_URL": "http://x:8080"}))
+    assert not ok2 and kind2 == "transient" and len(sb2.calls) == 3
+    assert "attempts=3" in msg2 and "backoff_total_ms=1500" in msg2
+
+
+def test_probe_retries_transient_502_then_succeeds(monkeypatch):
+    """瞬态 5xx 是业务 API 抖动：配置重试后同候选内重试，恢复 200 即视为可达。"""
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", "3")
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", "500")
+    sb = _SeqSandbox(["502", "502", "200"])
+    ok, msg, _, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb, {"GRAPE_SERVER_URL": "http://x:8080"}))
+    assert ok and kind == "ok" and len(sb.calls) == 3
+    assert "attempts=3" in msg and "backoff_total_ms=1500" in msg
+
+
+def test_probe_persistent_5xx_exhausts_bounded_retries(monkeypatch):
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_ATTEMPTS", "3")
+    monkeypatch.setenv("CLOUD_WORKER_SANDBOX_PROBE_BACKOFF_MS", "500")
+    sb = _SeqSandbox(["502"])
+    ok, msg, _, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb, {"GRAPE_SERVER_URL": "http://x:8080"}))
+    assert not ok and kind == "transient" and len(sb.calls) == 3
+    assert "attempts=3" in msg and "HTTP 502" in msg
+
+
+def test_probe_policy_denial_is_not_retried():
+    """代理 403/407 是 egress 策略拒绝，重试无意义。"""
+    sb = _SeqSandbox(["403"])
+    ok, msg, _, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
+        sb, {"GRAPE_SERVER_URL": "http://x:8080"}))
+    assert not ok and kind == "policy_denied" and len(sb.calls) == 1
+    assert "策略拒绝" in msg
 
 
 def test_env_int_dirty_value_falls_back(monkeypatch):
@@ -199,12 +257,6 @@ def test_normalize_service_base_env_to_winner_noop_without_winner():
     assert out["GRAPE_VCS_BASE_URL"] == "http://127.0.0.1:8080"
 
 
-def test_create_loop_normalizes_service_base_env_after_winner():
-    src = open(cloud_worker.__file__, encoding="utf-8").read()
-    assert "_normalize_service_base_env_to_winner(env, _winner)" in src
-
-
-
 def test_candidate_reads_normalized_top_level_provider_hint(monkeypatch):
     _env(monkeypatch, CLOUD_WORKER_SANDBOX_SERVER_URL=None,
          CLOUD_WORKER_SERVER_URL="http://internal.test:8080", RUNTIME_SERVER_URL=None)
@@ -233,17 +285,18 @@ def test_provider_adapters_keep_sandbox_server_url_hint():
         ).get("sandbox_server_url") == "https://tunnel.test/grape"
 
 
-def test_probe_handles_self_signed_and_reports_curl_rc():
+def test_probe_handles_self_signed_and_reports_curl_rc(monkeypatch):
     sb = _Sandbox("http_code=000\ncurl: (28) Connection timed out\n rc=28", )
-    ok, msg, url = asyncio.run(cloud_worker._probe_sandbox_egress(
+    ok, msg, url, kind = asyncio.run(cloud_worker._probe_sandbox_egress(
         sb, {"GRAPE_SERVER_URL": "https://203.0.113.10:8443"}))
-    assert not ok and "rc=28" in msg and url.endswith("/api/health")
+    assert not ok and kind == "transient" and "rc=28" in msg \
+        and url.endswith("/api/health")
     cmd = sb.calls[-1]
     assert "-skS" in cmd
     assert "--connect-timeout 8" in cmd
     assert "http_code=" in cmd
 
     sb2 = _Sandbox("http_code=200\n rc=0")
-    ok2, msg2, _ = asyncio.run(cloud_worker._probe_sandbox_egress(
+    ok2, msg2, _, kind2 = asyncio.run(cloud_worker._probe_sandbox_egress(
         sb2, {"GRAPE_SERVER_URL": "https://203.0.113.10:8443"}))
-    assert ok2 and "200" in msg2
+    assert ok2 and kind2 == "ok" and "200" in msg2

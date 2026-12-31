@@ -21,6 +21,8 @@ from src.domains.runtime.engine.backend_capability import (
     canonical_engine_type,
     is_cli_missing_reason,
 )
+from src.domains.runtime.engine.health_scorer import (
+    MAX_CONSECUTIVE_FAILURES as _HEALTH_MAX_CONSECUTIVE_FAILURES)
 
 CIRCUIT_COOLDOWN_SECONDS = max(1, int(os.environ.get("RUNTIME_BACKEND_CIRCUIT_SECONDS", "300")))
 CIRCUIT_COOLDOWN_MAX_SECONDS = max(
@@ -45,6 +47,7 @@ NO_SESSION_COOLDOWN_SECONDS = max(
 NO_SESSION_COOLDOWN_MAX_SECONDS = max(
     NO_SESSION_COOLDOWN_SECONDS,
     int(os.environ.get("RUNTIME_NO_SESSION_COOLDOWN_MAX_SECONDS", "600")))
+NO_SESSION_EVICT_THRESHOLD = int(_HEALTH_MAX_CONSECUTIVE_FAILURES)
 
 PROBE_WARN_DEDUPE_SECONDS = max(
     1.0, float(os.environ.get("PROBE_WARN_DEDUPE_SECONDS", "1800")))
@@ -389,6 +392,13 @@ def note_no_session_blacklist(cursor, runtime_id: int, detail: str = "") -> dict
         return {}
     return _open_circuit_in_tx(cursor, int(runtime_id),
                                f"{NO_SESSION_REASON_PREFIX}{str(detail or '')[:240]}")
+
+
+def should_evict_no_session(fail_count) -> bool:
+    try:
+        return int(fail_count or 0) >= NO_SESSION_EVICT_THRESHOLD
+    except (TypeError, ValueError):
+        return False
 
 
 def reap_expired_no_session_blacklist(cursor, now: float | None = None) -> int:

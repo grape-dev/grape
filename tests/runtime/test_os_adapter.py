@@ -145,8 +145,10 @@ class TestEngineSkillDirs:
 
     def test_opencode_skill_dir(self):
         dirs = os_adapter.engine_skill_dirs("opencode")
-        assert len(dirs) == 1
+        assert len(dirs) == 2
         assert dirs[0].endswith(os.path.join(".config", "opencode", "skills"))
+        # Issue #6243：opencode 官方全局兼容根与实载口径同源，必须登记
+        assert dirs[1].endswith(os.path.join(".agents", "skills"))
 
     def test_codearts_skill_dir(self):
         dirs = os_adapter.engine_skill_dirs("codearts")
@@ -160,6 +162,100 @@ class TestEngineSkillDirs:
         dirs_lower = os_adapter.engine_skill_dirs("hermes")
         dirs_upper = os_adapter.engine_skill_dirs("HERMES")
         assert dirs_lower == dirs_upper
+
+
+class TestSkillDirRegistrationConsistency:
+    """两处 skill 登记源（os_adapter 登记 + agent 详扫）一致性防漂移。
+
+    Issue #6243：详扫函数曾内嵌手写目录副本表，漏 opencode 的 ~/.agents/skills
+    与 aishell-dsh 整键，且 RUNTIME_EXTRA_SKILL_DIRS 本地硬编码 ":" 切分。
+    详扫必须直接消费 engine_skill_dirs/extra_skill_dirs 单一来源；参数化覆盖
+    全部登记键，若日后重新内嵌副本表，本用例通过 monkeypatch 换根即可暴露。
+    """
+
+    def test_registration_keys_include_aishell_dsh(self):
+        # canonical_engine("aishell-dsh-xxx")=="aishell-dsh"，详扫按该键取根，
+        # 登记表必须包含该键且与 dsh 同根，否则 path 命中 0/29。
+        assert "aishell-dsh" in os_adapter.engine_skill_dir_keys()
+        assert os_adapter.engine_skill_dirs("aishell-dsh") == os_adapter.engine_skill_dirs("dsh")
+        assert os_adapter.engine_skill_dirs("aishell-dsh")
+
+    def test_registration_keys_derived_from_dirs_map(self):
+        # CS1-14：登记键必须与 _engine_skill_dirs_map() 键集合同源派生，防双写漂移
+        # （曾因 ENGINE_SKILL_DIR_KEYS 漏 dsh 导致 dsh 详扫恒空）。
+        _map = os_adapter._engine_skill_dirs_map()
+        keys = os_adapter.engine_skill_dir_keys()
+        assert tuple(keys) == tuple(_map.keys())
+        assert os_adapter.ENGINE_SKILL_DIR_KEYS == tuple(_map.keys())
+        assert "dsh" in keys
+        for key in keys:
+            assert os_adapter.engine_skill_dirs(key), key
+
+    @pytest.mark.parametrize("engine_key", os_adapter.engine_skill_dir_keys())
+    def test_detail_scan_consumes_os_adapter_dirs(self, monkeypatch, tmp_path, engine_key):
+        from src.domains.runtime.engine import agent as agent_mod
+
+        shared_root = tmp_path / engine_key / ".agents" / "skills"
+        skill_dir = shared_root / "shared-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\ndescription: shared skill\n---\n", encoding="utf-8"
+        )
+
+        monkeypatch.setattr(
+            agent_mod,
+            "_scan_local_skills",
+            lambda: [{"engine": engine_key, "skills": ["shared-skill"]}],
+        )
+        monkeypatch.setattr(
+            os_adapter, "engine_skill_dirs", lambda engine: [str(shared_root)]
+        )
+        monkeypatch.setattr(os_adapter, "extra_skill_dirs", lambda: [])
+
+        details = agent_mod._scan_local_skills_with_detail(engine_key)
+        assert len(details) == 1
+        assert details[0]["path"] == str(skill_dir)
+        assert details[0]["provider"] == engine_key
+
+    def test_detail_scan_uses_extra_skill_dirs(self, monkeypatch, tmp_path):
+        from src.domains.runtime.engine import agent as agent_mod
+
+        extra_root = tmp_path / "extra" / "skills"
+        skill_dir = extra_root / "extra-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\ndescription: extra skill\n---\n", encoding="utf-8"
+        )
+
+        monkeypatch.setattr(
+            agent_mod,
+            "_scan_local_skills",
+            lambda: [{"engine": "opencode", "skills": ["extra-skill"]}],
+        )
+        monkeypatch.setattr(os_adapter, "engine_skill_dirs", lambda engine: [])
+        monkeypatch.setattr(os_adapter, "extra_skill_dirs", lambda: [str(extra_root)])
+
+        details = agent_mod._scan_local_skills_with_detail("opencode")
+        assert len(details) == 1
+        assert details[0]["path"] == str(skill_dir)
+
+    def test_ledger_scan_uses_registration_keys(self, monkeypatch, tmp_path):
+        # 台账（_scan_local_skills）也必须遍历统一登记键，不得内嵌副本表。
+        from src.domains.runtime.engine import agent as agent_mod
+
+        root = tmp_path / "aishell-dsh" / "skills"
+        skill_dir = root / "dsh-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\n---\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            os_adapter, "engine_skill_dirs", lambda engine: [str(root)]
+        )
+        monkeypatch.setattr(os_adapter, "extra_skill_dirs", lambda: [])
+
+        entries = agent_mod._scan_local_skills()
+        by_engine = {e["engine"]: e["skills"] for e in entries}
+        assert by_engine.get("aishell-dsh") == ["dsh-skill"]
 
 
 class TestExtraSkillDirs:

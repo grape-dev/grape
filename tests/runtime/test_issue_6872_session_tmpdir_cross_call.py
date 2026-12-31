@@ -57,7 +57,7 @@ def test_inject_uses_worker_temp_root_not_hardcoded_tmp(tmp_path, monkeypatch):
 
 
 def test_fact_items_and_env_file_carry_decision(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_fact", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6872_fact", workspace=str(workspace))
@@ -85,7 +85,7 @@ def test_fact_items_and_env_file_carry_decision(tmp_path, monkeypatch):
 def test_aishell_prepare_env_wires_guard_without_sensitive_env(tmp_path, monkeypatch):
     from src.domains.runtime.agents.aishell_acp import AishellDshACPBackend
 
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_wire", root=str(root))
     st.ensure_session_tmpdir(env, "t_6872_wire", workspace=str(workspace))
@@ -130,7 +130,7 @@ class _FakeFileChannelBackend:
 def test_stream_acp_merges_session_tmpdir_facts_into_env_file(tmp_path, monkeypatch):
     from src.domains.runtime.agents import executor as ex
 
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_acp", root=str(root))
     st.ensure_session_tmpdir(env, "t_6872_acp", workspace=str(workspace))
@@ -150,7 +150,7 @@ def test_stream_acp_merges_session_tmpdir_facts_into_env_file(tmp_path, monkeypa
 
 
 def test_guard_switches_and_warns_after_declared_cleared(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_switch", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6872_switch", workspace=str(workspace))
@@ -181,7 +181,7 @@ def test_guard_switches_and_warns_after_declared_cleared(tmp_path, monkeypatch):
 def test_bash_env_sources_guard_on_each_call(tmp_path, monkeypatch):
     import shutil
 
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_bashenv", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6872_bashenv", workspace=str(workspace))
@@ -204,7 +204,7 @@ def test_bash_env_sources_guard_on_each_call(tmp_path, monkeypatch):
 def test_guard_warns_when_fallback_not_creatable(tmp_path, monkeypatch):
     import shutil
 
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_nofb", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6872_nofb", workspace=str(workspace))
@@ -226,7 +226,7 @@ def test_guard_warns_when_fallback_not_creatable(tmp_path, monkeypatch):
 
 
 def test_guard_detects_tmpfs_without_sandbox_flag(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_tmpfs", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6872_tmpfs", workspace=str(workspace))
@@ -245,7 +245,7 @@ def test_guard_detects_tmpfs_without_sandbox_flag(tmp_path, monkeypatch):
 
 
 def test_three_calls_plus_background_share_persistent_dir(tmp_path, monkeypatch):
-    monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setenv("GRAPE_AGENT_SANDBOX", "off")
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_multi", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6872_multi", workspace=str(workspace))

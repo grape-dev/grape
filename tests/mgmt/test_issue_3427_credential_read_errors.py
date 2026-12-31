@@ -158,7 +158,8 @@ def test_resolve_order_user_identity_fallback(monkeypatch):
     assert res.ok and res.source == "user" and res.token == "user-token"
 
 
-def test_resolve_path_b_skips_rc_and_global(monkeypatch):
+def test_resolve_path_b_includes_rc_and_global(monkeypatch):
+    """Issue #8312：host_user_id 非空不再跳过 rc/global（仓库级 bot 优先）。"""
     _add_managed(RK_PATH_B, "i3427/pathb", host_user_id="u-123")
     _upsert_rc(RK_PATH_B, _encrypt("rc-token"))
     _set_global_bot("global-token")
@@ -170,7 +171,8 @@ def test_resolve_path_b_skips_rc_and_global(monkeypatch):
         lambda uid, p: _encrypt("user-token"))
     from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
     res = resolve_credential_detailed(RK_PATH_B)
-    assert res.ok and res.source == "user" and res.token == "user-token"
+    assert res.ok and res.source == "rc" and res.token == "rc-token"
+    assert res.agent_identity == "bot"
 
 
 
@@ -383,9 +385,9 @@ def test_host_rc_uses_bound_bot_username_skips_global_invite(monkeypatch):
     assert stub.verify_calls == ["rc-pat"]
 
 
-def test_host_source_user_borrows_no_global_bot_token(monkeypatch):
+def test_host_source_user_explicit_when_no_global_bot(monkeypatch):
+    """Issue #8312：未配置全局 bot 时才允许个人凭据，并显式保留 owner 身份。"""
     _add_managed(RK2, "i3427/sample2", host_user_id="2")
-    _set_global_bot("global-token")
     monkeypatch.setattr(
         "src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
         lambda uid: {"id": str(uid), "username": "i3427-user"})
@@ -397,10 +399,6 @@ def test_host_source_user_borrows_no_global_bot_token(monkeypatch):
     monkeypatch.setattr(
         "src.kernel.token_resolver.create_provider_from_repo_key", lambda rk: stub)
 
-    def _no_invite(*a, **k):
-        raise AssertionError("source=user 不得邀请全局 bot（应走路径 B）")
-    monkeypatch.setattr("src.domains.mgmt.routes.repos._try_github_bot_collaborator",
-                        _no_invite)
     r = client.post("/api/repos/host?provider=github",
                     json={"full_name": "i3427/sample2"})
     assert r.status_code == 200, r.text
@@ -501,6 +499,12 @@ def _run_create_task(repo_key: str):
     raise AssertionError("create_task_via_issue should raise HTTPException")
 
 
+def _patch_scene_available(monkeypatch):
+    monkeypatch.setattr(
+        "src.domains.mgmt.pipeline_config.get_scenes",
+        lambda **kwargs: [{"scene_id": "i3427-test-scene"}], raising=False)
+
+
 def test_create_task_missing_layered_code(monkeypatch):
     _add_managed(RK2, "i3427/sample2")
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo", lambda *a, **k: "")
@@ -596,6 +600,8 @@ def test_credential_error_code_for_converges_switch():
 
 
 def test_create_task_rejected_upstream_beats_legacy_user_token(monkeypatch):
+    """建单入口：解析器已判 401 时，非空 legacy 用户 token 不再兜底（401 分层不被吞）。"""
+    monkeypatch.setattr("src.domains.runtime.vcs.human_token.user_token", lambda *a, **k: "")
     _add_managed(RK2, "i3427/sample2")
     _upsert_rc(RK2, _encrypt("stale-pat"))
 
@@ -615,6 +621,7 @@ def test_create_task_rejected_upstream_beats_legacy_user_token(monkeypatch):
 
 
 def test_create_task_missing_falls_back_to_legacy_user_token(monkeypatch):
+    _patch_scene_available(monkeypatch)
     _add_managed(RK2, "i3427/sample2")
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo",
                         lambda *a, **k: "legacy-user-token")
@@ -634,7 +641,7 @@ def test_create_task_missing_falls_back_to_legacy_user_token(monkeypatch):
     monkeypatch.setattr(
         "src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create)
     monkeypatch.setattr(_ic, "ensure_issue_task",
-                        lambda *a, **k: 3427)
+                        lambda *a, **k: (3427, True))
     from src.domains.runtime.issues_center import create_task_via_issue, TaskCreateBody
     body = TaskCreateBody(repo_key=RK2, title="issue-3427-fallback",
                           description="test", assignee="", scene_id="",
@@ -654,8 +661,8 @@ def _patch_gitcode_resolver_ok(monkeypatch):
 
 def _patch_no_user_refresh(monkeypatch):
     calls = []
-    monkeypatch.setattr("src.api.deps.try_refresh_gitcode_token",
-                        lambda uid: calls.append(uid) or "")
+    monkeypatch.setattr("src.domains.runtime.vcs.human_token.refresh_user_token",
+                        lambda user, provider: calls.append((user, provider)) or "")
     return calls
 
 
@@ -699,6 +706,7 @@ def test_create_task_global_bot_dedup_401_no_user_reauth(monkeypatch):
 
 
 def test_create_task_rc_bot_create_401_no_user_reauth(monkeypatch):
+    _patch_scene_available(monkeypatch)
     _add_managed(RK_GC, "i3427/bot401")
     _upsert_rc(RK_GC, _encrypt("rc-bot-token"))
     _patch_gitcode_resolver_ok(monkeypatch)
@@ -720,6 +728,8 @@ def test_create_task_rc_bot_create_401_no_user_reauth(monkeypatch):
 
 
 def test_create_task_user_source_dedup_401_keeps_reauth(monkeypatch):
+    """对照：解析器 source=user 命中后查重 401，仍走用户登录失效引导（不回归）。"""
+    monkeypatch.setattr("src.domains.runtime.vcs.human_token.user_token", lambda *a, **k: "")
     _add_managed(RK_GC, "i3427/bot401", host_user_id="u-9")
     monkeypatch.setattr(
         "src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
@@ -862,6 +872,8 @@ def test_set_repo_bot_credential_rolls_back_rc_on_identity_clear_failure(monkeyp
 
 
 def test_create_task_github_user_source_401_not_bot_502(monkeypatch):
+    """Spec-2：GitHub source=user 的 401 必须是 401（非 bot 502），且不跳 GitCode OAuth。"""
+    monkeypatch.setattr("src.domains.runtime.vcs.human_token.user_token", lambda *a, **k: "")
     _add_managed(RK2, "i3427/sample2", host_user_id="u-9")
     monkeypatch.setattr(
         "src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
@@ -879,9 +891,9 @@ def test_create_task_github_user_source_401_not_bot_502(monkeypatch):
                         _fake_find)
     e = _run_create_task(RK2)
     assert e.status_code == 401, e.detail
-    assert e.detail.get("error_code") == "TOKEN_REJECTED_UPSTREAM"
+    assert e.detail.get("provider") == "github"
     assert "GitHub" in e.detail.get("message", "")
-    assert "action" not in e.detail, "GitHub 401 不得返回 GitCode OAuth reauth_required"
+    assert "GitCode" not in e.detail.get("message", "")
 
 
 

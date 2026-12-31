@@ -64,15 +64,22 @@ def _mk_engine(name, *, credential_id, cap_tags=("all",), status="online", healt
         return rid
 
 
-def _mk_scene(scene_id, nodes, repo_key="955/repo", user_id=1):
+def _seed_repo_member(user_id=1):
     with db_lock:
         c = db.cursor()
+        c.execute(
+            "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES ('gitcode:955/repo', '955', 'repo', 'repo')")
         try:
             c.execute("INSERT OR IGNORE INTO user_repos (user_id, repo_key, owner, name, is_join) "
                       "VALUES (?, 'gitcode:955/repo', '955', 'repo', 1)", (user_id,))
         except Exception:
             pass
         db.commit()
+
+
+def _mk_scene(scene_id, nodes, repo_key="955/repo", user_id=1):
+    _seed_repo_member(user_id)
     from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(scene_id=scene_id, name=scene_id, description="",
                         repo_key=repo_key, nodes=nodes)
@@ -100,6 +107,7 @@ class TestSceneNodeRoleValidation:
 
     def test_create_scene_invalid_role_400(self):
         from src.domains.mgmt.routes.scenes import create_scene, CreateSceneRequest, SceneNodeInput
+        _seed_repo_member()
         body = CreateSceneRequest(
             name="t955", nodes=[SceneNodeInput(id="prepare", tag="准备工作", skill="vod")])
         with pytest.raises(HTTPException) as ei:
@@ -110,6 +118,7 @@ class TestSceneNodeRoleValidation:
     def test_update_scene_invalid_role_400(self):
         from src.domains.mgmt.pipeline_config import create_custom_scene
         from src.domains.mgmt.routes.scenes import update_scene, UpdateSceneRequest, SceneNodeInput
+        _seed_repo_member()
         create_custom_scene(scene_id="s955-upd", name="s955-upd", description="",
                             repo_key="gitcode:955/repo",
                             nodes=[{"id": "vod", "tag": "vod", "skill": "vod"}])
@@ -248,7 +257,8 @@ class TestMarketSceneRoleValidation:
         from src.domains.mgmt.routes.scenes import update_market_scene, UpdateMarketSceneRequest
         import src.domains.mgmt.user.db as user_db
         monkeypatch.setattr(user_db, "get_scene_market_by_id",
-                            lambda mid: {"id": mid, "scope": "repo", "name": "mkt"})
+                            lambda mid: {"id": mid, "scope": "repo", "name": "mkt",
+                                         "source_user_id": 1})
         body = UpdateMarketSceneRequest(
             nodes=[{"id": "bad_role", "tag": "阶段", "skill": "vod"}])
         with pytest.raises(HTTPException) as ei:

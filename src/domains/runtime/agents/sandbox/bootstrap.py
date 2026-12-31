@@ -189,10 +189,10 @@ def init_sandbox_components() -> tuple:
         from src.domains.runtime.agents.sandbox.audit import FileAuditLogger
         from src.domains.runtime.agents.common.audit import NullAuditLogger
         from src.domains.runtime.agents.sandbox.isolation.seccomp import NullSeccompProgram
-        from src.domains.runtime.agents.sandbox.alert import AlertEngine
+        from src.domains.runtime.agents.sandbox.alert import AlertEngine, wrap_streaming_audit
 
         _audit_path = _audit_log_path(AUDIT_SANDBOX)
-        _sandbox_audit = FileAuditLogger(_audit_path)
+        _sandbox_audit = wrap_streaming_audit(FileAuditLogger(_audit_path))
 
         _sb.sandbox_manager = _sb.SandboxManager(
             audit=_sandbox_audit, seccomp=NullSeccompProgram(), alert_engine=AlertEngine())

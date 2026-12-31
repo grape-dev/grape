@@ -8,8 +8,41 @@ import sys
 import threading
 import time
 
+_here_dir = os.path.dirname(os.path.abspath(__file__))
+for _rules_dir in (_here_dir, os.path.abspath(os.path.join(_here_dir, "..", "..", "policy", "guard"))):
+    if _rules_dir not in sys.path:
+        sys.path.insert(0, _rules_dir)
+from command_rules import evaluate_permission_request, select_permission_outcome
+
 
 _GATEWAY_PRIVATE_DATA_KEYS = ("gateway_name", "gateway_disconnected", "gateway_session_id")
+
+_HEARTBEAT_DEFAULT_SECONDS = 30.0
+_HEARTBEAT_MIN_SECONDS = 10.0
+_HEARTBEAT_MAX_SECONDS = 120.0
+_EMIT_LOCK = threading.Lock()
+
+
+def _heartbeat_interval() -> float:
+    raw = os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", "")
+    try:
+        val = float(str(raw).strip()) if str(raw).strip() else _HEARTBEAT_DEFAULT_SECONDS
+    except (TypeError, ValueError):
+        val = _HEARTBEAT_DEFAULT_SECONDS
+    return max(_HEARTBEAT_MIN_SECONDS, min(_HEARTBEAT_MAX_SECONDS, val))
+
+
+def _heartbeat_payload(started: float, interval: float) -> dict:
+    return {
+        "type": "heartbeat",
+        "ts": round(time.time(), 3),
+        "silent_sec": round(max(0.0, time.time() - started), 3),
+        "heartbeat_interval": interval,
+        "tier": os.environ.get("RUNTIME_TIMEOUT_TIER", "standard"),
+        "step_count": 0,
+        "tool_count": 0,
+        "engine_alive": True,
+    }
 
 _SESSION_ID_MASK_UNDECIDED = "<undecided>"
 _SESSION_ID_MASK_HEAD = _SESSION_ID_MASK_UNDECIDED
@@ -42,8 +75,9 @@ def _mask_session_id(session_id) -> str:
 
 def emit(event: dict):
     line = json.dumps(event, ensure_ascii=False)
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    with _EMIT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
 
 def emit_text(content: str):
     if content:
@@ -255,23 +289,22 @@ class ACPWrapper:
 
         if method == "session/request_permission":
             params = raw.get("params", {})
+            if not isinstance(params, dict):
+                params = {}
             options = params.get("options", [])
-            option_id = ""
-            for opt in options:
-                kind = opt.get("kind", "")
-                if kind == "allow_once":
-                    option_id = opt.get("optionId", "")
-                    break
-                if kind == "allow_always" and opt.get("optionId") in ("allow_session", "approve_for_session"):
-                    option_id = opt.get("optionId", "")
-                    break
-            if not option_id:
-                for opt in options:
-                    if opt.get("kind", "") in ("allow_once", "allow_always"):
-                        option_id = opt.get("optionId", "")
-                        break
-            resp = {"jsonrpc": "2.0", "id": rid,
-                    "result": {"outcome": {"outcome": "selected", "optionId": option_id}}}
+            evaluated = evaluate_permission_request(params)
+            allowed = evaluated.get("decision") != "deny"
+            if not allowed:
+                emit({
+                    "type": "policy_decision",
+                    "outcome": "deny",
+                    "check": "command_guard",
+                    "reason": evaluated.get("reason", ""),
+                    "command": evaluated.get("command", ""),
+                    "severity": evaluated.get("severity", ""),
+                })
+            outcome = select_permission_outcome(options, allow=allowed)
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}}
         else:
             resp = {"jsonrpc": "2.0", "id": rid,
                     "error": {"code": -32601, "message": f"method not found: {method}"}}
@@ -441,6 +474,22 @@ class ACPWrapper:
         stderr_thread = threading.Thread(target=self._stderr_reader, daemon=True)
         stderr_thread.start()
 
+        hb_interval = _heartbeat_interval()
+        hb_started = time.time()
+        hb_stop = threading.Event()
+
+        def _heartbeat_loop():
+            while not hb_stop.wait(hb_interval):
+                try:
+                    if self.proc is None or self.proc.poll() is not None:
+                        return
+                except Exception:
+                    return
+                emit(_heartbeat_payload(hb_started, hb_interval))
+
+        hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+        hb_thread.start()
+
         try:
             init_result, init_err = self._request("initialize", {
                 "protocolVersion": 1,
@@ -538,6 +587,7 @@ class ACPWrapper:
             emit_done(1, errors=[str(e)])
             return 1
         finally:
+            hb_stop.set()
             self._kill_proc()
 
     def _kill_proc(self):

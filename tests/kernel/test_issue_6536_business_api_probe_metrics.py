@@ -97,8 +97,9 @@ class TestStartupSampling:
             assert pb.startup_sample_business_probe(7) == 0
             probe.assert_not_called()
 
-    def test_unreachable_startup_result_keeps_normal_ttl(self, monkeypatch):
+    def test_unreachable_startup_result_uses_short_negative_ttl(self, monkeypatch):
         monkeypatch.setenv("GRAPE_BUSINESS_API_PROBE_STARTUP_TTL", "600")
+        monkeypatch.delenv("GRAPE_BUSINESS_API_PROBE_SHORT_NEGATIVE_TTL", raising=False)
         patches = _patch_candidates()
         for p in patches:
             p.start()
@@ -108,7 +109,7 @@ class TestStartupSampling:
                 assert pb.startup_sample_business_probe(7) == 2
                 rec = pb._business_probe_cache[ADMIN_FRONT]
                 assert rec[1] is False
-                assert rec[3] == pb._business_probe_ttl()
+                assert rec[3] <= 5.0
                 assert rec[3] < pb._business_probe_startup_ttl()
         finally:
             for p in reversed(patches):

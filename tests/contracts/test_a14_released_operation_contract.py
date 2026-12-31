@@ -167,6 +167,13 @@ def test_runtime_task_cancel_and_converge_keep_released_200_semantics(monkeypatc
     from src.domains.runtime.routes import runtime as rr
 
     task = {"id": "task-of-a", "event_type": "", "event_seq": ""}
+    from src.domains.runtime import task_access as ta
+    monkeypatch.setattr(ta, "_load_task_read_anchors", lambda task_id: {
+        "user_id": "2002", "account": "user-b", "repo_key": "",
+        "has_runtime": False, "runtime_credential_id": 0, "host_name": ""})
+    monkeypatch.setattr(ta, "load_user_visibility", lambda user: {
+        "admin": False, "user_id": "2002", "username": "user-b",
+        "credential_ids": set(), "device_names": set(), "repo_keys": set()})
     monkeypatch.setattr(rr.service, "get_task", lambda tid: task)
     touched: list = []
     monkeypatch.setattr(rr.service, "cancel_task",

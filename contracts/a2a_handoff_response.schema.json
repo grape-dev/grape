@@ -55,7 +55,7 @@
     },
     "existing_status": {
       "type": "string",
-      "description": "Issue #2248 / #4553: status of the existing event returned on an idempotency or active-dedup hit (e.g. running/completed), echoed alongside dispatched=false."
+      "description": "Issue #2248 / #4553: status of the existing event returned on an idempotency or active-dedup hit (e.g. running/completed), echoed alongside dispatched=false. Issue #7776: also carried as the existing in-flight event status on structured cross_channel_active conflicts."
     },
     "observed_head_sha": {
       "type": "string",
@@ -64,6 +64,21 @@
     "dispatch_inflight": {
       "type": "boolean",
       "description": "Issue #7640: true on a2a status event entries that were merged from the dispatch layer's in-flight records (stage-guard holders / non-a2a in-flight events). Such an entry may not be an a2a_event but is the execution a handoff 409 existing_seq points at; callers can match it by seq."
+    },
+    "agent_type": {
+      "type": "string",
+      "description": "Issue #7776: target agent of the existing in-flight event on a structured cross_channel_active conflict."
+    },
+    "trigger_channel": {
+      "type": "string",
+      "description": "Issue #7776: channel that dispatched the existing in-flight event on a cross_channel_active conflict: issue_comment | issue_updated | a2a | unknown (unbound holder or any other event type)."
+    },
+    "suggested_action": {
+      "type": "string",
+      "enum": [
+        "wait_or_skip"
+      ],
+      "description": "Issue #7776: caller recovery action on a structured cross_channel_active conflict; wait for the existing event to reach a terminal state or skip this handoff."
     },
     "replayable": {
       "type": "boolean",
@@ -114,6 +129,7 @@
         "qa_verdict_duplicate",
         "qa_verdict_baseline_evidence_duplicate",
         "qa_verdict_head_aligned",
+        "qa_verdict_inconclusive",
         "qa_verdict_infra_error_retry",
         "qa_verdict_mustfix_duplicate",
         "queued",
@@ -339,7 +355,7 @@
       "description": "Issue #6282: duplicate hit marker. ok=true family (idempotent dispatch success): duplicate_key / duplicate_fingerprint / active_dispatch. ok=false family (skip envelope, additive key for machine distinction per #6406/#5270/#6909 consumers): qa_verdict_duplicate / qa_verdict_head_aligned. Created responses omit this key."
     },
     "existing_seq": {
-      "description": "Issue #6282: seq of the original already-dispatched event (idempotent hits only). Base semantics preserved (round-92 A14): explicit gate value, default 0 — never the verdict event's seq. The machine distinction for idempotent hits rides on duplicated=true. Issue #7727: duplicate_handoff also exposes existing_seq/existing_agent/checked_dimensions in detail and details (plus original_event).",
+      "description": "Issue #6282: seq of the original already-dispatched event (idempotent hits only). Issue #7776: also carried by structured cross_channel_active 409 conflicts pointing at the existing in-flight event. Base semantics preserved (round-92 A14): explicit gate value, default 0 — never the verdict event's seq. The machine distinction for idempotent hits rides on duplicated=true. Issue #7727: duplicate_handoff also exposes existing_seq/existing_agent/checked_dimensions in detail and details (plus original_event).",
       "type": "integer"
     },
     "existing_agent": {

@@ -131,7 +131,9 @@ def resolve_cell(user_id: int, org_id: int | None = None) -> dict | None:
         return None
     ref, base_url = row[0], row[1] or ""
     from src.domains.mgmt.auth.vault import CredentialVault
-    secret = CredentialVault().get_secret(f"vault://cred/{ref}")
+    secret = CredentialVault().get_secret(
+        f"vault://cred/{ref}", expected_owner_id=str(user_id),
+        expected_plugin_id=OV_PLUGIN_ID)
     if not secret:
         return None
     return {"secret": secret, "base_url": base_url}

@@ -1,3 +1,10 @@
+"""Issue #8312：路径 B 回帖身份解析统一走 bot（仓库级优先，否则已配置的全局 bot）。
+
+有全局 bot 配置时 Agent 回帖必须使用 bot 身份，不得静默回落个人 token：
+- 路径 B + 有仓库级 bot 行 → 返回该行；
+- 路径 B + 无仓库级 bot 行 + 全局 bot → 返回全局 bot；
+- 两者皆空 → 返回空串（不回落 owner token）。
+"""
 from __future__ import annotations
 
 import pytest
@@ -53,18 +60,19 @@ def _install(monkeypatch, world, repo_token, global_token, path_b,
     return repo, glob
 
 
-def test_path_b_without_rc_row_never_returns_global_bot(monkeypatch, _wire):
+def test_path_b_without_rc_row_uses_global_bot(monkeypatch, _wire):
+    """路径 B + 无仓库级 bot 行 → 使用已配置的全局 bot。"""
     _, glob = _install(monkeypatch, _wire, repo_token="", global_token="GLOBAL_BOT",
                        path_b=True)
-    assert tr.get_bot_identity_token(_RK) == ""
-    assert glob.calls == [], "路径 B 不得回落全局 bot（否则私仓全端点 403）"
+    assert tr.get_bot_identity_token(_RK) == "GLOBAL_BOT"
+    assert glob.calls, "路径 B 必须先尝试全局 bot 身份"
 
 
 def test_path_b_with_rc_row_returns_repo_bot(monkeypatch, _wire):
+    """路径 B + 有仓库级 bot 行 → 该行优先。"""
     _, glob = _install(monkeypatch, _wire, repo_token="RC_BOT", global_token="GLOBAL_BOT",
                        path_b=True)
     assert tr.get_bot_identity_token(_RK) == "RC_BOT"
-    assert glob.calls == []
 
 
 def test_path_a_keeps_repo_then_global_chain(monkeypatch, _wire):

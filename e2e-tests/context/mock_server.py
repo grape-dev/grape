@@ -26,16 +26,30 @@ class _JSONHandler(BaseHTTPRequestHandler):
 class LLMHandler(_JSONHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        raw = self.rfile.read(length).decode("utf-8", "replace")
         STATE["llm_calls"] += 1
-        content = json.dumps(
-            {
-                "summary": "退款重试采用指数退避",
-                "overview": "退款重试上下文",
-                "claims": [{"id": "claim:1"}],
-            },
-            ensure_ascii=False,
-        )
+        knowledge_request = "durable knowledge from a source snapshot" in raw
+        if knowledge_request:
+            content = json.dumps(
+                {
+                    "summary": "退款重试知识",
+                    "overview": "退款重试采用指数退避，并在每次重试时记录重试次数。",
+                    "knowledge": [
+                        {"id": "claim:1", "section": "conclusion",
+                         "statement": "退款重试改用指数退避并记录重试次数"},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        else:
+            content = json.dumps(
+                {
+                    "summary": "退款重试采用指数退避",
+                    "overview": "退款重试上下文",
+                    "claims": [{"id": "claim:1", "statement": "退款重试改用指数退避"}],
+                },
+                ensure_ascii=False,
+            )
         self._send(200, {"choices": [{"message": {"content": content}}]})
 
 

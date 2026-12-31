@@ -70,24 +70,28 @@ class IssueAttachmentStaticFiles(StaticFiles):
         return await super().get_response(path, scope)
 
 
+_LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
+
+def _forwarded(request: Request) -> bool:
+    return bool(
+        request.headers.get("x-forwarded-for")
+        or request.headers.get("x-real-ip")
+    )
+
+
 def is_loopback(request: Request) -> bool:
     client = request.client
-    if client and client.host in ("127.0.0.1", "::1", "localhost"):
-        return True
-    xff = request.headers.get("x-forwarded-for", "")
-    if xff:
-        first = xff.split(",")[0].strip()
-        if first in ("127.0.0.1", "::1"):
-            return True
-    xri = request.headers.get("x-real-ip", "")
-    if xri in ("127.0.0.1", "::1"):
-        return True
-    return False
+    if not client or client.host not in _LOOPBACK_HOSTS:
+        return False
+    return not _forwarded(request)
 
 
 def is_direct_loopback(request: Request) -> bool:
     client = request.client
-    return bool(client and client.host in ("127.0.0.1", "::1", "localhost"))
+    if not client or client.host not in _LOOPBACK_HOSTS:
+        return False
+    return not _forwarded(request)
 
 
 def build_app(
@@ -401,14 +405,12 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             "pid": _os2.getpid(),
         }
         try:
-            from src.api import main as _main_mod
-            _bm = getattr(_main_mod, "bot_manager", None)
+            import sys as _sys
+            _main_mod = _sys.modules.get("src.api.main")
+            _bm = getattr(_main_mod, "bot_manager", None) if _main_mod is not None else None
             if not _bm:
-                try:
-                    from src.api import grape_server as _gs_mod
-                    _bm = getattr(_gs_mod, "bot_manager", None)
-                except Exception:
-                    _bm = None
+                _gs_mod = _sys.modules.get("src.api.grape_server")
+                _bm = getattr(_gs_mod, "bot_manager", None) if _gs_mod is not None else None
             if _bm:
                 result["im"] = _bm.health_check()
         except Exception:
@@ -553,6 +555,7 @@ def attach_frontend(app: FastAPI) -> None:
     app.mount("/static/community_uploads", StaticFiles(directory=_COMMUNITY_UPLOAD_DIR), name="community_uploads")
 
     _api_dir = os.path.dirname(os.path.abspath(__file__))
+    from src.api.admin_page import serve_admin_page
     from src.api.frontend_assets import (
         resolve_frontend_static_dirs,
         vue_dist_dir,
@@ -726,12 +729,22 @@ document.documentElement.classList.remove('i18n-loading');})();
                 f'oauth-{key}-not-configured' for key, ok in oauth_map.items() if not ok
             )
             oauth_json = _json_mod.dumps(oauth_map)
+            faro_flag = 'true' if faro_enabled() else 'false'
+            try:
+                from src.domains.mgmt.auth.signup_policy import get_signup_mode
+                signup_mode = get_signup_mode()
+            except Exception as e:
+                log.warning(f"signup mode injection failed: {type(e).__name__}: {e}")
+                signup_mode = 'unknown'
+            signup_mode_json = _json_mod.dumps(signup_mode)
+            signup_class = f'signup-mode-{signup_mode}'
             head_inject = (
-                f'<script>window.__EMAIL_CONFIGURED__={val};document.documentElement.className+=" {cls} {oauth_classes}";'
+                f'<script>window.__EMAIL_CONFIGURED__={val};document.documentElement.className+=" {cls} {oauth_classes} {signup_class}";'
                 f'window.__OAUTH_CONFIGURED__={oauth_json};'
                 f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
+                f'window.__SIGNUP_MODE__={signup_mode_json};'
                 f'window.__I18N_BOOST__={boost_json};'
-                f'window.__FARO_ENABLED__={"true" if faro_enabled() else "false"};'
+                f'window.__FARO_ENABLED__={faro_flag};'
                 + _grape_version_script()
                 + '</script>'
             )
@@ -811,10 +824,9 @@ document.documentElement.classList.remove('i18n-loading');})();
             if path == "forgot":
                 return _serve_auth_page("forgot.html", request.url.hostname or "")
             if path == "admin" or path.startswith("admin/"):
-                _admin_html = os.path.join(STATIC_DIR, "admin.html")
-                if os.path.isfile(_admin_html):
-                    return FileResponse(_admin_html,
-                                        headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+                _admin_page = serve_admin_page(STATIC_DIR)
+                if _admin_page is not None:
+                    return _admin_page
             return _spa_response(request.url.hostname or "")
 
     from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -825,11 +837,9 @@ document.documentElement.classList.remove('i18n-loading');})();
     async def serve_admin(path: str = ""):
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
-        _admin_html = os.path.join(STATIC_DIR, "admin.html")
-        if os.path.isfile(_admin_html):
-            resp = FileResponse(_admin_html)
-            resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-            return resp
+        _admin_page = serve_admin_page(STATIC_DIR)
+        if _admin_page is not None:
+            return _admin_page
         raise HTTPException(status_code=404, detail="admin.html not found")
 
     @app.get("/account", include_in_schema=False)

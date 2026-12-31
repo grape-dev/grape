@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+from urllib.parse import urlsplit
 
 from src.kernel.config import log
 from src.domains.runtime.engine.finish_reason_terms import (
@@ -15,10 +17,13 @@ _ENV_KEY_NAMES = (
     "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
 )
 
-_MANAGED_RUNTIME_TYPES = (
+# Single source of truth for managed (cloud-side) runtime_type values.
+# Consumed by normalize_runtime_type() here, service.py enqueue probe, and
+# src/api/watchdog_redispatch_guard.py sandbox-evidence gate; keep one copy.
+MANAGED_RUNTIME_TYPES = frozenset({
     "cloud", "cloud_worker", "cloud-worker", "sandbox",
     "managed", "provider-managed",
-)
+})
 
 
 def _engine_family(engine_name: str) -> str:
@@ -32,7 +37,7 @@ def _engine_family(engine_name: str) -> str:
 
 def normalize_runtime_type(runtime_type: str | None) -> str:
     value = str(runtime_type or "").strip().lower()
-    if value in _MANAGED_RUNTIME_TYPES:
+    if value in MANAGED_RUNTIME_TYPES:
         return "cloud"
     return "local"
 
@@ -77,6 +82,55 @@ def is_empty_provider_response(text: str) -> bool:
 
 
 _PROVIDER_ERROR_MARKERS = ("providererror", "provider error")
+
+_UPSTREAM_URL_RE = re.compile(r"https?://[^\s\"'<>()]+")
+_UPSTREAM_URL_TRAILING = ".,;:!?]}'\""
+_UPSTREAM_HTTP_STATUS_RE = re.compile(
+    r"(?:HTTP/\d(?:\.\d)?\s+"
+    r"|\b(?:http_status|http\s+status|status(?:\s+code)?)\s*[:=]?\s*"
+    r"|\bcode\s*[:=]\s*)"
+    r"([1-5]\d{2})\b", re.I)
+_UPSTREAM_ATTEMPTS_RE = re.compile(r"\battempts?\s*[:=]?\s*(\d+)\s*/\s*(\d+)", re.I)
+
+
+def _upstream_host(url: str) -> str:
+    trimmed = url.rstrip(_UPSTREAM_URL_TRAILING)
+    try:
+        host = urlsplit(trimmed).hostname or ""
+    except ValueError:
+        netloc = trimmed.split("://", 1)[-1]
+        netloc = netloc.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        netloc = netloc.rsplit("@", 1)[-1]
+        if netloc.startswith("["):
+            host = netloc[1:].split("]", 1)[0]
+        else:
+            host = netloc.split(":", 1)[0]
+    return host.strip().strip(".").lower()
+
+
+def extract_upstream_error_details(text: str) -> dict:
+    """从 provider 错误文本提取可聚合的上游信息：网关主机、HTTP 状态码、重试次数。
+
+    只保留主机名与数字证据，不带 URL path/query/userinfo（避免把凭据带进
+    errors/failure_info）。缺项不写键，返回空 dict 表示无上游证据。
+    """
+    raw = str(text or "")
+    out: dict = {}
+    if not raw:
+        return out
+    m = _UPSTREAM_URL_RE.search(raw)
+    if m:
+        host = _upstream_host(m.group(0))
+        if host:
+            out["upstream_gateway"] = host
+    m = _UPSTREAM_HTTP_STATUS_RE.search(raw)
+    if m:
+        out["upstream_http_status"] = int(m.group(1))
+    m = _UPSTREAM_ATTEMPTS_RE.search(raw)
+    if m:
+        out["upstream_retry_attempts"] = int(m.group(1))
+        out["upstream_retry_max"] = int(m.group(2))
+    return out
 
 
 def is_engine_declared_empty_response(text: str) -> bool:
