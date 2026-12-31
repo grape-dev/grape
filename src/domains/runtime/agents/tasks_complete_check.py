@@ -10,19 +10,21 @@ from src.domains.runtime.agents.failure_info import (
 _log = logging.getLogger("devops-bot")
 
 MISSING_TASKS_COMPLETE = "MissingTasksComplete"
-_SHELL_WRAPPER = (
-    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S+"
-    r"|sudo|env|time|nohup"
-    r"|timeout\s+\S+"
+_WRAPPER_ARG = r"[^\s;&|(]+"
+_SHELL_WRAPPER_RE = re.compile(
+    r"(?:"
+    rf"[A-Za-z_][A-Za-z0-9_]*={_WRAPPER_ARG}"
+    rf"|timeout\s+{_WRAPPER_ARG}"
     r"|(?:/bin/)?(?:bash|sh|zsh)\s+-[A-Za-z]*c\s+['\"]?"
-    r")\s*"
-)
-_TASKS_COMPLETE_RE = re.compile(
-    r"(?:^|[;&|(\n]\s*)"
-    + rf"(?:{_SHELL_WRAPPER})*"
-    + r"(?:[\w./-]*/)?grape\s+tasks\s+complete\b",
+    r"|sudo|env|time|nohup"
+    r")",
     re.IGNORECASE,
 )
+_TASKS_COMPLETE_RE = re.compile(
+    r"(?:[\w./-]*/)?grape\s+tasks\s+complete\b",
+    re.IGNORECASE,
+)
+_COMMAND_START_RE = re.compile(r"[;&|(\n]")
 _CHECK_AGENT_TYPES = ("coding",)
 _MAX_SUMMARY = 800
 
@@ -102,8 +104,32 @@ def _content_of(entry) -> str:
     return ""
 
 
+def _skip_ws(value: str, index: int) -> int:
+    length = len(value)
+    while index < length and value[index].isspace():
+        index += 1
+    return index
+
+
 def _is_complete_call(text) -> bool:
-    return bool(_TASKS_COMPLETE_RE.search(str(text or "")))
+    value = str(text or "")
+    lowered = value.lower()
+    if "grape" not in lowered or "complete" not in lowered:
+        return False
+    length = len(value)
+    start = _skip_ws(value, 0)
+    while start < length:
+        if _TASKS_COMPLETE_RE.match(value, start):
+            return True
+        wrapper = _SHELL_WRAPPER_RE.match(value, start)
+        if wrapper is not None:
+            start = _skip_ws(value, wrapper.end())
+            continue
+        separator = _COMMAND_START_RE.search(value, start)
+        if separator is None:
+            return False
+        start = _skip_ws(value, separator.end())
+    return False
 
 
 def count_tasks_complete_calls(messages) -> int:
