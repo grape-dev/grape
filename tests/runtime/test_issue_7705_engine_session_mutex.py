@@ -212,6 +212,55 @@ class TestWorkspaceLeaseSessionIsolation:
             str(wt), task_id="t1", session_id="s1") is True
         assert repogit.workspace_lease_live(str(wt)) is False
 
+    def test_lease_heartbeat_cannot_overwrite_successor(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError
+        from src.domains.runtime.engine import repogit
+
+        wt = str(tmp_path)
+        writing = threading.Event()
+        resume = threading.Event()
+        releasing = threading.Event()
+        write = repogit._write_workspace_lease
+
+        def delay_heartbeat(*args, **kwargs):
+            if kwargs.get("session_id") == "old" and threading.current_thread() is not threading.main_thread():
+                writing.set()
+                assert resume.wait(5)
+            return write(*args, **kwargs)
+
+        def handover():
+            releasing.set()
+            assert repogit.release_workspace_lease(wt, "t1", "old")
+            assert repogit.begin_workspace_lease(wt, "t1", session_id="new")
+
+        monkeypatch.setenv("GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS", "0.02")
+        monkeypatch.setattr(repogit, "_write_workspace_lease", delay_heartbeat)
+        assert repogit.begin_workspace_lease(wt, "t1", session_id="old")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                assert writing.wait(5)
+                next_session = executor.submit(handover)
+                assert releasing.wait(5)
+                with pytest.raises(TimeoutError):
+                    next_session.result(timeout=0.1)
+            finally:
+                resume.set()
+            next_session.result(timeout=5)
+        try:
+            assert not repogit.release_workspace_lease(wt, "t1", "old")
+            assert repogit._read_workspace_lease(wt)["session_id"] == "new"
+        finally:
+            repogit.release_workspace_lease(wt, "t1", "new")
+
+    def test_unreadable_lease_is_not_reassigned_or_removed(self, tmp_path):
+        from src.domains.runtime.engine import repogit
+
+        path = tmp_path / repogit.WORKSPACE_LEASE
+        path.write_text("{", encoding="utf-8")
+        assert not repogit.begin_workspace_lease(str(tmp_path), "t2", session_id="new")
+        assert not repogit.release_workspace_lease(str(tmp_path), "t1", "old")
+        assert path.read_text(encoding="utf-8") == "{"
+
     def test_workspace_in_flight_detects_same_task_other_session(self, tmp_path, monkeypatch):
         from src.domains.runtime.engine import cleanup, repogit
 

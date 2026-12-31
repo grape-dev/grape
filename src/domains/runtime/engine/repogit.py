@@ -975,6 +975,11 @@ def _read_workspace_lease(issue_dir: str) -> dict:
 
 _LEASE_HEARTBEATS: dict = {}
 _LEASE_HEARTBEAT_LOCK = threading.Lock()
+_lease_locks = KeyedLockRegistry()
+
+
+def _lease_key(issue_dir: str) -> str:
+    return os.path.normcase(os.path.realpath(issue_dir))
 
 
 def _write_workspace_lease(issue_dir: str, task_id: str, owner: str,
@@ -1021,7 +1026,7 @@ def _workspace_lease_heartbeat_seconds(ttl_hours: float) -> float:
 
 
 def _stop_workspace_lease_heartbeat(issue_dir: str) -> None:
-    key = os.path.abspath(issue_dir or "")
+    key = _lease_key(issue_dir)
     with _LEASE_HEARTBEAT_LOCK:
         entry = _LEASE_HEARTBEATS.pop(key, None)
     if entry:
@@ -1040,16 +1045,23 @@ def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
     覆盖（返回 False），由调用方 fail-closed，不把同一 worktree 交给两个会话。
     返回 True=已写入（或同会话续期）。
     """
+    with _lease_locks.handle(_lease_key(issue_dir)):
+        return _begin_workspace_lease(issue_dir, task_id, owner, ttl_hours, session_id)
+
+
+def _begin_workspace_lease(issue_dir, task_id, owner, ttl_hours, session_id):
     try:
         if not os.path.isdir(issue_dir):
             return False
         ttl = _workspace_lease_hours() if ttl_hours is None else float(ttl_hours)
         if session_id:
             prior = _read_workspace_lease(issue_dir)
+            if not prior and os.path.lexists(_workspace_lease_path(issue_dir)):
+                return False
             try:
-                _prior_exp = float(prior.get("expires_at") or 0)
+                _prior_exp = float(prior["expires_at"]) if prior else 0.0
             except (TypeError, ValueError):
-                _prior_exp = 0.0
+                return False
             if _prior_exp > time.time():
                 _prior_tid = str(prior.get("task_id") or "")
                 _prior_sid = str(prior.get("session_id") or "")
@@ -1065,7 +1077,7 @@ def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
         if ttl <= 0:
             return True
 
-        key = os.path.abspath(issue_dir)
+        key = _lease_key(issue_dir)
         with _LEASE_HEARTBEAT_LOCK:
             existing = _LEASE_HEARTBEATS.get(key)
             if existing and existing["thread"].is_alive():
@@ -1079,27 +1091,19 @@ def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
                       _owner=str(owner or ""), _ttl=ttl, _sid=str(session_id or "")):
                 interval = _workspace_lease_heartbeat_seconds(_ttl)
                 while not stop_ev.wait(interval):
-                    if not os.path.isdir(_dir):
-                        return
-                    lease = _read_workspace_lease(_dir)
-                    if not lease:
-                        return
-                    if _tid and lease.get("task_id") and lease.get("task_id") != _tid:
-                        return
-                    if _sid and lease.get("session_id") and lease.get("session_id") != _sid:
-                        return
-                    try:
-                        _write_workspace_lease(_dir, _tid, _owner, _ttl, session_id=_sid)
-                    except Exception as e:
-                        log.warning(f"workspace lease heartbeat failed {_dir}: {e}")
-                        return
-                    if stop_ev.is_set():
+                    with _lease_locks.handle(key):
+                        if stop_ev.is_set() or not os.path.isdir(_dir):
+                            return
+                        lease = _read_workspace_lease(_dir)
+                        if not lease or (_tid and lease.get("task_id") != _tid):
+                            return
+                        if _sid and lease.get("session_id") != _sid:
+                            return
                         try:
-                            os.remove(_workspace_lease_path(_dir))
-                        except Exception as _swallow_e:
-                            log.warning(f"_loop: swallowed exception: {_swallow_e}")
-                            _record_swallowed("repogit._loop")
-                        return
+                            _write_workspace_lease(_dir, _tid, _owner, _ttl, session_id=_sid)
+                        except Exception as e:
+                            log.warning(f"workspace lease heartbeat failed {_dir}: {e}")
+                            return
             th = threading.Thread(target=_loop, name=f"workspace-lease-{key}",
                                   daemon=True)
             _LEASE_HEARTBEATS[key] = {"thread": th, "stop": stop,
@@ -1132,11 +1136,18 @@ def workspace_lease_live(issue_dir: str, now: float | None = None) -> bool:
 def release_workspace_lease(issue_dir: str, task_id: str = "",
                             session_id: str = "") -> bool:
     """任务终态释放租约；仅租约持有者（task_id + session_id 匹配）可释放。"""
+    with _lease_locks.handle(_lease_key(issue_dir)):
+        return _release_workspace_lease(issue_dir, task_id, session_id)
+
+
+def _release_workspace_lease(issue_dir, task_id, session_id):
     try:
         lease = _read_workspace_lease(issue_dir)
-        if task_id and lease.get("task_id") and lease.get("task_id") != str(task_id):
+        if session_id and not lease and os.path.lexists(_workspace_lease_path(issue_dir)):
             return False
-        if session_id and lease.get("session_id") and lease.get("session_id") != str(session_id):
+        if session_id and lease and lease.get("session_id") != str(session_id):
+            return False
+        if task_id and lease and lease.get("task_id") != str(task_id):
             return False
         _stop_workspace_lease_heartbeat(issue_dir)
         path = _workspace_lease_path(issue_dir)
@@ -11347,6 +11358,9 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                            active_workdirs=_ACTIVE_UNSET) -> bool:
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
     try:
+        if (not force and not task_id and active_workdirs is not _ACTIVE_UNSET
+                and _dir_under(issue_dir, active_workdirs)):
+            return False
         # Issue #6472：任务派生的后台子进程未退出 → 即便任务已终态（租约已释放）也保留
         # 工作区，避免长门禁在目录被删后 `cd` 失败、无法重跑失败用例。force=True 仅用于
         # 操作者显式重置/重建（人工处置优先于存活引用）。

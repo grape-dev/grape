@@ -20,6 +20,7 @@ if sys.version_info < (3, 10):
 import asyncio, json, os, random, re, time
 import threading as _threading_sweep
 import contextlib
+import functools
 import base64 as _b64
 import urllib.request as _urllib
 import shutil as _shutil
@@ -3661,24 +3662,29 @@ def _fetch_skill_zip(skill_obs_url: str, task_id: str = "") -> bytes | None:
     return None
 
 
-async def _stream_runtime_async(*args, **kwargs):
+async def _stream_runtime_async(*args, _workspace=None, **kwargs):
     import queue as _queue
     from src.domains.runtime.engine.executor import stream_runtime
     q: _queue.Queue = _queue.Queue(maxsize=256)
     sentinel = object()
+    closed = _threading.Event()
+
+    def _put(evt):
+        while not closed.is_set():
+            try:
+                q.put(evt, timeout=0.05)
+                return True
+            except _queue.Full:
+                continue
+        return False
 
     def _produce():
         _yielded = False
         try:
             for evt in stream_runtime(*args, **kwargs):
                 _yielded = True
-                while True:
-                    try:
-                        q.put_nowait(evt)
-                        break
-                    except _queue.Full:
-                        import time as _t
-                        _t.sleep(0.001)
+                if not _put(evt):
+                    return
         except Exception as e:
             from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure as _is_sf
             from src.domains.runtime.agents.failure_info import (
@@ -3693,7 +3699,7 @@ async def _stream_runtime_async(*args, **kwargs):
                 _code = SESSION_START_SPAWN_FAILED
                 _diagnostics = [session_start_failure_entry(_code, _msg)]
                 _msg = _diagnostics[0]["message"]
-            q.put(("done", {
+            _put(("done", {
                 "_error": _msg,
                 "exit_code": -1,
                 "text": "",
@@ -3702,20 +3708,23 @@ async def _stream_runtime_async(*args, **kwargs):
                 "diagnostics": _diagnostics,
             }))
         finally:
-            q.put(sentinel)
+            _put(sentinel)
 
     import threading
-    _t = threading.Thread(target=_produce, daemon=True)
+    _t = threading.Thread(target=_workspace.wrap(_produce) if _workspace else _produce, daemon=True)
     _t.start()
-    while True:
-        try:
-            evt = q.get_nowait()
-        except _queue.Empty:
-            await asyncio.sleep(0.001)
-            continue
-        if evt is sentinel:
-            break
-        yield evt
+    try:
+        while True:
+            try:
+                evt = q.get_nowait()
+            except _queue.Empty:
+                await asyncio.sleep(0.001)
+                continue
+            if evt is sentinel:
+                break
+            yield evt
+    finally:
+        closed.set()
 
 
 async def _materialize_files(client, tid, files_dict, file_urls, dest_dir, tag="files"):
@@ -5145,7 +5154,42 @@ async def _refresh_session_token_before_execution(client, tid: str, task: dict,
     return result
 
 
-async def _execute_task_impl(client, task, engine_name: str = ""):
+class _WorkerWorkspace:
+    def __init__(self):
+        self._lock = _threading.Lock()
+        self._users = 1
+        self.release = None
+
+    def close(self):
+        with self._lock:
+            self._users -= 1
+            last = self._users == 0
+        if last and self.release:
+            self.release()
+
+    def wrap(self, fn):
+        def call(*args, **kwargs):
+            with self._lock:
+                if not self._users:
+                    return
+                self._users += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self.close()
+        return call
+
+
+def _with_worker_workspace(fn):
+    @functools.wraps(fn)
+    async def scoped(*args, **kwargs):
+        with contextlib.closing(_WorkerWorkspace()) as workspace:
+            return await fn(*args, **kwargs, workspace=workspace)
+    return scoped
+
+
+@_with_worker_workspace
+async def _execute_task_impl(client, task, engine_name: str = "", *, workspace):
     import os as _os
     tid = task.get("id", "")
     try:
@@ -5728,6 +5772,9 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                 _res.dispose()
                 return {"_error": _lease_msg, "_error_code": "WORKSPACE_LEASE_BUSY",
                         "_started": False}
+            if tid and _engine_session_id:
+                workspace.release = functools.partial(
+                    repogit.release_workspace_lease, _wt, task_id=tid, session_id=_engine_session_id)
         except Exception as _lease_e:
             log.warning(f"task {tid}: workspace lease write failed {_wt}: {_lease_e}")
     try:
@@ -5846,7 +5893,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             _atts = collect_task_attachments(
                 task.get("repo_key"), task.get("issue_id"), task.get("agent_type"))
         if _atts:
-            _att_res = await asyncio.to_thread(materialize_attachments, _atts, att_dir)
+            _att_res = await asyncio.to_thread(workspace.wrap(materialize_attachments), _atts, att_dir)
             if _att_res.get("degraded"):
                 log.warning(f"task {tid}: attachments degraded "
                             f"{[d.get('filename') for d in _att_res['degraded']]}")
@@ -5961,7 +6008,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
         except Exception as _decl_env_err:
             log.warning(f"task {tid}: repo declared env skipped: {_decl_env_err}")
         async for evt_type, data in _stream_runtime_async(
-            prompt, cwd, session_id=task.get("runtime_session_id") or "",
+            prompt, cwd, _workspace=workspace, session_id=task.get("runtime_session_id") or "",
             event_type=task.get("event_type") or "",
             backend_name=_backend_for_engine(engine_name),
             account=task.get("account") or "", user_id=task.get("user_id") or 0,
@@ -6029,7 +6076,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                     and not (isinstance(done, dict) and done.get("_error")))
         if _success:
             try:
-                await asyncio.to_thread(_submit_linked_repo_prs, task, env,
+                await asyncio.to_thread(workspace.wrap(_submit_linked_repo_prs), task, env,
                                         task.get("repo_key") or "")
             except Exception as _e:
                 log.warning(f"linked PR submission failed for task {tid}: {_e}")

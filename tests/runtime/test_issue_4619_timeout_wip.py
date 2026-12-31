@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -784,6 +785,90 @@ def _stub_worker_execution(monkeypatch, captured):
     monkeypatch.setattr(repogit, "ensure_agents_md_present",
                         lambda *a, **k: {"restored": False})
     return _Client()
+
+
+@pytest.fixture
+def retained_worker(tmp_path, monkeypatch):
+    from src.domains.runtime.engine import engine_session
+
+    wt = tmp_path / "coding"
+    wt.mkdir()
+    stream = agent_mod._stream_runtime_async
+    client = _stub_worker_execution(monkeypatch, {})
+    monkeypatch.setattr(agent_mod, "_stream_runtime_async", stream)
+    monkeypatch.setattr(repogit, "ensure_issue_worktree", lambda *a, **kw: str(wt))
+    monkeypatch.setattr(engine_session, "start_session_for_task",
+                        lambda tid, **kw: {"ok": True, "session_id": "session-" + tid})
+
+    async def execute(tid):
+        task = dict(_task("8700", tid), cwd=str(wt), prompt="self-check",
+                    env_extra={"GRAPE_WORK_BRANCH": "main"}, event_type="issue_opened")
+        return await agent_mod._execute_task(client, task, "opencode")
+
+    return wt, execute
+
+
+@pytest.mark.parametrize("first_exit", [0, 1])
+def test_worker_redispatch_releases_retained_worktree(retained_worker, monkeypatch, first_exit):
+    from src.domains.runtime.engine import executor
+
+    wt, execute = retained_worker
+    keep = wt / "draft.txt"
+    keep.write_text("pending", encoding="utf-8")
+    holders = []
+
+    def stream(*args, **kwargs):
+        holders.append(repogit._read_workspace_lease(str(wt))["task_id"])
+        code = first_exit if len(holders) == 1 else 0
+        yield "done", {"exit_code": code, "text": "ready", "errors": []}
+
+    monkeypatch.setattr(executor, "stream_runtime", stream)
+    for tid, code in (("t-first", first_exit), ("t-retry", 0)):
+        result = asyncio.run(execute(tid))
+        assert result and result.get("exit_code") == code, result
+    assert holders == ["t-first", "t-retry"]
+    assert not repogit.workspace_lease_live(str(wt))
+    assert keep.read_text(encoding="utf-8") == "pending"
+
+
+def test_cancelled_worker_keeps_lease_until_writer_exits(retained_worker, monkeypatch):
+    from src.domains.runtime.engine import executor
+
+    wt, execute = retained_worker
+    entered = threading.Event()
+    finish = threading.Event()
+    released = threading.Event()
+    original = repogit.release_workspace_lease
+
+    def release(*args, **kwargs):
+        result = original(*args, **kwargs)
+        released.set()
+        return result
+
+    def stream(*args, **kwargs):
+        entered.set()
+        finish.wait(15)
+        for _ in range(300):
+            yield "text", "output"
+
+    monkeypatch.setattr(executor, "stream_runtime", stream)
+    monkeypatch.setattr(repogit, "release_workspace_lease", release)
+
+    async def cancel():
+        task = asyncio.create_task(execute("t-busy"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not released.is_set()
+            assert not repogit.begin_workspace_lease(str(wt), "other", session_id="next")
+        finally:
+            finish.set()
+        assert await asyncio.to_thread(released.wait, 5)
+        assert not repogit.workspace_lease_live(str(wt))
+
+    asyncio.run(cancel())
 
 
 def test_execute_task_impl_injects_wip_notice_and_clears_on_success(repo, monkeypatch):
