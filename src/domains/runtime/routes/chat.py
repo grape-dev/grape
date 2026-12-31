@@ -678,13 +678,17 @@ def serve_chat_image(conv_id: str, filename: str, thumb: str = Query(default="")
                 "X-Content-Type-Options": "nosniff"}
     if thumb == "1":
         try:
-            return Response(content=_chat_thumbnail_bytes(fpath),
+            resp = Response(content=_chat_thumbnail_bytes(fpath),
                             media_type="image/jpeg", headers=_headers)
+            resp.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+            return resp
         except Exception:
             pass
 
     _mt = "image/jpeg" if fpath.lower().endswith((".jpg", ".jpeg")) else "image/png"
-    return FileResponse(fpath, media_type=_mt, headers=_headers)
+    resp = FileResponse(fpath, media_type=_mt, headers=_headers)
+    from src.domains.runtime.storage.upload_guard import apply_upload_security_headers
+    return apply_upload_security_headers(resp, filename)
 
 @router.get("/conversations", operation_id="chat_conversations", summary="List conversations", description="Lists conversations (optionally filtered by repo_key).")
 def list_conversations(repo_key: str = Query(default=""), user: dict = Depends(require_no_session_token)):
@@ -1095,12 +1099,28 @@ def _save_chat_images(image_data: str, conv_id: str) -> list:
         for i, b64 in enumerate(images):
             if not b64:
                 continue
-            raw = b64
-            if raw.startswith("data:"):
-                raw = raw.split(",", 1)[-1]
+            text = b64.strip()
+            raw = text
+            _ct = ""
+            if text.startswith("data:"):
+                meta, sep, body = text[5:].partition(",")
+                if sep:
+                    raw = body
+                    _ct = meta.split(";", 1)[0]
             try:
                 img_bytes = _b64.b64decode(raw)
             except Exception:
+                continue
+            from src.domains.runtime.storage.upload_guard import (
+                BITMAP_EXTS, bitmap_ext_from_magic, validate_upload)
+            _img_ext = bitmap_ext_from_magic(img_bytes)
+            if not _img_ext:
+                log.warning("Chat: image upload rejected (not a bitmap image)")
+                continue
+            try:
+                validate_upload("image" + _img_ext, _ct, img_bytes, BITMAP_EXTS)
+            except Exception as _ve:
+                log.warning(f"Chat: image upload rejected: {_ve}")
                 continue
             try:
                 from PIL import Image as _PILImg

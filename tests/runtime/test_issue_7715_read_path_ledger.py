@@ -192,43 +192,6 @@ def test_migration_adds_shadow_column_immediately_and_rolls_back(tmp_path):
         conn.close()
 
 
-def test_qa_queries_hit_structured_index_and_keep_like_fallback():
-    _clean()
-    old_pass = _seed_qa(result="old pass")
-    new_fail = _seed_qa(result="new fail")
-    for _ in range(3):
-        _seed_qa(pr="8888", result="other PR")
-    _seed_qa(result="legacy row with empty shadow", payload_extra={
-        "_force_empty_pr_shadow": True})
-
-    with db_lock:
-        c = db.cursor()
-        c.execute(
-            "UPDATE events SET pr_number='' WHERE repo_key=? AND result=?",
-            (REPO_KEY, "legacy row with empty shadow"))
-        base = ("FROM events WHERE repo_key=? AND agent_type='qa' "
-                "AND event_type='a2a_event' AND seq>? ")
-        sql = (
-            "SELECT seq " + base + "AND pr_number=? "
-            "UNION ALL "
-            "SELECT seq " + base + "AND COALESCE(pr_number,'')='' AND payload LIKE ? "
-            "ORDER BY seq DESC LIMIT 5")
-        plan = " ".join(str(r[-1]) for r in c.execute(
-            "EXPLAIN QUERY PLAN " + sql,
-            (REPO_KEY, old_pass, PR, REPO_KEY, old_pass, f"%{PR}%")).fetchall())
-    assert pr_mig.INDEX_NAME in plan, plan
-
-    got_after = event_store.find_qa_events_after_seq_by_pr(
-        REPO_KEY, PR, old_pass, limit=5)
-    seqs = [e["seq"] for e in got_after]
-    assert new_fail in seqs and old_pass not in seqs
-    assert "legacy row with empty shadow" in [e["result"] for e in got_after]
-
-    completed = event_store.find_completed_qa_events_by_pr(REPO_KEY, PR, limit=10)
-    assert new_fail in [e["seq"] for e in completed]
-    assert "legacy row with empty shadow" in [e["result"] for e in completed]
-
-
 def test_qa_and_detail_read_paths_do_not_enter_db_lock(monkeypatch):
     _clean()
     seq = _seed_qa(result="read path")
@@ -241,8 +204,6 @@ def test_qa_and_detail_read_paths_do_not_enter_db_lock(monkeypatch):
             return False
 
     monkeypatch.setattr(event_store, "db_lock", _ForbiddenLock())
-    assert event_store.find_qa_events_after_seq_by_pr(
-        REPO_KEY, PR, max(1, seq - 1), limit=5)
     assert event_store.find_completed_qa_events_by_pr(REPO_KEY, PR)
     assert event_store.find_latest_qa_event_by_pr(REPO_KEY, PR)
     assert event_store.find_event_by_seq(REPO_KEY, seq)["seq"] == seq
@@ -261,7 +222,6 @@ def test_concurrent_reader_thread_does_not_regress_writes():
         try:
             while not stop.is_set():
                 event_store.find_completed_qa_events_by_pr(REPO_KEY, PR, limit=20)
-                event_store.find_qa_events_after_seq_by_pr(REPO_KEY, PR, 1, limit=20)
         except Exception as exc:
             errors.append(exc)
 
@@ -276,53 +236,3 @@ def test_concurrent_reader_thread_does_not_regress_writes():
     assert not errors, errors
     rows = event_store.find_completed_qa_events_by_pr(REPO_KEY, PR, limit=50)
     assert len([e for e in rows if (e.get("result") or "").startswith("concurrent-")]) == 10
-
-
-def test_qa_ledger_second_query_executes_zero_schema_sql(monkeypatch):
-    from src.domains.runtime import db_read
-
-    _clean()
-    seq = _seed_qa(result="probe cache warm")
-    sql_seen = []
-
-    class _Cur:
-        def __init__(self, cur):
-            self._c = cur
-
-        def execute(self, sql, params=None):
-            sql_seen.append(sql)
-            if params is None:
-                self._c.execute(sql)
-            else:
-                self._c.execute(sql, params)
-            return self
-
-        def fetchall(self):
-            return self._c.fetchall()
-
-        def fetchone(self):
-            return self._c.fetchone()
-
-        def close(self):
-            self._c.close()
-
-        def __getattr__(self, item):
-            return getattr(self._c, item)
-
-    class _Conn:
-        def __init__(self, conn):
-            self._conn = conn
-
-        def cursor(self):
-            return _Cur(self._conn.cursor())
-
-    real_conn = db_read._thread_reader_conn()
-    monkeypatch.setattr(db_read, "_thread_reader_conn", lambda: _Conn(real_conn))
-    schema_probe.invalidate_schema_cache("test-qa-probe-count")
-
-    event_store.find_qa_events_after_seq_by_pr(REPO_KEY, PR, max(1, seq - 1), limit=5)
-    first_schema = [s for s in sql_seen if "PRAGMA table_info" in s]
-    assert len(first_schema) == 5, first_schema
-    sql_seen.clear()
-    event_store.find_qa_events_after_seq_by_pr(REPO_KEY, PR, max(1, seq - 1), limit=5)
-    assert [s for s in sql_seen if "PRAGMA table_info" in s] == [], sql_seen

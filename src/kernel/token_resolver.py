@@ -22,6 +22,7 @@ from src.kernel.ports import vcs_provider as _vcs_provider
 from src.kernel.ports._base import PortNotBound as _PortNotBound
 from src.kernel.ports.vcs_provider import VCSProviderPort
 from src.kernel.ports.vcs_provider import create_provider_from_repo_key
+from src.kernel.opt_truncate import opt_truncate
 
 CREDENTIAL_STAGE_EMPTY = "empty"
 CREDENTIAL_STAGE_UNDECRYPTABLE = "undecryptable"
@@ -427,8 +428,13 @@ class TokenStrategy:
 
     def __init__(self, provider: VCSProviderPort):
         self.provider = provider
+        self._last_error = ""
+
+    def _note_error(self, detail: str) -> None:
+        self._last_error = opt_truncate(str(detail or ""), "TOKEN_ERROR_DETAIL_LIMIT")
 
     def get_token(self, repo_key: str) -> str:
+        self._last_error = ""
         token = self._fetch(repo_key)
         if token and self._is_expired(repo_key):
             return ""
@@ -471,10 +477,13 @@ class ExplicitRepoBotToken(TokenStrategy):
         return EXPLICIT_REPO_BOT_LEVEL
 
     def _read_row(self, repo_key: str) -> Optional[dict]:
+        self._last_error = ""
         try:
             return _tokens.get_repo_credential_meta(repo_key, "bot")
         except Exception as e:
             log.warning(f"ExplicitRepoBotToken: rc read failed: {e}")
+            self._note_error(
+                f"explicit rc read failed: {type(e).__name__}: {opt_truncate(str(e), 'TOKEN_ERROR_MSG_LIMIT')}")
             return None
 
     def _fetch(self, repo_key: str) -> str:
@@ -665,6 +674,7 @@ class RepoBotToken(TokenStrategy):
         return "repo_bot"
 
     def _fetch(self, repo_key: str) -> str:
+        self._last_error = ""
         repo_key = self._normalize_repo_key(repo_key)
         if not repo_key:
             return ""
@@ -683,6 +693,9 @@ class RepoBotToken(TokenStrategy):
         _rc_schema_missing = bool(_state is not None and not _state.get("ready", True))
         if _rc_schema_missing:
             _warn_rc_schema_missing(_state.get("missing"))
+            self._note_error(
+                "rc schema missing: "
+                + ",".join(str(m) for m in (_state.get("missing") or [])))
         if not _rc_schema_missing:
             try:
                 _rc = _tokens.get_repo_credential_meta(repo_key, "bot")
@@ -699,6 +712,9 @@ class RepoBotToken(TokenStrategy):
             except Exception as _rc_err:
                 _rc_error = True
                 log.warning(f"RepoBotToken: grape_t_repo_credentials read failed: {_rc_err}")
+                self._note_error(
+                    f"repo credential read failed: {type(_rc_err).__name__}: "
+                    f"{opt_truncate(str(_rc_err), 'TOKEN_ERROR_MSG_LIMIT')}")
         if not field:
             if _rc_schema_missing:
                 return "", "rc_schema_missing", ""
@@ -727,6 +743,7 @@ class RepoBotToken(TokenStrategy):
             return "", ("error" if _rc_error else "none"), ""
         except Exception as e:
             log.warning(f"RepoBotToken._fetch: {e}")
+            self._note_error(f"repo bot legacy read failed: {type(e).__name__}: {opt_truncate(str(e), 'TOKEN_ERROR_MSG_LIMIT')}")
             return "", "error", ""
 
     def _is_expired(self, repo_key: str) -> bool:
@@ -776,8 +793,14 @@ class GlobalBotToken(TokenStrategy):
         return "global_bot"
 
     def _fetch(self, repo_key: str) -> str:
+        self._last_error = ""
         # S87/D63：统一 get_global_bot_token_for（meta 派生键 + 存量两平台文件 fallback）
-        token = _tokens.get_global_bot_token_for(self.provider.provider_name)
+        try:
+            token = _tokens.get_global_bot_token_for(self.provider.provider_name)
+        except Exception as e:
+            log.warning(f"GlobalBotToken._fetch: {e}")
+            self._note_error(f"global bot read failed: {type(e).__name__}: {opt_truncate(str(e), 'TOKEN_ERROR_MSG_LIMIT')}")
+            return ""
         if not token:
             self._warn_missing(repo_key)
         return token
@@ -847,6 +870,7 @@ class UserToken(TokenStrategy):
         return "user"
 
     def _fetch(self, repo_key: str) -> str:
+        self._last_error = ""
         host_user_id = self._get_host_user_id(repo_key)
         if str(host_user_id or "") in ("", "0"):
             return ""
@@ -856,9 +880,11 @@ class UserToken(TokenStrategy):
                 return self.provider.fetch_user_token(account["username"], host_user_id)
         except Exception as e:
             log.warning(f"UserToken._fetch: {e}")
+            self._note_error(f"user credential read failed: {type(e).__name__}: {opt_truncate(str(e), 'TOKEN_ERROR_MSG_LIMIT')}")
         return ""
 
     def _fetch_stored(self, repo_key: str) -> str:
+        self._last_error = ""
         host_user_id = self._get_host_user_id(repo_key)
         if str(host_user_id or "") in ("", "0"):
             return ""
@@ -871,6 +897,7 @@ class UserToken(TokenStrategy):
                 return _tokens.decrypt(raw)
         except Exception as e:
             log.warning(f"UserToken._fetch_stored: {e}")
+            self._note_error(f"user stored token read failed: {type(e).__name__}: {opt_truncate(str(e), 'TOKEN_ERROR_MSG_LIMIT')}")
         return ""
 
     def _is_expired(self, repo_key: str) -> bool:
@@ -980,7 +1007,9 @@ class TokenResolver:
         if not repo_key:
             return TokenResult(token="", level="", provider=self.provider, repo_key="")
         head = self._explicit_head()
+        _unavailable = []
         if head is not None:
+            head._last_error = ""
             explicit_token, stage = self._explicit_resolve(repo_key)
             if stage:
                 return TokenResult(token="", level=EXPLICIT_REPO_BOT_LEVEL,
@@ -999,10 +1028,17 @@ class TokenResolver:
                                    provider=self.provider, repo_key=repo_key,
                                    config_level=EXPLICIT_REPO_BOT_LEVEL,
                                    attribution=CREDENTIAL_ATTRIBUTION_RESOLVED)
+        if head is not None and getattr(head, "_last_error", ""):
+            _unavailable.append(head._last_error)
         for strategy in self.strategies:
             if strategy is head:
                 continue
             if strategy.level == "user" and agent_credential_requires_bot(self.provider):
+                if _unavailable:
+                    return TokenResult(
+                        token="", level="", provider=self.provider, repo_key=repo_key,
+                        attribution=CREDENTIAL_ATTRIBUTION_UNAVAILABLE,
+                        attribution_detail=opt_truncate("; ".join(_unavailable), "TOKEN_ATTRIBUTION_DETAIL_LIMIT"))
                 return TokenResult(token="", level="", provider=self.provider,
                                    repo_key=repo_key, config_level="global_bot",
                                    stage="bot_permission_required",
@@ -1024,6 +1060,12 @@ class TokenResolver:
                     _audit_identity_event(repo_key, getattr(self.provider, "provider_name", ""),
                                           strategy.level, AGENT_IDENTITY_BOT)
                 return _res
+            if getattr(strategy, "_last_error", ""):
+                _unavailable.append(strategy._last_error)
+        if _unavailable:
+            return TokenResult(token="", level="", provider=self.provider, repo_key=repo_key,
+                               attribution=CREDENTIAL_ATTRIBUTION_UNAVAILABLE,
+                               attribution_detail=opt_truncate("; ".join(_unavailable), "TOKEN_ATTRIBUTION_DETAIL_LIMIT"))
         # 链跑完仍为空 = 确实没有可用凭据（这是「已完成归因」的结论，不是猜测）
         return TokenResult(token="", level="", provider=self.provider, repo_key=repo_key,
                            attribution=CREDENTIAL_ATTRIBUTION_NONE)

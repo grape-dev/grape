@@ -74,7 +74,7 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
         resp = client.post("/api/a2a", json=self._body())
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data.get("skipped") != "qa_verdict_head_aligned", data
+        assert data.get("skipped") != "qa_verdict_duplicate", data
         assert data["seq"] > 0, data
         assert data["conflict_reason"] == "qa_verdict_mustfix_unresolved", data
         assert data["mustfix_unresolved"] == 2, data
@@ -89,20 +89,17 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
         assert payload["_qa_verdict_seq"] == qa_seq
         assert payload["_qa_verdict"] == "pass_with_mustfix"
 
-    def test_clean_pass_same_head_still_blocks(self, monkeypatch):
+    def test_clean_pass_same_head_dispatches(self, monkeypatch):
         client = self._setup()
         self._patch_live_head(monkeypatch)
-        qa_seq = self._seed_qa(CLEAN_PASS_TEXT)
+        self._seed_qa(CLEAN_PASS_TEXT)
 
         resp = client.post("/api/a2a", json=self._body())
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data["skipped"] == "qa_verdict_head_aligned", data
-        assert data["reason"] == f"qa_verdict_head_aligned:{qa_seq}", data
-        assert data["seq"] == 0, data
-        assert data["conflict_reason"] == "qa_verdict_head_aligned", data
-        assert data["suggestion"], data
-        assert self._coding_events() == [], self._coding_events()
+        assert data.get("skipped") != "qa_verdict_duplicate", data
+        assert data["seq"] > 0, data
+        assert len(self._coding_events()) == 1
 
     def test_same_round_mustfix_dispatch_is_deduped(self, monkeypatch):
         client = self._setup()

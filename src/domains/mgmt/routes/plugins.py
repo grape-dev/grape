@@ -869,11 +869,10 @@ def _read_package_plugin_json(zip_bytes: bytes) -> str:
         return ""
 
 
-def _extract_plugin_package(content: bytes, filename: str) -> tuple:
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "message": f"插件包不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB"})
+def _extract_plugin_package(content: bytes, filename: str, content_type: str = "") -> tuple:
+    from src.domains.runtime.storage.upload_guard import validate_upload
+    validate_upload(filename, content_type, content, {".zip"},
+                    max_size=MAX_UPLOAD_BYTES, label="插件包")
     tmp_dir = tempfile.mkdtemp()
     try:
         zip_path = os.path.join(tmp_dir, "upload.zip")
@@ -1008,7 +1007,8 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
     tmp_dir = ""
     try:
         (tmp_dir, plugin_dir, manifest_text, manifest,
-         manifest_derived) = _extract_plugin_package(content, file.filename)
+         manifest_derived) = _extract_plugin_package(
+            content, file.filename, file.content_type)
         plugin_name = os.path.basename(plugin_dir)
 
         file_names = []
@@ -1145,7 +1145,8 @@ async def validate_plugin_consistency(file: UploadFile = File(...),
     tmp_dir = ""
     try:
         (tmp_dir, plugin_dir, _manifest_text, manifest,
-         manifest_derived) = _extract_plugin_package(content, file.filename)
+         manifest_derived) = _extract_plugin_package(
+            content, file.filename, file.content_type)
 
         consistency = await _evaluate_source_gate(scope, source_repo, source_ref,
                                                  plugin_dir, manifest,

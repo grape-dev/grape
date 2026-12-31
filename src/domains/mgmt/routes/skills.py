@@ -1737,8 +1737,9 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
     tags_json = encode_tags(tag_items, limit=SKILL_MAX_TAGS)
 
     content = await file.read()
-    if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "Skill 文件不能超过 10MB"})
+    from src.domains.runtime.storage.upload_guard import validate_upload
+    validate_upload(file.filename or "", file.content_type, content, {".zip"},
+                    max_size=10 * 1024 * 1024, label="Skill 文件")
 
     tmp_dir = tempfile.mkdtemp()
     try:
@@ -2068,8 +2069,9 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
 
     # 5. ZIP 校验（复用 upload 链：大小/炸弹/结构/SKILL.md）
     content = await file.read()
-    if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "Skill 文件不能超过 10MB"})
+    from src.domains.runtime.storage.upload_guard import validate_upload
+    validate_upload(file.filename or "", file.content_type, content, {".zip"},
+                    max_size=10 * 1024 * 1024, label="Skill 文件")
 
     tmp_dir = tempfile.mkdtemp()
     try:

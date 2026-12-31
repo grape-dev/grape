@@ -69,7 +69,14 @@ def install_spa_routes(app: FastAPI) -> None:
     _COMMUNITY_UPLOAD_DIR = os.path.join(_api_dir, "data", "community_uploads")
     os.makedirs(_COMMUNITY_UPLOAD_DIR, exist_ok=True)
     if "community_uploads" not in _mounted:
-        app.mount("/static/community_uploads", StaticFiles(directory=_COMMUNITY_UPLOAD_DIR), name="community_uploads")
+        from src.api.server_common import SafeUploadStaticFiles
+        app.mount("/static/community_uploads", SafeUploadStaticFiles(directory=_COMMUNITY_UPLOAD_DIR), name="community_uploads")
+
+    _UPLOADS_DIR = os.path.join(_api_dir, "frontend", "shell", "uploads")
+    os.makedirs(_UPLOADS_DIR, exist_ok=True)
+    if "uploads_static" not in _mounted:
+        from src.api.server_common import SafeUploadStaticFiles
+        app.mount("/static/uploads", SafeUploadStaticFiles(directory=_UPLOADS_DIR), name="uploads_static")
 
     from src.api.frontend_assets import (
         resolve_frontend_static_dirs,
@@ -84,7 +91,8 @@ def install_spa_routes(app: FastAPI) -> None:
         app.mount("/static/js", StaticFiles(directory=STATIC_JS_DIR), name="static_js")
 
     if "static" not in _mounted:
-        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+        from src.api.server_common import ProtectedFrontendStaticFiles
+        app.mount("/static", ProtectedFrontendStaticFiles(directory=STATIC_DIR), name="static")
 
     _VUE_DIST_DIR = vue_dist_dir(_api_dir)
     if not os.path.isdir(_VUE_DIST_DIR):

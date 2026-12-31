@@ -8,7 +8,7 @@ from src.kernel.session_manager import db, db_lock
 
 router = APIRouter(prefix='/api/community', tags=['community'])
 
-_UPLOAD_DIR = os.path.join(os.path.dirname(__file__), '..', '..', '..', '..', 'api', 'data', 'community_uploads')
+_UPLOAD_DIR = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'api', 'data', 'community_uploads')
 _ALLOWED_IMAGE = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
 _ALLOWED_MD = {'.md', '.markdown'}
 _MAX_IMG_SIZE = 5 * 1024 * 1024
@@ -229,12 +229,10 @@ def add_comment(pid: int, body: CreateCommentBody, user: dict = Depends(get_curr
 @router.post('/upload/image')
 @audited
 async def upload_image(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    ext = os.path.splitext(file.filename or '')[1].lower()
-    if ext not in _ALLOWED_IMAGE:
-        raise HTTPException(400, detail=f"Only {', '.join(_ALLOWED_IMAGE)} files allowed")
+    from src.domains.runtime.storage.upload_guard import validate_upload
     content = await file.read()
-    if len(content) > _MAX_IMG_SIZE:
-        raise HTTPException(400, detail="Image too large (max 5MB)")
+    ext = validate_upload(file.filename or '', file.content_type, content,
+                          _ALLOWED_IMAGE, max_size=_MAX_IMG_SIZE, label="图片")
     os.makedirs(_UPLOAD_DIR, exist_ok=True)
     filename = f"{uuid.uuid4().hex}{ext}"
     filepath = os.path.join(_UPLOAD_DIR, filename)
@@ -248,12 +246,10 @@ async def upload_image(file: UploadFile = File(...), user: dict = Depends(get_cu
 @router.post('/upload/md')
 @audited
 async def upload_md(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    ext = os.path.splitext(file.filename or '')[1].lower()
-    if ext not in _ALLOWED_MD:
-        raise HTTPException(400, detail="Only .md files allowed")
+    from src.domains.runtime.storage.upload_guard import validate_upload
     content = await file.read()
-    if len(content) > _MAX_MD_SIZE:
-        raise HTTPException(400, detail="Markdown file too large (max 2MB)")
+    validate_upload(file.filename or '', file.content_type, content,
+                    _ALLOWED_MD, max_size=_MAX_MD_SIZE, label="Markdown 文件")
     try:
         text = content.decode('utf-8')
     except UnicodeDecodeError:

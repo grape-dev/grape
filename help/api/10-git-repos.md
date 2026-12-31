@@ -367,6 +367,9 @@ git log origin/<branch> --oneline -30
   兼容期取旧行为用 `--shape array`（顶层数组全量，`jq '.[]'` 直接可用）。
   上游返回非数组形态（错误包络/契约漂移）→ **502** 显式报错，不静默降级为空评论列表。
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
+  > Issue 评论创建 Body 可选 `comment_source`：默认空按既有口径入代发回声台账；传
+  > `external_review` 仅对以用户级身份写入的评论生效，表示外部评审输入，不作为平台自回帖
+  > 回声抑制，评论区事件正常送达审核点 owner；bot 身份写入仍记账并在服务端日志留痕。
   > **Issue #6086**：VCS 侧缺号时默认返回 404 + `error_code=VCS_ISSUE_MISSING`；
   > Body 传 `allow_platform_fallback:true` 则把评论降级写入平台事件流，返回
   > `{degraded:true, storage:"platform_event", vcs_missing:true, platform_event_seq}`（不伪造 VCS 写入成功）；

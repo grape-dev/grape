@@ -3347,6 +3347,27 @@ def _read_review_point_references(repo_key: str, issue_number) -> str:
         return ""
 
 
+_REVIEW_POINT_OWNER_AGENTS = frozenset(("vod", "issue", "coding", "qa", "sre"))
+
+
+def _in_place_pending_review_owner(repo_key: str, issue_number) -> str:
+    if not repo_key or not _native_issue_number(issue_number):
+        return ""
+    try:
+        from src.api.session_store import get_issue_stage_read, get_issue_status
+        if str(get_issue_status(repo_key, issue_number) or "").strip().lower() != "pending_review":
+            return ""
+        _stage, _read_failed = get_issue_stage_read(repo_key, issue_number)
+        if _read_failed or not _stage:
+            return ""
+        _owner = str(_stage.get("owner_agent") or "").strip().lower()
+        return _owner if _owner in _REVIEW_POINT_OWNER_AGENTS else ""
+    except Exception as e:
+        log.warning(f"Pipeline env: read pending_review owner failed "
+                    f"(repo={repo_key}, issue=#{issue_number}): {e}")
+        return ""
+
+
 # Issue #5468：PR 订阅伪 issue_id（`#pr_<PR号>_<scene_id>`）反向解析 PR 号。
 _PR_SUB_ISSUE_ID_NUM_RE = re.compile(r"^pr_(\d+)(?:_|$)")
 
@@ -3457,6 +3478,26 @@ def _mark_pr_issue_unlinked(env_extra: dict, reason: str = "") -> None:
     env_extra["ISSUE_LINKED"] = "0"
     env_extra["ISSUE_LINK_MISSING_REASON"] = reason or "missing_related_issue"
     env_extra.pop("GRAPE_ISSUE_ID", None)
+
+
+def _inject_article_target_branch_from(env_extra, evt=None, override=None):
+    try:
+        from src.kernel.sha_snapshot import (
+            TARGET_BASE_REF_ENV, inject_article_target_branch_env,
+        )
+        if override is not None:
+            _target_ref = str(override or "").strip()
+        else:
+            _target_ref = str(env_extra.get(TARGET_BASE_REF_ENV) or "").strip()
+            if not _target_ref and evt is not None:
+                _evt_ext = evt.get("_env_extra") if isinstance(evt, dict) else None
+                if isinstance(_evt_ext, dict):
+                    _target_ref = str(_evt_ext.get(TARGET_BASE_REF_ENV) or "").strip()
+        if _target_ref:
+            env_extra.setdefault(TARGET_BASE_REF_ENV, _target_ref)
+            inject_article_target_branch_env(env_extra, _target_ref)
+    except Exception as _article_e:
+        log.debug(f"Pipeline env: article target branch inject failed: {_article_e}")
 
 
 def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
@@ -3698,8 +3739,8 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
         # 以快照为基准，不再拿实时 tip 判定。payload/evt._env_extra 已有值时不覆盖。
         try:
             from src.kernel.sha_snapshot import (
-                EMPTY_REPO_ENV, EMPTY_REPO_FIELD, empty_repo_env_enabled,
-                non_ff_basis, target_base_ref_from_payload,
+                EMPTY_REPO_ENV, EMPTY_REPO_FIELD, TARGET_BASE_REF_ENV,
+                empty_repo_env_enabled, non_ff_basis, target_base_ref_from_payload,
             )
             _base_sha = (non_ff_basis(_payload)
                          or non_ff_basis(evt.get("_env_extra") or {}))
@@ -3713,13 +3754,14 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
             elif _empty_flag:
                 env_extra[EMPTY_REPO_ENV] = "1"
             if _base_ref:
-                env_extra.setdefault("GRAPE_TARGET_BASE_REF", _base_ref)
+                env_extra.setdefault(TARGET_BASE_REF_ENV, _base_ref)
         except Exception as _base_e:  # noqa: BLE001 - 快照缺失不阻断 env 组装
             log.debug(f"Pipeline env: target base sha resolve failed: {_base_e}")
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
         env_extra["PR_NUMBER_PARSE_FAILED"] = "1"
+    _inject_article_target_branch_from(env_extra, evt)
 
 
 def _validate_dispatch_env_contract(env_extra: dict, evt: dict, repo_key: str,
@@ -3781,6 +3823,7 @@ def _set_work_branch_env(env_extra: dict, work_branch: str, *, source: str = "",
     env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
     env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
     env_extra.pop(WORK_BRANCH_NOT_APPLICABLE_ENV, None)
+    _inject_article_target_branch_from(env_extra)
 
 
 def _pr_pseudo_baseline_ref(evt) -> tuple[str, str]:
@@ -3942,6 +3985,7 @@ def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
     coding 生效，避免给 QA/审查任务增加无关告警。
     """
     if str(agent_type or "").strip().lower() != "coding":
+        _inject_article_target_branch_from(env_extra, evt)
         return
     from src.kernel.baseline_resolution import (
         ANNOTATION_CONFLICT_FIELD, ANNOTATION_PRIORITY_FIELD, ANNOTATION_REASON_FIELD,
@@ -4008,8 +4052,9 @@ def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
     if _resolved_ref:
         # 收敛到唯一确定性基线；基线有值后缺失/故障标记不再成立，必须同步清掉。
         _set_work_branch_env(env_extra, _resolved_ref)
-    if _resolved_ref and not _target_ref:
-        env_extra["GRAPE_TARGET_BASE_REF"] = _resolved_ref
+    _resolved_target_ref = (str(env_extra.get("GRAPE_TARGET_BASE_REF") or "").strip()
+                            or _resolved_ref or _target_ref)
+    _inject_article_target_branch_from(env_extra, override=_resolved_target_ref)
     _reason = _resolution.get(ANNOTATION_REASON_FIELD)
     if _reason in ("baseline_conflict", "baseline_undeclared"):
         log.warning(
@@ -4870,7 +4915,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     # 评论应回给「设审核点/当前 stage owner」的 agent（如 QA 设待审核则由 QA 收口 review-pass/reject）
     if stage == "pending_review":
         _owner = (st.get("owner_agent") or "")
-        _review_owner_agents = ("vod", "issue", "coding", "qa", "sre")
+        _review_owner_agents = _REVIEW_POINT_OWNER_AGENTS
         if event_type == "note_hook_pr":
             # 人工验收点的 PR 评论回给 review point owner；owner 未设置时缺省 qa。
             # 哨兵 owner（issue_closed / pipeline / bot_takeover 等非 agent 值）保持不分发，
@@ -6542,10 +6587,16 @@ def _stage_admit_2(TokenResolver=None, _allow_through=None, _body=None, _body_io
                     # 已在更早的 2.0 自循环检测被拦，不会走到此豁免。
                     log.info(f"Pipeline: outbound ledger hit but resume supersedes "
                              f"(user clarification reply consumed for issue={_pre_issue_id}), allow through")
+                elif (event_type == "issue_comment" and not _is_bot_actor
+                      and _in_place_pending_review_owner(repo_key, _pre_issue_id)):
+                    log.info(f"Pipeline: outbound ledger hit but pending_review owner allows external "
+                             f"review comment (issue={_pre_issue_id}, id={_cid}), allow through")
                 else:
                     log.info(f"Pipeline skip: outbound ledger hit (id={_cid}, repo={repo_key}, event={event_type})")
                     from src.domains.runtime.event_store import append_skipped_event
-                    append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id)
+                    append_skipped_event(repo_key, event_type, "outbound_ledger_hit",
+                                         detail=f"comment_id={_cid}",
+                                         issue_id=_pre_issue_id)
                     return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger check failed (allow-through): {e}")
@@ -6560,7 +6611,9 @@ def _stage_admit_2(TokenResolver=None, _allow_through=None, _body=None, _body_io
                 else:
                     log.info(f"Pipeline skip: system auto-comment marker detected, event={event_type}")
                     from src.domains.runtime.event_store import append_skipped_event
-                    append_skipped_event(repo_key, event_type, "system_auto_comment", issue_id=_pre_issue_id)
+                    append_skipped_event(repo_key, event_type, "system_auto_comment",
+                                         detail=f"comment_id={_cid or ''}",
+                                         issue_id=_pre_issue_id)
                     return _PIPELINE_STOP, _pipeline_snap(locals())
         except Exception as e:
             log.warning(f"Pipeline: auto-comment marker check failed: {e}")

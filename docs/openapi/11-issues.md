@@ -217,9 +217,11 @@ Issue 对象字段：
 > 严禁把 `number` 或 GitCode 侧 `id` 传入 `--issue_id`（否则 404/403）。无 issue 卡片行（过渡期兜底）时
 > `issue_id` 为 null，此时用 `$GRAPE_ISSUE_ID`。
 
-> **`skipped_events`（Issue #7466）**：Issue 详情透出与指令留痕相关的 `event_skipped` 记录
-> （reason 含 `user_confirm_done`、`user_cancel`、`user_resume` 等），每项为
-> `{reason, event_type, detail, created_at}`，按时间升序；无记录时为 `[]`。
+> **`skipped_events`（Issue #7466 / #8000）**：Issue 详情透出 `event_skipped` 记录
+> （reason 含 `user_confirm_done`、`user_cancel`、`user_resume`、`outbound_ledger_hit`、
+> `system_auto_comment`、`duplicate_comment_delivery` 等），每项为
+> `{reason, event_type, detail, comment_id, created_at}`；`comment_id` 从 detail 解析，
+> 可按评论 ID 定位被跳过的评论及原因；无记录时为 `[]`。
 
 > **顶层 `state` / `labels`（Issue #4092）**：出参与 `git-repo issues get` 同数据源、同口径原值
 > （不做二次归一）——单次 `issues detail` 即可复核 Issue 状态与标签，不必再补 1-2 次

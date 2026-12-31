@@ -11461,9 +11461,17 @@ def _fail_task_termination_redispatch(state):
     if state.task:
         try:
             from src.domains.runtime.engine import termination_redispatch as _trd
+            _term_errors = list(state.task_errors or [])
+            try:
+                _persisted_errors = _task_errors_json(state.task_id) or []
+                for _pe in _persisted_errors:
+                    if _pe not in _term_errors:
+                        _term_errors.append(_pe)
+            except Exception as _pe:
+                log.debug(f"fail_task: persisted errors lookup skipped {state.task_id}: {_pe}")
             state.term_rd = _trd.handle_task_failure(
                 state.task_id, state.task, exit_code=state.exit_code,
-                task_errors=state.task_errors, result_text=state.result_show)
+                task_errors=_term_errors, result_text=state.result_show)
             if state.term_rd and state.term_rd.get("action") in (
                     _trd.ACTION_REQUEUED, _trd.ACTION_ALREADY):
                 log.info(f"Task {state.task_id}: termination redispatch "
@@ -11811,10 +11819,17 @@ def _fail_task_archive_and_summary(state):
                 })
             # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
+            _frame_errors = list(state.task_errors or [])
+            try:
+                for _pe in (_task_errors_json(state.task_id) or []):
+                    if _pe not in _frame_errors:
+                        _frame_errors.append(_pe)
+            except Exception as _pe_e:
+                log.debug(f"fail_task: persisted frame errors skipped {state.task_id}: {_pe_e}")
             _fail_info = failure_info_for_exit(_fail_evidence or None,
                                                _fail_full, state.exit_code,
                                                error_class=state.fail_error_class,
-                                               error_frames=state.task_errors)
+                                               error_frames=_frame_errors)
             try:
                 from src.domains.runtime.engine.transient_retry import attach_retry_context
                 attach_retry_context(_fail_info, _retry_rec)

@@ -63,15 +63,14 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
             c = db.cursor()
             c.execute(
                 "SELECT seq, payload, result FROM events WHERE repo_key=? "
-                "AND agent_type=? ORDER BY seq DESC LIMIT 1", (REPO_KEY, agent))
+                "AND agent_type=? AND event_type='a2a_event' "
+                "ORDER BY seq DESC LIMIT 1", (REPO_KEY, agent))
             return c.fetchone()
 
-    def test_pass_on_same_head_blocks_coding_dispatch(self, monkeypatch):
+    def test_pass_on_same_head_dispatches_coding(self, monkeypatch):
         client = self._setup()
         self._patch_live_head(monkeypatch)
-        self._seed_qa("上轮 2 条 Required 未修复", context="首轮 Required-1/2 清单")
-        self._seed_coding(f"已按审查意见完成修改（commit {HEAD_SHORT}，PR head 已更新）")
-        pass_seq = self._seed_qa(
+        self._seed_qa(
             "PR #564 复审通过：上一轮 Required-1/2 与 Optional-1/2 已全部修复，"
             "无新增阻塞；Nit-1 保留另起 Issue；等待用户确认合入",
             context=f"PR #{PR} 已验证，commit {HEAD_SHORT}", persist_head=False)
@@ -80,13 +79,9 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
             context="首轮 Required-1/2 清单（旧摘要）"))
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data["skipped"] == "qa_verdict_head_aligned", data
-        assert data["reason"] == f"qa_verdict_head_aligned:{pass_seq}", data
-        assert data["seq"] == 0
-        coding_seqs = [r[0] for r in self._events_for("coding")]
-        assert len(coding_seqs) == 1, coding_seqs
-        skips = self._skips_for()
-        assert any(r[0] == f"qa_verdict_head_aligned:{pass_seq}" for r in skips), skips
+        assert data.get("skipped") != "qa_verdict_duplicate", data
+        assert data["seq"] > 0, data
+        assert len(self._events_for("coding")) == 1
 
     def test_fresh_context_carries_latest_verdict_and_head(self, monkeypatch):
         client = self._setup()
@@ -127,6 +122,80 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         coding_seqs = [r[0] for r in self._events_for("coding")]
         assert coding_seqs == [existing_seq], coding_seqs
 
+    def test_duplicate_message_and_error_are_readable(self, monkeypatch):
+        client = self._setup()
+        self._patch_live_head(monkeypatch)
+        fail_seq = self._seed_qa("有 1 条 Critical 未处理")
+        self._seed_coding(
+            "同一轮 verdict 已派发的修复说明", qa_verdict_seq=fail_seq,
+            qa_verdict="fail")
+
+        resp = client.post("/api/a2a", json=self._body(context="重复触发的旧摘要"))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["skipped"] == "qa_verdict_duplicate", data
+        message = str(data.get("message") or "")
+        error = str(data.get("error") or "")
+        assert message and message != data["reason"], data
+        assert error and error != data["skipped"], data
+        assert "force=true" in error, data
+
+    def test_duplicate_response_carries_wait_existing_suggestion(self, monkeypatch):
+        client = self._setup()
+        self._patch_live_head(monkeypatch)
+        fail_seq = self._seed_qa("有 1 条 Critical 未处理")
+        existing = self._seed_coding(
+            "同一轮 verdict 已派发的修复说明", qa_verdict_seq=fail_seq,
+            qa_verdict="fail")
+
+        resp = client.post("/api/a2a", json=self._body(context="重复交办"))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["skipped"] == "qa_verdict_duplicate", data
+        assert data["conflict_reason"] == "qa_verdict_duplicate", data
+        assert data["suggestion"], data
+        assert any(
+            item["action"] == "wait_existing"
+            and item["params"].get("existing_seq") == existing
+            for item in data["suggestion"]), data["suggestion"]
+
+    def test_force_true_bypass_writes_gate_audit(self, monkeypatch):
+        client = self._setup()
+        self._patch_live_head(monkeypatch)
+        fail_seq = self._seed_qa("有 1 条 Critical 未处理")
+        existing = self._seed_coding(
+            "同一轮 verdict 已派发的修复说明", qa_verdict_seq=fail_seq,
+            qa_verdict="fail")
+
+        calls = []
+        import src.domains.mgmt.public as mgmt_public
+
+        def _fake_audit(event_type, user_id=0, operator_id=0, ip="", detail=None):
+            calls.append((event_type, detail or {}))
+
+        monkeypatch.setattr(mgmt_public, "log_audit", _fake_audit)
+
+        resp = client.post("/api/a2a", json=self._body(
+            context="人工确认重复派发", force=True))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["seq"] > 0, data
+        coding_seqs = [r[0] for r in self._events_for("coding")]
+        assert existing in coding_seqs and len(coding_seqs) == 2, coding_seqs
+
+        bypass = [c for c in calls if c[0] == "a2a_qa_verdict_force_bypass"]
+        assert len(bypass) == 1, calls
+        detail = bypass[0][1]
+        assert detail["pr_number"] == PR, detail
+        assert detail["verdict_head_sha"] == HEAD, detail
+        assert detail["live_head_sha"] == HEAD, detail
+        assert detail["action"] == "dedupe", detail
+
+    def test_force_bypass_event_type_is_registered(self):
+        from src.domains.mgmt.auth.audit import EVENT_TYPES
+
+        assert "a2a_qa_verdict_force_bypass" in EVENT_TYPES
+
     def test_unparseable_verdict_fail_open_dispatches(self, monkeypatch):
         client = self._setup()
         self._patch_live_head(monkeypatch)
@@ -135,8 +204,7 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         resp = client.post("/api/a2a", json=self._body(context="按原逻辑派发"))
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data.get("skipped") not in (
-            "qa_verdict_head_aligned", "qa_verdict_duplicate"), data
+        assert data.get("skipped") != "qa_verdict_duplicate", data
         assert data["seq"] > 0
         assert len(self._events_for("coding")) == 1
 
@@ -148,8 +216,7 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         resp = client.post("/api/a2a", json=self._body(context="head 已变化后重派"))
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data.get("skipped") not in (
-            "qa_verdict_head_aligned", "qa_verdict_duplicate"), data
+        assert data.get("skipped") != "qa_verdict_duplicate", data
         assert data["seq"] > 0
     def test_qa_dispatch_persists_reviewed_head_sha(self, monkeypatch):
         client = self._setup()
@@ -164,7 +231,7 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         payload = json.loads(row[1])
         assert payload["_review_head_sha"] == HEAD
 
-    def test_nested_pr_payload_event_blocks_aligned_pass(self, monkeypatch):
+    def test_nested_pr_payload_event_allows_aligned_pass(self, monkeypatch):
         client = self._setup()
         self._patch_live_head(monkeypatch)
         append_event(
@@ -179,8 +246,8 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         resp = client.post("/api/a2a", json=self._body(context="旧 Required 清单"))
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data.get("skipped") == "qa_verdict_head_aligned", data
-        assert data["seq"] == 0
+        assert data.get("skipped") != "qa_verdict_duplicate", data
+        assert data["seq"] > 0
 
     def test_head_mismatch_does_not_persist_verdict_key(self, monkeypatch):
         client = self._setup()

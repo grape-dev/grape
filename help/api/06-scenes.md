@@ -197,7 +197,7 @@
 
 请求头：`multipart/form-data`，字段 `file`
 
-> 格式 jpg/png/webp/gif/svg，大小 ≤ 2MB；产生临时文件（自定义有效期）。
+> 格式 jpg/png/webp/gif，大小 ≤ 2MB；扩展名/Content-Type/文件头魔数三重校验；产生临时文件（自定义有效期）。
 
 | 出参 | `{file_id, icon, obs_icon_key}` |
 | 返回 | 200；400 格式/大小超限 |
