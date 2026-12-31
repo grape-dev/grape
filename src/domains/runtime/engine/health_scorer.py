@@ -630,6 +630,7 @@ def _heartbeat_state(runtime_id: int) -> dict:
     from src.domains.runtime.engine.health import (
         PROBE_FAILURE_STATUSES,
         heartbeat_failure_reason,
+        is_upgrading_status,
     )
     try:
         with _lock():
@@ -694,6 +695,8 @@ def _heartbeat_state(runtime_id: int) -> dict:
                 if transient:
                     return _degraded("probe_transient")
                 return {"alive": False, "state": "offline", "reason": "probe_failed"}
+            if is_upgrading_status(status):
+                return {"alive": True, "state": "upgrading", "reason": "upgrading"}
             return {"alive": True, "state": "online", "reason": ""}
 
         _hb_reason = heartbeat_failure_reason(status, last_seen_at)
@@ -709,6 +712,8 @@ def _heartbeat_state(runtime_id: int) -> dict:
             if transient:
                 return _degraded("probe_transient")
             return {"alive": False, "state": "offline", "reason": "probe_failed"}
+        if is_upgrading_status(status):
+            return {"alive": True, "state": "upgrading", "reason": "upgrading"}
         return {"alive": True, "state": "online", "reason": ""}
     except Exception as e:
         log.warning(f"health_scorer: fetch_heartbeat failed for runtime={runtime_id}: {e}")
@@ -1234,6 +1239,8 @@ def _compute_and_persist_impl(runtime_id: int) -> dict:
     data.update(_derive_health_flag(data))
     data["health_degraded"] = _hb_state.get("state") == "degraded"
     data["health_degrade_reason"] = _hb_state.get("reason", "") if data["health_degraded"] else ""
+    data["health_state"] = _hb_state.get("state", "")
+    data["health_upgrading"] = data["health_state"] == "upgrading"
     data.update(_session_fields(runtime_id))
     _log_health_transition(runtime_id, data)
     _plat = int(stats.get("failed_platform") or 0)

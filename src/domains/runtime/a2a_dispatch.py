@@ -6,6 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 from src.kernel.agent_roles import DEPLOY_TARGET, ENTRY_ROLE, role_to_legacy, to_role
 from src.kernel.config import log
+from src.kernel.opt_truncate import opt_truncate
+from src.kernel.delivery_mode import (
+    DELIVERY_MODE_FIELD, DELIVERY_MODE_SOURCE_FIELD,
+)
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.db_registry import db_lock_held
 from src.kernel.qa_delta_metrics import observe_dispatch as _observe_qa_delta_dispatch
@@ -2560,6 +2564,7 @@ class A2ADispatchDeps:
         "_cross_pipeline_handoff",
         "_duplicate_a2a_original_refs",
         "_duplicate_a2a_skip_response",
+        "_audit_duplicate_a2a_skip",
         "_enqueue_a2a_queued",
         "_force_round_idempotency_key",
         "_handoff_result_of",
@@ -2665,7 +2670,7 @@ def _a2a_sre_subscribed(_runtime_db, repo_key):
     return (row[0] or "") if row else None
 
 
-async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALREADY_TAKEN_OVER=None, A2A_ISSUE_CLOSED=None, A2A_ISSUE_STATUS_DRIFT=None, A2A_ISSUE_SYNC_ALREADY_HANDED_OFF=None, A2A_TARGET_LOOKUP_FAILED=None, A2A_TARGET_NOT_MANAGED=None, A2A_TASK_CANCELLED=None, A2A_TASK_FAILED=None, DISPATCHABLE_AGENTS=None, HANDOFF_RESULT_FAILED=None, HANDOFF_RESULT_PENDING_REVIEW=None, HANDOFF_RESULT_REJECTED=None, HTTPException=None, JSONResponse=None, REASON_NOT_IN_SCENE=None, _A2A_REPLAYABLE_STATUSES=None, _A2A_REPO_VERDICT_CODES=None, _A2A_SKIP_REASON_CODES=None, _A2A_TERMINAL_STATUSES=None, _CROSS_PIPELINE_HANDOFF_EXAMPLE=None, _CROSS_PIPELINE_SKIP_CONTRACT=None, _DEPLOY_TARGET_AGENTS=None, _PIPELINE_HANDOFF_PATH=None, _REJECT_FORWARD_SKIP=None, _a2a_attach_compensation_notice=None, _a2a_close_skip_enum=None, _a2a_closed_issue_pending_review=None, _a2a_compensation_intent=None, _a2a_context_key=None, _a2a_event_store_failed_response=None, _a2a_guard_skip_response=None, _a2a_http_error=None, _a2a_idempotent_hit_response=None, _a2a_issue_cancelled=None, _a2a_issue_has_merged_pr=None, _a2a_issue_vcs_check=None, _a2a_lifecycle_hint=None, _a2a_manual_compensation=None, _a2a_pr_number=None, _a2a_qa_review_skip_response=None, _a2a_qa_verdict_skip_response=None, _a2a_register_repo=None, _a2a_repo_fallback_check=None, _a2a_resolve_replay_successor=None, _a2a_skip_binding_mismatch=None, _a2a_skip_reason=None, _a2a_skip_response=None, _a2a_source_event_seq=None, _a2a_stamp_degraded=None, _a2a_supersede_old_event=None, _a2a_target_failure=None, _a2a_target_repo_skip_response=None, _active_a2a_event_seqs=None, _advance_a2a_issue_stage=None, _attach_skipped_nodes=None, _augment_a2a_dispatch_response=None, _authorize_a2a=None, _build_handoff_endpoint_hint=None, _cancel_superseded_queued_a2a=None, _collect_node_terminal_states=None, _compute_skipped_nodes=None, _copy_redispatch_markers=None, _cross_pipeline_handoff=None, _duplicate_a2a_skip_response=None, _enqueue_a2a_queued=None, _force_round_idempotency_key=None, _handoff_result_of=None, _has_active_a2a_event=None, _is_deploy_class=None, _is_legal_forward_skip=None, _is_valid_issue_number=None, _issue_exists_in_db=None, _issue_repo_mismatch=None, _node_id=None, _notify_skipped_nodes=None, _qa_verdict_dispatch_markers=None, _queued_a2a_response=None, _repo_key_to_repository=None, _resolve_a2a_current_stage=None, _resolve_a2a_repo_scope=None, _resolve_cross_repo_issue_number=None, _runtime_db=None, _scene_node_check=None, is_jwt_or_api_key=None, json=None, log=None, native_issue_number=None, os=None, qa_review_gate_markers=None, resolve_actor_account=None, run_a2a_dispatch=None, **_extra):
+async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALREADY_TAKEN_OVER=None, A2A_ISSUE_CLOSED=None, A2A_ISSUE_STATUS_DRIFT=None, A2A_ISSUE_SYNC_ALREADY_HANDED_OFF=None, A2A_TARGET_LOOKUP_FAILED=None, A2A_TARGET_NOT_MANAGED=None, A2A_TASK_CANCELLED=None, A2A_TASK_FAILED=None, DISPATCHABLE_AGENTS=None, HANDOFF_RESULT_FAILED=None, HANDOFF_RESULT_PENDING_REVIEW=None, HANDOFF_RESULT_REJECTED=None, HTTPException=None, JSONResponse=None, REASON_NOT_IN_SCENE=None, _A2A_REPLAYABLE_STATUSES=None, _A2A_REPO_VERDICT_CODES=None, _A2A_SKIP_REASON_CODES=None, _A2A_TERMINAL_STATUSES=None, _CROSS_PIPELINE_HANDOFF_EXAMPLE=None, _CROSS_PIPELINE_SKIP_CONTRACT=None, _DEPLOY_TARGET_AGENTS=None, _PIPELINE_HANDOFF_PATH=None, _REJECT_FORWARD_SKIP=None, _a2a_attach_compensation_notice=None, _a2a_close_skip_enum=None, _a2a_closed_issue_pending_review=None, _a2a_compensation_intent=None, _a2a_context_key=None, _a2a_event_store_failed_response=None, _a2a_guard_skip_response=None, _a2a_http_error=None, _a2a_idempotent_hit_response=None, _a2a_issue_cancelled=None, _a2a_issue_has_merged_pr=None, _a2a_issue_vcs_check=None, _a2a_lifecycle_hint=None, _a2a_manual_compensation=None, _a2a_pr_number=None, _a2a_qa_review_skip_response=None, _a2a_qa_verdict_skip_response=None, _a2a_register_repo=None, _a2a_repo_fallback_check=None, _a2a_resolve_replay_successor=None, _a2a_skip_binding_mismatch=None, _a2a_skip_reason=None, _a2a_skip_response=None, _a2a_source_event_seq=None, _a2a_stamp_degraded=None, _a2a_supersede_old_event=None, _a2a_target_failure=None, _a2a_target_repo_skip_response=None, _active_a2a_event_seqs=None, _advance_a2a_issue_stage=None, _attach_skipped_nodes=None, _augment_a2a_dispatch_response=None, _authorize_a2a=None, _build_handoff_endpoint_hint=None, _cancel_superseded_queued_a2a=None, _collect_node_terminal_states=None, _compute_skipped_nodes=None, _copy_redispatch_markers=None, _cross_pipeline_handoff=None, _duplicate_a2a_skip_response=None, _audit_duplicate_a2a_skip=None, _enqueue_a2a_queued=None, _force_round_idempotency_key=None, _handoff_result_of=None, _has_active_a2a_event=None, _is_deploy_class=None, _is_legal_forward_skip=None, _is_valid_issue_number=None, _issue_exists_in_db=None, _issue_repo_mismatch=None, _node_id=None, _notify_skipped_nodes=None, _qa_verdict_dispatch_markers=None, _queued_a2a_response=None, _repo_key_to_repository=None, _resolve_a2a_current_stage=None, _resolve_a2a_repo_scope=None, _resolve_cross_repo_issue_number=None, _runtime_db=None, _scene_node_check=None, is_jwt_or_api_key=None, json=None, log=None, native_issue_number=None, os=None, qa_review_gate_markers=None, resolve_actor_account=None, run_a2a_dispatch=None, **_extra):
     """Agent-to-Agent 业务派发体：搬自路由层，路由层仅保留解析/鉴权/委托。"""
     from src.domains.mgmt.public import skill_dispatch_binding_error as _skill_binding_error_type
     _SkillBindingError = _skill_binding_error_type()
@@ -3506,6 +3511,10 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 if _skip_code == "duplicate_handoff":
                     _skip_detail = {
                         "existing_seq": int(_redirect.get("existing_seq") or 0),
+                        "existing_status": str(
+                            _redirect.get("existing_status") or ""),
+                        "idempotency_key": str(
+                            _redirect.get("idempotency_key") or _idem_key or ""),
                         "existing_agent": str(_redirect.get("existing_agent") or ""),
                         "checked_dimensions": list(
                             _redirect.get("checked_dimensions") or []),
@@ -3550,7 +3559,9 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     example=_CROSS_PIPELINE_HANDOFF_EXAMPLE,
                     repo_key=repo_key,
                     resolution_source=_a2a_resolution_source,
-                    idempotency_key=_idem_key,
+                    idempotency_key=(
+                        str(_redirect.get("idempotency_key") or _idem_key or "")
+                        if _skip_code == "duplicate_handoff" else _idem_key),
                     # Issue #6986：跨流水线条带与 mgmt 代理失败同一份端点提示
                     # （reason 已由顶层 skip 原因占用，这里只补端点与改道样例）。
                     extra=_skip_extra,
@@ -3708,7 +3719,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             if _fp_dup and not _queue and not _issue_sync_anchor:
                 return _a2a_stamp_degraded(_a2a_guard_skip_response(
                     repo_key, issue_number, agent_name, "",
-                    "duplicate_key", _fp_dup), _a2a_degraded)
+                    "duplicate_key", _fp_dup, idempotency_key=_idem_key),
+                    _a2a_degraded)
 
         _qa_review_delay_blockers = []
         if agent_name == "coding" or (pr_number and agent_name == "qa"):
@@ -3844,7 +3856,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                              f"status={_existing_status}, return existing event")
                     return _a2a_stamp_degraded(_a2a_idempotent_hit_response(
                         _existing, agent_name=agent_name, source_seq=_source_seq,
-                        suggested_idempotency_key=_suggested),
+                        suggested_idempotency_key=_suggested,
+                        idempotency_key=_idem_key),
                         _a2a_degraded)
 
         if _a2a_session_info and _a2a_session_info.get("session_key"):
@@ -4047,6 +4060,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             pass
 
         _a2a_issue_scene = ""
+        _a2a_issue_uid = 0
         if issue_number:
             try:
                 from src.api.session_store import get_issue_scene
@@ -4186,6 +4200,19 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 except Exception as e:
                     log.warning(f"A2A: fallback skill lookup failed: {e}")
 
+        _delivery_resolution = {}
+        if agent_name == "coding":
+            try:
+                from src.domains.runtime.engine.delivery_verify import (
+                    resolve_dispatch_delivery_mode,
+                )
+                _delivery_resolution = resolve_dispatch_delivery_mode(
+                    payload, repo_key=repo_key, agent_name=agent_name,
+                    scene_id=_a2a_issue_scene, user_id=_a2a_issue_uid or 0,
+                    skill_name=skill_name, skill_id=skill_id,
+                    skill_path=skill_path)
+            except Exception as _dm_e:
+                log.warning(f"A2A: delivery mode resolve failed: {_dm_e}")
         _payload = _copy_redispatch_markers({
             "repository": repository,
             "account": account,
@@ -4205,6 +4232,10 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             _payload["skill_id"] = int(skill_id)
         if _skill_origin:
             _payload["skill_origin"] = _skill_origin
+        if _delivery_resolution:
+            _payload[DELIVERY_MODE_FIELD] = _delivery_resolution.get(DELIVERY_MODE_FIELD)
+            _payload[DELIVERY_MODE_SOURCE_FIELD] = _delivery_resolution.get(
+                DELIVERY_MODE_SOURCE_FIELD)
 
         evt = {
             "type": "a2a_event",
@@ -4502,7 +4533,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 if _anchor_kind == "degraded" and _fp_dup and not _queue:
                     return _a2a_stamp_degraded(_a2a_guard_skip_response(
                         repo_key, issue_number, agent_name, "",
-                        "duplicate_key", _fp_dup), _a2a_degraded)
+                        "duplicate_key", _fp_dup, idempotency_key=_idem_key),
+                        _a2a_degraded)
             # Issue #7007：锚抢占成功才跳过短窗下游/活跃判重，由长期锚台账统一裁决；
             # 锚降级时保留既有判重门禁兜底。
             _down = (None if _issue_sync_claimed else find_running_downstream(
@@ -4580,7 +4612,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                     _a2a_guard_skip_response(
                         repo_key, issue_number, agent_name, _guard_scene,
-                        "downstream_running", _down), _compensation_info),
+                        "downstream_running", _down,
+                        idempotency_key=_idem_key), _compensation_info),
                     _a2a_degraded)
             # Issue #1962：手动补发（a2a-redo）显式排除源事件自身，避免同 Issue
             # 同 agent 的 completed 源事件在 120s 窗内把补发再次拦成 duplicate_key。
@@ -4596,7 +4629,9 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                     _a2a_guard_skip_response(
                         repo_key, issue_number, agent_name, _guard_scene,
-                        "duplicate_key", _dup), _compensation_info), _a2a_degraded)
+                        "duplicate_key", _dup,
+                        idempotency_key=_idem_key), _compensation_info),
+                    _a2a_degraded)
             # Issue #1770（审查 P3）：同 issue+scene+agent 短窗活跃事件即使 context
             # 不同也拦截，避免 coding 已 running 时再次派发空跑（force 仍可越过；
             # queue=true 走 #1667 排队语义，不在此拦截）。
@@ -4608,7 +4643,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                         _a2a_guard_skip_response(
                             repo_key, issue_number, agent_name, _guard_scene,
-                            "active_dispatch", _active), _compensation_info),
+                            "active_dispatch", _active,
+                            idempotency_key=_idem_key), _compensation_info),
                         _a2a_degraded)
 
         if issue_number and not _event_scene:
@@ -4664,9 +4700,11 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                          f"agent={agent_name} already has running event "
                          f"seq={_pr_existing_seq}")
                 _release_sync_claim()
+                _audit_duplicate_a2a_skip(agent_name, repo_key, _pr_existing_seq)
                 return _a2a_stamp_degraded(_duplicate_a2a_skip_response(
                     agent_name, repo_key, _pr_existing_seq,
-                    source_seq=_source_seq), _a2a_degraded)
+                    source_seq=_source_seq,
+                    idempotency_key=_idem_key), _a2a_degraded)
 
         if issue_number:
             if _queue_replay_old_seq:
@@ -4816,9 +4854,12 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 # Issue #729：拦截响应携带原任务产物引用（task_ref/result_ref），
                 # 下游凭引用可续接原任务产物，无需重新定位
                 _release_sync_claim()
+                _audit_duplicate_a2a_skip(agent_name, repo_key, _existing_seq)
                 return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                     _duplicate_a2a_skip_response(
-                        agent_name, repo_key, _existing_seq, source_seq=_source_seq),
+                        agent_name, repo_key, _existing_seq,
+                        source_seq=_source_seq,
+                        idempotency_key=_idem_key),
                     _compensation_info), _a2a_degraded)
 
         _is_subtask_mode = payload.get("is_subtask_mode", False)
@@ -4851,6 +4892,10 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             _a2a_title = (f"A2A: {agent_name} (PR #{pr_number})"
                           if _pr_anchor else f"A2A: {agent_name}")
         _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "ref_seq_scope": _ref_seq_scope, "source_seq_scope": _source_seq_scope, "idempotency_key": _idem_key, "fingerprint": _fingerprint, "dispatch_fingerprint": _dispatch_fp}, payload), _skipped_nodes)
+        if _delivery_resolution:
+            _a2a_payload[DELIVERY_MODE_FIELD] = _delivery_resolution.get(DELIVERY_MODE_FIELD)
+            _a2a_payload[DELIVERY_MODE_SOURCE_FIELD] = _delivery_resolution.get(
+                DELIVERY_MODE_SOURCE_FIELD)
         _sig_ps = payload.get("platform_skill")
         if _sig_ps is not None:
             _a2a_payload["platform_skill"] = _sig_ps
@@ -4990,7 +5035,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                     _a2a_guard_skip_response(
                         repo_key, _event_anchor, agent_name, _event_scene,
-                        _guard_kind, _guard_result), _compensation_info),
+                        _guard_kind, _guard_result,
+                        idempotency_key=_idem_key), _compensation_info),
                     _a2a_degraded)
             seq = _guard_result
         else:
@@ -5037,7 +5083,8 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             }
             log.info(f"A2A: idempotent race hit key={_idem_key} seq={-seq}, return existing event")
             return _a2a_stamp_degraded(_a2a_idempotent_hit_response(
-                _dup, agent_name=agent_name, source_seq=_source_seq), _a2a_degraded)
+                _dup, agent_name=agent_name, source_seq=_source_seq,
+                idempotency_key=_idem_key), _a2a_degraded)
         if not seq:
             _release_sync_claim()
             log.error(f"A2A: append_event returned 0, cannot create event for agent={agent_name}, issue=#{issue_number}")
@@ -5099,6 +5146,46 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
         log.warning(f"A2A: skill dispatch binding mismatch rejected before enqueue: {_sbe}")
         return _a2a_stamp_degraded(_a2a_skip_binding_mismatch(
             _sbe, agent=agent_name, source_seq=_source_seq), _a2a_degraded)
+    except A2ADispatchTimeout as _toe:
+        _timeout_seq = int(seq or 0)
+        if _timeout_seq <= 0:
+            log.warning(f"A2A: dispatch timed out without a created event: {_toe}")
+            _startup_error = _toe
+        else:
+            from src.domains.runtime.routes.webhook import (
+                _a2a_dispatch_timeout_hint as _timeout_hint_fn)
+            log.warning(
+                f"A2A #8488: dispatch timed out after event accepted "
+                f"seq={_timeout_seq} agent={agent_name}: {opt_truncate(str(_toe), 'GRAPE_A2A_TIMEOUT_REASON_MAX')}")
+            _timeout_resp = {
+                "status": "accepted_unconfirmed",
+                "accepted": True,
+                "acceptance_status": "accepted_unconfirmed",
+                "seq": _timeout_seq,
+                "event_seq": _timeout_seq,
+                "agent": agent_name,
+                "handoff_seq": _timeout_seq,
+                "ok": True,
+                "dispatched": False,
+                "retryable": True,
+                "error_code": "a2a_dispatch_timeout",
+                "reason": f"dispatch timed out after event accepted: {opt_truncate(str(_toe), 'GRAPE_A2A_TIMEOUT_REASON_MAX')}",
+                "message": ("服务端已受理并创建事件，但等待派发结果超时；"
+                            "事件保持未失败，请按 hint 回查状态，"
+                            "同幂等键重试不会重复派发"),
+                "hint": _timeout_hint_fn(_timeout_seq),
+                "event": {
+                    "seq": _timeout_seq,
+                    "status": "running",
+                    "agent": agent_name,
+                    "issue_id": f"#{issue_number}" if issue_number else "",
+                },
+            }
+            return _a2a_stamp_degraded(_a2a_attach_compensation_notice({
+                **_timeout_resp,
+                "handoff_result": "ok",
+                "source_seq": int(_source_seq or 0),
+            }, _compensation_info), _a2a_degraded)
     except Exception as e:
         log.warning(f"A2A: failed to start agent execution: {e}")
         if seq:

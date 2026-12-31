@@ -184,7 +184,8 @@ grape tasks complete --json '{
   "conclusion":   "{pass / needs_changes / needs_major_changes}，{已 A2A coding / 无需修改}",
   "artifacts":    ["PR #{pn} 总结评论", "A2A handoff（如有）", ".sha 断点更新"],
   "issue_summary":"{审查结论摘要——结论/问题级别/去向 一句话}",
-  "next_step":    "a2a_coding 或 等待人工决策"
+  "next_step":    "a2a_coding",
+  "verdict":      "{pass|pass_with_mustfix|blocked|fail}"
 }'
 ```
 

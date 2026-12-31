@@ -2574,6 +2574,28 @@ def _sweep_pending_self_report_timeouts() -> int:
                 log.warning(f"sweeper: converge ended task {_etid} failed: {_ee}")
         for _rtid in _self_reported_only:
             try:
+                with db_lock:
+                    _sr = db.cursor().execute(
+                        "SELECT repo_key, issue_id, event_seq, agent_type, result_text "
+                        "FROM agent_tasks WHERE id=?", (_rtid,)).fetchone()
+                from src.domains.runtime.task_verdict import (
+                    blocking_verdict_of, structured_of_result_text)
+                _blocking = blocking_verdict_of(
+                    structured_of_result_text(_sr[4] if _sr else ""))
+                if _sr and _blocking:
+                    from src.domains.runtime.engine.service import (
+                        mark_task_blocked_by_verdict)
+                    mark_task_blocked_by_verdict(
+                        _rtid,
+                        {"id": _rtid, "repo_key": _sr[0] or "",
+                         "issue_id": _sr[1] or "",
+                         "event_seq": int(_sr[2] or 0),
+                         "agent_type": _sr[3] or ""},
+                        _sr[4] or "", _blocking)
+                    marked += 1
+                    log.info(f"sweeper: task {_rtid} self-reported blocked verdict "
+                             f"-> blocked")
+                    continue
                 update_task_status(_rtid, "completed", exit_code=0,
                                    errors=json.dumps([_reason_self_reported], ensure_ascii=False),
                                    completed_at=_now, cascade_trigger="sweeper")
@@ -2713,22 +2735,32 @@ def _write_skill_fallback(skill_root: str, skill_name: str, fallback_name: str) 
 
 
 def _skill_materialized_ready(skill_root: str, skill_name: str,
-                              fallback_name: str = "") -> bool:
+                              fallback_name: str = "",
+                              scope: str = "", owner_id: str = "") -> bool:
     if not (skill_name or "").strip():
         return True
     if not os.path.isdir(skill_root):
         return False
-    if os.path.isfile(os.path.join(skill_root, skill_name, "SKILL.md")):
+    from src.domains.runtime.engine.skill_materialize import (
+        SCOPE_OFFICIAL, official_fallback_allowed, resolve_materialized_dir)
+    if os.path.isfile(os.path.join(
+            resolve_materialized_dir(skill_root, skill_name, scope, owner_id),
+            "SKILL.md")):
         return True
     _fb = (fallback_name or "").strip() or _read_skill_fallback(skill_root, skill_name)
-    if _fb and os.path.isfile(os.path.join(skill_root, _fb, "SKILL.md")):
-        return True
+    if _fb and official_fallback_allowed(scope):
+        _fb_dir = resolve_materialized_dir(skill_root, _fb, SCOPE_OFFICIAL)
+        if not os.path.isfile(os.path.join(_fb_dir, "SKILL.md")):
+            _fb_dir = resolve_materialized_dir(skill_root, _fb)
+        if os.path.isfile(os.path.join(_fb_dir, "SKILL.md")):
+            return True
     return False
 
 
 def _assert_requeue_workspace_ready(ws: str, *, is_git: bool, skill_root: str,
                                     skill_name: str, base: str = "",
-                                    skill_fallback: str = "") -> list:
+                                    skill_fallback: str = "", scope: str = "",
+                                    owner_id: str = "") -> list:
     missing = []
     if not os.path.isdir(ws or ""):
         missing.append("cwd")
@@ -2744,9 +2776,26 @@ def _assert_requeue_workspace_ready(ws: str, *, is_git: bool, skill_root: str,
             if _base_has_agents:
                 missing.append("AGENTS.md")
     if (skill_name or "").strip() and not _skill_materialized_ready(
-            skill_root, skill_name, fallback_name=skill_fallback):
+            skill_root, skill_name, fallback_name=skill_fallback,
+            scope=scope, owner_id=owner_id):
         missing.append(".skills/" + skill_name)
     return missing
+
+
+def _requeue_skill_tier(skill_id: int, task_id: str = "") -> tuple:
+    """技能档位 `(scope, owner_id)`；解析失败返回空档（按名兼容旧口径）。
+
+    同名跨档目录并存时，按名反查歧义返回空会把已物化的档位判 not_ready，
+    预检必须用绑定档位判定（Issue #6837）。档位解析与物化/门禁同一实现。
+    """
+    if not skill_id:
+        return "", ""
+    from src.domains.runtime.engine.skill_materialize import resolve_skill_tier
+    _tier = resolve_skill_tier(skill_id)
+    if not _tier["scope"]:
+        log.warning(f"no_progress: requeue preflight skill tier unresolved "
+                    f"task={task_id or '-'} skill_id={skill_id}")
+    return _tier["scope"], _tier["owner_id"]
 
 
 def _requeue_task_token(repo_key: str, task_id: str) -> str:
@@ -2812,9 +2861,12 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             resolve_skill_dir)
         skill_root = resolve_skill_dir(os.path.join(ws, ".skills"), repo_dir=ws,
                                        log_tag="requeue_preflight")
+        # Issue #6837：就绪预检按绑定档位判定，同名跨档目录并存时不传档位会误判 not_ready。
+        _tier_scope, _tier_owner = _requeue_skill_tier(skill_id, task_id)
+        # 就绪即跳过（不重复建树/物化）；技能只认绑定名（异名/stale 缓存不得冒充就绪）
         if not _assert_requeue_workspace_ready(
                 ws, is_git=_is_git, skill_root=skill_root, skill_name=skill,
-                base=base):
+                base=base, scope=_tier_scope, owner_id=_tier_owner):
             out["status"] = "ready"
             out["detail"] = "workspace and skill already ready; skip"
             return out
@@ -2862,7 +2914,8 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                        detail=_agents.get("detail") or "AGENTS.md restore failed")
             return out
         _fallback_name = ""
-        if (skill or "").strip() and not _skill_materialized_ready(skill_root, skill):
+        if (skill or "").strip() and not _skill_materialized_ready(
+                skill_root, skill, scope=_tier_scope, owner_id=_tier_owner):
             evt = {"issue_id": issue_id or "", "_skill_id": int(skill_id or 0)}
             _skill_origin = str(env.get("GRAPE_SKILL_ORIGIN") or "").strip()
             if _skill_origin:
@@ -2925,7 +2978,8 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                             f"verdict read failed task {task_id}: {_sv_e}")
         missing = _assert_requeue_workspace_ready(
             ws, is_git=_is_git, skill_root=skill_root, skill_name=skill, base=base,
-            skill_fallback=_fallback_name)
+            skill_fallback=_fallback_name, scope=_tier_scope,
+            owner_id=_tier_owner)
         if missing:
             out.update(status="not_ready", missing=missing,
                        detail="workspace/skill not ready: " + ", ".join(missing))

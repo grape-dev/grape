@@ -82,7 +82,10 @@ def upgrade_marker_path() -> str:
     override = os.environ.get("GRAPE_UPGRADE_MARKER", "").strip()
     if override:
         return override
-    return os.path.join(os.path.expanduser("~"), ".grape", _UPGRADE_MARKER_NAME)
+    # Per-process filename: a fresh marker left by a previous worker process
+    # must not make the restarted (or a co-hosted) worker report upgrading.
+    return os.path.join(os.path.expanduser("~"), ".grape",
+                        f"{_UPGRADE_MARKER_NAME}.{os.getpid()}")
 
 
 def upgrade_marker_ttl_seconds() -> float:

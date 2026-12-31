@@ -56,6 +56,91 @@ function Fail([string]$msg) { Write-Error "[install-worker] ERROR: $msg"; exit 1
 # 会把 stderr 行包装成错误记录，配合 Stop 变成终止性错误（pip "new release available"
 # 提示即触发实测崩溃）。此包装器临时切 Continue 执行（stderr 合并后丢弃、不中断），
 # 以 $LASTEXITCODE 判定真实成败，然后恢复原 EAP——与 tar 解压段既有模式对齐。
+function ConvertTo-ProcessArgLine([string[]]$ArgumentList) {
+    $parts = @()
+    foreach ($item in @($ArgumentList)) {
+        $text = [string]$item
+        if ($text -match '[\s"]') {
+            $parts += '"' + ($text -replace '"', '\"') + '"'
+        } else {
+            $parts += $text
+        }
+    }
+    return ($parts -join ' ')
+}
+
+function Stop-ProcessTree([int]$ProcessId) {
+    # Issue #5424 CS3-01: report success/failure so the reclaim path can log a diagnosis.
+    if ($ProcessId -le 0) { return $false }
+    try {
+        if ($env:OS -eq "Windows_NT") {
+            & "$env:SystemRoot\System32\taskkill.exe" /PID $ProcessId /T /F 2>&1 | Out-Null
+        } else {
+            & kill -TERM $ProcessId 2>&1 | Out-Null
+        }
+        $rc = $LASTEXITCODE
+        if ($rc -ne 0) {
+            Log "WARN: Stop-ProcessTree failed for pid $ProcessId (exit code $rc)"
+            return $false
+        }
+        return $true
+    } catch {
+        Log "WARN: Stop-ProcessTree failed for pid $ProcessId`: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Select-GrapeWheel([string]$WheelsDir, [string]$PythonTag) {
+    $candidates = @(Get-ChildItem (Join-Path $WheelsDir "grape*.whl") -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($candidates.Count -eq 0) { return $null }
+    $named = @($candidates | Where-Object { $_.Name -like "grape_cli-*" })
+    if ($named.Count -gt 0) { $candidates = $named }
+    if ($PythonTag) {
+        $matched = @($candidates | Where-Object { $_.Name -like "*$PythonTag*" })
+        if ($matched.Count -gt 0) { return $matched[0] }
+    }
+    $pure = @($candidates | Where-Object { $_.Name -like "*py3-none-any*" })
+    if ($pure.Count -gt 0) { return $pure[0] }
+    return $candidates[0]
+}
+
+# Issue #7819: 在线 pip 安装不设外部总预算默认（0=无 deadline，仅用 pip 自带
+# --timeout/--retries）；仅在操作者显式设置正整数秒 GRAPE_PIP_TIMEOUT_SEC 时启用
+# 外部 deadline。未取得测量依据前不固化默认数值。
+$PipOnlineTimeoutSec = 0
+if ($env:GRAPE_PIP_TIMEOUT_SEC) {
+    $parsedTimeout = 0
+    if ([int]::TryParse($env:GRAPE_PIP_TIMEOUT_SEC, [ref]$parsedTimeout) -and $parsedTimeout -gt 0) {
+        $PipOnlineTimeoutSec = $parsedTimeout
+    }
+}
+$script:PipOnlineDeadline = $null
+
+# Issue #5424 CS3-08（架构 B2，五源之一=实测）：进程树回收的等待上限。
+# 2026-12-31 在 Windows Server 2019 / PowerShell 5.1.17763 目标主机实测
+# taskkill /T /F + Kill() 后 WaitForExit 返回耗时 N=30：P50=56ms P95=64ms P99=75ms max=75ms；
+# 两个 ReadToEndAsync 任务完成耗时 P99=83ms max=83ms（原始数据见 PR 5424 记录）。
+# 默认取 5000ms ≈ 60× 实测 P99(83ms)：为 Defender 实时扫描/高负载盘抖动留余量，
+# 同时把垂死子孙持有 stdout 管道时的静止上界钉在 5s，避免安装器永久挂起。
+$DefaultProcReclaimWaitMs = 5000
+$ProcReclaimWaitMs = $DefaultProcReclaimWaitMs
+if ($env:GRAPE_PROC_RECLAIM_WAIT_MS) {
+    $parsedReclaim = 0
+    if ([int]::TryParse($env:GRAPE_PROC_RECLAIM_WAIT_MS, [ref]$parsedReclaim) -and $parsedReclaim -gt 0) {
+        $ProcReclaimWaitMs = $parsedReclaim
+    }
+}
+
+function Get-OnlinePipTimeout {
+    if ($PipOnlineTimeoutSec -le 0) { return 0 }
+    if ($null -eq $script:PipOnlineDeadline) {
+        $script:PipOnlineDeadline = [DateTime]::UtcNow.AddSeconds($PipOnlineTimeoutSec)
+    }
+    $remaining = [int][Math]::Ceiling(($script:PipOnlineDeadline - [DateTime]::UtcNow).TotalSeconds)
+    if ($remaining -lt 1) { return 1 }
+    return $remaining
+}
+
 function Invoke-PipQuiet {
     param(
         [Parameter(Mandatory)][string]$CommandPath,
@@ -64,7 +149,8 @@ function Invoke-PipQuiet {
         # Before this signature only had two parameters, so three-argument calls
         # failed with a positional-parameter binding error (the shell message is
         # localized by the OS language, hence no literal quote here).
-        [string[]]$ExtraArguments
+        [string[]]$ExtraArguments,
+        [int]$TimeoutSec = 0
     )
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -78,12 +164,67 @@ function Invoke-PipQuiet {
     $allArgs = @()
     if ($Arguments) { $allArgs += $Arguments }
     if ($ExtraArguments) { $allArgs += $ExtraArguments }
+    $proc = $null
+    $outTask = $null
+    $errTask = $null
     try {
-        & $CommandPath @allArgs 2>&1 | Out-Null
-        $exitCode = $LASTEXITCODE
+        if ($TimeoutSec -gt 0) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $CommandPath
+            $psi.Arguments = ConvertTo-ProcessArgLine $allArgs
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo = $psi
+            [void]$proc.Start()
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+                # Issue #5424 CS3-08/CS3-01: bounded reclaim; log failed tree kill,
+                # still fall through to the failure exit path with bounded waits.
+                $reclaimed = Stop-ProcessTree $proc.Id
+                if (-not $reclaimed) {
+                    Log "WARN: process tree reclaim failed for pid $($proc.Id) on timeout; continuing with exitCode 124"
+                }
+                try { $proc.Kill() } catch {
+                    Log "WARN: Process.Kill failed for pid $($proc.Id)`: $($_.Exception.Message)"
+                }
+                if (-not $proc.WaitForExit($ProcReclaimWaitMs)) {
+                    Log "WARN: process $($proc.Id) did not exit within ${ProcReclaimWaitMs}ms reclaim wait; abandoning wait"
+                }
+                $exitCode = 124
+            } else {
+                # Bounded flush of async readers: a surviving grandchild holding the
+                # stdout pipe must not make parameterless WaitForExit hang forever.
+                if (-not $proc.WaitForExit($ProcReclaimWaitMs)) {
+                    Log "WARN: process $($proc.Id) exited but async output drain did not finish within ${ProcReclaimWaitMs}ms"
+                }
+                $exitCode = $proc.ExitCode
+            }
+        } else {
+            & $CommandPath @allArgs 2>&1 | Out-Null
+            $exitCode = $LASTEXITCODE
+        }
     } catch {
         $exitCode = 1
     } finally {
+        if ($null -ne $proc) {
+            # 观察异步读取任务的异常/完成，避免未观察任务异常与句柄泄漏。
+            foreach ($task in @($outTask, $errTask)) {
+                if ($null -ne $task) {
+                    try {
+                        if (-not $task.Wait($ProcReclaimWaitMs)) {
+                            Log "WARN: async output reader task did not complete within ${ProcReclaimWaitMs}ms; not blocking"
+                        }
+                    } catch {
+                        Log "WARN: async output reader task failed: $($_.Exception.Message)"
+                    }
+                }
+            }
+            try { $proc.Dispose() } catch { }
+        }
         if ($null -eq $prevUTF8) { Remove-Item Env:PYTHONUTF8 -ErrorAction SilentlyContinue }
         else { $env:PYTHONUTF8 = $prevUTF8 }
     }
@@ -748,7 +889,7 @@ if (-not (Test-Path $VenvPip) -or -not (_VenvPipOk)) {
 # Issue #2092: add pymysql — src/kernel/mysql_compat.py imports it at module level and
 # ships in the worker package; the task path also reaches the mgmt public face
 # (controller domain DB) so a missing pymysql fails the task stream on packed workers.
-$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "devbox-sdk", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "psutil", "ruff", "pytest", "pytest-asyncio", "pytest-timeout", "sqlalchemy", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http", "lark-oapi")
+$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "devbox-sdk", "requests", "cryptography", "fastapi", "pyyaml", "zstandard", "pymysql", "dbutils", "psutil", "ruff", "pytest", "pytest-asyncio", "pytest-timeout", "sqlalchemy", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http", "lark-oapi")
 $pyprojectFile = Join-Path $Dir "pyproject.toml"
 if (Test-Path $pyprojectFile) {
     $pipIndex = $env:PIP_INDEX_URL
@@ -766,14 +907,14 @@ if (Test-Path $pyprojectFile) {
         $rc = Invoke-PipQuiet $VenvPip @("install", "--quiet", "--no-index", "--find-links", $wheelsDir) $workerDeps
         if ($rc -ne 0) {
             Log "Offline install failed (platform wheel not bundled or python version mismatch), falling back to online..."
-            $rc = Invoke-PipQuiet $VenvPip @("install", "--quiet", "-i", $pipIndex, "--retries", "3", "--timeout", "30") $workerDeps
+            $rc = Invoke-PipQuiet $VenvPip @("install", "--quiet", "-i", $pipIndex, "--retries", "3", "--timeout", "30") $workerDeps -TimeoutSec (Get-OnlinePipTimeout)
             if ($rc -ne 0) {
                 Fail "Dependency install failed. Retry the install command, or set PIP_INDEX_URL to specify a pip mirror"
             }
         }
     } else {
         Log "Installing deps online (mirror: $pipIndex, first run takes minutes)"
-        $rc = Invoke-PipQuiet $VenvPip @("install", "--quiet", "-i", $pipIndex, "--retries", "3", "--timeout", "30") $workerDeps
+        $rc = Invoke-PipQuiet $VenvPip @("install", "--quiet", "-i", $pipIndex, "--retries", "3", "--timeout", "30") $workerDeps -TimeoutSec (Get-OnlinePipTimeout)
         if ($rc -ne 0) {
             Fail "Dependency install failed. Retry the install command, or set PIP_INDEX_URL to specify a pip mirror"
         }
@@ -837,17 +978,30 @@ Log "New code import smoke check passed"
 
 # ===== 4.5 安装 grape CLI（离线 wheel 优先——grape wheel 为纯 Python 平台无关，回退在线）=====
 $grapeWheel = $null
-if ($useWheels) {
-    $grapeWheel = Get-ChildItem "$wheelsDir\grape-*.whl" -ErrorAction SilentlyContinue | Select-Object -First 1
+$pyTag = ""
+try {
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $pyLines = & $VenvPy -c "import sys; print('cp%d%d' % (sys.version_info[0], sys.version_info[1]))" 2>&1
+    $ErrorActionPreference = $prevEAP
+    foreach ($ln in @($pyLines)) {
+        if (("$ln").Trim() -match '^cp\d+$') { $pyTag = ("$ln").Trim(); break }
+    }
+} catch {
+    $pyTag = ""
+}
+if ($wheelsDir) {
+    $grapeWheel = Select-GrapeWheel $wheelsDir $pyTag
 }
 if ($grapeWheel) {
+    Log "grape CLI offline wheel selected: $($grapeWheel.Name)"
     # rc 取 Invoke-PipQuiet 返回值（$LASTEXITCODE 在函数作用域内设置，不向调用者传播）
-    $rc = Invoke-PipQuiet $VenvPip @("install", "-q", "--no-index", "--find-links", $wheelsDir, "grape")
+    $rc = Invoke-PipQuiet $VenvPip @("install", "-q", "--no-index", "--find-links", $wheelsDir, "grape_cli")
     if ($rc -eq 0) {
         Log "grape CLI installed (offline wheel): $Venv\Scripts\grape.exe"
     } else {
         Log "Offline grape wheel install failed, falling back to online..."
-        $rc = Invoke-PipQuiet $VenvPip @("install", "-q", "--no-cache-dir", "git+https://gitcode.com/grape-dev/grape-cli.git")
+        $rc = Invoke-PipQuiet $VenvPip @("install", "-q", "--no-cache-dir", "git+https://gitcode.com/grape-dev/grape-cli.git") -TimeoutSec (Get-OnlinePipTimeout)
         if ($rc -eq 0) {
             Log "grape CLI installed (online)"
         } else {
@@ -855,7 +1009,7 @@ if ($grapeWheel) {
         }
     }
 } else {
-    $rc = Invoke-PipQuiet $VenvPip @("install", "-q", "--no-cache-dir", "git+https://gitcode.com/grape-dev/grape-cli.git")
+    $rc = Invoke-PipQuiet $VenvPip @("install", "-q", "--no-cache-dir", "git+https://gitcode.com/grape-dev/grape-cli.git") -TimeoutSec (Get-OnlinePipTimeout)
     if ($rc -eq 0) {
         Log "grape CLI installed (online)"
     } else {

@@ -188,7 +188,7 @@ Step 0 就绪（前置门+grape 自愈）→ Step 1 拉规范 → Step 2 收集 
 
 1. **流水线场景：先 A2A 交棒（Step 8 完成——sre 或 coding），再调 `grape tasks complete` 关闭当前任务**（任务中心闭环——先交棒再关任务）；standalone 场景直接收尾：
 ```bash
-grape tasks complete --json '{"result_text": "三合一测试完成：<skill 名称> 综合判定 <✅/⚠️/❌>", "actions": ["拉取规范/lint/test/audit/汇总报告", "comments:issue+pr", "merged:PR#<n>（通过族）", "a2a:sre（通过族）/ a2a:coding（失败）"], "conclusion": "<综合判定与关键发现>", "artifacts": ["<报告文件路径>", "PR 评论/合并状态"], "next_step": "<按判定给用户的下一步（修复后重测/已合并待发布) 建议>"}'
+grape tasks complete --json '{"result_text": "三合一测试完成：<skill 名称> 综合判定 <✅/⚠️/❌>", "actions": ["拉取规范/lint/test/audit/汇总报告", "comments:issue+pr", "merged:PR#<n>（通过族）", "a2a:sre（通过族）/ a2a:coding（失败）"], "conclusion": "<综合判定与关键发现>", "artifacts": ["<报告文件路径>", "PR 评论/合并状态"], "next_step": "a2a_sre", "verdict": "{pass|pass_with_mustfix|fail}"}'
 ```
 2. **再在最终答复末尾输出结构化 JSON 块**（平台读取）：
 ```json

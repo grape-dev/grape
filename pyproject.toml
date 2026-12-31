@@ -100,6 +100,10 @@ worker = [
     # Issue #3874：worker 侧 engine_model 优先用 pyyaml 解析 hermes config.yaml，
     # 缺包会走降级解析器（不支持 sequences）。与 requirements-worker.txt 同源。
     "pyyaml>=6.0",
+    # Issue #7820：DSH 会话回执只在 zstd 压缩的 session.v4.jsonl.zstd 账本里；声明
+    # zstandard 包使离线装机（含无 zstd CLI 的 win_amd64）也能解析回执，而不是静默
+    # 返回空用量、回落注册期配置模型。与 requirements-worker.txt / WORKER_DEPS 同源。
+    "zstandard>=0.22",
     # Issue #2092: src/kernel/mysql_compat.py imports pymysql at module level;
     # the worker task path also reaches the mgmt public face (platform_card /
     # git write context / skill scope resolve) which connects to the controller
@@ -139,6 +143,7 @@ dev = [
     # 同时跑 `python3 scripts/check_f811.py --update-baseline` 收紧/校准基线。
     "ruff>=0.6,<0.18",
     "promql-parser>=0.6",
+    "zstandard>=0.22",
 ]
 # All optional features (equivalent to old requirements.txt)
 all = [

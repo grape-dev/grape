@@ -82,7 +82,7 @@ grape --version      # 确认版本
 
 | 命令 | 用途 |
 |------|------|
-| `grape tasks complete --json '{"result_text":"...","next_step":"..."}'` | 自报完成（收尾必做） |
+| `grape tasks complete --json '{"result_text":"...","next_step":"done","verdict":"{pass|fail}"}'` | 自报完成（收尾必做） |
 | `grape a2a handoff --json '{"agent":"coding","payload":{...}}'` | A2A 交棒 Coding Agent（发现 Critical/Required 级问题时必做） |
 
 ### 3.7 --json body Schema（pr 用到的）

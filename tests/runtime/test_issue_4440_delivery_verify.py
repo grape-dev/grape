@@ -167,7 +167,7 @@ WTASK = "t_i4440_worker"
 
 
 def _seed_worker_task(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding",
-                      event_type="a2a_event"):
+                      event_type="a2a_event", payload=None, cwd="/tmp"):
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE id=?", (WTASK,))
@@ -175,13 +175,14 @@ def _seed_worker_task(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding",
         c.execute(
             "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, issue_id, "
             "agent_type, event_type, status, prompt, cwd, skill, event_seq, started_at) "
-            "VALUES (?, 'sess-4440', 0, ?, ?, ?, ?, 'running', 'p', '/tmp', ?, ?, ?)",
-            (WTASK, REPO, issue_id, agent_type, event_type, skill, WSEQ,
+            "VALUES (?, 'sess-4440', 0, ?, ?, ?, ?, 'running', 'p', ?, ?, ?, ?)",
+            (WTASK, REPO, issue_id, agent_type, event_type, cwd or "/tmp", skill, WSEQ,
              "2026-11-25T16:00:00+00:00"))
         c.execute(
             "INSERT INTO events (seq, repo_key, issue_id, event_type, agent_type, status, "
-            "summary, result) VALUES (?,?,?,?,?, 'running', 'A2A: → coding', '')",
-            (WSEQ, REPO, issue_id, "a2a_event", "coding"))
+            "summary, result, payload) VALUES (?,?,?,?,?, 'running', 'A2A: → coding', '', ?)",
+            (WSEQ, REPO, issue_id, "a2a_event", "coding",
+             json.dumps(payload or {}, ensure_ascii=False)))
         db.commit()
 
 
@@ -200,6 +201,14 @@ def _event_row():
         c.execute("SELECT status, exit_code, result FROM events WHERE seq=?", (WSEQ,))
         row = c.fetchone()
     return row
+
+
+def _event_payload():
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT payload FROM events WHERE seq=?", (WSEQ,))
+        row = c.fetchone()
+    return json.loads(row[0] or "{}") if row else {}
 
 
 def _event_failure_info():
@@ -236,9 +245,12 @@ def _worker_hooks(monkeypatch):
 
 
 def _complete(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding", exit_code=0,
-              event_type="a2a_event"):
+              event_type="a2a_event", delivery_mode="", payload=None, cwd="/tmp"):
     from src.domains.runtime.engine.service import complete_task
-    _seed_worker_task(skill, issue_id, agent_type, event_type)
+    _payload = dict(payload or {})
+    if delivery_mode:
+        _payload["delivery_mode"] = delivery_mode
+    _seed_worker_task(skill, issue_id, agent_type, event_type, payload=_payload, cwd=cwd)
     complete_task(WTASK, json.dumps({"actions": ["x"], "conclusion": "done"}),
                   exit_code=exit_code)
 
@@ -431,6 +443,11 @@ DSEQ = 94441
 
 @pytest.fixture()
 def _direct_env(monkeypatch, tmp_path):
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM events WHERE seq=?", (DSEQ,))
+        c.execute("DELETE FROM agent_tasks WHERE id=?", (DTASK,))
+        db.commit()
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.runtime.engine.service as svc
     import src.domains.runtime.engine.executor as executor_mod
@@ -443,16 +460,23 @@ def _direct_env(monkeypatch, tmp_path):
     import src.domains.insight.public as insight_public
     import src.domains.runtime.engine.transient_retry as transient_retry
     import src.domains.runtime.engine.repogit as repogit
+    import src.domains.runtime.engine.dependency_check as dependency_check
 
     fails = []
     monkeypatch.setattr(repogit, "ensure_issue_worktree",
                         lambda *a, **k: str(tmp_path / "ws"))
+    (tmp_path / "ws").mkdir(exist_ok=True)
+    monkeypatch.setattr(dependency_check, "validate_workspace_execution_env",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(dependency_check, "preflight_npm_registry",
+                        lambda *a, **k: None)
     monkeypatch.setattr(repogit, "repo_session_mismatch_block", lambda *a, **k: None)
     statuses = []
     events_done = []
     advances = []
     recorded_errors = []
     idles = []
+    finalizes = []
 
     monkeypatch.setattr(ep, "_fail_event",
                         lambda seq, reason, exit_code=1, diag=None: fails.append(reason))
@@ -495,9 +519,8 @@ def _direct_env(monkeypatch, tmp_path):
     monkeypatch.setattr(pb, "build_devops_agent_prompt", lambda *a, **k: "p")
     monkeypatch.setattr(pb, "resolve_task_server_env", lambda rid: {})
     monkeypatch.setattr(instances, "runtime_instance_name", lambda rid: "oc-test")
-    monkeypatch.setattr(issues_center, "finalize_issue_to_pending_review", lambda *a, **k: None)
-    monkeypatch.setattr(api_issues_center, "finalize_issue_to_pending_review",
-                        lambda *a, **k: "noop:not_last_node")
+    monkeypatch.setattr(issues_center, "finalize_issue_to_pending_review",
+                        lambda *a, **k: (finalizes.append(a) or "noop:not_last_node"))
 
     def _append_err(tid, entry):
         recorded_errors.append((tid, entry))
@@ -524,7 +547,8 @@ def _direct_env(monkeypatch, tmp_path):
     monkeypatch.setattr(executor_mod, "stream_devops_agent", _fake_stream)
 
     return {"fails": fails, "statuses": statuses, "events": events_done,
-            "advances": advances, "errors": recorded_errors, "idles": idles}
+            "advances": advances, "errors": recorded_errors, "idles": idles,
+            "finalizes": finalizes}
 
 
 def direct_executor_mod():
@@ -532,10 +556,14 @@ def direct_executor_mod():
     return de
 
 
-def _run_direct(skill=VERIFY_SKILL, issue_id="#4440", event_type="a2a_event"):
+def _run_direct(skill=VERIFY_SKILL, issue_id="#4440", event_type="a2a_event",
+                delivery_mode="", payload=None):
     de = direct_executor_mod()
+    _payload = dict(payload or {})
+    if delivery_mode:
+        _payload["delivery_mode"] = delivery_mode
     evt = {"repo_key": REPO, "repository": "i4440/dev-repo", "issue_id": issue_id,
-           "type": event_type, "payload": {}}
+           "type": event_type, "payload": _payload}
     de._execute_agent_inner(REPO, DSEQ, "coding", "opencode", skill, evt, 0, DTASK)
 
 
@@ -843,26 +871,31 @@ class TestGiteeAlnumIssueIdent:
         assert "Issue #29" not in (_event_row()[2] or "")
 
 
-class TestDeliveryGateDisabledByDefault:
-    def test_switch_defaults_off_and_truthy_values_enable(self, monkeypatch):
+class TestDeliveryGateOverrideAndModel:
+    def test_env_override_and_default_code_pr_applies_to_a2a(self, monkeypatch):
         from src.domains.runtime.engine.delivery_verify import (
             delivery_verify_applies, delivery_verify_enabled)
         monkeypatch.delenv("GRAPE_DELIVERY_VERIFY_ENABLED", raising=False)
         assert delivery_verify_enabled() is False
         assert delivery_verify_applies("coding", VERIFY_SKILL) is False
-        assert delivery_verify_applies("coding", "coding-cli-1", entered_via_a2a=True) is False
-        assert delivery_verify_applies("coding", "org-dispatch-cli") is False
+        assert delivery_verify_applies("coding", "coding-cli-1", entered_via_a2a=True) is True
+        assert delivery_verify_applies(
+            "coding", "coding-cli-1", entered_via_a2a=True,
+            delivery_mode="dispatch_only") is False
         assert delivery_verify_applies("qa", VERIFY_SKILL) is False
         for value in ("1", "true", "YES", "on"):
             monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", value)
             assert delivery_verify_enabled() is True
             assert delivery_verify_applies("coding", VERIFY_SKILL) is True
-        for value in ("0", "false", "off", ""):
+        for value in ("0", "false", "off"):
             monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", value)
             assert delivery_verify_enabled() is False
             assert delivery_verify_applies("coding", VERIFY_SKILL) is False
+            assert delivery_verify_applies(
+                "coding", "coding-cli-1", entered_via_a2a=True) is False
 
-    def test_helper_is_not_applicable_without_query(self, _vcs):
+    def test_explicit_off_skips_without_query(self, _vcs, monkeypatch):
+        monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", "0")
         calls = _vcs(REPO, prs=[])
         from src.domains.runtime.engine.delivery_verify import verify_coding_delivery_safe
         r = verify_coding_delivery_safe(
@@ -870,7 +903,9 @@ class TestDeliveryGateDisabledByDefault:
         assert r["applies"] is False and r["delivered"] is True
         assert calls["n"] == 0
 
-    def test_worker_no_pr_completes_without_query(self, _vcs, _worker_hooks):
+    def test_worker_no_pr_completes_with_explicit_off(self, _vcs, _worker_hooks,
+                                                        monkeypatch):
+        monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", "0")
         calls = _vcs(REPO, prs=[])
         _complete(issue_id="#4440", event_type="a2a_event")
         row = _task_row()
@@ -878,10 +913,214 @@ class TestDeliveryGateDisabledByDefault:
         assert calls["n"] == 0
         assert _worker_hooks["advances"] and _worker_hooks["notes"]
 
-    def test_direct_no_pr_completes_without_query(self, _vcs, _direct_env):
+    def test_direct_no_pr_completes_with_explicit_off(self, _vcs, _direct_env,
+                                                       monkeypatch):
+        monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", "0")
         calls = _vcs(REPO, prs=[])
         _run_direct(issue_id="#4440", event_type="a2a_event")
         tid, status, kw = _direct_env["statuses"][-1]
         assert status == "completed" and kw.get("exit_code") == 0
         assert calls["n"] == 0
         assert _direct_env["advances"] and _direct_env["idles"]
+
+
+def _git_repo_with_artifact(path):
+    import subprocess
+    repo = path / "artifact-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "report.md").write_text("delivery evidence\n", encoding="utf-8")
+    return repo
+
+
+class TestDeliveryModes:
+    def test_undeclared_a2a_no_pr_is_zero_delivery_code_pr(self, _vcs):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        _vcs(REPO, prs=[])
+        r = verify_coding_delivery(
+            REPO, "#8476", "coding", "coding-cli-1", entered_via_a2a=True)
+        assert r["applies"] is True and r["delivered"] is False
+        assert r["code"] == "zero_delivery"
+        assert r["delivery_mode"] == "code_pr"
+
+    def test_workspace_artifact_evidence_succeeds_without_pr(self, _vcs, tmp_path):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        calls = _vcs(REPO, prs=[])
+        repo = _git_repo_with_artifact(tmp_path)
+        r = verify_coding_delivery(
+            REPO, "#8476", "coding", "coding-cli-1", entered_via_a2a=True,
+            delivery_mode="workspace_artifact", workdir=str(repo))
+        assert r["applies"] is True and r["delivered"] is True
+        assert r["delivery_mode"] == "workspace_artifact"
+        assert r["delivery_status"] == "verified"
+        assert r["prs"] == []
+        assert calls["n"] == 0, "workspace_artifact 模式不应强制查询关联 PR"
+
+    def test_workspace_artifact_without_evidence_fails(self, _vcs, tmp_path):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        calls = _vcs(REPO, prs=[])
+        repo = tmp_path / "empty-repo"
+        repo.mkdir()
+        r = verify_coding_delivery(
+            REPO, "#8476", "coding", "coding-cli-1", entered_via_a2a=True,
+            delivery_mode="workspace_artifact", workdir=str(repo))
+        assert r["applies"] is True and r["delivered"] is False
+        assert r["code"] == "zero_delivery"
+        assert r["delivery_status"] == "unverified"
+        assert calls["n"] == 0
+
+    def test_worker_workspace_artifact_completes_without_pr(self, _vcs, _worker_hooks,
+                                                            tmp_path):
+        calls = _vcs(REPO, prs=[])
+        repo = _git_repo_with_artifact(tmp_path)
+        _complete(delivery_mode="workspace_artifact", issue_id="#8476", cwd=str(repo))
+        row = _task_row()
+        assert row[0] == "completed" and row[1] == 0
+        assert calls["n"] == 0
+        assert _event_payload().get("delivery_status") == "verified"
+        assert _event_payload().get("delivery_mode") == "workspace_artifact"
+        assert _event_payload().get("delivery_mode_source") == "payload"
+
+    def test_manual_publish_records_waiting_without_failure(self, _vcs, _worker_hooks,
+                                                            tmp_path):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        calls = _vcs(REPO, prs=[])
+        repo = _git_repo_with_artifact(tmp_path)
+        r = verify_coding_delivery(
+            REPO, "#8476", "coding", "coding-cli-1", entered_via_a2a=True,
+            delivery_mode="manual_publish", workdir=str(repo))
+        assert r["delivered"] is True and r["code"] != "zero_delivery"
+        assert r["delivery_status"] == "pending_human_publish"
+        assert r.get("pending_human_publish") is True
+        assert calls["n"] == 0
+        _complete(delivery_mode="manual_publish", issue_id="#8476", cwd=str(repo))
+        row = _task_row()
+        assert row[0] == "completed" and row[1] == 0
+        assert calls["n"] == 0
+        assert not _worker_hooks["advances"], "人工发布等待态不应自动推进下游"
+        payload = _event_payload()
+        assert payload.get("delivery_status") == "pending_human_publish"
+        assert payload.get("delivery_workdir") == str(repo)
+
+    def test_deferred_pr_records_pending_review_handoff(self, _vcs, _worker_hooks,
+                                                        tmp_path):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        calls = _vcs(REPO, prs=[])
+        r = verify_coding_delivery(
+            REPO, "#8476", "coding", "coding-cli-1", entered_via_a2a=True,
+            delivery_mode="deferred_pr", workdir=str(tmp_path))
+        assert r["delivered"] is True and r["code"] != "zero_delivery"
+        assert r["delivery_status"] == "deferred"
+        assert r.get("deferred") is True
+        assert r.get("handoff") == "pending-review"
+        assert calls["n"] == 0
+        _complete(delivery_mode="deferred_pr", issue_id="#8476", cwd=str(tmp_path))
+        row = _task_row()
+        assert row[0] == "completed" and row[1] == 0
+        assert calls["n"] == 0
+        assert not _worker_hooks["advances"]
+        payload = _event_payload()
+        assert payload.get("delivery_status") == "deferred"
+        assert payload.get("delivery_handoff") == "pending-review"
+
+    def test_direct_manual_publish_completes_without_query(self, _vcs, _direct_env,
+                                                           tmp_path):
+        calls = _vcs(REPO, prs=[])
+        _run_direct(delivery_mode="manual_publish", issue_id="#8476")
+        tid, status, kw = _direct_env["statuses"][-1]
+        assert status == "completed" and kw.get("exit_code") == 0
+        assert calls["n"] == 0
+        assert not _direct_env["advances"]
+        assert not _direct_env["finalizes"], "人工发布等待态不得进入 pending_review"
+
+    def test_direct_deferred_pr_hands_off_pending_review(self, _vcs, _direct_env,
+                                                         tmp_path):
+        calls = _vcs(REPO, prs=[])
+        _run_direct(delivery_mode="deferred_pr", issue_id="#8476")
+        tid, status, kw = _direct_env["statuses"][-1]
+        assert status == "completed" and kw.get("exit_code") == 0
+        assert calls["n"] == 0
+        assert not _direct_env["advances"]
+        assert _direct_env["finalizes"], "延后建 PR 应交棒 pending_review"
+
+    def test_worker_preserves_declared_delivery_mode_source(self, _vcs, _worker_hooks,
+                                                            tmp_path):
+        _vcs(REPO, prs=[])
+        repo = _git_repo_with_artifact(tmp_path)
+        _complete(payload={"delivery_mode": "workspace_artifact",
+                           "delivery_mode_source": "node"},
+                  issue_id="#8476", cwd=str(repo))
+        assert _task_row()[0] == "completed"
+        payload = _event_payload()
+        assert payload.get("delivery_mode") == "workspace_artifact"
+        assert payload.get("delivery_mode_source") == "node"
+
+    def test_explicit_env_enable_keeps_declared_delivery_mode(self, _vcs, tmp_path,
+                                                              monkeypatch):
+        monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", "1")
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        calls = _vcs(REPO, prs=[])
+        repo = _git_repo_with_artifact(tmp_path)
+        r = verify_coding_delivery(
+            REPO, "#8476", "coding", "coding-cli-1", entered_via_a2a=True,
+            delivery_mode="workspace_artifact", workdir=str(repo))
+        assert r["delivery_mode"] == "workspace_artifact"
+        assert r["delivered"] is True and r["delivery_status"] == "verified"
+        assert calls["n"] == 0
+
+    def test_skill_frontmatter_declares_delivery_mode(self, monkeypatch, tmp_path):
+        import src.domains.mgmt.pipeline_config as pc
+        import src.domains.runtime.engine.delivery_verify as dv
+        monkeypatch.setattr(pc, "get_pipeline_config",
+                            lambda *a, **k: {"nodes": [], "advanced_options": {}})
+        monkeypatch.setattr(pc, "get_node_by_tag", lambda *a, **k: {})
+        skill_dir = tmp_path / "my-skill"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: my-skill\ndelivery_mode: manual_publish\n---\nbody\n",
+            encoding="utf-8")
+        res = dv.resolve_dispatch_delivery_mode(
+            {}, repo_key=REPO, agent_name="coding", scene_id="scene-x",
+            skill_name="my-skill", skill_path=str(skill_dir))
+        assert res["delivery_mode"] == "manual_publish"
+        assert res["delivery_mode_source"] == "skill"
+        task = {"repo_key": REPO, "issue_id": "#8476", "agent_type": "coding",
+                "skill": "my-skill", "cwd": str(tmp_path)}
+        task_res = dv.resolve_delivery_mode_for_task(task, payload={})
+        assert task_res["delivery_mode"] == "code_pr"
+        assert task_res["delivery_mode_source"] == "default"
+        (tmp_path / ".skills" / "my-skill").mkdir(parents=True)
+        (tmp_path / ".skills" / "my-skill" / "SKILL.md").write_text(
+            "---\nname: my-skill\ndelivery_mode: deferred_pr\n---\nbody\n",
+            encoding="utf-8")
+        task_res = dv.resolve_delivery_mode_for_task(task, payload={})
+        assert task_res["delivery_mode"] == "deferred_pr"
+        assert task_res["delivery_mode_source"] == "skill"
+
+    def test_node_declaration_resolves_delivery_mode(self, monkeypatch):
+        import src.domains.mgmt.pipeline_config as pc
+        import src.domains.runtime.engine.delivery_verify as dv
+        node = {"id": "coding", "tag": "coding", "delivery_mode": "workspace_artifact"}
+        monkeypatch.setattr(pc, "get_pipeline_config",
+                            lambda *a, **k: {"nodes": [node],
+                                             "advanced_options": {}})
+        monkeypatch.setattr(pc, "get_node_by_tag", lambda *a, **k: node)
+        res = dv.resolve_dispatch_delivery_mode(
+            {}, repo_key=REPO, agent_name="coding", scene_id="scene-x", user_id=0)
+        assert res["delivery_mode"] == "workspace_artifact"
+        assert res["delivery_mode_source"] == "node"
+        explicit = dv.resolve_dispatch_delivery_mode(
+            {"delivery_mode": "manual_publish"},
+            repo_key=REPO, agent_name="coding", scene_id="scene-x", user_id=0)
+        assert explicit["delivery_mode"] == "manual_publish"
+        assert explicit["delivery_mode_source"] == "payload"
+
+    def test_default_delivery_mode_source_preserved_in_task_resolution(self):
+        import src.domains.runtime.engine.delivery_verify as dv
+        res = dv.resolve_delivery_mode_for_task(
+            {}, payload={"delivery_mode": "code_pr",
+                         "delivery_mode_source": "default"})
+        assert res["delivery_mode"] == "code_pr"
+        assert res["delivery_mode_source"] == "default"

@@ -31,7 +31,7 @@
     "src/domains/runtime/engine/scheduler.py::_peek_requeue_row": 1,
     "src/domains/runtime/engine/scheduler.py::_reap_zombie_executions": 1,
     "src/domains/runtime/engine/scheduler.py::_sweep_no_progress_tasks": 1,
-    "src/domains/runtime/engine/scheduler.py::_sweep_pending_self_report_timeouts": 2,
+    "src/domains/runtime/engine/scheduler.py::_sweep_pending_self_report_timeouts": 3,
     "src/domains/runtime/engine/scheduler.py::_sweep_task_timeout": 3,
     "src/domains/runtime/engine/scheduler.py::_terminate_stuck_agent_task": 2,
     "src/domains/runtime/engine/service.py::_aggregate_dispatch_ref": 1,

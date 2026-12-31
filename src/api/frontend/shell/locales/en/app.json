@@ -949,6 +949,8 @@
     "WEBHOOK_REBUILD_FAILED": "Webhook rebuild failed. Check bot token permissions or use repair_host to recover.",
     "WEBHOOK_PERMISSION_DENIED": "Admin permission required to create webhook. Contact admin or obtain admin permission.",
     "NOT_REPO_OWNER": "Only the repo owner or admin can configure bot token.",
+    "REPO_CLAIM_PROBE_RATE_LIMITED": "The upstream platform is rate limiting requests, so repository permission could not be confirmed yet; please retry shortly.",
+    "REPO_CLAIM_PROBE_UNAVAILABLE": "Could not confirm repository permission right now; please retry shortly.",
     "UNKNOWN": "An error occurred. Please try again.",
     "NOT_LOGGED_IN": "Please sign in first.",
     "reauth_expired": "{{label}} authorization has expired. Re-authorize in Account Settings → Third-party bindings.",

@@ -183,7 +183,7 @@ def test_t8_structured_fields_compose_result_text():
         "actions": ["改代码", "push"],
         "conclusion": "已修复待重审",
         "artifacts": ["PR #1", "commit abc"],
-        "next_step": "qa_review",
+        "next_step": "a2a_coding",
         "issue_summary": "已修复 | 待重审",
     })
     assert r.status_code == 200
@@ -193,7 +193,7 @@ def test_t8_structured_fields_compose_result_text():
     assert d["conclusion"] == "已修复待重审"
     assert d["actions"] == ["改代码", "push"]
     assert "PR #1" in d["artifacts"]
-    assert d["next_step"] == "qa_review"
+    assert d["next_step"] == "a2a_coding"
 
 def test_t9_narrative_only_backfills_structured_conclusion():
     _seed_task("running")

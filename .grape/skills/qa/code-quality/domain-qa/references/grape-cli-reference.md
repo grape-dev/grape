@@ -76,7 +76,7 @@ grape a2a handoff --json '{
 | 命令 | 说明 |
 |------|------|
 | `grape tasks current --json-out` | 当前任务 |
-| `grape tasks complete --json '{"result_text":"...","next_step":"done","actions":[...],"conclusion":"...","artifacts":[...],"issue_summary":"..."}'` | 任务完成自报（会话 token 自动定位，无需 `--task-id`） |
+| `grape tasks complete --json '{"result_text":"...","next_step":"done","verdict":"{pass|fail}","actions":[...],"conclusion":"...","artifacts":[...],"issue_summary":"..."}'` | 任务完成自报（会话 token 自动定位，无需 `--task-id`） |
 
 > ⚠️ `tasks` 组只使用 `current` / `complete`；`mine` / `start` / `status` / `close` / `clarify` 不在命令面，不得使用。`next_step` 只取 `done` / `reply_comment` / `a2a_{agent}` / `cross_scene_handoff` 合法枚举，禁自由文本与条件拼接。
 

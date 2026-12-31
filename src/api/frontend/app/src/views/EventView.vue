@@ -565,6 +565,7 @@ const DEFAULTS = {
   fail_retryable_hint: '该失败为上游瞬时抖动（可重试），可在状态行点「重新派发」后再执行，无需修改代码或凭据。',
   fail_manual_hint: '该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效；请点「一键反馈」上报，会连同任务与引擎上下文一并提交。',
   btn_contact_human: '一键反馈',
+  feedback_open_failed: '反馈弹窗加载失败，请刷新页面后重试',
   log_copy: '复制',
   log_copy_title: '复制日志',
   log_copied: '已复制',
@@ -859,7 +860,10 @@ function modelSegment(d) {
       esc(t('model') || '模型') +
       '</span> <b>' +
       esc(d.engine_model) +
-      '</b>'
+      '</b>' +
+      (d.engine_model_source === 'config'
+        ? ' <span class="ts t3">' + esc(modelText('model_inferred', '配置推断')) + '</span>'
+        : '')
     )
   const st = d.engine_model_state || ''
   const label = ' <span style="color:var(--t3)">' + esc(modelText('model', '模型')) + '</span> '
@@ -1926,8 +1930,34 @@ G.window.__eventViewApply = function (d) {
 }
 
 // ── 反馈 ──
+let feedbackDialogEntry = null
+function loadFeedbackDialogEntry() {
+  if (!feedbackDialogEntry) feedbackDialogEntry = import('./feedback-dialog-host.js')
+  return feedbackDialogEntry
+}
+function showFeedbackOpenFailed() {
+  if (!G.app || !G.app.showToast) return
+  G.app.showToast(t('feedback_open_failed'))
+}
 function openFeedback() {
-  if (G.window.openFeedbackDialog) G.window.openFeedbackDialog({ event_seq: data.value.seq })
+  const seq = data.value.seq
+  const opener = G.window.openFeedbackDialog
+  if (typeof opener === 'function') {
+    opener({ event_seq: seq })
+    return
+  }
+  loadFeedbackDialogEntry()
+    .then(function () {
+      if (typeof G.window.openFeedbackDialog === 'function') {
+        G.window.openFeedbackDialog({ event_seq: seq })
+        return
+      }
+      showFeedbackOpenFailed()
+    })
+    .catch(function () {
+      feedbackDialogEntry = null
+      showFeedbackOpenFailed()
+    })
 }
 
 // ── 重派发/本机重试/A2A ──
@@ -2206,6 +2236,8 @@ function logModelSegment(info) {
     return m && m.model === info.model
   }) || ms[0] || null
   let out = '🧠 ' + esc(info.model)
+  if (info.model_source === 'config')
+    out += ' <span class="ts t3">' + esc(modelText('model_inferred', '配置推断')) + '</span>'
   if (top && (top.input || top.output))
     out +=
       ' <span style="color:var(--t3)">· ↑' +

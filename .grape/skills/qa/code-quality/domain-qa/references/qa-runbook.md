@@ -116,7 +116,8 @@ grape tasks complete --json '{
   "conclusion":   "{QA 验收通过 / QA 验收未通过→回退 coding / 环境未就绪→建议}",
   "artifacts":    ["scripts/log-*.log ×{n}", "评论: {评论位置}", "A2A handoff: {agent=coding, status=ok/无}"],
   "issue_summary":"{Q2 验收结论 一句话}",
-  "next_step":    "done"
+  "next_step":    "done",
+  "verdict":      "{pass|fail}"
 }'
 # PASS 填 next_step=done；REVISE 已交办 coding 填 a2a_coding；A2A 失败/转人工填 reply_comment
 # 结束任务——不继续思考/不追加内容

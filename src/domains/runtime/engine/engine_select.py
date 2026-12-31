@@ -37,6 +37,23 @@ _PRIO_GLOBAL = 50
 
 _PRIO_LOCAL = 90
 
+
+def _record_broadcast_drop(reason: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_broadcast_admission
+        record_broadcast_admission("reject", reason)
+    except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+        log.debug(f"broadcast drop observability skipped: {_oe}")
+
+
+def _record_broadcast_admit() -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_broadcast_admission
+        record_broadcast_admission("admit", "ok")
+    except (ImportError, AttributeError, TypeError, ValueError) as _oe:
+        log.debug(f"broadcast admit observability skipped: {_oe}")
+
+
 _DEFAULT_ENGINE_ROLE_TAGS: dict = {}
 
 KNOWN_AGENT_ROLES = set(role_to_legacy(r) for r in ROLES) | {"chat"}
@@ -213,6 +230,10 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0,
 def selector_candidate_engines(selector: dict, agent_type: str,
                                repo_key: str = "", user_id: int = 0,
                                repo_sets: dict | None = None) -> tuple:
+    from src.domains.runtime.engine.health import (
+        RUNTIME_STATUS_UPGRADING as _UPGRADING,
+        upgrading_claim_block_reason as _upgrading_block_reason,
+    )
     members = _all_engines_snapshot()
     if not selector or not (selector.get("tags") or []):
         return [], []
@@ -231,22 +252,39 @@ def selector_candidate_engines(selector: dict, agent_type: str,
             tags = load_engine_tags(c, rid)
             if not _selector_match(selector, tags):
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "selector"})
+                _record_broadcast_drop("selector")
                 continue
             if is_agent_role(agent_type) and not engine_allows_role(rid, agent_type):
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "role"})
+                _record_broadcast_drop("role")
+                continue
+            if not _broadcast_on_member(m):
+                dropped.append({"runtime_id": rid, "name": m["name"],
+                                "reason": "broadcast_disabled"})
+                _record_broadcast_drop("broadcast_disabled")
                 continue
             if not _health_ok(m):
-                why = "offline" if (m.get("status") or "") != "online" else "stale"
+                _upg_reason = _upgrading_block_reason(
+                    m.get("status"), m.get("last_seen_at"),
+                    stale_seconds=_RUNTIME_STALE_SECONDS)
+                if _upg_reason == _UPGRADING:
+                    why = "upgrading"
+                else:
+                    why = "offline" if (m.get("status") or "") != "online" else "stale"
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": why})
+                _record_broadcast_drop(why)
                 continue
             if _selector_scope_blocks(m, repo_key=repo_key, user_id=user_id,
                                       repo_sets=repo_sets):
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "scope"})
+                _record_broadcast_drop("scope")
                 continue
             if agent_type and agent_type not in tags and "all" not in tags:
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "capability"})
+                _record_broadcast_drop("capability")
                 continue
             matched.append(m)
+            _record_broadcast_admit()
     return matched, dropped
 
 
@@ -259,9 +297,12 @@ def selector_enqueue_failure_reason(selector: dict, agent_type: str,
     if matched:
         return ""
     tags = ", ".join(str(t) for t in ((selector or {}).get("tags") or []))
-    if any(d.get("reason") in ("offline", "stale") for d in dropped):
+    if any(d.get("reason") in ("offline", "stale", "upgrading") for d in dropped):
         return (f"命中标签 [{tags}] 的引擎当前均不在线，可能正在重启——任务暂不入队，"
                 f"稍后 redispatch 重试（Issue #1208）")
+    if any(d.get("reason") == "broadcast_disabled" for d in dropped):
+        return (f"命中标签 [{tags}] 的引擎均已关闭广播（broadcast_enabled=0），"
+                f"不可参与派发；请打开引擎广播开关或调整标签配置")
     return (f"无引擎满足标签 [{tags}]——请检查场景引擎配置（去场景编辑中调整标签，"
             f"Issue #1208）")
 
@@ -525,8 +566,8 @@ def _member_scope(m: dict, repo: str, repo_sets: dict | None = None) -> str:
     return "global"
 
 def _health_ok(m: dict) -> bool:
-    from src.domains.runtime.engine.health import engine_health_ok
-    return engine_health_ok(
+    from src.domains.runtime.engine.health import engine_claimable_ok
+    return engine_claimable_ok(
         m.get("credential_id") or 0,
         m.get("status"),
         m.get("healthy"),
@@ -1576,9 +1617,25 @@ def _alert_scene_missing(repo_key: str, scene_id: str, agent_type: str = "") -> 
             "total_count": _total, "window_seconds": _SCENE_MISSING_ALERT_WINDOW_SECONDS}
 
 
+def _record_scene_broadcast_disabled(scene_id: str, agent_type: str,
+                                      off: list[dict], source_out: dict | None) -> None:
+    if not off:
+        return
+    if source_out is not None:
+        source_out["broadcast_disabled_members"] = [
+            {"runtime_id": m.get("runtime_id"), "name": m.get("name") or "",
+             "reason": "broadcast_disabled"} for m in off]
+    log.warning(
+        f"get_scene_pool_engine_ids: scene={scene_id} agent={agent_type} "
+        f"broadcast_disabled_members="
+        f"{[m.get('runtime_id') for m in off]}")
+
+
 def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = "", user_id: int = 0,
                               issue_creator: str = "", source_out: dict | None = None) -> str | None:
     import json
+    if source_out is not None:
+        source_out["broadcast_disabled_members"] = []
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
     if scene_id:
@@ -1633,6 +1690,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                 members = [m for m in members if not _backend_blocked(m, _claimable)]
             _healthy = [m for m in members if _health_ok(m)]
             _on, _off = _split_broadcast_members(_healthy)
+            _record_scene_broadcast_disabled(scene_id, agent_type, _off, source_out)
             healthy_ids = [m["runtime_id"] for m in _on]
             if healthy_ids:
                 return json.dumps(healthy_ids)
@@ -1685,6 +1743,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
             for m in _off:
                 _dropped.append({"rid": m.get("runtime_id"), "name": m.get("name") or "",
                                  "reason": "broadcast_disabled"})
+            _record_scene_broadcast_disabled(scene_id, agent_type, _off, source_out)
             healthy_ids = [m["runtime_id"] for m in _on]
             if healthy_ids:
                 _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,

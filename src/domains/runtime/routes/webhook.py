@@ -5,6 +5,7 @@ from fastapi import APIRouter, Request, HTTPException, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from src.kernel.config import log
+from src.kernel.opt_truncate import opt_truncate
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.domains.runtime.issue_intake import _DEDUP_LOOKUP_WINDOW
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
@@ -39,7 +40,7 @@ from src.domains.runtime.a2a_repo_scope import (
 )
 from src.api.auth_caps import is_jwt_or_api_key
 from src.domains.runtime.pipeline.event_pipeline import run_pipeline, resolve_actor_account
-from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
+from src.domains.runtime.a2a_dispatch import A2ADispatchTimeout, run_a2a_dispatch
 from src.kernel import webhook_metrics as _webhook_metrics
 from src.api.pipeline_constants import (
     DISPATCHABLE_AGENTS,
@@ -481,6 +482,43 @@ def _handoff_event_idempotency_key(row_key, payload) -> str:
     return ""
 
 
+def _a2a_existing_event_idempotency_key(repo_key: str, seq, fallback: str = "") -> str:
+    _seq = int(seq or 0)
+    _fallback = str(fallback or "").strip()
+    if repo_key and _seq > 0:
+        try:
+            from src.kernel.db_registry import cursor_for
+            with cursor_for("runtime") as c:
+                c.execute(
+                    "SELECT idempotency_key, payload FROM events "
+                    "WHERE repo_key=? AND seq=? LIMIT 1", (repo_key, _seq))
+                row = c.fetchone()
+            if row:
+                try:
+                    _payload = json.loads(row[1] or "{}")
+                except Exception:
+                    _payload = {}
+                _row_key = _handoff_event_idempotency_key(row[0], _payload)
+                if _row_key:
+                    return _row_key
+        except Exception as _re:
+            log.debug(f"A2A #8488: load existing event idempotency_key failed "
+                      f"seq={_seq}: {_re}")
+    return _fallback
+
+
+def _a2a_dispatch_timeout_hint(seq) -> str:
+    _seq = int(seq or 0)
+    _shown = _seq if _seq > 0 else "<seq>"
+    return ("派发已受理但等待派发结果超时，事件保持运行中（未标记失败）；"
+            "--timeout 是全局选项，须置于 a2a 子命令之前："
+            "grape --timeout <秒> a2a status --event <seq>"
+            f"（本次事件 seq={_seq}，可直接执行 "
+            f"grape --timeout <秒> a2a status --event {_shown}），"
+            f"或通过 GET /api/a2a/status?event={_shown} 回查事件状态；"
+            "使用同一 idempotency_key 重试会返回既有事件，不会重复派发。")
+
+
 def _find_duplicate_handoff_event(repo_key: str, issue_id: str, target_agent: str,
                                   *, source_seq: int = 0, idempotency_key: str = "",
                                   target_scene_id: str = "", exclude_seq: int = 0,
@@ -545,6 +583,7 @@ def _find_duplicate_handoff_event(repo_key: str, issue_id: str, target_agent: st
         return {"seq": _seq_i,
                 "agent": str(_row_agent or _agent),
                 "status": _row_status,
+                "idempotency_key": _row_idem,
                 "checked_dimensions": list(_checked)}
     return {}
 
@@ -633,19 +672,26 @@ def _duplicate_a2a_original_refs(repo_key: str, existing_seq: int) -> dict:
         load_segment_task_refs,
     )
     evt = {"seq": existing_seq, "agent": "", "status": "",
-           "issue_id": "", "created_at": ""}
+           "issue_id": "", "created_at": "", "idempotency_key": ""}
     try:
         from src.kernel.db_registry import cursor_for
         with cursor_for("runtime") as c:
             c.execute(
-                "SELECT agent_type, status, issue_id, created_at FROM events "
+                "SELECT agent_type, status, issue_id, created_at, "
+                "idempotency_key, payload FROM events "
                 "WHERE repo_key=? AND seq=? LIMIT 1",
                 (repo_key, existing_seq))
             row = c.fetchone()
         if row:
+            try:
+                _payload = json.loads(row[5] or "{}")
+            except Exception:
+                _payload = {}
             evt = {"seq": existing_seq, "agent": row[0] or "",
                    "status": row[1] or "", "issue_id": row[2] or "",
-                   "created_at": row[3] or ""}
+                   "created_at": row[3] or "",
+                   "idempotency_key": _handoff_event_idempotency_key(
+                       row[4], _payload)}
     except Exception as _re:
         try:
             from src.kernel import db_registry as _dbreg
@@ -780,10 +826,32 @@ def _a2a_trigger_channel(event_type: str) -> str:
     return "unknown"
 
 
-def _duplicate_a2a_skip_response(agent_name: str, repo_key: str, existing_seq: int,
-                                 reason: str = "active_a2a_event", source_seq: int = 0):
+def _audit_duplicate_a2a_skip(agent_name: str, repo_key: str, existing_seq: int):
     _orig = _duplicate_a2a_original_refs(repo_key, existing_seq)
     _existing_status = str((_orig or {}).get("status") or "")
+    _reuse_seq = int(existing_seq or 0)
+    try:
+        from src.domains.runtime.event_store import append_skipped_event
+
+        append_skipped_event(
+            repo_key, "a2a_event", f"duplicate_a2a:{_reuse_seq}",
+            detail=(f"target={agent_name} existing_seq={_reuse_seq} "
+                    f"status={_existing_status}"),
+            issue_id=str((_orig or {}).get("issue_id") or ""))
+    except Exception as _se:
+        log.warning(f"A2A: duplicate_a2a skip audit failed "
+                    f"repo={repo_key} seq={_reuse_seq}: {_se}")
+
+
+def _duplicate_a2a_skip_response(agent_name: str, repo_key: str, existing_seq: int,
+                                 reason: str = "active_a2a_event", source_seq: int = 0,
+                                 idempotency_key: str = ""):
+    _orig = _duplicate_a2a_original_refs(repo_key, existing_seq)
+    _existing_status = str((_orig or {}).get("status") or "")
+    _reuse_seq = int(existing_seq or 0)
+    _idem = _a2a_existing_event_idempotency_key(
+        repo_key, existing_seq,
+        idempotency_key or str((_orig or {}).get("idempotency_key") or ""))
     return _a2a_skip_response(
         "duplicate_a2a", agent=agent_name, source_seq=source_seq,
         reason=reason,
@@ -793,12 +861,15 @@ def _duplicate_a2a_skip_response(agent_name: str, repo_key: str, existing_seq: i
                  "behind the active event (returns skipped=queued). "
                  + _a2a_force_resend_hint()),
         detail={"existing_seq": int(existing_seq or 0),
-                "existing_status": _existing_status},
+                "existing_status": _existing_status,
+                "idempotency_key": _idem},
         extra={
             "queued": False, "existing_seq": existing_seq,
             "existing_status": _existing_status,
+            "idempotency_key": _idem,
             "original_event": _orig,
         },
+        idempotency_key=_idem,
         suggested_actions=_a2a_dedup_suggested_actions(agent_name, existing_seq),
         dedup_reason_code="duplicate_active_event",
         mirror_message_to_detail=True)
@@ -832,16 +903,23 @@ def _a2a_idempotent_message(kind: str, agent_name: str, existing_seq: int,
 def _a2a_idempotent_dispatch_response(
         kind: str, *, repo_key: str, issue_number, agent_name: str,
         existing_seq: int, existing_status: str, detail: dict,
-        extra: dict, message: str) -> JSONResponse:
+        extra: dict, message: str, idempotency_key: str = "") -> JSONResponse:
     _seq = int(existing_seq or 0)
     _status = str(existing_status or "")
     _detail = dict(detail or {})
     _extra = dict(extra or {})
+    _idem = _a2a_existing_event_idempotency_key(
+        repo_key, _seq, idempotency_key or str(
+            _detail.get("idempotency_key") or _extra.get("idempotency_key") or ""))
+    _detail["existing_seq"] = _seq
+    _detail["existing_status"] = _status
+    _detail["idempotency_key"] = _idem
     _details = {
         **_detail,
         "already_dispatched": True,
         "existing_seq": _seq,
         "existing_status": _status,
+        "idempotency_key": _idem,
         "reason_code": "already_dispatched",
         "dedup_kind": kind,
     }
@@ -852,13 +930,15 @@ def _a2a_idempotent_dispatch_response(
         "ok": True,
         "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": 0,
-        
+        "accepted": True,
+        "acceptance_status": "accepted",
         "dispatched": False,
         "idempotent": True,
         "duplicated": True,
         "already_dispatched": True,
         "existing_seq": _seq,
         "existing_status": _status,
+        "idempotency_key": _idem,
         "reason_code": "already_dispatched",
         "reason": message,
         "message": message,
@@ -869,6 +949,8 @@ def _a2a_idempotent_dispatch_response(
         "repo_key": repo_key,
         "dedup_kind": kind,
     }
+    if _seq > 0:
+        _content["event_seq"] = _seq
     for _key in ("dedup_reason", "dup_of", "handoff_seq", "fingerprint",
                  "original_event", "active_event", "downstream_event",
                  "event_type", "stage_key", "pending_claim",
@@ -892,16 +974,22 @@ def _a2a_idempotent_dispatch_response(
 
 
 def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
-                             scene_id: str, kind: str, info: dict) -> JSONResponse:
+                             scene_id: str, kind: str, info: dict,
+                             idempotency_key: str = "") -> JSONResponse:
     from src.api.a2a_dispatch_guard import (
         ISSUE_NODE_INFLIGHT_REASON, record_skip, detect_dispatch_storm,
         window_key as _guard_window_key)
     _seq = int((info or {}).get("seq") or 0)
     _wkey = _guard_window_key(issue_number, scene_id, agent_name)
     _existing_status = str((info or {}).get("status") or "")
+    _idem = _a2a_existing_event_idempotency_key(
+        repo_key, _seq,
+        idempotency_key or str((info or {}).get("idempotency_key") or ""))
     _extra = {"queued": False, "scene": scene_id, "window_key": _wkey,
-              "existing_seq": _seq, "existing_status": _existing_status}
-    _resp_detail = {"existing_seq": _seq, "existing_status": _existing_status}
+              "existing_seq": _seq, "existing_status": _existing_status,
+              "idempotency_key": _idem}
+    _resp_detail = {"existing_seq": _seq, "existing_status": _existing_status,
+                    "idempotency_key": _idem}
     _status = "ok"
     _mutex_reason = str((info or {}).get("mutex_reason") or "")
     if kind == "downstream_running":
@@ -1093,11 +1181,13 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         return _a2a_idempotent_dispatch_response(
             kind, repo_key=repo_key, issue_number=issue_number, agent_name=agent_name,
             existing_seq=_seq, existing_status=str(_resp_detail.get("status", "") or ""),
-            detail=_resp_detail, extra=_extra, message=_extra["message"])
+            detail=_resp_detail, extra=_extra, message=_extra["message"],
+            idempotency_key=_idem)
     return _a2a_skip_response(
         kind, agent=agent_name, reason=_reason, status=_status,
         message=str(_extra.get("message", "") or ""),
         detail=_resp_detail, extra=_extra,
+        idempotency_key=_idem,
         suggested_actions=(
             _a2a_dedup_suggested_actions(agent_name, _seq) if _queueable else None),
         dedup_reason_code=str(_extra.get("dedup_reason_code", "") or ""),
@@ -1987,7 +2077,7 @@ _A2A_DEGRADED_ACTIONS = {
 _A2A_SKIP_RESERVED_KEYS = (
     "status", "seq", "agent", "ok", "skipped", "reason", "detail", "message",
     "handoff_result", "source_seq", "dispatched",
-    
+    "accepted", "acceptance_status",
     "error_code", "repo_key", "resolution_source", "idempotency_key",
     "error_message", "missing_fields", "hint", "example",
     "task_status", "issue_state", "state_source",
@@ -2137,11 +2227,14 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     _details = dict(_detail)
     if details:
         _details.update(details)
+    _acceptance = ("accepted" if handoff_result == HANDOFF_RESULT_OK
+                   else ("failed" if handoff_result == HANDOFF_RESULT_FAILED
+                         else "rejected"))
     content = {
         "status": status, "seq": 0, "agent": agent,
         "ok": False, "skipped": skipped,
-        
-        
+        "accepted": _acceptance == "accepted",
+        "acceptance_status": _acceptance,
         "dispatched": False,
         "reason": reason, "detail": _detail,
         "code": int(status_code),
@@ -2192,9 +2285,14 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     if extra:
         content.update(
             {k: v for k, v in extra.items() if k not in _A2A_SKIP_RESERVED_KEYS})
-    for _ek in ("existing_seq", "existing_status"):
-        if _ek not in content and _ek in _detail:
+    for _ek in ("existing_seq", "existing_status", "idempotency_key"):
+        if _ek in content:
+            _detail.setdefault(_ek, content[_ek])
+            _details.setdefault(_ek, content[_ek])
+        elif _ek in _detail:
             content[_ek] = _detail[_ek]
+        elif _ek in _details:
+            content[_ek] = _details[_ek]
     
     _degraded_actions = _A2A_DEGRADED_ACTIONS.get(skipped)
     if _degraded_actions:
@@ -2389,18 +2487,42 @@ def _a2a_supersede_old_event(repo_key: str, old_seq: int, new_seq: int, reason: 
 
 def _a2a_idempotent_hit_response(existing: dict, *, agent_name: str,
                                  source_seq: int = 0, message: str = "",
-                                 suggested_idempotency_key: str = "") -> JSONResponse:
+                                 suggested_idempotency_key: str = "",
+                                 idempotency_key: str = "") -> JSONResponse:
     _seq = int(existing.get("seq") or 0)
     _status = str(existing.get("status") or "")
     _msg = message or "duplicate idempotency_key, existing event returned"
+    _raw_payload = existing.get("payload")
+    if isinstance(_raw_payload, str):
+        try:
+            _payload = json.loads(_raw_payload or "{}")
+        except Exception:
+            _payload = {}
+    elif isinstance(_raw_payload, dict):
+        _payload = _raw_payload
+    else:
+        _payload = {}
+    _idem = (_handoff_event_idempotency_key(
+        existing.get("idempotency_key"), _payload)
+        or str(idempotency_key or "").strip())
+    _detail = {
+        "existing_seq": _seq,
+        "existing_status": _status,
+        "idempotency_key": _idem,
+    }
     return JSONResponse(status_code=200, content={
         "status": "ok", "seq": _seq, "agent": existing.get("agent_type") or agent_name,
         "idempotent": True, "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": int(source_seq or 0),
-        
+        "accepted": True,
+        "acceptance_status": "accepted",
+        "event_seq": _seq,
         "dispatched": False,
         "existing_seq": _seq,
         "existing_status": _status,
+        "idempotency_key": _idem,
+        "detail": dict(_detail),
+        "details": dict(_detail),
         "reason": _msg,
         "replayable": _status in _A2A_TERMINAL_STATUSES,
         "replayable_by_default": _status in _A2A_REPLAYABLE_STATUSES,
@@ -2422,6 +2544,8 @@ def _queued_a2a_response(agent_name: str, issue_number, *, reason: str,
     _content = {
         "status": "ok", "seq": 0, "agent": agent_name,
         "skipped": "queued", "queued": True,
+        "accepted": True, "acceptance_status": "accepted",
+        "event_seq": int(queue_seq or 0),
         "handoff_result": HANDOFF_RESULT_OK, "source_seq": int(source_seq or 0),
         "reason": reason, "existing_seq": existing_seq,
         "queue_seq": queue_seq, "message": message,
@@ -2484,6 +2608,8 @@ def _a2a_close_skip_enum(content: dict, *, path: str = "") -> bool:
     content["ok"] = False
     content["status"] = "failed"
     content["handoff_result"] = HANDOFF_RESULT_FAILED
+    content["accepted"] = False
+    content["acceptance_status"] = "failed"
     content["retryable"] = True
     content["queue"] = False
     content["reason"] = f"unregistered a2a skip reason: {_label}"
@@ -2525,6 +2651,21 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
             _dispatch_seq = int(result.get("seq") or 0)
         except (TypeError, ValueError):
             _dispatch_seq = 0
+        _handoff_result = str(result.get("handoff_result") or "")
+        if _dispatch_status == "accepted_unconfirmed":
+            result.setdefault("accepted", True)
+            result.setdefault("acceptance_status", "accepted_unconfirmed")
+        elif _handoff_result == "ok":
+            result.setdefault("accepted", True)
+            result.setdefault("acceptance_status", "accepted")
+            if _dispatch_seq > 0:
+                result.setdefault("event_seq", _dispatch_seq)
+        elif _handoff_result == "failed":
+            result.setdefault("accepted", False)
+            result.setdefault("acceptance_status", "failed")
+        elif _handoff_result == "rejected":
+            result.setdefault("accepted", False)
+            result.setdefault("acceptance_status", "rejected")
         if _dispatch_status == "failed":
             if _dispatch_seq > 0:
                 _dispatch_row = {}
@@ -3493,6 +3634,17 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                 queue_requested=bool(queue_requested),
                 queue_explicit=bool(queue_explicit),
             )
+        except A2ADispatchTimeout as _to:
+            log.warning(f"A2A #8488: cross-pipeline handoff dispatch timed out "
+                        f"accepted seq={seq} target={target_node}: {opt_truncate(str(_to), 'GRAPE_A2A_TIMEOUT_REASON_MAX')}")
+            return {"status": "accepted_unconfirmed", "attempts": attempt,
+                    "dispatch": {
+                        "status": "accepted_unconfirmed", "seq": seq,
+                        "accepted": True,
+                        "acceptance_status": "accepted_unconfirmed",
+                        "event_seq": seq,
+                        "reason": opt_truncate(str(_to), "GRAPE_A2A_TIMEOUT_REASON_MAX"),
+                        "hint": _a2a_dispatch_timeout_hint(seq)}}
         except Exception as _de:
             result = {"status": "failed", "seq": 0, "error": str(_de)}
         if isinstance(result, dict) and result.get("status") == "skipped":
@@ -3806,7 +3958,11 @@ def _handoff_duplicate_guard(state):
         return {
             "ok": False, "error": "duplicate_handoff",
             "existing_seq": _existing_seq,
+            "existing_status": str(_dup_handoff.get("status") or ""),
             "existing_agent": _existing_agent,
+            "idempotency_key": str(
+                _dup_handoff.get("idempotency_key")
+                or state.idempotency_key or "").strip(),
             "checked_dimensions": _checked_dims,
             "original_event": _duplicate_a2a_original_refs(state.repo_key, _existing_seq),
         }
@@ -4110,7 +4266,10 @@ def _handoff_append_event(state):
                  f"issue=#{state.issue_number} target={state.target_node} existing_seq={_dup_seq}")
         return {"ok": False, "error": "duplicate_handoff",
                 "existing_seq": _dup_seq,
+                "existing_status": str(_dup_evt.get("status") or ""),
                 "existing_agent": str(_dup_evt.get("agent_type") or state.target_node or ""),
+                "idempotency_key": str(
+                    _dup_evt.get("idempotency_key") or _append_idem_key or "").strip(),
                 "checked_dimensions": ["issue", "target_agent", "idempotency_key"],
                 "original_event": _duplicate_a2a_original_refs(state.repo_key, _dup_seq)}
     if not seq:
@@ -4212,7 +4371,7 @@ def _handoff_dispatch_and_respond(state):
         guard_state=state.guard_state, queue_requested=bool(state.queue_requested),
         queue_explicit=bool(state.queue_explicit),
     )
-    if str(_dispatch_res.get("status") or "") in ("ok", "queued"):
+    if str(_dispatch_res.get("status") or "") in ("ok", "queued", "accepted_unconfirmed"):
         if state.closed_snapshots_6892:
             log.info(f"A2A #6892: closed source in-flight nodes "
                      f"issue=#{issue_number} "
@@ -4232,6 +4391,8 @@ def _handoff_dispatch_and_respond(state):
             "status": "ok", "seq": seq, "agent": state.target_node,
             "scene": state.target_scene_id, "cross_pipeline": True,
             "skipped": "queued", "queued": True,
+            "accepted": True, "acceptance_status": "accepted",
+            "event_seq": seq,
             "queue_seq": int(_qd.get("queue_seq") or seq or 0),
             "queued_count": int(_qd.get("queued_count") or 1),
             "reason": _qd.get("reason") or "engine_unreachable",
@@ -4243,6 +4404,24 @@ def _handoff_dispatch_and_respond(state):
             "handoff_result": HANDOFF_RESULT_OK,
             "source_seq": int(state.source_seq or 0),
         }}
+    if _dispatch_res.get("status") == "accepted_unconfirmed":
+        _disp = _dispatch_res.get("dispatch") or {}
+        log.warning(f"A2A #8488: cross-pipeline handoff accepted but dispatch "
+                    f"unconfirmed seq={seq} target={state.target_node}")
+        return {"ok": True, "response": {
+            "status": "accepted_unconfirmed", "seq": seq,
+            "event_seq": seq, "agent": state.target_node,
+            "scene": state.target_scene_id, "cross_pipeline": True,
+            "dispatched": False, "accepted": True,
+            "acceptance_status": "accepted_unconfirmed",
+            "handoff_result": HANDOFF_RESULT_OK,
+            "source_seq": int(state.source_seq or 0),
+            "reason": _disp.get("reason") or "dispatch timed out",
+            "hint": _disp.get("hint") or _a2a_dispatch_timeout_hint(seq),
+            "event": _a2a_event_payload(
+                seq, "running", state.target_node,
+                f"#{issue_number}" if issue_number else ""),
+        }}
     if _dispatch_res.get("status") == "rejected":
         _rej = _dispatch_res.get("dispatch") or {}
         log.info(f"A2A #329: cross-pipeline handoff rejected by terminal guard "
@@ -4250,7 +4429,8 @@ def _handoff_dispatch_and_respond(state):
         _rejected_resp = {
             "status": "ok", "seq": seq, "agent": state.target_node,
             "scene": state.target_scene_id, "cross_pipeline": True,
-                "dispatched": False,
+            "dispatched": False, "accepted": False,
+            "acceptance_status": "rejected",
             "skipped": _rej.get("skipped") or "needs_human_terminal",
             "reason": _rej.get("reason") or "",
         }
@@ -4270,7 +4450,8 @@ def _handoff_dispatch_and_respond(state):
         return {"ok": True, "response": {
             "status": "failed", "seq": seq, "agent": state.target_node,
             "scene": state.target_scene_id, "cross_pipeline": True,
-            "dispatched": False,
+            "dispatched": False, "accepted": False,
+            "acceptance_status": "failed",
             "handoff_result": HANDOFF_RESULT_FAILED,
             "source_seq": int(state.source_seq or 0),
             "error": _dispatch_res.get("error") or "dispatch_failed",
@@ -4278,7 +4459,9 @@ def _handoff_dispatch_and_respond(state):
         }}
     return {"ok": True, "response": {
         "status": "ok", "seq": seq, "agent": state.target_node, "scene": state.target_scene_id,
-        "cross_pipeline": True, "dispatched": True, "handoff_result": HANDOFF_RESULT_OK,
+        "cross_pipeline": True, "dispatched": True,
+        "accepted": True, "acceptance_status": "accepted", "event_seq": seq,
+        "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": int(state.source_seq or 0),
         "event": _a2a_event_payload(
             seq, "running", state.target_node,
@@ -5467,6 +5650,7 @@ def _a2a_dispatch_deps():
         _cross_pipeline_handoff=_cross_pipeline_handoff,
         _duplicate_a2a_original_refs=_duplicate_a2a_original_refs,
         _duplicate_a2a_skip_response=_duplicate_a2a_skip_response,
+        _audit_duplicate_a2a_skip=_audit_duplicate_a2a_skip,
         _enqueue_a2a_queued=_enqueue_a2a_queued,
         _force_round_idempotency_key=_force_round_idempotency_key,
         _handoff_result_of=_handoff_result_of,

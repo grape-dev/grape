@@ -60,3 +60,14 @@ def test_contact_human_label_consistent_across_sources():
         assert "btn_fail_retry" not in pack, (
             f"{lang}/events.json 仍留 btn_fail_retry 词条——该按钮已删，词条是死键"
         )
+
+
+def test_feedback_open_failed_fallback_consistent_across_sources():
+    fallback = _fallback_default(_view_text(), "feedback_open_failed")
+    zh = json.loads((SHELL / "locales" / "zh" / "events.json").read_text(encoding="utf-8"))
+    en = json.loads((SHELL / "locales" / "en" / "events.json").read_text(encoding="utf-8"))
+    assert zh.get("feedback_open_failed"), "zh/events.json 缺 feedback_open_failed 词条"
+    assert en.get("feedback_open_failed"), "en/events.json 缺 feedback_open_failed 词条"
+    assert fallback == zh["feedback_open_failed"], (
+        f"组件回退默认值={fallback!r}，应与 zh 词条 {zh['feedback_open_failed']!r} 一致"
+    )

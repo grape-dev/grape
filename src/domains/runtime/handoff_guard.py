@@ -23,6 +23,12 @@ HANDOFF_EXITS = (
 
 _HANDOFF_EVENT_TYPES = ("a2a_event", "cross_scene_handoff")
 
+_DEDUP_REUSE_REASON_PREFIXES = (
+    "duplicate_key", "duplicate_fingerprint", "duplicate_a2a",
+    "cross_channel_active",
+)
+_REUSED_EVENT_INVALID_STATUSES = ("failed", "cancelled")
+
 _WAITING_STATUSES = (HANDOFF_EXIT_PENDING_REVIEW, HANDOFF_EXIT_AWAITING_INPUT)
 
 STATUS_NOT_REQUIRED = "not_required"
@@ -224,6 +230,65 @@ def _handoff_event_since(repo_key: str, ident: str, since) -> bool:
         if dt is not None and dt >= since:
             return True
     return False
+
+
+def _reused_handoff_event_valid(repo_key: str, ident: str, target_agent: str,
+                               event_seq: int) -> bool:
+    if event_seq <= 0:
+        return False
+    db, lock = _rt()
+    with lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT issue_id, event_type, agent_type, status FROM events "
+            "WHERE repo_key=? AND seq=? LIMIT 1",
+            (repo_key, event_seq),
+        )
+        row = c.fetchone()
+    if not row:
+        return False
+    issue_id, event_type, agent_type, status = row
+    if str(issue_id or "") != f"#{ident}":
+        return False
+    if str(event_type or "") not in _HANDOFF_EVENT_TYPES:
+        return False
+    if str(agent_type or "").strip() != target_agent:
+        return False
+    if str(status or "").strip().lower() in _REUSED_EVENT_INVALID_STATUSES:
+        return False
+    return True
+
+
+def _reused_handoff_seq(repo_key: str, ident: str, target_agent: str, since) -> int:
+    if since is None:
+        return 0
+    db, lock = _rt()
+    with lock:
+        c = db.cursor()
+        placeholders = ",".join("?" * len(_HANDOFF_EVENT_TYPES))
+        c.execute(
+            f"SELECT reason, created_at FROM event_skipped WHERE repo_key=? "
+            f"AND issue_id=? AND event_type IN ({placeholders}) "
+            f"ORDER BY id DESC LIMIT ?",
+            (repo_key, f"#{ident}", *_HANDOFF_EVENT_TYPES,
+             _HANDOFF_EVENT_SCAN_LIMIT),
+        )
+        rows = c.fetchall() or []
+    for reason, created in rows:
+        dt = _parse_dt_safe(created)
+        if dt is None or dt < since:
+            continue
+        prefix, _sep, seq_raw = str(reason or "").partition(":")
+        if prefix not in _DEDUP_REUSE_REASON_PREFIXES:
+            continue
+        try:
+            event_seq = int(seq_raw)
+        except (TypeError, ValueError):
+            log.debug(f"handoff dedup: non-integer seq skipped: {seq_raw!r}")
+            continue
+        if _reused_handoff_event_valid(repo_key, ident, target_agent, event_seq):
+            return event_seq
+    return 0
 
 
 def _commands(repo_key: str, ident: str) -> list[str]:
@@ -457,13 +522,20 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
 
         # Issue #7290：派发卡片基线不可解析时该事件已被派发闸门阻断，不能按
         # 「缺交接」追责 agent（同 node_unresolved 的 fail-open 拒绝分支）。
+        from src.kernel.delivery_mode import (
+            DELIVERY_MODE_CODE_PR, delivery_mode_from_payload,
+        )
         from src.kernel.sha_snapshot import (
-            EMPTY_REPO_FIELD, SNAPSHOT_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+            EMPTY_REPO_FIELD, SNAPSHOT_FIELD, SNAPSHOT_NOT_APPLICABLE_FIELD,
+            SNAPSHOT_UNRESOLVED_FIELD,
         )
         _evt_payload = _event_payload(repo_key, seq)
+        _evt_mode = delivery_mode_from_payload(_evt_payload)
         if (_evt_payload.get(SNAPSHOT_UNRESOLVED_FIELD)
                 and not str(_evt_payload.get(SNAPSHOT_FIELD) or "").strip()
-                and not bool(_evt_payload.get(EMPTY_REPO_FIELD))):
+                and not bool(_evt_payload.get(EMPTY_REPO_FIELD))
+                and not bool(_evt_payload.get(SNAPSHOT_NOT_APPLICABLE_FIELD))
+                and _evt_mode in ("", DELIVERY_MODE_CODE_PR)):
             report["reason"] = "target_base_sha_unresolved"
             return report
 
@@ -485,11 +557,16 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             report["status"] = STATUS_OK
             report["reason"] = "a2a_event"
             return report
-        if _handoff_event_since(
-                repo_key, ident,
-                _parse_dt_safe(task.get("started_at") or task.get("created_at"))):
+        _since = _parse_dt_safe(task.get("started_at") or task.get("created_at"))
+        if _handoff_event_since(repo_key, ident, _since):
             report["status"] = STATUS_OK
             report["reason"] = "a2a_event_since_start"
+            return report
+        _reused_seq = _reused_handoff_seq(repo_key, ident, target_agent, _since)
+        if _reused_seq > 0:
+            report["status"] = STATUS_OK
+            report["reason"] = "a2a_event_reused"
+            report["reused_seq"] = _reused_seq
             return report
 
         report["status"] = STATUS_MISSING

@@ -112,14 +112,15 @@ Grape 项目群的架构守护者（3.0 版）：以 Issue #2403 正文 24 条�
 ```bash
 grape tasks complete --json '{
   "result_text": "结论：{审查对象} 架构守护 3.0 审查完成（模式 {mode}）：{APPROVED / APPROVED WITH CONDITIONS / BLOCKED}（N BLOCKED / N Critical / N Medium / N Informational）。\n动作：拉材料 + 3 只读脚本取证 + 24 条规则四态判定 + 报告发布（comment id=XXXX）。\n摘要：一句话概括裁决与合入建议。",
-  "next_step": "{按 runbook Step 7 裁决取值：a2a_coding（BLOCKED / 需整改且命中 coding 节点）| a2a_sre（APPROVED 放行且命中 sre 节点）| reply_comment（未命中节点 / Issue 号非数字 / 已置 pending-review 审核点待用户回复）}",
+  "next_step": "{a2a_coding|a2a_sre|reply_comment}",
+  "verdict": "{pass|pass_with_mustfix|blocked|fail}",
   "actions": ["拉取审查材料", "3 只读脚本取证", "24 条规则四态判定", "发布审查报告"],
   "conclusion": "{审查对象} 审查完成：{裁决 + 合入映射}，{整改/后续}",
   "artifacts": ["评论 comment id=XXXX"],
   "issue_summary": "架构守护 3.0 审查完成 | {审查对象} {裁决} | 后续 {下一步}"
 }'
 ```
-> 结构化字段（actions/conclusion/artifacts/issue_summary）必填；`already:true` 忽略；调完即结束任务。
+> 结构化字段（actions/conclusion/artifacts/issue_summary）必填；`next_step` 按 runbook Step 7 裁决取 `a2a_coding`（BLOCKED/需整改且命中 coding 节点）/ `a2a_sre`（APPROVED 放行且命中 sre 节点）/ `reply_comment`（未命中节点 / Issue 号非数字 / 已置 pending-review 审核点待用户回复）；QA 节点必须显式传 `verdict`，`blocked`/`fail` 未传 `next_hop` 时落阻塞态并阻断自动进入 `pending_review`，需同时带 `blocked_reason` 与 `resume_entry`；`already:true` 忽略；调完即结束任务。
 
 ## 参考
 

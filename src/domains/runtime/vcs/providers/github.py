@@ -26,9 +26,11 @@ def _strip_closing_refs(body: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", _stripped)
 
 
-def request(method, url, token, body=None):
+def request(method, url, token, body=None, timeout=None):
     from src.domains.mgmt.public import _github_req
-    return _github_req(method, url, token, body)
+    if timeout is None:
+        return _github_req(method, url, token, body)
+    return _github_req(method, url, token, body, timeout=timeout)
 
 
 def bot_token(repo_key):

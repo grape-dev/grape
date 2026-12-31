@@ -8537,7 +8537,7 @@ def fetch_issue_titles_batch(repo_key: str, issue_ids, max_workers: int = None,
     return _out
 
 
-def fetch_issue_via_vcs(repo_key: str, issue_number) -> tuple:
+def fetch_issue_via_vcs(repo_key: str, issue_number, *, timeout: float = 30.0) -> tuple:
     """Issue #667：按 repo_key + issue_number 调 VCS API 核实 Issue 存在性并取详情。
 
     返回 (state, data)：
@@ -8549,7 +8549,8 @@ def fetch_issue_via_vcs(repo_key: str, issue_number) -> tuple:
     此前的 "github 否则 gitcode v5" 二分会让 gitee/gitlab/gitee-类原生标识
     （如 IKUG2T）仓的核实恒为 unknown。
     """
-    return _vcs_get_issue(repo_key, _issue_num_from(str(issue_number or "")))
+    return _vcs_get_issue(repo_key, _issue_num_from(str(issue_number or "")),
+                          timeout=timeout)
 
 
 def _parse_parent_issue_from_payload(payload: dict) -> str:
@@ -11115,6 +11116,7 @@ def _direct_repull_skill(skill_dir: str, skill_name: str, *,
         skill_dir, skill_name,
         skill_id=int(evidence.get("skill_id") or 0),
         scope=str(evidence.get("scope") or ""),
+        owner_id=str(evidence.get("owner_id") or ""),
         fetch_zip=build_repull_fetch(obs_key=str(evidence.get("obs_key") or ""),
                                      fetch_key=get_skill_zip_bytes),
         source_dir=str(evidence.get("source_dir") or ""),
@@ -11216,6 +11218,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     # Issue #6523：soul-only 任务物化职责 CLI 命令卡并追加一行指针；skill 节点
     # 自带 references、老场景无 Soul，均不进入本分支，保持既有行为逐字节不变。
     from src.domains.runtime.engine.skill_materialize import (
+        SCOPE_OFFICIAL,
         SKILL_CONSISTENCY_KEY,
         SKILL_MD_FILENAME,
         emit_cli_card_pointer,
@@ -11248,6 +11251,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 if _sk:
                     _primary_meta["skill_id"] = int(_skill_id)
                     _primary_meta["scope"] = _sk.get("scope") or ""
+                    _primary_meta["owner_id"] = str(_sk.get("owner_id") or "")
                     _okey = _sk.get("file_path") or ""
                     if _okey:
                         # OBS 技能：zip 根 = {skill_name}/，原子解压到 ws/.skills/
@@ -11285,7 +11289,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 _real_skill_md = _resolve_skill_path(skill_name or "")
                 if _real_skill_md:
                     # review：按名命中官方路径须置 scope=official，否则漂移校验被跳过
-                    _primary_meta["scope"] = "official"
+                    _primary_meta["scope"] = SCOPE_OFFICIAL
                 if not _real_skill_md:
                     _sp = evt.get("_skill_path", "") or ""
                     if _sp and os.path.isfile(_sp):
@@ -11327,7 +11331,8 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 agent_type=agent_type, agent_type_fallback=_agent_type_checker_resolver,
                 scope=lambda: _primary_meta.get("scope") or "",
                 skill_type=agent_type,
-                skill_id=lambda: _primary_meta.get("skill_id") or int(evt.get("_skill_id") or 0))
+                skill_id=lambda: _primary_meta.get("skill_id") or int(evt.get("_skill_id") or 0),
+                owner_id=lambda: _primary_meta.get("owner_id") or "")
             # 降级标注写入 evt（_execute_agent_inner 落事件 agent_logs）
             evt["_skill_materialize"] = _mat
             # Issue #6695：官方包回退也失败 → 按注册源再拉一次（限速）。拉到即重新
@@ -11377,16 +11382,25 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                     write_skill_fallback(skill_dir, skill_name,
                                          _mat.get("detail", ""), stage="direct",
                                          skill_id=_bound_id, version=_ver,
-                                         missing=_mat.get("missing") or [])
+                                         missing=_mat.get("missing") or [],
+                                         scope=str(_primary_meta.get("scope") or ""),
+                                         owner_id=str(_primary_meta.get("owner_id") or ""))
             else:
                 log.info(f"direct skill materialize {skill_name}: ok")
             # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责
             # 命令卡，与 worker 链同判据、同留痕口径。CS5-16：判定入参用实际落盘的
             # 有效技能名（#617 异名回退时 _mat["skill_name"] ≠ 请求名）。
             if _mat.get("status") in ("ok", "fallback"):
+                # Issue #6837：档位随落盘来源走（回退包落 official 档，主渠道落绑定档），
+                # 否则同名跨档目录并存时按名探测会误判「未自带 CLI 参考」而多发卡。
+                _mat_scope = str((_mat.get("source") or {}).get("scope") or
+                                 _primary_meta.get("scope") or "")
                 prompt = emit_cli_card_pointer(
                     prompt, skill_dir, agent_type,
-                    skill_name=_mat.get("skill_name") or skill_name)
+                    skill_name=_mat.get("skill_name") or skill_name,
+                    scope=_mat_scope,
+                    owner_id=("" if _mat_scope == SCOPE_OFFICIAL
+                              else str(_primary_meta.get("owner_id") or "")))
         elif str(evt.get("_soul") or "").strip():
             # Issue #5999：soul-only 节点显式跳过技能物化，且不触发 #617 agent_type 回退
             # （agent_type_fallback 仅在 `if skill_name:` 分支内安装）。
@@ -11394,6 +11408,20 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                      f"scene={evt.get('_pr_sub_scene_id') or evt.get('scene_id') or '-'} "
                      f"reason=node has soul but no skill")
         prompt = prompt.replace("{{SKILL_DIR}}", skill_dir)
+        # Issue #6837：物化目录按档位定名（<scope>__<owner>__<name>）；prompt 模板按
+        # 技能名拼接，绝对路径行与相对 layout 行都要对齐到本次实际落盘目录，否则
+        # Agent 按旧路径读不到 SKILL.md / references。layout 行不含 skills 根目录，
+        # 只能按落盘目录名重写（与 worker 链同一实现）。
+        _mat = evt.get("_skill_materialize") or {}
+        _mat_actual = _mat.get("skill_dir") or ""
+        if _mat_actual and skill_name:
+            _mat_legacy = os.path.join(skill_dir, skill_name)
+            if os.path.normpath(_mat_actual) != os.path.normpath(_mat_legacy):
+                prompt = prompt.replace(_mat_legacy, _mat_actual)
+            from src.domains.runtime.engine.skill_materialize import (
+                rewrite_prompt_skill_layout)
+            prompt = rewrite_prompt_skill_layout(
+                prompt, skill_name, os.path.basename(_mat_actual))
         # Issue #887：direct 端执行前一致性校验（fail-fast 判定落 evt，_execute_agent
         # 拒绝派发引擎）+ 来源标注（agent_logs）。绑定未物化且本地缓存存在其它技能 →
         # ok=False（缓存不得覆盖绑定，拒绝执行）。键为 SKILL_CONSISTENCY_KEY 契约常量
@@ -11417,7 +11445,6 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             # ⚠️ 物化结果一律从 evt 取（已在上方写入）：skill_name 为空时本次不物化，
             # 此时不能引用 `if skill_name:` 块内的局部变量（否则 NameError 被下方 except
             # 吞掉 → 一致性结论不落 evt → 门禁退化为 verdict missing）。
-            _mat = evt.get("_skill_materialize") or {}
             _mat_fb = None
             if (isinstance(_mat, dict) and _mat.get("status") == "fallback"
                     and _mat.get("skill_name")):
@@ -11426,7 +11453,9 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             _sv = verify_skill_execution_consistency(
                 skill_name or "", skill_dir, skill_fallback=_mat_fb,
                 extra_scan_dirs=_extra_dirs,
-                skill_origin=str(evt.get("_skill_origin") or ""))
+                skill_origin=str(evt.get("_skill_origin") or ""),
+                scope=str(_primary_meta.get("scope") or ""),
+                owner_id=str(_primary_meta.get("owner_id") or ""))
             # Issue #6695：注册源在、本轮没落地 → 判定带上可重试原因码，拒执行文案
             # 才能被失败归类认成派发错误（换引擎/worker 重派）；绑定非法不带码。
             _sv = apply_repull_verdict(_sv, evt.get("_skill_repull"))

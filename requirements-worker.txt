@@ -63,6 +63,11 @@ cryptography>=42
 # worker falls back to a parser that cannot handle sequences. Declare pyyaml so the
 # bundled wheels (incl. win_amd64) cover it and Windows worker onboard works offline.
 pyyaml>=6.0
+# Issue #7820: DSH session receipts (assistant/message.data.message.source.model) live
+# only in the zstd-compressed ledger session.v4.jsonl.zstd. Declare the zstandard wheel
+# so the parse track works offline (incl. win_amd64 where no `zstd` CLI exists) instead
+# of silently returning no usage rows and falling back to the registered config model.
+zstandard>=0.22
 # Issue #6203: websockets stays out of this manifest on purpose -- the worker
 # chain uses stdlib + aiohttp only (no bundled websockets wheel). The mgmt IM
 # runtime pins websockets>=12.0,<15 in requirements.txt / pyproject.toml.

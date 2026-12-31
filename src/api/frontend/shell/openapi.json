@@ -10790,6 +10790,170 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/chat/analyze-image": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Analyze image",
+        "description": "Downloads and describes an allow-listed remote image for chat input.",
+        "operationId": "chat_analyze_image",
+        "parameters": [
+          {
+            "name": "url",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Remote image URL to analyze",
+              "title": "Url"
+            },
+            "description": "Remote image URL to analyze"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Image analyzed successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "url",
+                    "description"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid url parameter"
+          },
+          "403": {
+            "description": "Domain not allowed"
+          },
+          "413": {
+            "description": "Image too large"
+          },
+          "422": {
+            "description": "Missing or invalid url parameter"
+          },
+          "429": {
+            "description": "Rate limit exceeded"
+          },
+          "502": {
+            "description": "Download failed"
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/chat/image/{conv_id}/{filename}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Serve chat image",
+        "description": "Serves a chat image belonging to a live conversation owned by the current user.",
+        "operationId": "chat_image_get",
+        "parameters": [
+          {
+            "name": "conv_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conv Id"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          },
+          {
+            "name": "thumb",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Thumb"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Chat image binary",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path"
+          },
+          "404": {
+            "description": "Image not found"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/chat/conversations": {
       "get": {
         "tags": [
@@ -12511,7 +12675,7 @@
           "settings"
         ],
         "summary": "List agent runtimes",
-        "description": "Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.",
+        "description": "Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422. Issue #8165: scope param accepts empty/all (all visible rows), local, global, repo, user; unknown scope values are rejected with 422; the response carries coverage stats (visible_total, matched_total, filtered_out and per-scope hit counts) so callers can verify no rows were silently dropped.",
         "operationId": "settings_agent_runtimes",
         "parameters": [
           {
@@ -12661,7 +12825,7 @@
           "settings"
         ],
         "summary": "List runtime devices (paginated)",
-        "description": "Lists devices grouped by credential_id with hosted engines. Supports pagination via page/page_size and filtering via scope/type/q. total reflects the filtered count so the footer pager stays consistent with the displayed list (Issue #245). Issue #277: repo param filters repo-scoped devices to only the current repo. Issue #473: range param narrows the viewing scope - empty/all (default), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.",
+        "description": "Lists devices grouped by credential_id with hosted engines. Supports pagination via page/page_size and filtering via scope/type/q. total reflects the filtered count so the footer pager stays consistent with the displayed list (Issue #245). Issue #277: repo param filters repo-scoped devices to only the current repo. Issue #473: range param narrows the viewing scope - empty/all (default), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422. Issue #8165: scope param accepts empty/all (all visible rows), local, global, repo, user; unknown scope values are rejected with 422; the response carries coverage stats (visible_total, matched_total, filtered_out and per-scope hit counts).",
         "operationId": "settings_runtime_devices",
         "parameters": [
           {
@@ -41216,6 +41380,70 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/repo-pipeline": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Observability repo pipeline snapshot (delivery / non-delivery / review tables)",
+        "description": "Read-only per-repository pipeline snapshot split into delivery, non-delivery and PR review/guard tables. Visibility follows the observability overview: an empty or out-of-scope ?repo returns 404. Data comes from the background snapshot store; an expired snapshot triggers one asynchronous refresh while returning the previous snapshot, and a VCS failure keeps the last successful snapshot marked stale.",
+        "operationId": "obs_repo_pipeline",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/q/metrics/catalog": {
       "get": {
         "tags": [
@@ -45549,7 +45777,7 @@
           "host_after_create": {
             "type": "boolean",
             "title": "Host After Create",
-            "default": false
+            "default": true
           },
           "provider": {
             "type": "string",
@@ -51912,7 +52140,21 @@
           },
           "next_step": {
             "type": "string",
+            "enum": [
+              "",
+              "a2a_coding",
+              "cross_scene_handoff",
+              "reply_comment",
+              "a2a_need_clarify",
+              "done",
+              "wait_for_dispatch",
+              "a2a_vod",
+              "a2a_issue",
+              "a2a_qa",
+              "a2a_sre"
+            ],
             "title": "Next Step",
+            "description": "Next routing/action label; empty means undeclared",
             "default": ""
           },
           "next_hop": {
@@ -51944,7 +52186,28 @@
           },
           "verdict": {
             "type": "string",
+            "enum": [
+              "",
+              "pass",
+              "pass_with_mustfix",
+              "blocked",
+              "fail",
+              "skipped",
+              "infra_error",
+              "policy_blocked"
+            ],
             "title": "Verdict",
+            "description": "Machine-readable completion verdict",
+            "default": ""
+          },
+          "blocked_reason": {
+            "type": "string",
+            "title": "Blocked Reason",
+            "default": ""
+          },
+          "resume_entry": {
+            "type": "string",
+            "title": "Resume Entry",
             "default": ""
           },
           "issue_number": {
@@ -53967,7 +54230,9 @@
       "/api/autopilot/tasks/{task_id}/subscribe",
       "/api/autopilot/tasks/{task_id}/subscription",
       "/api/autopilot/tasks/{task_id}/trigger",
+      "/api/chat/analyze-image",
       "/api/chat/file/{conv_id}/{filename}",
+      "/api/chat/image/{conv_id}/{filename}",
       "/api/chat/tasks/{task_id}/cancel",
       "/api/context/access",
       "/api/context/approvals/approve",
@@ -54031,6 +54296,7 @@
       "/api/obs/pr-family/recurrence",
       "/api/obs/q/metrics/catalog",
       "/api/obs/queue-triage",
+      "/api/obs/repo-pipeline",
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
       "/api/obs/tasks/{task_id}/events",
@@ -54424,7 +54690,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 562,
+  "x-endpoint-count": 565,
   "x-groups": [
     "a2a",
     "agents",
@@ -54471,6 +54737,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-30T07:09:18.320214+00:00"
+  "x-source-commit": "ad45c70e8d",
+  "x-generated-at": "2026-12-31T04:19:47.552022+00:00"
 }

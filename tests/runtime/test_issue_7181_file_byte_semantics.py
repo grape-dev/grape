@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 
@@ -205,6 +206,73 @@ def test_read_then_write_round_trips_non_utf8_bytes(tmp_path):
     assert target.read_bytes() == original
 
 
+_ISOLATED_NON_UTF8 = b".".join(bytes([value]) for value in range(0x80, 0x100))
+
+_GO_JSON_ROUNDTRIP = """\
+package main
+
+import (
+\t"encoding/json"
+\t"io"
+\t"os"
+)
+
+func main() {
+\tvar payload map[string]string
+\tif err := json.NewDecoder(os.Stdin).Decode(&payload); err != nil {
+\t\tpanic(err)
+\t}
+\tdata, err := json.Marshal(payload)
+\tif err != nil {
+\t\tpanic(err)
+\t}
+\tio.WriteString(os.Stdout, string(data))
+}
+"""
+
+_NODE_JSON_ROUNDTRIP = (
+    'const fs = require("fs");'
+    'const payload = JSON.parse(fs.readFileSync(0, "utf8"));'
+    'process.stdout.write(JSON.stringify(payload));'
+)
+
+
+def _engine_json_roundtrip(command, wire):
+    completed = subprocess.run(
+        command, input=wire, capture_output=True, text=True,
+        encoding="utf-8", check=True, timeout=120)
+    return completed.stdout
+
+
+def test_python_surrogateescape_json_round_trip_is_lossless():
+    text = file_bytes.decode_content(_ISOLATED_NON_UTF8)
+    wire = json.dumps({"content": text})
+    assert "\\udc80" in wire and "\\udcff" in wire
+    decoded = json.loads(wire)
+    assert file_bytes.encode_content(decoded["content"]) == _ISOLATED_NON_UTF8
+
+
+def test_go_encoding_json_round_trip_replaces_surrogateescape_bytes(tmp_path):
+    if shutil.which("go") is None:
+        pytest.skip("go toolchain not installed")
+    source = tmp_path / "roundtrip.go"
+    source.write_text(_GO_JSON_ROUNDTRIP, encoding="utf-8")
+    wire = json.dumps({"content": file_bytes.decode_content(_ISOLATED_NON_UTF8)})
+    output = _engine_json_roundtrip(["go", "run", str(source)], wire)
+    received = file_bytes.encode_content(json.loads(output)["content"])
+    assert received != _ISOLATED_NON_UTF8
+    assert received == ".".join("\ufffd" for _ in range(0x80, 0x100)).encode("utf-8")
+
+
+def test_node_json_parse_round_trip_preserves_surrogateescape_escapes():
+    if shutil.which("node") is None:
+        pytest.skip("node runtime not installed")
+    wire = json.dumps({"content": file_bytes.decode_content(_ISOLATED_NON_UTF8)})
+    output = _engine_json_roundtrip(["node", "-e", _NODE_JSON_ROUNDTRIP], wire)
+    received = file_bytes.encode_content(json.loads(output)["content"])
+    assert received == _ISOLATED_NON_UTF8
+
+
 def test_new_file_gets_the_mode_a_plain_open_would_give(tmp_path):
     written = tmp_path / "via_service.txt"
     file_bytes.write_text_exact(str(written), "x")
@@ -393,11 +461,36 @@ def test_atomic_write_keeps_the_existing_file_owner(tmp_path, monkeypatch):
     assert target.read_bytes() == b"new\n"
 
 
+def _privilege_drop_tempdir(prefix, mode):
+    try:
+        directory = tempfile.mkdtemp(prefix=prefix, dir="/tmp")
+    except OSError as err:
+        pytest.skip(f"no usable temporary directory under /tmp (errno={err.errno})")
+    os.chmod(directory, mode)
+    real = os.path.realpath(directory)
+    current = real
+    while True:
+        try:
+            info = os.stat(current)
+        except OSError as err:
+            shutil.rmtree(directory, ignore_errors=True)
+            pytest.skip(f"cannot stat temporary directory ancestor {current} (errno={err.errno})")
+        if not stat.S_IMODE(info.st_mode) & stat.S_IXOTH:
+            shutil.rmtree(directory, ignore_errors=True)
+            pytest.skip(
+                f"temporary directory ancestor {current} is not traversable by unprivileged users "
+                f"(mode={stat.S_IMODE(info.st_mode):o})")
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return directory
+
+
 @pytest.mark.skipif(not hasattr(os, "chown"), reason="platform has no os.chown")
 def test_chown_refusal_falls_back_to_in_place_and_keeps_the_owner(monkeypatch):
-    directory = tempfile.mkdtemp(prefix="fs-cross-owner-")
+    directory = _privilege_drop_tempdir("fs-cross-owner-", 0o777)
     try:
-        os.chmod(directory, 0o777)
         writable = os.path.join(directory, "writable.txt")
         with open(writable, "wb") as f:
             f.write(b"old\n")
@@ -453,9 +546,8 @@ def test_chown_refusal_falls_back_to_in_place_and_keeps_the_owner(monkeypatch):
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork to drop privileges")
 def test_write_into_a_read_only_directory_edits_the_existing_file_in_place():
-    directory = tempfile.mkdtemp(prefix="fs-readonly-")
+    directory = _privilege_drop_tempdir("fs-readonly-", 0o755)
     try:
-        os.chmod(directory, 0o755)
         target = os.path.join(directory, "file.txt")
         with open(target, "wb") as f:
             f.write(b"old\n")

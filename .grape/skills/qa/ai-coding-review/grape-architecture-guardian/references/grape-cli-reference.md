@@ -36,7 +36,7 @@ grape git-repo pulls comments create --owner {owner} --repo {repo} --number {pr}
   --json '{"body":"[QA Agent] ..."}' --json-out
 
 # 收尾 / 交接
-grape tasks complete --json '{"result_text":"...","next_step":"...","actions":[],"conclusion":"","issue_summary":""}'
+grape tasks complete --json '{"result_text":"...","next_step":"done","verdict":"pass","actions":[],"conclusion":"","issue_summary":""}'
 grape a2a handoff --json '{"agent":"coding","payload":{"repository":"...","account":"...","issue_number":N,"pr_number":P,"context":"..."}}'
 grape tasks wait --task-id {id}                       # 异步任务轮询
 ```

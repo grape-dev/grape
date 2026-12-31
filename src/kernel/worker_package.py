@@ -851,6 +851,9 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "cubesandbox>=0.7", "requests>=2.31", "cryptography>=42",
                "fastapi>=0.110",
                "pyyaml>=6.0",
+               # Issue #7820：DSH 会话回执只在 zstd 账本里；zstandard 随平台矩阵
+               # （含无 zstd CLI 的 win_amd64）下发，账本解析轨不静默空读。
+               "zstandard>=0.22",
                "pymysql>=1.1",
                "devbox-sdk>=0.1",
                "DBUtils>=3.0",

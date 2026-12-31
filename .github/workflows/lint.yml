@@ -41,6 +41,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
+          # QA dual-track r3 CS8-02: zstandard>=0.22 lives in the worker extra, which
+          # is not part of the all extra; tests/runtime/test_issue_7820_dsh_receipt_model.py
+          # imports zstandard directly and is registered in this job, so install it
+          # explicitly instead of letting the suite skip deterministically.
+          pip install "zstandard>=0.22"
       - name: make lint (import / F821 / duplicate-defs / F811 / async-blocking)
         run: make lint
       - name: Issue #5993 C-tier machine gates regression (pytest)
@@ -109,6 +114,9 @@ jobs:
       - name: "Session tmpdir sandbox workspace fallback (issue #8247)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8247_session_tmpdir_sandbox_workspace.py
+      - name: "Issue #8163 agent-runtimes refresh admin gate (pytest)"
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8163_agent_runtimes_refresh_authz.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -146,6 +154,7 @@ jobs:
           # Issue #7421: failure/suspended/blocked receipts map by receipt outcome,
           # not by the trace event's own completed status.
           node tests/js/test_issue_7421_receipt_status.js
+          node tests/js/test_issue_7908_event_fail_feedback.js
           # Issue #5231（PR #2719 复审 Required）：组织仓库清单的未托管/被其它
           # 组织占用项必须列出但不可勾选，banner 渲染 inventory.reason；两个
           # picker（shell + Vue）任一删掉该行为即红。
@@ -180,6 +189,8 @@ jobs:
           node tests/js/test_runtimes_row_click_detail.js
           # Runtimes device card: effective/status-derived ✓ and collapsed offline engines.
           node tests/js/test_runtimes_device_effective_liveness.js
+          # Issue #7941: Engines / Workers tab state stays in sync with URL and history.
+          node tests/js/test_issue_7941_runtimes_url_tab.js
           # Sandbox template probe/effective status labels must stay localized (zh/en).
           node tests/js/test_sandbox_status_i18n.js
           # Issue #8021: Loop skill picker scope filter, bounded preview cache, stale-response guard & 503 fallback.
@@ -564,6 +575,19 @@ jobs:
         # 本 job 逐文件列举、无目录级兜底，未登记即 CI 零命中。
         run: |
           python -m pytest -q tests/mgmt/test_issue6776_skill_overview_regeneration.py
+      - name: "Same-name cross-scope skill materialization regression (issue #6837)"
+        # QA 复审 REQ-D15（F2）：同名跨档物化套件与改写的 #1635 漂移套件此前只在本地跑过。
+        # 本 job 逐文件列举 pytest step、无全量兜底，未登记即 CI 零命中——档位定名、
+        # 跨档 scope_mismatch、prompt 路径指向绑定档目录、requeue 就绪按档判定、
+        # CLI 卡不误判 external 这几条不变量被改回（读侧漏传 scope/owner）都不会变红。
+        # 命令与 PR 描述「测试」段同一，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue6837_skill_scope_materialize.py \
+                            tests/runtime/test_issue1635_skill_baseline_drift.py \
+                            tests/mgmt/test_issue6837_skill_name_collisions.py
+      - name: "Skill obs convert receipt id regression (issue #6837)"
+        run: |
+          python -m pytest -q tests/insight/test_skills_obs.py
       - name: OpenAPI contract copy integrity regression
         # 库内契约副本（/static/openapi.json 下载源）此前只比路径集合，一次误提交的
         # 重生成副本「409 个 path 不变、schema 从 207 掉到 46、116 处 $ref 悬空」照样全绿。
@@ -688,6 +712,16 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_claim_health_gate_lockfree.py \
                             tests/runtime/test_claim_candidates_lockfree.py
+      - name: Agent runtimes health convergence regression (issue #7819)
+        # lint.yml 逐文件白名单、无目录兜底：upgrading 心跳按 last_seen 收敛为
+        # online/recently_lost、legacy health 回填幂等与 cred0 本机口径均由本套件守护，
+        # 未登记则这些行为在 CI 零命中。两项在基线 dev 即红且与本 PR 无关，先 deselect：
+        # 迁移唯一性断言撞历史重号 202612170003/202612180001；reap 静态断言仍按旧实现
+        # 直接找 apply_runtime_state 调用（现实现已改为批更新）。基线修复后删掉两条。
+        run: |
+          python -m pytest -q tests/runtime/test_agent_runtimes_health_convergence.py \
+                            --deselect tests/runtime/test_agent_runtimes_health_convergence.py::TestLegacyHealthBackfill::test_migration_registered_new_track \
+                            --deselect tests/runtime/test_agent_runtimes_health_convergence.py::TestApplyRuntimeState::test_reap_and_heartbeat_go_through_apply
       - name: Issue ident grouping (provider + full ident) regression (issue #4341)
         # Issue #4341 QA 审查（Required）：新增 tests/runtime/test_issue_4341_ident_grouping.py
         # 与受影套件此前未接入任何 CI workflow，PR 的「新用例全绿 / 零新增失败」无法在 CI
@@ -1060,6 +1094,19 @@ jobs:
         # 避免重复安装。lint.yml 逐文件白名单，无目录兜底，未登记即 CI 零命中。
         run: |
           python -m pytest -q tests/runtime/test_install_worker_bwrap_tristate.py
+      - name: "Install-worker registration pipefail guard (issue #8598)"
+        # Issue #8598：pipefail 下 `journalctl/tail ... | grep -q` 命中即关闭管道，
+        # 上游 SIGPIPE 141 把命中判成未命中。lint.yml 逐文件白名单，无目录兜底，
+        # 未登记则本静态守卫在 CI 零命中。
+        run: |
+          python -m pytest -q tests/runtime/test_install_registration_pipefail.py
+      - name: "Worker upgrade state / branch guard contract regression (issues #7819 #8200)"
+        # QA REQ-D15：本批新增套件此前只在本地跑过，lint.yml 逐文件白名单、
+        # 无目录级兜底，未登记即 CI 零命中：upgrading 心跳单判据（fresh→upgrading /
+        # stale→offline）、ps1 进程回收等待常量可覆盖、hook 契约 runtime-error 阻断。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7819_worker_upgrade.py \
+                            tests/runtime/test_issue_8200_branch_guard_contract.py
       - name: "dash-leading prompt argv normalization (issue #7158)"
         # hermes 选项值 / codearts 位置参数 / opencode stdin 三条入参路径，以及失败
         # 时的 argv 取证（含 prompt 合成进 `-q=PROMPT` 后的遮罩）；不登记则归一回退
@@ -2168,6 +2215,7 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_1255_engine_model.py
           python -m pytest -q tests/runtime/test_usage_dispatch.py
           python -m pytest -q tests/runtime/test_usage_collect_acp_feed.py
+          python -m pytest -q tests/runtime/test_issue_7820_dsh_receipt_model.py
           python -m pytest -q tests/runtime/test_probe_dispatch.py
       - name: "Silent timeout recovery / sandbox orphan sweep (issue #4809, PR #2446)"
         # PR #2446：#4809 终态回执核验 + 双向对账 sweeper 套件此前只在本地跑，

@@ -186,3 +186,22 @@
 
 | 出参 | 处理结果 |
 | 返回 | 200 |
+
+---
+
+## GET /api/chat/analyze-image — 分析远程图片
+> scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token）
+
+| Query | `url`（必填，远程图片 URL） |
+| 出参 | `{url, description}` |
+| 返回 | 200 `{url, description}`；400（无效 url/重复参数）；403（域名不在允许列表）；413（图片过大）；422（缺失 url/无效图片数据）；429（限频）；502（下载失败） |
+
+---
+
+## GET /api/chat/image/{conv_id}/{filename} — 读取会话图片
+> scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token）
+
+| Path | `{conv_id}`、`{filename}` |
+| Query | `thumb`（可选，`1` 返回缩略图） |
+| 出参 | 图片二进制（`image/png` 或 `image/jpeg`） |
+| 返回 | 200；400（无效路径）；404（图片不存在/会话不存在） |

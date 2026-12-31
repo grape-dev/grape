@@ -643,12 +643,21 @@ rm -f "$TMP_PKG"
 # 依赖就绪的 worker venv 仍会 ModuleNotFoundError，导致全新安装/存量升级被误拒。
 # 埋点请用零第三方依赖的 canonical 入口 src.kernel.otel。
 _smoke_check() {
-[ -x "$VENV/bin/python" ] || return 0   # 防御：venv 不可用时跳过（正常调用点已后移至建 venv + 装依赖之后，见第 4 节末尾）
+# venv 解释器兼容 POSIX (bin/python) 与 Windows (Scripts/python.exe) 两种布局：
+# Git Bash/MSYS 下 Windows venv 没有 bin/python，自检不得因此被整段跳过（Issue #7819）。
+# 内联探测：本函数会被单测整段抽取独立执行，不得依赖脚本顶层辅助函数。
+_VPY=""
+if [ -x "$VENV/bin/python" ]; then
+  _VPY="$VENV/bin/python"
+elif [ -x "$VENV/Scripts/python.exe" ]; then
+  _VPY="$VENV/Scripts/python.exe"
+fi
+[ -x "$_VPY" ] || return 0   # 防御：venv 不可用时跳过（正常调用点已后移至建 venv + 装依赖之后，见第 4 节末尾）
   # Issue #2292（issue #2147 同根因）：pre-push 分支守卫在**钩子进程**里懒加载
   # src.kernel.lock / branch_guard，顶层 import agent 察觉不到缺这两个模块——
   # 坏包装上后所有 grape git push 都会 ImportError 被阻断（用户只能 --no-verify）。
   # 冒烟因此显式校验：canonical lock、存量别名 src.lock（老导入方）、新布局守卫。
-  if _smoke_err="$("$VENV/bin/python" - "$INSTALL_DIR" 2>&1 <<'PY'
+  if _smoke_err="$("$_VPY" - "$INSTALL_DIR" 2>&1 <<'PY'
 import importlib
 import sys
 
@@ -675,6 +684,14 @@ for name in modules:
         importlib.import_module(name)
     except Exception as exc:
         missing.append("%s (%s: %s)" % (name, exc.__class__.__name__, exc))
+if not missing:
+    try:
+        _bg = importlib.import_module("src.domains.runtime.engine.branch_guard")
+        _bg.assert_ancestor_relation_contract()
+        _bg.assert_hook_template_version(
+            _bg.render_pre_push_hook_content(install_dir, "contract-check"))
+    except Exception as exc:
+        missing.append("branch_guard hook contract (%s: %s)" % (exc.__class__.__name__, exc))
 if missing:
     print("; ".join(missing))
     raise SystemExit(1)
@@ -701,8 +718,15 @@ PY
 # 提前发现"安装包与运行时代码不一致"（缺模块/半旧包）导致的隐性降级。
 _version_consistency_check() {
   [ -f "$INSTALL_DIR/VERSION" ] || return 0
+  _vpy=""
+  if [ -x "$VENV/bin/python" ]; then
+    _vpy="$VENV/bin/python"
+  elif [ -x "$VENV/Scripts/python.exe" ]; then
+    _vpy="$VENV/Scripts/python.exe"
+  fi
+  [ -x "$_vpy" ] || return 0
   _pkg_ver="$(cat "$INSTALL_DIR/VERSION" 2>/dev/null || true)"
-  _rt_ver="$("$VENV/bin/python" - "$INSTALL_DIR" 2>/dev/null <<'PY'
+  _rt_ver="$("$_vpy" - "$INSTALL_DIR" 2>/dev/null <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from src.kernel.worker_package import worker_code_version
@@ -712,7 +736,7 @@ PY
   if [ -z "$_pkg_ver" ] || [ -z "$_rt_ver" ]; then
     log "Warning: worker version consistency check skipped (version unavailable)"
   elif [ "$_pkg_ver" != "$_rt_ver" ]; then
-    log "Warning: worker package VERSION ($_pkg_ver) != runtime src fingerprint ($_rt_ver); package may be stale or modified in place, please reinstall a fresh package"
+    log "Warning: worker package VERSION ($_pkg_ver) != runtime src fingerprint ($_rt_ver); package may be stale or modified in place, please reinstall a fresh package (re-run install-worker.sh with the current package)"
   else
     log "Worker package and runtime src version match ($_pkg_ver)"
   fi
@@ -749,9 +773,15 @@ _runtime_mode_env_selfcheck() {
 }
 
 _start_check() {
-  [ -x "$VENV/bin/python" ] || return 0   # venv 未建（首次安装）：由第 6 步启动验证兜底
+  _VPY=""
+  if [ -x "$VENV/bin/python" ]; then
+    _VPY="$VENV/bin/python"
+  elif [ -x "$VENV/Scripts/python.exe" ]; then
+    _VPY="$VENV/Scripts/python.exe"
+  fi
+  [ -x "$_VPY" ] || return 0   # venv 未建（首次安装）：由第 6 步启动验证兜底
   _runtime_mode_env_selfcheck
-  ( cd "$INSTALL_DIR" && { if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; "$VENV/bin/python" -m src.domains.runtime.engine.agent --self-check; } >/tmp/.grape-self-check.$$ 2>&1 )
+  ( cd "$INSTALL_DIR" && { if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; "$_VPY" -m src.domains.runtime.engine.agent --self-check; } >/tmp/.grape-self-check.$$ 2>&1 )
   _sc_rc=$?
   if [ "$_sc_rc" -eq 0 ]; then
     log "New code startup self-check passed: $(tail -1 /tmp/.grape-self-check.$$ 2>/dev/null)"
@@ -773,7 +803,13 @@ _schema_flag_truthy() {
 }
 
 _db_schema_check() {
-  [ -x "$VENV/bin/python" ] || return 0
+  _VPY=""
+  if [ -x "$VENV/bin/python" ]; then
+    _VPY="$VENV/bin/python"
+  elif [ -x "$VENV/Scripts/python.exe" ]; then
+    _VPY="$VENV/Scripts/python.exe"
+  fi
+  [ -x "$_VPY" ] || return 0
   _db_skip="${GRAPE_SKIP_DB_INIT:-}"
   if [ -f "$ENV_FILE" ]; then
     _env_skip="$(sed -n -e "s/^[[:space:]]*export[[:space:]]*GRAPE_SKIP_DB_INIT=//p" -e "s/^[[:space:]]*GRAPE_SKIP_DB_INIT=//p" "$ENV_FILE" 2>/dev/null | tail -1 | sed 's/#.*$//' | tr -d "\"' \t\r" || true)"
@@ -784,7 +820,7 @@ _db_schema_check() {
     return 0
   fi
   _db_rc=0
-  _db_out="$( ( if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; cd "$INSTALL_DIR" || exit 1; "$VENV/bin/python" -m src.domains.runtime.distributed_locks_schema --ensure ) 2>&1 )" || _db_rc=$?
+  _db_out="$( ( if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; cd "$INSTALL_DIR" || exit 1; "$_VPY" -m src.domains.runtime.distributed_locks_schema --ensure ) 2>&1 )" || _db_rc=$?
   if [ "$_db_rc" -eq 0 ]; then
     log "Database schema self-check passed: $_db_out"
     return 0
@@ -795,12 +831,18 @@ _db_schema_check() {
 }
 
 _lock_store_check() {
-  [ -x "$VENV/bin/python" ] || return 0
+  _VPY=""
+  if [ -x "$VENV/bin/python" ]; then
+    _VPY="$VENV/bin/python"
+  elif [ -x "$VENV/Scripts/python.exe" ]; then
+    _VPY="$VENV/Scripts/python.exe"
+  fi
+  [ -x "$_VPY" ] || return 0
   _ls_db="$(read_env_flag DEVOPS_DB_PATH "${ENV_FILE:-}" 2>/dev/null || true)"
   _ls_out="$(
     cd "$INSTALL_DIR" || exit 0
     export DEVOPS_DB_PATH="${_ls_db:-$INSTALL_DIR/data/sessions.db}"
-    "$VENV/bin/python" - "$INSTALL_DIR" <<'PY'
+    "$_VPY" - "$INSTALL_DIR" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from src.domains.runtime.engine.dependency_check import (
@@ -997,13 +1039,13 @@ wait_runtime_registered() {
     if [ $((_i % 10)) -eq 0 ]; then
       log "waiting for worker registration... ($((_i * 3))s elapsed)"
     fi
-    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -q "$_mark"; then
+    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -c "$_mark" >/dev/null; then
       return 0
     fi
     if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
       return 2
     fi
-    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -qE "Traceback \(most recent call last\)|CRITICAL: Worker crashed"; then
+    if tail -n "+${_from}" "$_f" 2>/dev/null | grep -cE "Traceback \(most recent call last\)|CRITICAL: Worker crashed" >/dev/null; then
       return 3
     fi
     sleep 3
@@ -1235,7 +1277,7 @@ fi
 # 缺 SDK 时模板扫描静默跳过（"platform 'devbox' SDK not installed"）→ 引擎
 # 永远注册不上（离线包装了 wheel 但这份 bash 清单漏了它，实测 venv 仍缺——
 # 两份清单须同步改）。wheel 已在离线包 wheels/（py3-none-any 全平台通用）。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client psutil ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml zstandard pymysql dbutils prometheus-client psutil ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
@@ -2431,13 +2473,13 @@ _worker_log_has() {
   local _needle="$1"
   if [ -n "${_USING_SYSTEMD:-}" ]; then
     if journalctl -u runtime-agent --since "$_BOOT_STAMP" --no-pager 2>/dev/null \
-        | grep -q -- "$_needle"; then
+        | grep -c -- "$_needle" >/dev/null; then
       return 0
     fi
   fi
   if [ -f "$INSTALL_DIR/data/worker.log" ]; then
     if tail -c "+$((_LOG_OFFSET + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null \
-        | grep -q -- "$_needle"; then
+        | grep -c -- "$_needle" >/dev/null; then
       return 0
     fi
   fi
@@ -2542,7 +2584,7 @@ EOF
   _unit_state="$(systemctl show $SERVICE_NAME --property=ActiveState --value 2>/dev/null || true)"
   _unit_sub="$(systemctl show $SERVICE_NAME --property=SubState --value 2>/dev/null || true)"
   if [ "$_unit_state" != "active" ] || [ "$_unit_sub" = "auto-restart" ] \
-     || journalctl -u $SERVICE_NAME --since "-10 seconds" --no-pager 2>/dev/null | grep -q "Traceback"; then
+     || journalctl -u $SERVICE_NAME --since "-10 seconds" --no-pager 2>/dev/null | grep -c "Traceback" >/dev/null; then
     restore_upgrade_backup systemd start_failed || true
     fail "New agent crashed on startup (active=$_unit_state sub=$_unit_sub, rollback attempted); logs: journalctl -u $SERVICE_NAME"
   fi
@@ -2571,13 +2613,13 @@ EOF
       # 锚定判据，交下方宽窗 + 存活双条件，不猜锚点。
       _since_ts="$(date -d "$_start_ts -2 seconds" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
       if [ -n "$_since_ts" ] \
-         && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -q "$REGISTER_LOG"; then
+         && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" >/dev/null; then
         _reg_ok=1; break
       fi
     fi
     # 宽窗兜底（每轮必查）：restart 后同 unit 的历史注册行仍在 journal，单凭宽窗命中
     # 会把上一轮注册读成本轮成功——故必须叠加「本实例 venv 进程活着」。
-    if journalctl -u $SERVICE_NAME --since "-15 min" --no-pager 2>/dev/null | grep -q "$REGISTER_LOG"; then
+    if journalctl -u $SERVICE_NAME --since "-15 min" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" >/dev/null; then
       if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then
         _reg_ok=1; break
       fi
@@ -2586,11 +2628,11 @@ EOF
     # systemd 部署的 unit 无 StandardOutput，日志只进 journal，该文件通常不存在——
     # 不存在即不参与判定（不是「恒空兜底」），缺失事实写进回滚证据。
     if [ -f "$INSTALL_DIR/data/worker.log" ] \
-       && tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -q "$REGISTER_LOG"; then
+       && tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -c "$REGISTER_LOG" >/dev/null; then
       _reg_ok=1; break
     fi
     if [ -n "${_since_ts:-}" ] \
-       && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -qE "Traceback \(most recent call last\)|CRITICAL: Worker crashed"; then
+       && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -cE "Traceback \(most recent call last\)|CRITICAL: Worker crashed" >/dev/null; then
       _reg_early_fail="start_failed"; break
     fi
     if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then

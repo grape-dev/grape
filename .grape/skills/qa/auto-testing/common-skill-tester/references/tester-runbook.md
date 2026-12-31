@@ -247,7 +247,8 @@ grape tasks complete --json '{
   "actions": ["拉取规范/lint/test/audit/汇总报告", "comments:issue+pr", "merged:PR#<n>（通过族）", "a2a:sre（通过族）/ a2a:coding（失败）"],
   "conclusion": "<综合判定与关键发现>",
   "artifacts": ["<报告文件路径>", "PR 评论/合并状态"],
-  "next_step": "<按判定给用户的下一步建议>"
+  "next_step": "a2a_sre",
+  "verdict": "{pass|pass_with_mustfix|fail}"
 }'
 ```
 

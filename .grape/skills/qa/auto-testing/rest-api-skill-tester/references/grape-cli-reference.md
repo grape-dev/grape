@@ -66,7 +66,7 @@ grape a2a handoff --json '{"agent":"coding","payload":{"repository":"'$REPO_FULL
 
 ```bash
 grape tasks current --json-out   # 可选，确认当前任务
-grape tasks complete --json '{"result_text":"{处理结论}","actions":["..."],"conclusion":"...","artifacts":["..."],"issue_summary":"...","next_step":"a2a_sre"}'
+grape tasks complete --json '{"result_text":"{处理结论}","actions":["..."],"conclusion":"...","artifacts":["..."],"issue_summary":"...","next_step":"a2a_sre","verdict":"{pass|fail}"}'
 # actions/conclusion/artifacts/issue_summary 四字段必填非空；next_step ∈ done / reply_comment / a2a_{agent} / cross_scene_handoff
 # 收尾协议：业务动作完成后先调 tasks complete，再输出 JSON 块（见 SKILL 4.8 任务收尾）
 ```

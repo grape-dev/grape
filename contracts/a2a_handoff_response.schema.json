@@ -8,6 +8,20 @@
     "status": {
       "type": "string"
     },
+    "accepted": {
+      "type": "boolean",
+      "description": "Issue #8488: true when the handoff was accepted by the server (accepted or accepted_unconfirmed; includes idempotent already-dispatched success); false on rejected/failed responses. Combine with acceptance_status for the machine-readable acceptance outcome."
+    },
+    "acceptance_status": {
+      "type": "string",
+      "enum": [
+        "accepted",
+        "accepted_unconfirmed",
+        "rejected",
+        "failed"
+      ],
+      "description": "Issue #8488: acceptance outcome. accepted = event accepted and dispatch confirmed (or already dispatched idempotently; seq/event_seq identify the event); accepted_unconfirmed = event accepted and created (seq/event_seq present, event kept running/not failed) but dispatch timed out, hint gives `--timeout` global option placement and `grape --timeout <秒> a2a status --event <seq>` / GET /api/a2a/status lookup plus same-idempotency-key retry guidance; rejected = gate/policy/scene skip; failed = dispatch chain failure."
+    },
     "seq": {
       "type": "integer"
     },
@@ -55,7 +69,7 @@
     },
     "existing_status": {
       "type": "string",
-      "description": "Issue #2248 / #4553: status of the existing event returned on an idempotency or active-dedup hit (e.g. running/completed), echoed alongside dispatched=false. Issue #7776: also carried as the existing in-flight event status on structured cross_channel_active conflicts."
+      "description": "Issue #2248 / #4553 / #8488: status of the existing event returned on an idempotency, duplicate_a2a, 409 conflict, or active-dedup hit (e.g. running/completed), echoed alongside dispatched=false at the top level and in detail/details together with existing_seq and idempotency_key."
     },
     "observed_head_sha": {
       "type": "string",
@@ -191,7 +205,7 @@
     },
     "idempotency_key": {
       "type": "string",
-      "description": "Issue #4091: original caller idempotency key preserved on skipped/rejected responses (including 409 already_taken_over / not_in_scene) so retries keep the same key and never rewrite the repo key."
+      "description": "Issue #4091: original caller idempotency key preserved on skipped/rejected responses (including 409 already_taken_over / not_in_scene) so retries keep the same key and never rewrite the repo key. Issue #8488: duplicate_a2a / 409 conflict / active_dispatch / idempotent-hit responses echo idempotency_key together with existing_seq and existing_status at the top level and in both detail and details; the existing event idempotency_key is preferred, falling back to the request key."
     },
     "code": {
       "type": "integer",
@@ -355,7 +369,7 @@
       "description": "Issue #6282: duplicate hit marker. ok=true family (idempotent dispatch success): duplicate_key / duplicate_fingerprint / active_dispatch. ok=false family (skip envelope, additive key for machine distinction per #6406/#5270/#6909 consumers): qa_verdict_duplicate / qa_verdict_head_aligned. Created responses omit this key."
     },
     "existing_seq": {
-      "description": "Issue #6282: seq of the original already-dispatched event (idempotent hits only). Issue #7776: also carried by structured cross_channel_active 409 conflicts pointing at the existing in-flight event. Base semantics preserved (round-92 A14): explicit gate value, default 0 — never the verdict event's seq. The machine distinction for idempotent hits rides on duplicated=true. Issue #7727: duplicate_handoff also exposes existing_seq/existing_agent/checked_dimensions in detail and details (plus original_event).",
+      "description": "Issue #6282: seq of the original already-dispatched event (idempotent hits only). Base semantics preserved (round-92 A14): explicit gate value, default 0 — never the verdict event's seq. The machine distinction for idempotent hits rides on duplicated=true. Issue #7727: duplicate_handoff also exposes existing_seq/existing_agent/checked_dimensions in detail and details (plus original_event).",
       "type": "integer"
     },
     "existing_agent": {
@@ -419,7 +433,7 @@
     },
     "event_seq": {
       "type": "integer",
-      "description": "Issue #7247: seq of the event created for this handoff, echoed on a dispatch failure (dispatched_failed) together with failure_info. Absent when no event was created."
+      "description": "Issue #7247: seq of the event created for this handoff, echoed on a dispatch failure (dispatched_failed) together with failure_info. Absent when no event was created. Issue #8488: also echoed on accepted / accepted_unconfirmed responses together with seq."
     },
     "failure_info": {
       "type": "object",

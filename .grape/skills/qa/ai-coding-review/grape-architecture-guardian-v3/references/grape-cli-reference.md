@@ -48,7 +48,7 @@ grape issues review-reject --issue_id {issue_id} --json '{"reason":"..."}' --jso
 # 收尾 / 交办
 grape scenes detail --scene_id {scene_id} --json-out                              # A2A 前节点核验
 grape a2a handoff --json '{"agent":"coding","payload":{"repository":"...","account":"...","issue_number":N,"pr_number":P,"context":"..."}}' --json-out
-grape tasks complete --json '{"result_text":"...","next_step":"...","actions":[],"conclusion":"","artifacts":[],"issue_summary":""}'
+grape tasks complete --json '{"result_text":"...","next_step":"done","verdict":"pass","actions":[],"conclusion":"","artifacts":[],"issue_summary":""}'
 grape tasks wait --task-id {id}                                                   # 异步任务轮询
 
 # 卫生与发现

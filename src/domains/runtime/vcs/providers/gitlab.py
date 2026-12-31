@@ -20,7 +20,7 @@ def repo_segment(owner: str, repo: str) -> str:
     return "projects/" + _up.quote(f"{owner}/{repo}", safe="")
 
 
-def request(method, url, token, body=None):
+def request(method, url, token, body=None, timeout=None):
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["PRIVATE-TOKEN"] = token
@@ -28,7 +28,7 @@ def request(method, url, token, body=None):
     req = _ur.Request(url, data=data, headers=headers, method=method)
     try:
         from src.kernel.upstream_http import open_with_policy as _open_policy
-        with _open_policy(req, timeout=30) as resp:
+        with _open_policy(req, timeout=30 if timeout is None else timeout) as resp:
             raw = resp.read().decode()
             return _json.loads(raw) if raw.strip() else {}
     except _ue.HTTPError as e:
