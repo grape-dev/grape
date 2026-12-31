@@ -1179,7 +1179,11 @@ def obs_sandbox_resource(window_sec: int = 300, repo: str = "",
         "PR review/guard tables. Visibility follows the observability overview: an empty "
         "or out-of-scope ?repo returns 404. Data comes from the background snapshot store; "
         "an expired snapshot triggers one asynchronous refresh while returning the previous "
-        "snapshot, and a VCS failure keeps the last successful snapshot marked stale."
+        "snapshot, and a VCS failure keeps the last successful snapshot marked stale. "
+        "Delivery rows and totals return all_time_* metrics (all-time total issues, "
+        "close rate, junk rate) alongside the legacy 30-day monthly_* fields and the "
+        "integer thresholds.monthly_window_days, which keep their previous semantics "
+        "during the compatibility period."
     ),
 )
 def obs_repo_pipeline(

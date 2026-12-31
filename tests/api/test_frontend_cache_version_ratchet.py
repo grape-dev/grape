@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '602',
+        'all-views.css': '605',
         'api.js': '47',
         'app.css': '33',
         'app.js': '419',
@@ -178,7 +178,7 @@ def test_register_and_forgot_agree():
 # 2026-12-31（单独打开的旧事件链接按事件所属需求兜底面包屑）：EventView 再改动，598→599，重算指纹。
 # 2026-12-31（单独打开/刷新需求详情深链默认回落需求看板）：IssuesView 改动，599→600，重算指纹。
 # 2026-12-31（单独打开事件详情页点面包屑需求默认回看板）：EventView 改动，600→601，重算指纹。
-ALL_VIEWS = ('602', '8cc7c8237c94d35b')
+ALL_VIEWS = ('605', 'd270c072929c8ab4')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

@@ -41616,7 +41616,7 @@
           "observability"
         ],
         "summary": "Observability repo pipeline snapshot (delivery / non-delivery / review tables)",
-        "description": "Read-only per-repository pipeline snapshot split into delivery, non-delivery and PR review/guard tables. Visibility follows the observability overview: an empty or out-of-scope ?repo returns 404. Data comes from the background snapshot store; an expired snapshot triggers one asynchronous refresh while returning the previous snapshot, and a VCS failure keeps the last successful snapshot marked stale.",
+        "description": "Read-only per-repository pipeline snapshot split into delivery, non-delivery and PR review/guard tables. Visibility follows the observability overview: an empty or out-of-scope ?repo returns 404. Data comes from the background snapshot store; an expired snapshot triggers one asynchronous refresh while returning the previous snapshot, and a VCS failure keeps the last successful snapshot marked stale. Delivery rows and totals return all_time_* metrics (all-time total issues, close rate, junk rate) alongside the legacy 30-day monthly_* fields and the integer thresholds.monthly_window_days, which keep their previous semantics during the compatibility period.",
         "operationId": "obs_repo_pipeline",
         "parameters": [
           {
