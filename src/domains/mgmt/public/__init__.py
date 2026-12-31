@@ -8550,6 +8550,9 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
 
         _res = result if isinstance(result, dict) else {}
         _ledger_missing = bool(_res.get("ledger_missing"))
+        _probe_non_retryable = (
+            bool(_res.get("non_retryable") or _res.get("cleanup_failed"))
+            and job_type == "probe")
         _non_retryable = _ledger_missing
         
         if job_type != "probe":
@@ -8708,12 +8711,16 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
             return _finish_worker_job_failure(
                 c, job_id, provider_id, job_type, worker_name, error, _res,
                 _attempt, _max_attempts, now, _trace_id,
-                retryable=not _ledger_missing, worker_version=_worker_version,
+                retryable=not (_ledger_missing or _probe_non_retryable),
+                worker_version=_worker_version,
                 template_db_id=template_db_id, job_fingerprint=_job_fp,
                 probe_result={"engines": names, "probe_status": "failed",
                               "ledger_missing": _ledger_missing,
+                              "non_retryable": _probe_non_retryable,
                               "error_code": ("WORKER_UPGRADE_REQUIRED"
-                                             if (_ledger_missing and _worker_version) else ""),
+                                             if (_ledger_missing and _worker_version)
+                                             else ("PROBE_CLEANUP_FAILED"
+                                                   if _probe_non_retryable else "")),
                               "worker_version": (_worker_version
                                                  if (_ledger_missing and _worker_version) else ""),
                               "_trace_id": _trace_id})

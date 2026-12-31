@@ -262,7 +262,6 @@ class DevBoxSandbox(CloudSandboxBase):
     def upload_skill(self, obs_url: str) -> None:
         if not self._sandbox or not obs_url:
             return
-        import shlex as _shlex
         # Issue #7035：OBS 整包解压目的地经共用裁决——工作树内 `.skills` 会被跟踪时
         # 改道运行时旁路目录；通道不可探测时 degrade 回原目录。
         _skill_dir = self._SKILL_DIR
@@ -275,14 +274,16 @@ class DevBoxSandbox(CloudSandboxBase):
             _skill_dir = resolve_skill_dir(
                 _skill_dir, repo_dir=self._REPO_DIR, log_tag="devbox",
                 probe=sandbox_probe(self), register=None)
+        from ._skill_upload import sanitize_skill_upload_error, skill_upload_shell_command
         ec, out = self.run_cmd(
-            f'curl -sSL {_shlex.quote(obs_url)} -o {self._TMP_SKILL_ZIP} && '
-            f'mkdir -p {_shlex.quote(_skill_dir)} && '
-            f'unzip -q {self._TMP_SKILL_ZIP} -d {_shlex.quote(_skill_dir)} && rm {self._TMP_SKILL_ZIP}',
+            skill_upload_shell_command(
+                obs_url=obs_url, tmp_zip=self._TMP_SKILL_ZIP, skill_dir=_skill_dir),
             timeout=60,
         )
         if ec != 0:
-            raise RuntimeError(f"upload_skill failed (exit={ec}): {out[:200]}")
+            raise RuntimeError(
+                "upload_skill failed "
+                + sanitize_skill_upload_error(obs_url, ec, out))
         log.info(f"[devbox] skill zip downloaded for {self._sandbox_id}")
 
     def _configure_grape_cli(self) -> None:

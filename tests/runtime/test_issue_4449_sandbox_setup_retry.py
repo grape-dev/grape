@@ -441,13 +441,23 @@ def test_cloud_worker_precheck_uses_helper_and_honest_log():
 
 
 
-def test_engine_probe_backoff_unchanged_and_separate():
-    import inspect
+def test_engine_probe_retry_stays_separate_from_setup_backoff():
     from src.domains.runtime.engine import cloud_worker as cw
-    src = inspect.getsource(cw)
-    assert "_res_backoffs = [3, 8, 15]" in src, "engine-probe 批内 130597 退避被改动"
-    assert '"130597" not in str(_pe)' in src
     assert ssr.DEFAULT_BACKOFFS == (5, 15, 45)
+    calls = []
+    sleeps = []
+
+    def attempt():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("130597 resource busy")
+        return ["engine"]
+
+    assert cw.run_probe_attempts(
+        attempt, max_attempts=3, backoffs=[0.5], sleep_fn=sleeps.append
+    ) == ["engine"]
+    assert calls == [1, 1]
+    assert sleeps == [0.5]
 
 
 def test_cloud_worker_and_agent_wire_skip_terminal():

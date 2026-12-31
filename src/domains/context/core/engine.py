@@ -60,6 +60,18 @@ from .ports import BlobStore, ContextStore, Policy, SearchStatsCache
 from ..aci.models import VISIBILITY_ORDER as VisibilityOrder
 from ..domain.search import search_terms
 
+_REPRESENTATIVE_VIEWS = (
+    View.SUMMARY,
+    View.OVERVIEW,
+    View.INDEX,
+    View.AGGREGATE,
+    View.EVIDENCE,
+    View.SOURCE,
+)
+_REPRESENTATIVE_VIEW_RANK = {
+    view: index for index, view in enumerate(_REPRESENTATIVE_VIEWS)
+}
+
 
 class ContextError(RuntimeError):
     pass
@@ -295,62 +307,89 @@ class ContextEngine:
         redactions = self.store.redactions_active(env.scope)
         excluded_hashes = sorted(redactions)
         visibilities = self._readable_visibilities(env, ceiling)
-        result: list[Artifact] = []
-        seen: set[tuple[str, str]] = set()
+        by_unit: dict[str, dict[str, Artifact]] = {}
+        unit_order: list[str] = []
         seen_hashes: set[str] = set()
+        exact_unit = ""
 
-        def _take(artifact: Artifact) -> bool:
-            key = (artifact.unit_key, artifact.view.value)
-            if key in seen or not self._readable(env, ceiling, artifact, redactions):
-                return False
-            result.append(artifact)
-            seen.add(key)
+        def _collect(artifact: Artifact) -> None:
+            if not self._readable(env, ceiling, artifact, redactions):
+                return
+            unit = artifact.unit_key
+            views = by_unit.get(unit)
+            if views is None:
+                views = {}
+                by_unit[unit] = views
+                unit_order.append(unit)
+            views.setdefault(artifact.view.value, artifact)
             seen_hashes.add(artifact.content_hash)
-            return len(result) >= bounded
 
+        def _result() -> list[Artifact]:
+            out: list[Artifact] = []
+            for unit in unit_order:
+                views = by_unit[unit]
+                ranked = sorted(
+                    views.values(),
+                    key=lambda a: (
+                        _REPRESENTATIVE_VIEW_RANK.get(a.view, len(_REPRESENTATIVE_VIEWS)),
+                        a.view.value,
+                    ),
+                )
+                for artifact in (ranked if unit == exact_unit else ranked[:1]):
+                    out.append(artifact)
+                    if len(out) >= bounded:
+                        return out
+            return out
+
+        def _complete() -> bool:
+            return len(_result()) >= bounded
+
+        fetch_limit = bounded * len(View) * self.search_key_overfetch
         matched = self.store.search_artifacts(
-            env.scope, version, query or "", bounded * self.search_key_overfetch,
+            env.scope, version, query or "", fetch_limit,
             visibilities=visibilities, exclude_hashes=excluded_hashes)
-        for artifact in matched:
-            if _take(artifact):
-                return result
-
         q = str(query or "").strip()
-        if not q or len(result) >= bounded:
-            return result
+        for artifact in matched:
+            _collect(artifact)
+            if q and artifact.unit_key == q and not exact_unit:
+                exact_unit = q
+        if _complete():
+            return _result()
+
+        if not q:
+            return _result()
         terms = search_terms(q, limit=self.search_term_limit)
         if not terms:
-            return result
+            return _result()
         stats = SearchStatsCache()
         candidates = self.store.search_artifacts_by_terms(
-            env.scope, version, terms, bounded * self.search_content_overfetch, stats=stats,
+            env.scope, version, terms,
+            bounded * len(View) * self.search_content_overfetch, stats=stats,
             visibilities=visibilities, exclude_hashes=excluded_hashes)
         for artifact in candidates:
-            if _take(artifact):
-                return result
+            _collect(artifact)
+        if _complete():
+            return _result()
         used_expand_terms: set[str] = set()
         for _hop in range(self.search_expand_hops):
-            if len(result) >= bounded:
+            if _complete():
                 break
             exclude_terms = sorted({*terms, *used_expand_terms})
             expand_terms = self._expanded_terms(
-                env.scope, version, result, exclude_terms, stats)
+                env.scope, version, _result(), exclude_terms, stats)
             if not expand_terms:
                 break
             used_expand_terms.update(expand_terms)
             expanded = self.store.search_artifacts_by_expanded_terms(
                 env.scope, version, sorted(seen_hashes | redactions), expand_terms,
-                bounded * self.search_content_overfetch, stats=stats,
+                bounded * len(View) * self.search_content_overfetch, stats=stats,
                 visibilities=visibilities)
-            added = False
+            before = len(by_unit)
             for artifact in expanded:
-                before = len(result)
-                if _take(artifact):
-                    return result
-                added = added or len(result) > before
-            if not added:
+                _collect(artifact)
+            if len(by_unit) == before:
                 break
-        return result
+        return _result()
 
     def _expanded_terms(self, scope: str, version: int, artifacts: list[Artifact],
                         exclude_terms: list[str],
