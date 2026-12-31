@@ -210,3 +210,33 @@ def test_installed_2028_16_hook_is_upgraded_to_current_template(tmp_path, monkey
     assert "Scripts/python.exe" in content
     assert "fail-open" in content
     assert "守卫已阻断本次 push" not in content
+
+
+def test_dir_containing_windowsapps_substring_is_not_treated_as_shim(tmp_path, monkeypatch):
+    repo, hook, marker = _install(tmp_path, monkeypatch)
+    sandbox_dir = tmp_path / "WindowsAppsSandbox" / "venv"
+    sandbox_dir.mkdir(parents=True)
+    sandbox_py = sandbox_dir / "python3"
+    sandbox_py.write_text(_python_shim(sys.executable), encoding="utf-8")
+    sandbox_py.chmod(0o755)
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+
+    env = _env(GRAPE_PYTHON=str(sandbox_py), TMPDIR=str(temp_dir))
+    r = _run(hook, repo, env)
+
+    assert r.returncode == 0, r.stderr
+    assert marker.read_text(encoding="utf-8") == REF_LINE
+    assert "WindowsApps-shim" not in r.stderr
+
+
+def test_windowsapps_shim_predicate_matches_only_path_segment():
+    assert bg._is_windowsapps_shim(
+        r"C:\Users\dev\AppData\Local\Microsoft\WindowsApps\python3.exe") is True
+    assert bg._is_windowsapps_shim(
+        "/c/Users/dev/AppData/Local/Microsoft/WindowsApps/python3.exe") is True
+    assert bg._is_windowsapps_shim(
+        r"C:\Users\dev\WindowsAppsSandbox\.venv\Scripts\python.exe") is False
+    assert bg._is_windowsapps_shim(
+        "/opt/windowsapps-tools/.venv/bin/python3") is False
+    assert bg._is_windowsapps_shim("") is False

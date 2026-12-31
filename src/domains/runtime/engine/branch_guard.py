@@ -123,7 +123,7 @@ HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 LEASE_LOCK_MODULE = "src.kernel.lock"
 ALLOW_UNVERIFIED_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
 _ALLOW_UNVERIFIED_VALUES = ("1", "true", "yes", "on")
-HOOK_TEMPLATE_VERSION = "2028-20"
+HOOK_TEMPLATE_VERSION = "2028-21"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 _HOOK_LOG_QUIET_CODE = (
     "if not (os.environ.get('GRAPE_LOG_STDERR_LEVEL') or '').strip():\n"
@@ -3829,8 +3829,8 @@ def render_pre_push_hook_content(wt_dir: str, repo_key: str) -> str:
             'HAD_CANDIDATE=""',
             'TRIED=""',
             '_is_shim() {',
-            '    _lc=$(printf "%s" "$1" | tr "[:upper:]" "[:lower:]" 2>/dev/null || printf "%s" "$1")',
-            '    case "$_lc" in *windowsapps*) return 0 ;; esac',
+            '    _lc=$(printf "%s" "$1" | tr "\\\\" "/" | tr "[:upper:]" "[:lower:]" 2>/dev/null || printf "%s" "$1")',
+            '    case "/$_lc/" in */windowsapps/*) return 0 ;; esac',
             '    return 1',
             '}',
             '_probe_py() {',
