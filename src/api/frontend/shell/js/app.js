@@ -1613,8 +1613,8 @@ function loadAgentTypes() {
 // [P0b B6] 引擎元数据（/api/engines/meta，descriptor 派生）——前端不再硬编码
 // 引擎颜色表/名称判定（agents.js 徽标自此读 window._ENGINE_META/_ENGINE_DOT）。
 function loadEngineMeta() {
-  fetch('/api/engines/meta').then(r => r.json()).then(d => {
-    const metas = d.engines || [];
+  API.get('/engines/meta').then(d => {
+    const metas = (d && d.engines) || [];
     window._ENGINE_META = metas;
     window._ENGINE_DOT = {};
     metas.forEach(m => { window._ENGINE_DOT[m.canonical] = (m.display && m.display.dot_color) || ''; });
