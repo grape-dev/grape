@@ -378,7 +378,10 @@ def _wire_bind_happy_path(monkeypatch):
     monkeypatch.setattr(udb, "resolve_managed_repo_key", lambda owner, repo: "github:o/r")
     monkeypatch.setattr(udb, "get_host_user_id", lambda repo_key: 0)
     monkeypatch.setattr(r, "get_user_token_for", lambda *a, **k: "invite-token")
-    monkeypatch.setattr(rm, "invite_permission_for", lambda provider: "push")
+    monkeypatch.setattr(rm, "invite_permission_for", lambda *_a, **_k: "push")
+    monkeypatch.setattr(
+        rm, "get_github_repo_owner_type_status",
+        lambda *_a, **_k: {"ok": True, "owner_type": "User", "status": 200, "error": ""})
     monkeypatch.setattr(rm, "workflows_probe_supported", lambda provider: False)
     monkeypatch.setattr(rm, "set_repo_requires_workflow_write", lambda rk, req: True)
     monkeypatch.setattr(audit, "log_audit", lambda *a, **k: None)
@@ -407,6 +410,57 @@ def test_bind_path_without_switch_keeps_legacy_response_shape(monkeypatch):
     got = r.set_repo_bot_token(body, user={"id": "u1", "role": "admin",
                                            "username": "someone"})
     assert "requires_workflow_write" not in got
+
+
+def test_bind_path_github_personal_invites_admin(monkeypatch):
+    from src.domains.mgmt.routes import repos as r
+    import src.domains.mgmt.user.repo_manager as rm
+    import src.domains.mgmt.vcs as mgmt_vcs
+
+    _wire_bind_happy_path(monkeypatch)
+    seen = {"perm_args": [], "adds": []}
+
+    class _Provider:
+        def verify_token_with_headers(self, token):
+            return {"login": "botlogin"}, {"x-oauth-scopes": "repo,workflow"}
+
+        def add_collaborator(self, *a, **k):
+            seen["adds"].append((a, k))
+            return True, ""
+
+    monkeypatch.setattr(mgmt_vcs, "create_provider_from_repo_key",
+                        lambda rk: _Provider())
+    monkeypatch.setattr(rm, "invite_permission_for",
+                        lambda provider, owner_type="": seen["perm_args"].append(
+                            (provider, owner_type)) or "admin")
+
+    body = r.BotTokenBody(full_name="o/r", bot_token="tok-new")
+    got = r.set_repo_bot_token(body, user={"id": "u1", "role": "admin",
+                                           "username": "someone"})
+    assert got["message"] == "Bot Token 已更新"
+    assert seen["perm_args"] == [("github", "User")], seen
+    assert seen["adds"] and seen["adds"][0][0][4] == "admin", seen["adds"]
+
+
+def test_bind_path_github_owner_type_unavailable_returns_retryable_409(monkeypatch):
+    from fastapi import HTTPException
+    from src.domains.mgmt.routes import repos as r
+    import src.domains.mgmt.user.repo_manager as rm
+
+    _wire_bind_happy_path(monkeypatch)
+    monkeypatch.setattr(
+        rm, "get_github_repo_owner_type_status",
+        lambda *_a, **_k: {"ok": False, "owner_type": "", "status": 503,
+                           "error": "owner_type_probe_failed:UpstreamAPIError"})
+    body = r.BotTokenBody(full_name="o/r", bot_token="tok-new")
+    with pytest.raises(HTTPException) as ei:
+        r.set_repo_bot_token(body, user={"id": "u1", "role": "admin",
+                                         "username": "someone"})
+    det = ei.value.detail
+    assert ei.value.status_code == 409
+    assert det["reason"] == "owner_type_unavailable"
+    assert det["retryable"] is True
+    assert det["upstream_status"] == 503
 
 
 def test_switch_only_write_failure_does_not_clear_bot_token(monkeypatch):

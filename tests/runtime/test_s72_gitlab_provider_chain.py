@@ -149,8 +149,8 @@ def test_s72_add_collaborator_member():
         return seq.pop(0)
 
     with patch.object(GenericVcsProvider, "_http", side_effect=_fake):
-        ok = p.add_collaborator("T", "acme", "web", "bot")
-    assert ok is True
+        ok, detail = p.add_collaborator("T", "acme", "web", "bot")
+    assert ok is True and detail == ""
     assert calls[0]["path"].startswith("/users?username=bot") or "username=bot" in calls[0]["path"]
     assert "projects/acme%2Fweb/members" in calls[1]["path"]
     assert calls[1]["data"].get("user_id") == 77

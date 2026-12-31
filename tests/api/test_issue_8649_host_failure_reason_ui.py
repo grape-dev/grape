@@ -59,6 +59,20 @@ const out = {
   non_retryable: mod.hostFailureToast(
     { reason: 'unknown_x', retryable: false, provider: 'github' },
     mod.hostFailureReasonKey({ reason: 'unknown_x' }), { t: tzh }),
+  zh_suggested_action: mod.hostFailureToast(
+    { reason: 'invite_invalid', provider: 'github',
+      suggested_action: '后端操作指引：将机器人授予 Admin 权限' },
+    mod.hostFailureReasonKey({ reason: 'invite_invalid' }), { t: tzh, platformLabel: label }),
+  en_suggested_action: mod.hostFailureToast(
+    { reason: 'invite_invalid', provider: 'github',
+      suggested_action: 'backend actionable guidance' },
+    mod.hostFailureReasonKey({ reason: 'invite_invalid' }), { t: ten, platformLabel: label }),
+  zh_owner_type: mod.hostFailureToast(
+    { reason: 'owner_type_unavailable', provider: 'github', retryable: true },
+    mod.hostFailureReasonKey({ reason: 'owner_type_unavailable' }), { t: tzh, platformLabel: label }),
+  en_owner_type: mod.hostFailureToast(
+    { reason: 'owner_type_unavailable', provider: 'github', retryable: true },
+    mod.hostFailureReasonKey({ reason: 'owner_type_unavailable' }), { t: ten, platformLabel: label }),
 }
 console.log(JSON.stringify(out))
 """
@@ -106,6 +120,11 @@ def test_host_failure_reason_mapping_and_toast_behavior(probe):
     assert "owner" in probe["en_host_token"].lower() or "account" in probe["en_host_token"].lower()
     assert probe["retryable"] == "托管服务暂时异常，请稍后重试；若已创建 webhook，可使用「修复托管」"
     assert probe["non_retryable"] == "托管失败，请检查仓库管理员权限与平台机器人配置后重试"
+    assert "机器人邀请未通过平台校验" in probe["zh_suggested_action"]
+    assert "后端操作指引：将机器人授予 Admin 权限" in probe["zh_suggested_action"]
+    assert "backend actionable guidance" in probe["en_suggested_action"]
+    assert "归属类型" in probe["zh_owner_type"]
+    assert "personal or an organization" in probe["en_owner_type"]
 
 
 def test_host_failure_reason_contract_matches_backend_and_locales(probe):

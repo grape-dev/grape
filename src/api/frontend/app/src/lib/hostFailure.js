@@ -12,6 +12,7 @@ export const HOST_FAILURE_REASONS = Object.freeze([
   'credentials_unavailable',
   'owner_token',
   'host_token_missing',
+  'owner_type_unavailable',
 ])
 
 export function hostFailureReasonKey(det) {
@@ -33,8 +34,15 @@ export function hostFailureToast(det, reasonKey, options = {}) {
   const provider = prov && typeof platformLabel === 'function' ? platformLabel(prov) : prov
   if (typeof t !== 'function') return reasonKey || ''
   const bot = _det.bot_username || t('repos.host.reason.bot_default')
+  const action = String(_det.suggested_action || '').trim()
+  let msg = ''
   if (reasonKey === 'repos.host.reason.default' && _det.retryable) {
-    return t('repos.host.reason.default_retryable', { provider, bot })
+    msg = t('repos.host.reason.default_retryable', { provider, bot })
+  } else {
+    msg = t(reasonKey, { provider, bot })
   }
-  return t(reasonKey, { provider, bot })
+  if (action && msg && msg.indexOf(action) < 0) {
+    msg = msg + ' ' + action
+  }
+  return msg || action
 }

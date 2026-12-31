@@ -192,7 +192,8 @@ class RepoCapability(ABC):
 
     @abstractmethod
     def add_collaborator(self, api_token: str, owner: str, repo: str,
-                         username: str, permission: str = "") -> bool:
+                         username: str, permission: str = "") -> tuple[bool, str]:
+        """统一返回 (ok, detail)；失败时 detail 为脱敏上游错误。"""
         pass
 
     @abstractmethod
@@ -385,17 +386,17 @@ class GenericVcsProvider(VCSProvider):
     def get_user_login(self, token: str) -> str:
         return str(self.verify_token(token).get("login", ""))
 
-    def add_collaborator(self, api_token, owner, repo, username, permission="maintainer"):
+    def add_collaborator(self, api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
         self.last_add_error = ""
         self.last_add_status = 0
         try:
             self._http("PUT", f"/repos/{owner}/{repo}/collaborators/{username}", api_token,
                        {"permission": permission})
-            return True
+            return True, ""
         except Exception as exc:
             self.last_add_error = str(exc)
             self.last_add_status = structured_http_status(exc)
-            return False
+            return False, self.last_add_error
 
     def remove_collaborator(self, api_token, owner, repo, username):
         try:

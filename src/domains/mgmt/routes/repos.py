@@ -2082,19 +2082,6 @@ def _bound_repo_bot_username(repo_key: str, bot_token: str,
     return ""
 
 
-def _repo_owner_type_for_invite(provider: str, token: str, owner: str, repo: str) -> str:
-    try:
-        from src.domains.mgmt.user.repo_manager import (
-            resolve_dialect, get_github_repo_owner_type)
-        if resolve_dialect(provider) == "github_web":
-            return get_github_repo_owner_type(token, owner, repo)
-    except Exception as _owner_type_exc:
-        log.warning(f"_repo_owner_type_for_invite failed provider={provider}: "
-                    f"{type(_owner_type_exc).__name__}")
-        return ""
-    return ""
-
-
 def _try_github_bot_collaborator(user_token: str, bot_token: str, bot_username: str,
                                  owner: str, repo: str, provider: str = "github",
                                  owner_type: str = "") -> dict:
@@ -3124,6 +3111,7 @@ _BOT_FAILURE_ACTIONS = {
     "credentials_unavailable": "请先配置平台全局机器人凭据后重试",
     "owner_token": "请重新登录或绑定仓库所有者凭据后重试",
     "host_token_missing": "请重新登录仓库所有者账号后重试",
+    "owner_type_unavailable": "GitHub 仓库归属类型（个人/组织）暂时读取失败，无法确定机器人邀请权限；请稍后重试，若持续失败请确认仓库所有者账号仍可访问该仓库",
 }
 
 
@@ -3165,7 +3153,8 @@ def _raise_bot_permission_required(repo_key: str, provider: str, step: str, *,
     detail = str(_err.get("detail") or "")
     upstream_message = str(_err.get("upstream_message") or detail or "")
     suggested_action = str(_err.get("suggested_action") or "")
-    if not retryable and (reason in ("invite_rate_limited", "invite_upstream_error")
+    if not retryable and (reason in ("invite_rate_limited", "invite_upstream_error",
+                                     "owner_type_unavailable")
                           or reason.startswith("permission_probe_failed")):
         retryable = True
     action = str(suggested_action or _suggested_action_for_bot_reason(reason))
@@ -3534,8 +3523,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 except Exception:
                     _gh_rc_maint = False
                 if not _gh_rc_maint:
-                    _gh_owner_type = _repo_owner_type_for_invite(
-                        provider, _owner_token or api_token, owner, repo_name)
                     _gh_bot_result = _try_github_bot_collaborator(
                         _owner_token, api_token, _gh_bot_username,
                         owner, repo_name, provider=provider,
@@ -3891,8 +3878,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             except Exception:
                 _wh_maint = False
             if not _wh_maint:
-                _wh_owner_type = _repo_owner_type_for_invite(
-                    provider, _owner_token, owner, repo_name)
+                _wh_owner_type = ""
                 _wh_out = ensure_bot_maintainer(
                     provider, owner, repo_name, webhook_token,
                     global_bot_username, _owner_token,
@@ -4536,8 +4522,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     _cfg = get_hosting_provider_config(_provider)
     bot_token = _cfg["bot_token"]
     bot_username = _cfg["bot_username"]
-    _repair_owner_type = _repo_owner_type_for_invite(
-        _provider, api_token, owner, repo)
+    _repair_owner_type = ""
     _rc_bot_ready = False
     _rc_bot_token = ""
     _rc_bot_username = ""
@@ -5634,11 +5619,30 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
 
         if _invite_token:
             try:
-                from src.domains.mgmt.user.repo_manager import invite_permission_for as _inv_perm_for
-                _invite_owner_type = _repo_owner_type_for_invite(
-                    _provider_str, _invite_token, owner, repo_name)
+                from src.domains.mgmt.user.repo_manager import (
+                    invite_permission_for as _inv_perm_for,
+                    resolve_dialect as _inv_dialect,
+                    get_github_repo_owner_type_status as _gh_owner_status,
+                )
+                _invite_owner_type = ""
+                if _inv_dialect(_provider_str) == "github_web":
+                    _ot_info = _gh_owner_status(_invite_token, owner, repo_name)
+                    if not _ot_info.get("ok"):
+                        _raise_bot_permission_required(
+                            repo_key, _provider_str, "invite",
+                            credential_level="global_bot",
+                            bot_username=repo_bot_username,
+                            upstream_error={
+                                "reason": "owner_type_unavailable",
+                                "retryable": True,
+                                "upstream_status": int(_ot_info.get("status") or 0),
+                                "detail": "GitHub 仓库归属类型读取失败，无法确定邀请权限，请稍后重试",
+                            })
+                    _invite_owner_type = str(_ot_info.get("owner_type") or "")
                 _permission = _inv_perm_for(_provider_str, _invite_owner_type)
                 _vcs_provider.add_collaborator(_invite_token, owner, repo_name, repo_bot_username, _permission)
+            except HTTPException:
+                raise
             except Exception as _ae:
                 
                 log.warning(f"set_repo_bot_token: add_collaborator failed (continuing): {_ae}")

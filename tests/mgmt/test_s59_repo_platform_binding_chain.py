@@ -262,7 +262,10 @@ def test_s59_auto_upgrade_github_parity():
                   return_value={"id": 123, "username": "host_user"}), \
             patch("src.api.deps.get_user_token_for", return_value="host_tok"), \
             patch.object(rm, "add_github_collaborator",
-                         side_effect=lambda *a: invites.append(a) or True) as m_add, \
+                                         side_effect=lambda *a: invites.append(a) or (True, "")) as m_add, \
+                            patch.object(rm, "get_github_repo_owner_type_status",
+                                         return_value={"ok": True, "owner_type": "Organization",
+                                                       "status": 200, "error": ""}), \
             patch.object(rm, "accept_github_invite", return_value=True) as m_acc, \
             patch.object(rm, "vcs_user_permission",
                          side_effect=lambda *a, **k: {"is_maintainer": bool(invites),

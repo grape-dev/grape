@@ -7,9 +7,12 @@ def test_invite_permission_dialects_and_thresholds():
     assert rm.invite_permission_for("gitee") == "admin"
     assert rm.invite_permission_for("gitee", "Organization") == "admin"
     assert rm.invite_permission_for("gitlab") == "maintainer"
-    assert rm.invite_permission_for("github") == "maintain"
     assert rm.invite_permission_for("github", "Organization") == "maintain"
     assert rm.invite_permission_for("github", "User") == "admin"
+    with pytest.raises(ValueError):
+        rm.invite_permission_for("github")
+    with pytest.raises(ValueError):
+        rm.invite_permission_for("github", "")
     assert rm._BOT_MAINTAINER_ROLES == ("admin", "maintain")
     assert rm._BOT_MAINTAINER_ACCESS_LEVEL == 40
 
@@ -77,7 +80,6 @@ def _run_ensure(monkeypatch, provider, owner_type, perms, add_result,
 @pytest.mark.parametrize("provider,owner_type,permission", [
     ("github", "User", "admin"),
     ("github", "Organization", "maintain"),
-    ("github", "", "maintain"),
     ("gitee", "", "admin"),
     ("gitlab", "", "maintainer"),
 ])
@@ -90,6 +92,24 @@ def test_ensure_bot_maintainer_dispatches_permission(
         add_result=(True, ""))
     assert out["ok"] is True
     assert calls["add"][0][4] == permission
+
+
+def test_github_unknown_owner_type_is_retryable_not_silent_maintain(monkeypatch):
+    from src.domains.mgmt.user import repo_manager as rm
+
+    monkeypatch.setattr(
+        rm, "get_github_repo_owner_type_status",
+        lambda *_a, **_k: {"ok": False, "owner_type": "", "status": 503,
+                           "error": "owner_type_probe_failed:UpstreamAPIError"})
+    out, calls = _run_ensure(
+        monkeypatch, "github", "",
+        perms=[{"is_maintainer": False, "access_level": 0}],
+        add_result=(True, ""))
+    assert out["ok"] is False
+    assert out["reason"] == "owner_type_unavailable"
+    assert out["retryable"] is True
+    assert out["upstream_status"] == 503
+    assert calls["add"] == []
 
 
 def test_existing_maintainer_returns_early_without_invite(monkeypatch):
@@ -199,8 +219,9 @@ def test_repair_path_b_resolves_github_owner_type(monkeypatch):
         return {"ok": True, "access_level": 50}
 
     monkeypatch.setattr(rm, "_dialect_of", lambda _p: "github_web")
-    monkeypatch.setattr(rm, "get_github_repo_owner_type",
-                        lambda _t, _o, _r: "User")
+    monkeypatch.setattr(rm, "get_github_repo_owner_type_status",
+                        lambda _t, _o, _r: {"ok": True, "owner_type": "User",
+                                            "status": 200, "error": ""})
     monkeypatch.setattr(rm, "ensure_bot_maintainer", _ensure)
     row = {"repo_owner": "acme", "repo_name": "demo", "host_user_id": "7"}
     out = rm.repair_path_b_repo_identity(
@@ -257,7 +278,9 @@ def test_gitee_adapter_returns_upstream_error_detail(monkeypatch):
     prov = gitee_mod.GiteeProvider()
     monkeypatch.setattr(prov, "_http", _fail)
     monkeypatch.setattr(vcs, "create_provider", lambda _p: prov)
-    assert prov.add_collaborator("OWNER", "acme", "demo", "bot", "admin") is False
+    ok, detail = prov.add_collaborator("OWNER", "acme", "demo", "bot", "admin")
+    assert ok is False
+    assert "403" in detail and "forbidden" in detail
     assert "403" in prov.last_add_error and "forbidden" in prov.last_add_error
 
     from src.domains.mgmt.user import repo_manager as rm
@@ -288,7 +311,8 @@ def test_gitlab_conflict_upgrades_member_via_put(monkeypatch):
 
     prov = GitLabProvider()
     monkeypatch.setattr(prov, "_http", _http)
-    assert prov.add_collaborator("OWNER", "acme", "demo", "bot", "maintainer") is True
+    ok, detail = prov.add_collaborator("OWNER", "acme", "demo", "bot", "maintainer")
+    assert ok is True and detail == ""
     assert prov.last_add_error == ""
     assert ("PUT", "/projects/acme%2Fdemo/members/42", {"access_level": 40}) in calls
 
@@ -319,7 +343,7 @@ def test_gitee_and_gitlab_adapters_unify_ok_detail_contract(monkeypatch):
 
         def add_collaborator(self, api_token, owner, repo, username,
                              permission="maintainer"):
-            return True
+            return True, ""
 
     monkeypatch.setattr(vcs, "create_provider", lambda _p: _OkProvider())
     assert rm.add_gitee_collaborator("OWNER", "acme", "demo", "bot", "admin") == (True, "")

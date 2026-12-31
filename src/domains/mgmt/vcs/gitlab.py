@@ -53,7 +53,7 @@ class GitLabProvider(GenericVcsProvider):
     def get_user_login(self, token: str) -> str:
         return str(self.verify_token(token).get("username", ""))
 
-    def add_collaborator(self, api_token, owner, repo, username, permission="maintainer"):
+    def add_collaborator(self, api_token, owner, repo, username, permission="maintainer") -> tuple[bool, str]:
         self.last_add_error = ""
         self.last_add_status = 0
         try:
@@ -63,7 +63,7 @@ class GitLabProvider(GenericVcsProvider):
                 uid = int(users[0].get("id", 0) or 0)
             if not uid:
                 self.last_add_error = f"user not found: {username}"
-                return False
+                return False, self.last_add_error
             params = {"user_id": uid, "access_level": self._GL_MAINTAINER}
             _url = f"{self._pid(owner, repo)}/members"
             try:
@@ -72,11 +72,11 @@ class GitLabProvider(GenericVcsProvider):
                 if int(getattr(exc, "status_code", 0) or 0) != 409:
                     raise
                 self._http("PUT", f"{_url}/{uid}", api_token, {"access_level": self._GL_MAINTAINER})
-            return True
+            return True, ""
         except Exception as exc:
             self.last_add_error = str(exc)
             self.last_add_status = structured_http_status(exc)
-            return False
+            return False, self.last_add_error
 
     def remove_collaborator(self, api_token, owner, repo, username):
         try:

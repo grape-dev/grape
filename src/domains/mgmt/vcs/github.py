@@ -48,7 +48,7 @@ class GitHubProvider(GenericVcsProvider):
     def get_user_login(self, token: str) -> str:
         return self._repo_scoped(_repos.get_user_github_login, token)
 
-    def add_collaborator(self, api_token, owner, repo, username, permission="maintain"):
+    def add_collaborator(self, api_token, owner, repo, username, permission="maintain") -> tuple[bool, str]:
         return self._repo_scoped(_repos.add_github_collaborator, api_token, owner, repo,
                                  username, permission, _owner=owner, _repo=repo)
 

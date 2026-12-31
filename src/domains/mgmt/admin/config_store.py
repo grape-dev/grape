@@ -626,14 +626,30 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
         if new_bot_username != old_bot_username:
             try:
                 from src.domains.mgmt.user.repo_manager import (
-                    resolve_dialect, get_github_repo_owner_type, invite_permission_for)
+                    resolve_dialect, get_github_repo_owner_type_status,
+                    invite_permission_for)
                 _swap_owner_type = ""
                 _swap_dialect = resolve_dialect(provider)
                 if _swap_dialect == "github_web":
-                    _swap_owner_type = get_github_repo_owner_type(
-                        new_token, owner, repo_name)
+                    _ot_status = 0
+                    for _probe_token in (old_token, new_token):
+                        if not _probe_token:
+                            continue
+                        _ot_info = get_github_repo_owner_type_status(
+                            _probe_token, owner, repo_name)
+                        if _ot_info.get("ok"):
+                            _swap_owner_type = str(_ot_info.get("owner_type") or "")
+                            break
+                        _ot_status = int(_ot_info.get("status") or 0)
+                    if not _swap_owner_type:
+                        log.warning(
+                            "global_bot_token_swap: GitHub owner_type unavailable "
+                            f"for {repo_key} (status={_ot_status}); skip collaborator invite")
                 if _swap_dialect in ("github_web", "gitee_v5", "gitlab_v4"):
-                    _swap_permission = invite_permission_for(provider, _swap_owner_type)
+                    if _swap_dialect == "github_web" and not _swap_owner_type:
+                        raise LookupError("owner_type_unavailable")
+                    _swap_permission = invite_permission_for(
+                        provider, _swap_owner_type if _swap_dialect == "github_web" else "")
                     _vcs.add_collaborator(
                         new_token, owner, repo_name, new_bot_username, _swap_permission)
                 else:
