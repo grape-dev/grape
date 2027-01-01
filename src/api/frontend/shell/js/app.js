@@ -6797,11 +6797,11 @@ function submitBetaApply() {
     if (localStorage.getItem('grapeTheme') !== 'apple') {
       localStorage.setItem('grapeTheme', 'apple');
       document.documentElement.setAttribute('data-theme', 'apple');
-      setThemeMode(localStorage.getItem('grapeThemeMode') || 'light');
+      setThemeMode(localStorage.getItem('grapeThemeMode') || 'auto');
     }
     return 'apple';
   }
-  function getThemeMode() { return localStorage.getItem('grapeThemeMode') || 'light'; }
+  function getThemeMode() { return localStorage.getItem('grapeThemeMode') || 'auto'; }
 
   function setTheme(theme) {
     // 只接受 'apple'：传 'default' 也落到 Liquid Glass（默认风格已退役）
