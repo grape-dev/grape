@@ -180,7 +180,7 @@ def test_non_relation_authz_allow_and_deny(monkeypatch):
     _assert_http(exc, 403, "PERMISSION_DENIED")
 
 
-def test_non_relation_shadow_deny_is_403_and_allow_is_200(monkeypatch):
+def test_non_relation_shadow_denies_and_observes_even_when_pdp_allows(monkeypatch, caplog):
     _patch_relations(monkeypatch)
     _patch_scope(monkeypatch)
     monkeypatch.setattr(repo_hosting, "is_repo_hosted", lambda rk: True)
@@ -192,7 +192,11 @@ def test_non_relation_shadow_deny_is_403_and_allow_is_200(monkeypatch):
     _assert_http(exc, 403, "PERMISSION_DENIED")
 
     monkeypatch.setattr(authz_pep, "check", lambda **kw: {"allow": True, "reason": "BINDING_ALLOW"})
-    deps.guard_repo_read({"id": UID, "auth_type": "jwt"}, "repo.issue.read", TEAM_KEY)
+    caplog.clear()
+    with pytest.raises(HTTPException) as exc:
+        deps.guard_repo_read({"id": UID, "auth_type": "jwt"}, "repo.issue.read", TEAM_KEY)
+    _assert_http(exc, 403, "PERMISSION_DENIED")
+    assert "would-allow" in caplog.text
 
 
 def test_non_relation_pdp_unavailable_is_503(monkeypatch):

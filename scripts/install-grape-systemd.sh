@@ -195,6 +195,18 @@ for role in $ROLES; do
         printf "%b" "$body" > "$dropin"
         say "drop-in → $dropin"
     fi
+    # 随仓默认授权模式：显式声明 shadow，/etc/grape/grape.env 仍可覆盖。
+    authz_dropin="$dropin_dir/40-authz.conf"
+    authz_body="[Service]\n# 由 scripts/install-grape-systemd.sh 生成：随仓默认授权模式\nEnvironment=GRAPE_AUTHZ_MODE=shadow\n"
+    if [ "$role" = "mgmt" ]; then
+        authz_body="${authz_body}Environment=GRAPE_AUTHZ_GLOBAL=shadow\n"
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "[dry-run] 写 $authz_dropin:"; printf "%b" "$authz_body" | sed 's/^/    /'
+    else
+        printf "%b" "$authz_body" > "$authz_dropin"
+        say "drop-in → $authz_dropin"
+    fi
     # Issue #4203：worker 角色的内存上限 + 秒级重启参数（grape@worker.service 路径）。
     # 生产 worker 走 grape@*.service → grape-systemd-run.sh，静态单元
     # grape-worker-server.service 的 Memory*/Restart* 到不了这条路径，故用 drop-in 落值。

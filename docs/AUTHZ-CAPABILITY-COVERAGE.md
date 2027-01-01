@@ -36,7 +36,9 @@
 1. **菜单 → 路由 → 能力**，每次 release 做 diff；
 2. 未映射路由必须进**显式豁免清单**（owner + 到期日 + 原因），否则门禁失败；
 3. 能力码以路由动作定，不按页面猜；
-4. shadow 启动打印 `routes / catalog / unmapped`；enforce 前 unmapped 必须为 0；
+4. shadow 启动打印 `routes / catalog / unmapped`；enforce 前 unmapped 必须为 0。
+   启动行在两处：`[AUTHZ] pep_mode=… global_mode=…`（四个进程各一次）与
+   `[AUTHZ_GLOBAL] mode=… routes=… catalog=… unmapped=…`（仅 mgmt）；生效为 `off` 时必须出现在 WARNING 里；
 5. 页面只投影，不单独判定。
 
 ## 检查命令
@@ -54,6 +56,7 @@ pytest -q tests/authz/test_authz_backfill.py tests/authz/test_authz_reconcile.py
 
 ## 当前结果
 
+- dev 实测 `routes=693 catalog=81 unmapped=150`：unmapped 未清零，本轮只到 `shadow`，`enforce` 待逐模块消账后再评估；
 - 能力：**66 条 / 21 个模块**（3 条 demo 码已清理）；
 - 新增：`repo.scene`(7)、`repo.pipeline`(1)、`repo.autopilot`(6)、`repo.knowledge`(4)、
   `platform.scene_market`(2)、`self.im`(2)、`self.runtime`(2)、`org.observability`(1)；

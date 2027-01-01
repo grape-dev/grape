@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.authz_capability_coverage import catalog_codes, used_capabilities
+from src.api import authz_global, authz_pep
 from src.api.authz_global import (
     KNOWN_CODES,
     build_registry,
@@ -18,11 +19,6 @@ from src.api.authz_pep import module_of
 
 LEVELS = ("enforce", "shadow", "off")
 LAYERS = {"route": "GRAPE_AUTHZ_GLOBAL", "guard": "GRAPE_AUTHZ_MODE"}
-
-
-def _switch(name: str) -> str:
-    value = os.environ.get(name, "off").strip().lower()
-    return value if value in LEVELS else "off"
 
 
 def _blank() -> dict[str, set[str]]:
@@ -68,8 +64,8 @@ def _cell(row: dict[str, set[str]]) -> str:
 
 
 def main() -> int:
-    global_base = _switch("GRAPE_AUTHZ_GLOBAL")
-    guard_base = _switch("GRAPE_AUTHZ_MODE")
+    global_base = authz_global.mode()
+    guard_base = authz_pep.mode()
     enforce_modules = sorted({
         m.strip() for m in os.environ.get("GRAPE_AUTHZ_ENFORCE_MODULES", "").split(",") if m.strip()
     })

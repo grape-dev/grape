@@ -15,6 +15,7 @@ Environment=TRUSTED_PROXY_IPS=127.0.0.0/8,::1
 Environment=TRUSTED_PROXY_MARK=
 Environment=PATH=/usr/local/bin:/usr/local/go/bin:/usr/local/sbin:/usr/bin:/sbin:/bin:/opt/pwsh
 Environment=GRAPE_PORT=38083
+Environment=GRAPE_AUTHZ_MODE=shadow
 Environment=GRAPE_LOCAL_CLAIMER=1
 # Issue #3969：停机先摘流排空、启动 readiness 门禁（见同目录 grape-worker-*.sh）
 Environment=GRAPE_DRAIN_FILE=/tmp/grape-worker-draining

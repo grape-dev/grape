@@ -13,7 +13,12 @@ from fastapi.responses import JSONResponse
 from starlette.routing import compile_path
 
 from src.api import authz_pep
-from src.api.authz_pep import AuthzUnavailable, module_enforced, module_of
+from src.api.authz_pep import (
+    AuthzUnavailable,
+    DEFAULT_MODE,
+    module_enforced,
+    module_of,
+)
 from src.domains.authz.service import SEED_CAPABILITIES
 from src.kernel.config import CONFIG_DIR, log
 
@@ -121,9 +126,9 @@ def effective_mode(capability: str) -> str:
 
 
 def manifest_level(capability: str, base: str | None = None) -> str:
-    mode = _mode() if base is None else base
-    if mode in ("off", "enforce"):
-        return mode
+    effective = mode() if base is None else base
+    if effective in ("off", "enforce"):
+        return effective
     return "enforce" if module_enforced(capability) else "shadow"
 
 
@@ -136,9 +141,35 @@ class Entry:
     scope_kind: str
 
 
-def _mode() -> str:
-    value = os.environ.get("GRAPE_AUTHZ_GLOBAL", "off").strip().lower()
+def mode() -> str:
+    value = os.environ.get("GRAPE_AUTHZ_GLOBAL", DEFAULT_MODE).strip().lower()
     return value if value in MODES else "off"
+
+
+def log_startup() -> None:
+    layers = [
+        ("pep", "GRAPE_AUTHZ_MODE", authz_pep.mode()),
+        ("global", "GRAPE_AUTHZ_GLOBAL", mode()),
+    ]
+    parts: list[str] = []
+    disabled = False
+    for label, env_name, resolved in layers:
+        if resolved == "off":
+            disabled = True
+        raw = os.environ.get(env_name)
+        invalid_off = resolved == "off" and raw is not None and raw.strip().lower() not in MODES
+        suffix = f" raw={raw.strip()}" if invalid_off else ""
+        parts.append(f"{label}_mode={resolved}{suffix}")
+    enforce_modules = ",".join(sorted(authz_pep.enforce_modules())) or "-"
+    strict_write = ",".join(sorted(_strict_write_modules())) or "-"
+    line = (
+        f"[AUTHZ] {' '.join(parts)} "
+        f"enforce_modules={enforce_modules} strict_write={strict_write}"
+    )
+    if disabled:
+        log.warning(line)
+    else:
+        log.info(line)
 
 
 def _exempt(path: str) -> bool:
@@ -618,8 +649,8 @@ async def _handle_authz_global(entries: list, logged: set[str], request: Request
 
 
 def install(app) -> None:
-    mode = _mode()
-    entries = _prepare_entries(app, mode)
+    effective = mode()
+    entries = _prepare_entries(app, effective)
     logged: set[str] = set()
 
     @app.middleware("http")

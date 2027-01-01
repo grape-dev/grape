@@ -154,6 +154,13 @@ export GRAPE_SERVICE_NAME="${role}"
 # 与静态单元（GRAPE_PROCESS_ROLE=worker）、runbook §3.1 和告警 {{ $labels.process }} 不一致。
 # 四个角色在 _ROLE_DOMAIN / openapi_merge.ENTRY_MODULES / db_setup 中均有对应项。
 export GRAPE_PROCESS_ROLE="$role"
+# 随仓默认授权模式：EnvironmentFile 已提供则保留其值，否则补 shadow。
+: "${GRAPE_AUTHZ_MODE:=shadow}"
+export GRAPE_AUTHZ_MODE
+if [ "$role" = "mgmt" ]; then
+    : "${GRAPE_AUTHZ_GLOBAL:=shadow}"
+    export GRAPE_AUTHZ_GLOBAL
+fi
 # 旧埋点路径（insight/observability/tracing.py）只在这条变量**显式设置**时启用。
 # 原来这里补了 127.0.0.1:4317 的默认值，等于把"没配"变成"配了"：新路径
 # （src/kernel/otel.py，认 OTEL_EXPORTER_OTLP_ENDPOINT）因此永远不生效，而本机

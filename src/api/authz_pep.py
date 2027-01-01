@@ -6,6 +6,7 @@ import os
 from src.kernel.config import log
 
 MODES = ("off", "shadow", "enforce")
+DEFAULT_MODE = "shadow"
 _GSB_CLIENT = None
 
 
@@ -14,7 +15,7 @@ class AuthzUnavailable(RuntimeError):
 
 
 def mode() -> str:
-    value = os.environ.get("GRAPE_AUTHZ_MODE", "off").strip().lower()
+    value = os.environ.get("GRAPE_AUTHZ_MODE", DEFAULT_MODE).strip().lower()
     return value if value in MODES else "off"
 
 

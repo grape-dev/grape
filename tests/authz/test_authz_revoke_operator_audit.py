@@ -25,7 +25,7 @@ class _Writer:
 def audit_env(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
     monkeypatch.setenv("GRAPE_AUDIT_ENABLED", "1")
-    monkeypatch.delenv("GRAPE_AUTHZ_MODE", raising=False)
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "off")
     from src.domains.authz import db, service
     from src.domains.mgmt.audit import bridge
 

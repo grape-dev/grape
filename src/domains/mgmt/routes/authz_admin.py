@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends
 
-from src.api import authz_local
+from src.api import authz_global, authz_local, authz_pep
 from src.api.deps import require_admin
 
 router = APIRouter(prefix="/api/admin/authz", tags=["admin-authz"])
@@ -142,8 +142,8 @@ def overview(user: dict = Depends(require_admin)):
     )[0]["n"]
     subjects = _rows("SELECT COUNT(*) AS n FROM grape_t_auth_subject WHERE status='active'")[0]["n"]
     return {
-        "mode": os.environ.get("GRAPE_AUTHZ_MODE", "off"),
-        "global_pep": os.environ.get("GRAPE_AUTHZ_GLOBAL", ""),
+        "mode": authz_pep.mode(),
+        "global_pep": authz_global.mode(),
         "enforce_modules": [m.strip() for m in
                             os.environ.get("GRAPE_AUTHZ_ENFORCE_MODULES", "").split(",") if m.strip()],
         "capabilities": caps, "bundles": bundles, "active_bindings": active, "active_subjects": subjects,
@@ -199,10 +199,10 @@ def config(user: dict = Depends(require_admin)):
     except Exception:
         allowlist = []
     return {
-        "mode": os.environ.get("GRAPE_AUTHZ_MODE", "off"),
+        "mode": authz_pep.mode(),
         "enforce_modules": [m.strip() for m in
                             os.environ.get("GRAPE_AUTHZ_ENFORCE_MODULES", "").split(",") if m.strip()],
-        "global_pep": os.environ.get("GRAPE_AUTHZ_GLOBAL", ""),
+        "global_pep": authz_global.mode(),
         "shadow_allowlist": allowlist,
         "source": "env + configs/authz-shadow-allowlist.json",
         "restart_required": True,

@@ -145,6 +145,7 @@ def test_enforce_modules_deny_org_member_write(tmp_path, monkeypatch):
 def test_coverage_script_separates_guard_layer(monkeypatch):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAPE_AUTHZ_")}
     env.update({"GRAPE_AUTHZ_GLOBAL": "shadow",
+                "GRAPE_AUTHZ_MODE": "off",
                 "GRAPE_AUTHZ_ENFORCE_MODULES": "org.member,org.role"})
     res = subprocess.run(
         [sys.executable, str(SCRIPT)], check=False, cwd=str(ROOT),
