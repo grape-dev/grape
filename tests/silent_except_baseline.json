@@ -1,300 +1,1127 @@
 {
-  "src/api/a2a_dispatch_guard.py": 2,
-  "src/api/a2a_dispatch_idempotency.py": 2,
-  "src/api/authz_config.py": 3,
-  "src/api/chat_task_manager.py": 4,
-  "src/api/code_version.py": 1,
-  "src/api/contract_versioning.py": 1,
-  "src/api/contracts_wiring.py": 2,
-  "src/api/db_setup.py": 35,
-  "src/api/deps.py": 1,
-  "src/api/diagnostics.py": 2,
-  "src/api/event_archive.py": 1,
-  "src/api/exception_handlers.py": 1,
-  "src/api/git_repo_api.py": 6,
-  "src/api/grape_server.py": 1,
-  "src/api/issue_vcs_index.py": 5,
-  "src/api/main.py": 3,
-  "src/api/middleware.py": 2,
-  "src/api/openapi.py": 1,
-  "src/api/openapi_merge.py": 2,
-  "src/api/patrol.py": 3,
-  "src/api/patrol_compensate.py": 2,
-  "src/api/run.py": 1,
-  "src/api/run_webhook.py": 1,
-  "src/api/scene_skill_scope.py": 1,
-  "src/api/server_common.py": 5,
-  "src/api/server_tasks.py": 22,
-  "src/api/session_store.py": 8,
-  "src/domains/authz/db.py": 1,
-  "src/domains/authz/service.py": 1,
-  "src/domains/authz/vcs_role_sync.py": 3,
-  "src/domains/insight/observability/__init__.py": 5,
-  "src/domains/insight/observability/alert_policy.py": 1,
-  "src/domains/insight/observability/alerts.py": 3,
-  "src/domains/insight/observability/codearts_tasks.py": 1,
-  "src/domains/insight/observability/efficiency.py": 1,
-  "src/domains/insight/observability/events_view.py": 1,
-  "src/domains/insight/observability/llm_usage.py": 3,
-  "src/domains/insight/observability/logs.py": 5,
-  "src/domains/insight/observability/loops.py": 2,
-  "src/domains/insight/observability/master_usage.py": 1,
-  "src/domains/insight/observability/node_disk.py": 1,
-  "src/domains/insight/observability/node_series.py": 1,
-  "src/domains/insight/observability/overview.py": 1,
-  "src/domains/insight/observability/plugin_audit.py": 2,
-  "src/domains/insight/observability/rollup.py": 3,
-  "src/domains/insight/observability/slo_backfill.py": 2,
-  "src/domains/insight/observability/tmp_usage.py": 2,
-  "src/domains/insight/observability/tokens.py": 1,
-  "src/domains/insight/observability/tracing.py": 1,
-  "src/domains/insight/routes/dashboard.py": 17,
-  "src/domains/mgmt/admin/config_store.py": 2,
-  "src/domains/mgmt/admin/cooldown.py": 2,
-  "src/domains/mgmt/admin/db.py": 1,
-  "src/domains/mgmt/admin/routes.py": 1,
-  "src/domains/mgmt/audit/retention.py": 1,
-  "src/domains/mgmt/audit/store.py": 4,
-  "src/domains/mgmt/auth/audit.py": 2,
-  "src/domains/mgmt/auth/credential_crypto.py": 1,
-  "src/domains/mgmt/auth/grape_account_db.py": 2,
-  "src/domains/mgmt/auth/providers.py": 3,
-  "src/domains/mgmt/auth/repo_roles.py": 1,
-  "src/domains/mgmt/context_store.py": 1,
-  "src/domains/mgmt/feedback_issue_backfill.py": 1,
-  "src/domains/mgmt/knowledge.py": 7,
-  "src/domains/mgmt/migrations/dead_table_retirement.py": 2,
-  "src/domains/mgmt/org_context_repo.py": 3,
-  "src/domains/mgmt/org_context_snapshot.py": 1,
-  "src/domains/mgmt/org_dispatch.py": 7,
-  "src/domains/mgmt/org_dispatch_outbox.py": 1,
-  "src/domains/mgmt/org_provision.py": 1,
-  "src/domains/mgmt/org_repo_inventory.py": 1,
-  "src/domains/mgmt/org_repo_map.py": 4,
-  "src/domains/mgmt/pipeline_config.py": 11,
-  "src/domains/mgmt/plugin_market/l0_entry.py": 1,
-  "src/domains/mgmt/plugin_market/package.py": 1,
-  "src/domains/mgmt/plugin_market/skill_converter.py": 1,
-  "src/domains/mgmt/plugin_market/validator.py": 1,
-  "src/domains/mgmt/plugin_runner/adapters.py": 4,
-  "src/domains/mgmt/plugin_runner/credentials.py": 1,
-  "src/domains/mgmt/plugins/registry.py": 1,
-  "src/domains/mgmt/public/__init__.py": 8,
-  "src/domains/mgmt/routes/agents.py": 8,
-  "src/domains/mgmt/routes/autopilot.py": 1,
-  "src/domains/mgmt/routes/devstage.py": 1,
-  "src/domains/mgmt/routes/feedback.py": 1,
-  "src/domains/mgmt/routes/grape_auth.py": 6,
-  "src/domains/mgmt/routes/knowledge.py": 7,
-  "src/domains/mgmt/routes/org_context_store.py": 2,
-  "src/domains/mgmt/routes/org_knowledge.py": 1,
-  "src/domains/mgmt/routes/org_repos.py": 2,
-  "src/domains/mgmt/routes/orgs.py": 2,
-  "src/domains/mgmt/routes/plugin_exec.py": 1,
-  "src/domains/mgmt/routes/plugins.py": 8,
-  "src/domains/mgmt/routes/repos.py": 18,
-  "src/domains/mgmt/routes/scenes.py": 18,
-  "src/domains/mgmt/routes/settings.py": 13,
-  "src/domains/mgmt/routes/skills.py": 15,
-  "src/domains/mgmt/skill_pkg.py": 1,
-  "src/domains/mgmt/user/db.py": 46,
-  "src/domains/mgmt/user/repo_manager.py": 7,
-  "src/domains/mgmt/user/validator.py": 1,
-  "src/domains/mgmt/user/webhook_secret_rotation.py": 1,
-  "src/domains/runtime/a2a_dispatch.py": 10,
-  "src/domains/runtime/a2a_event_dispatch_dedupe.py": 2,
-  "src/domains/runtime/agents/acp_client.py": 5,
-  "src/domains/runtime/agents/aishell_acp.py": 6,
-  "src/domains/runtime/agents/codearts_acp.py": 7,
-  "src/domains/runtime/agents/executor.py": 19,
-  "src/domains/runtime/agents/failure_info.py": 4,
-  "src/domains/runtime/agents/file_bytes.py": 1,
-  "src/domains/runtime/agents/hermes_acp.py": 6,
-  "src/domains/runtime/agents/hwcloud_acp.py": 6,
-  "src/domains/runtime/agents/image_understanding.py": 4,
-  "src/domains/runtime/agents/materializer/skill.py": 2,
-  "src/domains/runtime/agents/mock_acp.py": 2,
-  "src/domains/runtime/agents/sandbox/ledger.py": 2,
-  "src/domains/runtime/agents/termination_attribution.py": 1,
-  "src/domains/runtime/engine/a2a_dispatch_compensate.py": 2,
-  "src/domains/runtime/engine/a2a_entry_validation.py": 2,
-  "src/domains/runtime/engine/a2a_sha_authority.py": 2,
-  "src/domains/runtime/engine/acp_bootstrap.py": 1,
-  "src/domains/runtime/engine/agent.py": 74,
-  "src/domains/runtime/engine/attachment_materialize.py": 3,
-  "src/domains/runtime/engine/auth_metrics.py": 1,
-  "src/domains/runtime/engine/backend_health.py": 5,
-  "src/domains/runtime/engine/binding_health.py": 6,
-  "src/domains/runtime/engine/bot_token_health.py": 1,
-  "src/domains/runtime/engine/branch_guard.py": 2,
-  "src/domains/runtime/engine/cascade.py": 1,
-  "src/domains/runtime/engine/checkpoint.py": 2,
-  "src/domains/runtime/engine/claim_gate.py": 1,
-  "src/domains/runtime/engine/cleanup.py": 13,
-  "src/domains/runtime/engine/cli_env_guard.py": 1,
-  "src/domains/runtime/engine/client.py": 1,
-  "src/domains/runtime/engine/cloud_worker.py": 3,
-  "src/domains/runtime/engine/codearts.py": 1,
-  "src/domains/runtime/engine/commit_binding.py": 2,
-  "src/domains/runtime/engine/contract_guard.py": 3,
-  "src/domains/runtime/engine/direct_executor.py": 12,
-  "src/domains/runtime/engine/dsh.py": 1,
-  "src/domains/runtime/engine/engine_model.py": 2,
-  "src/domains/runtime/engine/engine_select.py": 10,
-  "src/domains/runtime/engine/health.py": 1,
-  "src/domains/runtime/engine/instances.py": 1,
-  "src/domains/runtime/engine/isolated_pidns.py": 6,
-  "src/domains/runtime/engine/local_claimer.py": 3,
-  "src/domains/runtime/engine/metrics_collect.py": 1,
-  "src/domains/runtime/engine/native_arch.py": 1,
-  "src/domains/runtime/engine/no_progress_policy.py": 1,
-  "src/domains/runtime/engine/opencode_state_maintenance.py": 3,
-  "src/domains/runtime/engine/os_adapter.py": 3,
-  "src/domains/runtime/engine/payload_guard.py": 1,
-  "src/domains/runtime/engine/pipeline_reconcile.py": 1,
-  "src/domains/runtime/engine/plugin_state.py": 2,
-  "src/domains/runtime/engine/queue_starve.py": 1,
-  "src/domains/runtime/engine/repogit.py": 23,
-  "src/domains/runtime/engine/resource_stack.py": 8,
-  "src/domains/runtime/engine/result_validity.py": 2,
-  "src/domains/runtime/engine/run_engine_status.py": 1,
-  "src/domains/runtime/engine/run_identity.py": 1,
-  "src/domains/runtime/engine/run_input_artifact.py": 3,
-  "src/domains/runtime/engine/run_stage_process.py": 2,
-  "src/domains/runtime/engine/sandbox_queue.py": 5,
-  "src/domains/runtime/engine/sandbox_resource.py": 1,
-  "src/domains/runtime/engine/sandbox_setup_retry.py": 2,
-  "src/domains/runtime/engine/scheduler.py": 9,
-  "src/domains/runtime/engine/service.py": 89,
-  "src/domains/runtime/engine/session_guard.py": 1,
-  "src/domains/runtime/engine/skill_materialize.py": 4,
-  "src/domains/runtime/engine/stall_observe.py": 2,
-  "src/domains/runtime/engine/state_db_maintenance.py": 16,
-  "src/domains/runtime/engine/sweep_takeover_lease.py": 1,
-  "src/domains/runtime/engine/takeover_window.py": 3,
-  "src/domains/runtime/engine/target_repo_dispatch.py": 4,
-  "src/domains/runtime/engine/task_log_stream.py": 2,
-  "src/domains/runtime/engine/terminal_failed_recovery.py": 1,
-  "src/domains/runtime/engine/terminal_writeback.py": 2,
-  "src/domains/runtime/engine/timeout_policy.py": 1,
-  "src/domains/runtime/engine/transient_retry.py": 7,
-  "src/domains/runtime/engine/usage_collect.py": 2,
-  "src/domains/runtime/engine/worker_instances.py": 2,
-  "src/domains/runtime/engine/worker_report_queue.py": 1,
-  "src/domains/runtime/engine/worktree_guard.py": 2,
-  "src/domains/runtime/event_store.py": 7,
-  "src/domains/runtime/im/adapters/feishu/channel.py": 7,
-  "src/domains/runtime/im/adapters/feishu/wire.py": 3,
-  "src/domains/runtime/im/adapters/telegram/cards.py": 1,
-  "src/domains/runtime/im/adapters/telegram/channel.py": 1,
-  "src/domains/runtime/im/adapters/telegram/inbound.py": 1,
-  "src/domains/runtime/im/adapters/wechat/channel.py": 2,
-  "src/domains/runtime/im/adapters/wechat/login.py": 1,
-  "src/domains/runtime/im/adapters/wechat/outbound.py": 2,
-  "src/domains/runtime/im/adapters/wecom/channel.py": 2,
-  "src/domains/runtime/im/adapters/wecom/resolvers.py": 1,
-  "src/domains/runtime/im/bot_lease.py": 1,
-  "src/domains/runtime/im/devstage_client.py": 3,
-  "src/domains/runtime/im/engine/egress.py": 1,
-  "src/domains/runtime/im/engine/supervisor.py": 5,
-  "src/domains/runtime/im/engine_wiring.py": 5,
-  "src/domains/runtime/im/feishu_async.py": 12,
-  "src/domains/runtime/im/handler_async.py": 11,
-  "src/domains/runtime/im/notify.py": 2,
-  "src/domains/runtime/im/outbox.py": 1,
-  "src/domains/runtime/im/seen_store.py": 1,
-  "src/domains/runtime/im/vod_handler_async.py": 10,
-  "src/domains/runtime/issue_resume.py": 1,
-  "src/domains/runtime/issues_center.py": 16,
-  "src/domains/runtime/migrations/ensure_pr_review_dedupe_keys_table.py": 1,
-  "src/domains/runtime/migrations/release_guard_cross_repo_columns.py": 1,
-  "src/domains/runtime/migrations/scrub_retired_plaintext_credentials.py": 1,
-  "src/domains/runtime/migrations/takeover_lease_columns.py": 1,
-  "src/domains/runtime/onboarding.py": 6,
-  "src/domains/runtime/pipeline/comment_increment.py": 1,
-  "src/domains/runtime/pipeline/event_pipeline.py": 39,
-  "src/domains/runtime/pipeline/redispatch_flow.py": 17,
-  "src/domains/runtime/pipeline_status.py": 3,
-  "src/domains/runtime/pr_merged_sre_retry.py": 1,
-  "src/domains/runtime/pr_subscription_summary.py": 1,
-  "src/domains/runtime/project_info/builder.py": 4,
-  "src/domains/runtime/public/__init__.py": 11,
-  "src/domains/runtime/report_slot_merge.py": 1,
-  "src/domains/runtime/routes/chat.py": 13,
-  "src/domains/runtime/routes/events.py": 12,
-  "src/domains/runtime/routes/im.py": 2,
-  "src/domains/runtime/routes/issues.py": 1,
-  "src/domains/runtime/routes/llm_broker_control.py": 1,
-  "src/domains/runtime/routes/llm_proxy.py": 8,
-  "src/domains/runtime/routes/pipeline.py": 4,
-  "src/domains/runtime/routes/runtime.py": 23,
-  "src/domains/runtime/routes/tasks.py": 5,
-  "src/domains/runtime/routes/webhook.py": 11,
-  "src/domains/runtime/scene_precheck.py": 3,
-  "src/domains/runtime/schema_probe.py": 3,
-  "src/domains/runtime/storage/__init__.py": 1,
-  "src/domains/runtime/storage/obs.py": 3,
-  "src/domains/runtime/storage/scene_sync.py": 3,
-  "src/domains/runtime/storage/skill_sync.py": 1,
-  "src/domains/runtime/storage/upload_cleanup.py": 3,
-  "src/domains/runtime/task_access.py": 2,
-  "src/domains/runtime/vcs/api_client.py": 2,
-  "src/domains/runtime/vcs/git_repo_support.py": 1,
-  "src/domains/runtime/vcs/issue_poll_breaker.py": 1,
-  "src/domains/runtime/vcs/platform_card.py": 1,
-  "src/domains/runtime/webhook_inbox.py": 2,
-  "src/kernel/a2a_context.py": 1,
-  "src/kernel/a2a_round_metrics.py": 2,
-  "src/kernel/assembly_selfcheck.py": 2,
-  "src/kernel/audit/chain.py": 1,
-  "src/kernel/audit/decorators.py": 1,
-  "src/kernel/audit/metrics.py": 2,
-  "src/kernel/audit/middleware.py": 1,
-  "src/kernel/audit/queue.py": 5,
-  "src/kernel/auth_sdk/auth_token.py": 5,
-  "src/kernel/batch_fault_metrics.py": 1,
-  "src/kernel/bulk_read.py": 1,
-  "src/kernel/cascade_converge_metrics.py": 2,
-  "src/kernel/category.py": 1,
-  "src/kernel/chat_queue_metrics.py": 2,
-  "src/kernel/claim_metrics.py": 2,
-  "src/kernel/config.py": 13,
-  "src/kernel/credential_errors.py": 1,
-  "src/kernel/credential_health_metrics.py": 1,
-  "src/kernel/db_health.py": 2,
-  "src/kernel/db_pool_guard.py": 2,
-  "src/kernel/db_registry.py": 1,
-  "src/kernel/ddl_safety.py": 1,
-  "src/kernel/featured_order.py": 1,
-  "src/kernel/gsb/client.py": 2,
-  "src/kernel/gsb/metrics.py": 1,
-  "src/kernel/gsb/router.py": 2,
-  "src/kernel/im_dedup_metrics.py": 3,
-  "src/kernel/im_notify_pref_metrics.py": 2,
-  "src/kernel/im_seen_metrics.py": 1,
-  "src/kernel/issue_read_caller_metrics.py": 1,
-  "src/kernel/localfs.py": 4,
-  "src/kernel/lock_instrument.py": 1,
-  "src/kernel/mysql_compat.py": 11,
-  "src/kernel/org_metrics.py": 3,
-  "src/kernel/otel.py": 5,
-  "src/kernel/prompt_builder.py": 19,
-  "src/kernel/release_guard_metrics.py": 2,
-  "src/kernel/repo_cleanup.py": 1,
-  "src/kernel/repo_key.py": 2,
-  "src/kernel/runs_dedupe_metrics.py": 2,
-  "src/kernel/runtime_swallow_metrics.py": 1,
-  "src/kernel/scene_skill_scope_metrics.py": 1,
-  "src/kernel/security_rotation/engine.py": 1,
-  "src/kernel/security_rotation/scheduler.py": 2,
-  "src/kernel/security_rotation/storage.py": 6,
-  "src/kernel/security_rotation_metrics.py": 2,
-  "src/kernel/service_lifecycle.py": 14,
-  "src/kernel/session_manager.py": 9,
-  "src/kernel/startup_metrics.py": 2,
-  "src/kernel/subgroup_routing.py": 1,
-  "src/kernel/token_resolver.py": 6,
-  "src/kernel/webhook_metrics.py": 2,
-  "src/kernel/worker_log_rotation.py": 3,
-  "src/kernel/worker_package.py": 18
+  "_anchor": {
+    "commit": "1ad794acb05edd900f1a8fc8f6bffd462a45dcdb",
+    "total": 1504
+  },
+  "src/api/a2a_dispatch_guard.py": {
+    "except Exception:": 1
+  },
+  "src/api/a2a_dispatch_idempotency.py": {
+    "except Exception as _anchor_e:": 1,
+    "except Exception:": 1
+  },
+  "src/api/authz_config.py": {
+    "except ValueError:": 3
+  },
+  "src/api/chat_task_manager.py": {
+    "except Exception:": 4
+  },
+  "src/api/code_version.py": {
+    "except Exception:": 1
+  },
+  "src/api/contract_headers.py": {
+    "except Exception:": 3
+  },
+  "src/api/contract_versioning.py": {
+    "except Exception:": 1
+  },
+  "src/api/contracts_wiring.py": {
+    "except AttributeError:": 1,
+    "except Exception:": 1
+  },
+  "src/api/db_setup.py": {
+    "except Exception:": 35
+  },
+  "src/api/deps.py": {
+    "except Exception:": 1
+  },
+  "src/api/diagnostics.py": {
+    "except Exception:": 2
+  },
+  "src/api/event_archive.py": {
+    "except Exception:": 1
+  },
+  "src/api/exception_handlers.py": {
+    "except Exception:": 1
+  },
+  "src/api/git_repo_api.py": {
+    "except (TypeError, ValueError):": 4,
+    "except Exception:": 1,
+    "except HTTPException:": 1
+  },
+  "src/api/grape_server.py": {
+    "except (asyncio.CancelledError, asyncio.TimeoutError):": 1
+  },
+  "src/api/issue_vcs_index.py": {
+    "except (TypeError, ValueError):": 4,
+    "except Exception:": 1
+  },
+  "src/api/main.py": {
+    "except Exception:": 3
+  },
+  "src/api/middleware.py": {
+    "except Exception:": 3,
+    "except ValueError:": 1
+  },
+  "src/api/openapi.py": {
+    "except Exception:": 1
+  },
+  "src/api/openapi_merge.py": {
+    "except AttributeError:": 2
+  },
+  "src/api/patrol.py": {
+    "except Exception:": 3
+  },
+  "src/api/patrol_compensate.py": {
+    "except Exception:": 1,
+    "except RuntimeError:": 1
+  },
+  "src/api/run.py": {
+    "except Exception:": 1
+  },
+  "src/api/run_webhook.py": {
+    "except Exception:": 1
+  },
+  "src/api/scene_skill_scope.py": {
+    "except Exception:": 1
+  },
+  "src/api/server_common.py": {
+    "except Exception:": 2
+  },
+  "src/api/server_tasks.py": {
+    "except (asyncio.CancelledError, Exception):": 2,
+    "except (asyncio.CancelledError, asyncio.TimeoutError):": 14,
+    "except Exception:": 8,
+    "except asyncio.TimeoutError:": 1
+  },
+  "src/api/session_store.py": {
+    "except Exception:": 6
+  },
+  "src/domains/authz/db.py": {
+    "except Exception:": 1
+  },
+  "src/domains/authz/service.py": {
+    "except Exception:": 1
+  },
+  "src/domains/context/adapters/extractor.py": {
+    "except json.JSONDecodeError:": 1
+  },
+  "src/domains/insight/observability/__init__.py": {
+    "except Exception:": 5
+  },
+  "src/domains/insight/observability/accept_guard.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/alert_policy.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/alerts.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 3
+  },
+  "src/domains/insight/observability/codearts_tasks.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/efficiency.py": {
+    "except ValueError:": 1
+  },
+  "src/domains/insight/observability/events_view.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/llm_usage.py": {
+    "except Exception:": 3
+  },
+  "src/domains/insight/observability/logs.py": {
+    "except Exception:": 4,
+    "except queue.Empty:": 1
+  },
+  "src/domains/insight/observability/loop_leader.py": {
+    "except asyncio.CancelledError:": 1
+  },
+  "src/domains/insight/observability/loops.py": {
+    "except Exception:": 2
+  },
+  "src/domains/insight/observability/master_usage.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/node_disk.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/insight/observability/node_series.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/notify_degraded.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/orphan_processes.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/overview.py": {
+    "except Exception:": 2
+  },
+  "src/domains/insight/observability/plugin_audit.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/repo_pipeline.py": {
+    "except (asyncio.CancelledError, Exception):": 1,
+    "except Exception:": 1
+  },
+  "src/domains/insight/observability/rollup.py": {
+    "except Exception:": 3
+  },
+  "src/domains/insight/observability/slo_backfill.py": {
+    "except Exception:": 2
+  },
+  "src/domains/insight/observability/tmp_usage.py": {
+    "except Exception:": 2
+  },
+  "src/domains/insight/observability/tokens.py": {
+    "except (TypeError, ValueError):": 2
+  },
+  "src/domains/insight/observability/tracing.py": {
+    "except Exception:": 1
+  },
+  "src/domains/insight/routes/dashboard.py": {
+    "except Exception:": 13
+  },
+  "src/domains/mgmt/admin/config_store.py": {
+    "except Exception:": 2
+  },
+  "src/domains/mgmt/admin/cooldown.py": {
+    "except Exception:": 2
+  },
+  "src/domains/mgmt/admin/db.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/admin/routes.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/audit/bridge.py": {
+    "except (TypeError, ValueError):": 3
+  },
+  "src/domains/mgmt/audit/conn.py": {
+    "except Exception:": 2
+  },
+  "src/domains/mgmt/audit/retention.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/audit/serial.py": {
+    "except Exception:": 3
+  },
+  "src/domains/mgmt/audit/store.py": {
+    "except Exception:": 5
+  },
+  "src/domains/mgmt/auth/audit.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 3
+  },
+  "src/domains/mgmt/auth/client_ip.py": {
+    "except ValueError:": 2
+  },
+  "src/domains/mgmt/auth/credential_crypto.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/auth/grape_account_db.py": {
+    "except Exception:": 2
+  },
+  "src/domains/mgmt/auth/providers.py": {
+    "except Exception:": 3
+  },
+  "src/domains/mgmt/auth/repo_roles.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/context_store.py": {
+    "except UnicodeDecodeError:": 1
+  },
+  "src/domains/mgmt/feedback_issue_backfill.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/mgmt/knowledge.py": {
+    "except Exception:": 6,
+    "except ValueError:": 1
+  },
+  "src/domains/mgmt/migrations/dead_table_retirement.py": {
+    "except OSError:": 2
+  },
+  "src/domains/mgmt/org_context_repo.py": {
+    "except Exception:": 2,
+    "except OSError:": 1
+  },
+  "src/domains/mgmt/org_context_snapshot.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/org_dispatch.py": {
+    "except Exception:": 7
+  },
+  "src/domains/mgmt/org_dispatch_outbox.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/org_provision.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/org_repo_inventory.py": {
+    "except ValueError:": 1
+  },
+  "src/domains/mgmt/org_repo_map.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 3
+  },
+  "src/domains/mgmt/pipeline_config.py": {
+    "except Exception:": 11
+  },
+  "src/domains/mgmt/plugin_market/l0_entry.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/plugin_market/package.py": {
+    "except (ValueError, TypeError):": 1
+  },
+  "src/domains/mgmt/plugin_market/skill_converter.py": {
+    "except ValueError:": 1
+  },
+  "src/domains/mgmt/plugin_market/validator.py": {
+    "except ValueError:": 1
+  },
+  "src/domains/mgmt/plugin_runner/adapters.py": {
+    "except Exception:": 2,
+    "except ProcessLookupError:": 1,
+    "except ValueError:": 1,
+    "except subprocess.TimeoutExpired:": 1
+  },
+  "src/domains/mgmt/plugin_runner/credentials.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/plugins/registry.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/public/__init__.py": {
+    "except Exception:": 8
+  },
+  "src/domains/mgmt/routes/_host_identity.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/routes/agents.py": {
+    "except (ValueError, TypeError):": 1,
+    "except Exception:": 7
+  },
+  "src/domains/mgmt/routes/autopilot.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/routes/devstage.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/routes/feedback.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/routes/grape_auth.py": {
+    "except Exception:": 6
+  },
+  "src/domains/mgmt/routes/knowledge.py": {
+    "except Exception:": 7
+  },
+  "src/domains/mgmt/routes/org_context_store.py": {
+    "except Exception:": 1,
+    "except HTTPException:": 1
+  },
+  "src/domains/mgmt/routes/org_knowledge.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/routes/org_repos.py": {
+    "except Exception:": 2
+  },
+  "src/domains/mgmt/routes/orgs.py": {
+    "except Exception:": 2
+  },
+  "src/domains/mgmt/routes/plugin_exec.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/routes/plugins.py": {
+    "except Exception:": 5,
+    "except Exception: pass": 2
+  },
+  "src/domains/mgmt/routes/repos.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 16
+  },
+  "src/domains/mgmt/routes/scenes.py": {
+    "except (TypeError, ValueError):": 3,
+    "except Exception:": 15
+  },
+  "src/domains/mgmt/routes/settings.py": {
+    "except (TypeError, IndexError):": 1,
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 11
+  },
+  "src/domains/mgmt/routes/skills.py": {
+    "except Exception:": 14
+  },
+  "src/domains/mgmt/skill_pkg.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/user/db.py": {
+    "except Exception:": 47
+  },
+  "src/domains/mgmt/user/repo_manager.py": {
+    "except Exception:": 6,
+    "except OSError:": 1,
+    "except RuntimeError:": 1
+  },
+  "src/domains/mgmt/user/validator.py": {
+    "except Exception:": 1
+  },
+  "src/domains/mgmt/user/webhook_secret_rotation.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/mgmt/vcs/base.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/runtime/a2a_dispatch.py": {
+    "except Exception:": 10
+  },
+  "src/domains/runtime/a2a_event_dispatch_dedupe.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 1
+  },
+  "src/domains/runtime/agents/acp_client.py": {
+    "except Exception:": 5
+  },
+  "src/domains/runtime/agents/aishell_acp.py": {
+    "except (BlockingIOError, OSError):": 1,
+    "except (TypeError, ValueError, ZeroDivisionError):": 1,
+    "except Exception:": 4
+  },
+  "src/domains/runtime/agents/codearts_acp.py": {
+    "except (ImportError, OSError):": 1,
+    "except Exception:": 5,
+    "except OSError:": 1
+  },
+  "src/domains/runtime/agents/executor.py": {
+    "except (ProcessLookupError, PermissionError, OSError):": 1,
+    "except (TypeError, ValueError):": 2,
+    "except Exception:": 26,
+    "except FileNotFoundError:": 4,
+    "except OSError:": 9,
+    "except ProcessLookupError:": 2,
+    "except _ProducerClosed:": 1
+  },
+  "src/domains/runtime/agents/failure_info.py": {
+    "except (TypeError, ValueError):": 6,
+    "except Exception:": 2,
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/agents/file_bytes.py": {
+    "except FileExistsError:": 1
+  },
+  "src/domains/runtime/agents/hermes_acp.py": {
+    "except (BlockingIOError, OSError):": 1,
+    "except Exception:": 4,
+    "except OSError:": 3
+  },
+  "src/domains/runtime/agents/hwcloud_acp.py": {
+    "except (BlockingIOError, OSError):": 1,
+    "except Exception:": 5
+  },
+  "src/domains/runtime/agents/image_understanding.py": {
+    "except OSError:": 3
+  },
+  "src/domains/runtime/agents/materializer/skill.py": {
+    "except ValueError:": 2
+  },
+  "src/domains/runtime/agents/mock_acp.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/agents/sandbox/backends/_agentsphere_client.py": {
+    "except _SandboxAbsent:": 1
+  },
+  "src/domains/runtime/agents/sandbox/backends/bwrap.py": {
+    "except FileNotFoundError:": 1,
+    "except ProcessLookupError:": 1
+  },
+  "src/domains/runtime/agents/sandbox/ledger.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/agents/termination_attribution.py": {
+    "except Exception:": 1,
+    "except OSError:": 2,
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/engine/a2a_dispatch_compensate.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/a2a_entry_validation.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/a2a_sha_authority.py": {
+    "except Exception as _anchor_e:": 1,
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/acp_bootstrap.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/agent.py": {
+    "except (TypeError, ValueError):": 2,
+    "except BaseException:": 1,
+    "except BlockingIOError:": 2,
+    "except Exception:": 63,
+    "except OSError:": 1,
+    "except PermissionError:": 1,
+    "except ProcessLookupError:": 1,
+    "except _json.JSONDecodeError:": 5,
+    "except _queue.Empty:": 2,
+    "except asyncio.CancelledError:": 1,
+    "except asyncio.TimeoutError:": 1
+  },
+  "src/domains/runtime/engine/attachment_materialize.py": {
+    "except (TypeError, ValueError):": 1,
+    "except OSError:": 2
+  },
+  "src/domains/runtime/engine/auth_metrics.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/backend_health.py": {
+    "except Exception:": 5
+  },
+  "src/domains/runtime/engine/binding_health.py": {
+    "except (TypeError, ValueError):": 3,
+    "except Exception:": 3
+  },
+  "src/domains/runtime/engine/bot_token_health.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/branch_guard.py": {
+    "except Exception:": 3
+  },
+  "src/domains/runtime/engine/cascade.py": {
+    "except (TypeError, IndexError):": 1
+  },
+  "src/domains/runtime/engine/checkpoint.py": {
+    "except Exception:": 1,
+    "except OSError:": 1
+  },
+  "src/domains/runtime/engine/child_process_ownership.py": {
+    "except (ChildProcessError, ProcessLookupError):": 1,
+    "except OSError:": 3
+  },
+  "src/domains/runtime/engine/claim_gate.py": {
+    "except (TypeError, ValueError):": 2
+  },
+  "src/domains/runtime/engine/cleanup.py": {
+    "except Exception:": 8,
+    "except OSError:": 5
+  },
+  "src/domains/runtime/engine/cli_env_guard.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/client.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/cloud_worker.py": {
+    "except (Exception, _aio.CancelledError):": 1,
+    "except (Exception, _aio.CancelledError, _aio.TimeoutError):": 1,
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/codearts.py": {
+    "except OSError:": 1
+  },
+  "src/domains/runtime/engine/commit_binding.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/contract_guard.py": {
+    "except Exception:": 3
+  },
+  "src/domains/runtime/engine/dependency_check.py": {
+    "except Exception:": 3
+  },
+  "src/domains/runtime/engine/direct_executor.py": {
+    "except Exception:": 13
+  },
+  "src/domains/runtime/engine/dsh.py": {
+    "except OSError:": 1
+  },
+  "src/domains/runtime/engine/engine_model.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/engine_select.py": {
+    "except (TypeError, ValueError, IndexError):": 1,
+    "except Exception:": 9
+  },
+  "src/domains/runtime/engine/health.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/instances.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/isolated_pidns.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 2,
+    "except OSError:": 2,
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/engine/local_claimer.py": {
+    "except (TypeError, ValueError):": 1,
+    "except (asyncio.TimeoutError, TimeoutError):": 1,
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/metrics_collect.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/native_arch.py": {
+    "except OSError:": 1
+  },
+  "src/domains/runtime/engine/no_progress_policy.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/runtime/engine/opencode_state_maintenance.py": {
+    "except Exception:": 1,
+    "except OSError:": 2
+  },
+  "src/domains/runtime/engine/os_adapter.py": {
+    "except OSError:": 2,
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/engine/pipeline_reconcile.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/runtime/engine/plugin_state.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/queue_starve.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/runtime/engine/repogit.py": {
+    "except (TypeError, ValueError):": 5,
+    "except (ValueError, IndexError):": 1,
+    "except Exception:": 13,
+    "except OSError:": 4
+  },
+  "src/domains/runtime/engine/resource_stack.py": {
+    "except Exception:": 8
+  },
+  "src/domains/runtime/engine/result_validity.py": {
+    "except (TypeError, ValueError):": 2
+  },
+  "src/domains/runtime/engine/run_engine_status.py": {
+    "except PermissionError:": 1
+  },
+  "src/domains/runtime/engine/run_identity.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/run_input_artifact.py": {
+    "except OSError:": 3
+  },
+  "src/domains/runtime/engine/run_stage_process.py": {
+    "except OSError:": 1,
+    "except PermissionError:": 1
+  },
+  "src/domains/runtime/engine/sandbox_queue.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 4
+  },
+  "src/domains/runtime/engine/sandbox_resource.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/runtime/engine/sandbox_setup_retry.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/scheduler.py": {
+    "except (TypeError, ValueError):": 1,
+    "except (asyncio.CancelledError, asyncio.TimeoutError):": 1,
+    "except Exception:": 4,
+    "except ImportError:": 1
+  },
+  "src/domains/runtime/engine/service.py": {
+    "except (TypeError, ValueError):": 7,
+    "except (json.JSONDecodeError, TypeError):": 1,
+    "except Exception:": 89,
+    "except RuntimeError:": 1
+  },
+  "src/domains/runtime/engine/session_guard.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/session_token_env.py": {
+    "except Exception:": 1,
+    "except OSError:": 1
+  },
+  "src/domains/runtime/engine/shell_lex.py": {
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/engine/skill_materialize.py": {
+    "except Exception:": 2,
+    "except OSError:": 1,
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/engine/stall_observe.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/state_db_maintenance.py": {
+    "except Exception:": 9,
+    "except OSError:": 7
+  },
+  "src/domains/runtime/engine/sweep_takeover_lease.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/takeover_window.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/target_repo_dispatch.py": {
+    "except Exception:": 4
+  },
+  "src/domains/runtime/engine/task_env_file.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/task_log_stream.py": {
+    "except asyncio.QueueEmpty:": 1,
+    "except asyncio.QueueFull:": 1
+  },
+  "src/domains/runtime/engine/terminal_failed_recovery.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/runtime/engine/terminal_writeback.py": {
+    "except FileNotFoundError:": 1,
+    "except OSError:": 1
+  },
+  "src/domains/runtime/engine/timeout_policy.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/transient_retry.py": {
+    "except (TypeError, ValueError):": 2,
+    "except Exception:": 6
+  },
+  "src/domains/runtime/engine/usage_collect.py": {
+    "except Exception:": 2,
+    "except FileNotFoundError:": 1,
+    "except ImportError:": 1,
+    "except OSError:": 1
+  },
+  "src/domains/runtime/engine/worker_instances.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/engine/worker_report_queue.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/engine/workspace_cache_env.py": {
+    "except (TypeError, ValueError):": 2
+  },
+  "src/domains/runtime/engine/worktree_guard.py": {
+    "except Exception:": 1,
+    "except FileNotFoundError:": 1,
+    "except OSError:": 3
+  },
+  "src/domains/runtime/event_store.py": {
+    "except (TypeError, ValueError):": 3,
+    "except Exception:": 15
+  },
+  "src/domains/runtime/im/adapters/feishu/channel.py": {
+    "except (asyncio.CancelledError, Exception):": 2,
+    "except Exception:": 4,
+    "except RuntimeError:": 1
+  },
+  "src/domains/runtime/im/adapters/feishu/wire.py": {
+    "except (json.JSONDecodeError, KeyError, TypeError):": 3
+  },
+  "src/domains/runtime/im/adapters/telegram/cards.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/im/adapters/telegram/channel.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/im/adapters/telegram/inbound.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/im/adapters/wechat/channel.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/im/adapters/wechat/login.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/im/adapters/wechat/outbound.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/im/adapters/wecom/channel.py": {
+    "except (asyncio.CancelledError, Exception):": 1,
+    "except Exception:": 1
+  },
+  "src/domains/runtime/im/adapters/wecom/resolvers.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/im/bot_lease.py": {
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/im/devstage_client.py": {
+    "except (json.JSONDecodeError, TypeError):": 1,
+    "except Exception:": 2
+  },
+  "src/domains/runtime/im/engine/egress.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/im/engine/supervisor.py": {
+    "except (asyncio.CancelledError, Exception):": 1,
+    "except Exception:": 3,
+    "except asyncio.CancelledError:": 1
+  },
+  "src/domains/runtime/im/engine_wiring.py": {
+    "except Exception:": 3,
+    "except _DB_ERRORS:": 2
+  },
+  "src/domains/runtime/im/feishu_async.py": {
+    "except (asyncio.CancelledError, Exception):": 1,
+    "except (asyncio.CancelledError, asyncio.TimeoutError):": 1,
+    "except (json.JSONDecodeError, KeyError, TypeError):": 3,
+    "except Exception:": 6,
+    "except asyncio.CancelledError:": 1
+  },
+  "src/domains/runtime/im/handler_async.py": {
+    "except Exception:": 9,
+    "except:": 2
+  },
+  "src/domains/runtime/im/notify.py": {
+    "except (TypeError, ValueError):": 2
+  },
+  "src/domains/runtime/im/outbox.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/domains/runtime/im/seen_store.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/im/vod_handler_async.py": {
+    "except Exception:": 9,
+    "except:": 1
+  },
+  "src/domains/runtime/issue_backfill.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/issue_intake.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/issue_resume.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/issues_center.py": {
+    "except (TypeError, ValueError):": 2,
+    "except (ValueError, TypeError):": 1,
+    "except Exception:": 14
+  },
+  "src/domains/runtime/lock_store.py": {
+    "except (AttributeError, OSError):": 1,
+    "except Exception:": 1,
+    "except OSError:": 2
+  },
+  "src/domains/runtime/migrations/ensure_pr_review_dedupe_keys_table.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/migrations/release_guard_cross_repo_columns.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/migrations/scrub_retired_plaintext_credentials.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/migrations/takeover_lease_columns.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/onboarding.py": {
+    "except Exception:": 6
+  },
+  "src/domains/runtime/pipeline/comment_increment.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/pipeline/event_pipeline.py": {
+    "except (json.JSONDecodeError, TypeError, ValueError):": 1,
+    "except Exception:": 49
+  },
+  "src/domains/runtime/pipeline/redispatch_flow.py": {
+    "except Exception:": 16,
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/pipeline_status.py": {
+    "except (TypeError, ValueError):": 2,
+    "except Exception:": 1
+  },
+  "src/domains/runtime/pr_merged_sre_retry.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/pr_subscription_summary.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/project_info/builder.py": {
+    "except Exception:": 5
+  },
+  "src/domains/runtime/public/__init__.py": {
+    "except (TypeError, ValueError):": 2,
+    "except Exception:": 11
+  },
+  "src/domains/runtime/report_slot_merge.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/routes/chat.py": {
+    "except Exception:": 12,
+    "except OSError:": 1
+  },
+  "src/domains/runtime/routes/events.py": {
+    "except Exception:": 28,
+    "except ValueError:": 2
+  },
+  "src/domains/runtime/routes/im.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/routes/issues.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/routes/llm_broker_control.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/routes/llm_proxy.py": {
+    "except Exception:": 8
+  },
+  "src/domains/runtime/routes/pipeline.py": {
+    "except Exception:": 4
+  },
+  "src/domains/runtime/routes/runtime.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 22
+  },
+  "src/domains/runtime/routes/tasks.py": {
+    "except Exception:": 5
+  },
+  "src/domains/runtime/routes/webhook.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 10
+  },
+  "src/domains/runtime/scene_precheck.py": {
+    "except (TypeError, ValueError):": 2,
+    "except Exception:": 1
+  },
+  "src/domains/runtime/schema_probe.py": {
+    "except Exception:": 3
+  },
+  "src/domains/runtime/search_policy.py": {
+    "except Exception:": 2
+  },
+  "src/domains/runtime/storage/__init__.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/storage/obs.py": {
+    "except Exception:": 3
+  },
+  "src/domains/runtime/storage/scene_sync.py": {
+    "except Exception:": 3
+  },
+  "src/domains/runtime/storage/skill_sync.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/storage/upload_cleanup.py": {
+    "except Exception:": 2,
+    "except OSError:": 1
+  },
+  "src/domains/runtime/task_access.py": {
+    "except (TypeError, ValueError):": 1,
+    "except Exception:": 1
+  },
+  "src/domains/runtime/vcs/api_client.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/vcs/git_repo_support.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/vcs/issue_poll_breaker.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/vcs/platform_card.py": {
+    "except ValueError:": 1
+  },
+  "src/domains/runtime/vcs/pr_base_guard.py": {
+    "except Exception:": 1
+  },
+  "src/domains/runtime/webhook_inbox.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/a2a_context.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/a2a_round_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/assembly_selfcheck.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/audit/chain.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/kernel/audit/decorators.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/audit/metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/audit/middleware.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/audit/queue.py": {
+    "except (ImportError, OSError):": 1,
+    "except Exception:": 1,
+    "except OSError:": 3
+  },
+  "src/kernel/auth_sdk/auth_token.py": {
+    "except Exception:": 5
+  },
+  "src/kernel/batch_fault_metrics.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/bulk_read.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/cascade_converge_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/category.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/chat_queue_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/claim_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/config.py": {
+    "except Exception:": 13
+  },
+  "src/kernel/credential_errors.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/kernel/credential_health_metrics.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/db_health.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/db_lock_metrics.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/kernel/db_pool_guard.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/db_registry.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/ddl_safety.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/featured_order.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/gsb/client.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/gsb/metrics.py": {
+    "except ValueError:": 1
+  },
+  "src/kernel/gsb/router.py": {
+    "except Exception:": 1,
+    "except asyncio.CancelledError:": 1
+  },
+  "src/kernel/im_dedup_metrics.py": {
+    "except Exception:": 3
+  },
+  "src/kernel/im_notify_pref_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/im_seen_metrics.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/issue_id_resolve_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/issue_read_caller_metrics.py": {
+    "except (ValueError, KeyError, AttributeError):": 1
+  },
+  "src/kernel/localfs.py": {
+    "except FileNotFoundError:": 2,
+    "except OSError:": 2
+  },
+  "src/kernel/lock_instrument.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/mysql_compat.py": {
+    "except Exception:": 11
+  },
+  "src/kernel/org_metrics.py": {
+    "except (TypeError, ValueError):": 1,
+    "except ValueError:": 2
+  },
+  "src/kernel/otel.py": {
+    "except Exception:": 7
+  },
+  "src/kernel/prompt_builder.py": {
+    "except Exception:": 20
+  },
+  "src/kernel/release_guard_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/repo_cleanup.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/repo_key.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/runs_dedupe_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/runtime_obs_metrics.py": {
+    "except Exception:": 6,
+    "except ValueError:": 1
+  },
+  "src/kernel/runtime_swallow_metrics.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/scene_skill_scope_metrics.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/security_rotation/engine.py": {
+    "except Exception:": 1
+  },
+  "src/kernel/security_rotation/scheduler.py": {
+    "except (TypeError, ValueError):": 1,
+    "except ValueError:": 1
+  },
+  "src/kernel/security_rotation/storage.py": {
+    "except (AttributeError, OSError):": 1,
+    "except OSError:": 5
+  },
+  "src/kernel/security_rotation_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/service_lifecycle.py": {
+    "except (ValueError, OSError):": 1,
+    "except Exception:": 13
+  },
+  "src/kernel/session_manager.py": {
+    "except Exception:": 7,
+    "except OSError:": 1,
+    "except:": 1
+  },
+  "src/kernel/startup_metrics.py": {
+    "except Exception:": 1,
+    "except ValueError:": 1
+  },
+  "src/kernel/subgroup_routing.py": {
+    "except (TypeError, ValueError):": 1
+  },
+  "src/kernel/token_resolver.py": {
+    "except Exception:": 5
+  },
+  "src/kernel/upstream_repo.py": {
+    "except Exception:": 4
+  },
+  "src/kernel/webhook_metrics.py": {
+    "except Exception:": 2
+  },
+  "src/kernel/worker_log_rotation.py": {
+    "except OSError:": 3
+  },
+  "src/kernel/worker_package.py": {
+    "except Exception:": 11,
+    "except OSError:": 7
+  }
 }

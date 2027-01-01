@@ -114,6 +114,13 @@ jobs:
             tests/runtime/test_issue_8229_runtime_security_fuse.py \
             tests/runtime/test_command_audit.py \
             tests/arch/test_a13_observability_contract.py
+      - name: Silent except ratchet (tests/arch/test_silent_except_ratchet.py)
+        # 这个棘轮自建立起就没进过 CI：README 写着"新增静默 except 会被拦"，实际拦不住，
+        # 651 个提交累计新增 166 条静默 except 无人发现，本地一跑就是 62 条红。
+        # 基线必须与实测相等：改完静默 except 后跑
+        # `python scripts/regen_silent_except_baseline.py --write`，增减都落在 diff 上。
+        run: |
+          python -m pytest -q tests/arch/test_silent_except_ratchet.py
       - name: "Session tmpdir sandbox workspace fallback (issue #8247)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8247_session_tmpdir_sandbox_workspace.py
