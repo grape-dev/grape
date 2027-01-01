@@ -223,6 +223,34 @@ def test_windows_launcher_forwards_help(tmp_path):
     assert b"--skip-doctor" in result.stdout
 
 
+def test_help_survives_non_utf8_stdio(tmp_path):
+    """中文 `--help` 在 ANSI 代码页的 stdio 上必须不崩（Windows 上必中）。
+
+    ``start.bat --help`` 在 Windows 上是这样死的：
+
+        File ".../encodings/cp1252.py", line 19, in encode
+        UnicodeEncodeError: 'charmap' codec can't encode characters in
+        position 194-205: character maps to <undefined>
+
+    崩的是帮助本身——新用户拿到的第一条输出就是 traceback。上面那条用例只能在
+    win32 跑，挡不住回归；这里把 ``PYTHONIOENCODING`` 钉成 cp1252 等价复刻
+    Windows 的管道编码（任何平台都会走 ``codecs.charmap_encode``），于是普通
+    Linux/macOS CI 也能验证。
+    """
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    r = subprocess.run(
+        [sys.executable, os.path.join(_PROJECT_ROOT, "quickstart.py"), "--help"],
+        cwd=str(tmp_path), stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=120, env=env,
+    )
+    err = r.stderr.decode("utf-8", "replace")
+    assert r.returncode == 0, f"rc={r.returncode}\nstderr 尾部:\n{err[-1500:]}"
+    assert "UnicodeEncodeError" not in err, err[-1500:]
+    assert b"--skip-doctor" in r.stdout, "帮助信息没写出来"
+    assert "一键安装与启动".encode("utf-8") in r.stdout, (
+        "帮助正文里的中文没有以 UTF-8 写出（被代码页吞掉了）")
+
+
 class TestDockerfileFix:
 
     def test_dockerfile_has_auto_detect_url(self):
