@@ -57,6 +57,7 @@ Grape 是 MIT 许可的开源项目，托管（官方运行）与自托管（你
      `https://<域名>/api/auth/callback/<provider>`；显式填写时必须与第三方平台登记的回调地址逐字节一致。
    - `configs/server-config.json` **不入库**（`.gitignore` 里），首次部署从模板复制：
      `cp configs/server-config.example.json configs/server-config.json`，再改其中的 `server_base_url`。
+   - 内网要求走公司统一认证时，加一张 `type: oidc` 的渠道卡即可，见 [接企业统一身份](./05-enterprise-sso.md)（SAML 与 CAS 当前不可用，同篇 6.4 说明原因）。
 2. **配 Bot Token 与 webhook**：见 [GitCode 集成](../developer/01-gitcode-integration.md)、[GitHub 集成](../developer/02-github-integration.md)。
 3. **登录并接仓库**：打开控制台登录 → 建第一个场景 → 接入仓库，用法见 [Grape 使用指导](../usage/overview.md)。
 
