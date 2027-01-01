@@ -957,10 +957,11 @@ try:
 except Exception as _e:
     _stall_total = None
     _blocked_total = None
-    try:
-        from src.kernel import logging as _lg
-    except Exception:
-        import logging as _lg
+    # 这里原来先试 `from src.kernel import logging as _lg`，而 `src/kernel/__init__.py`
+    # 是空文件，这一句必然 ImportError，白跑一次再回退到标准库 `logging`。整段逻辑
+    # 本来就是「拿标准库 logging 记一条 warning」，留着这层回退只会让人以为
+    # `src.kernel.logging` 是个存在的模块。
+    import logging as _lg
     _lg.getLogger(__name__).warning(
         f"stall/blocked counters unavailable: {type(_e).__name__}: {_e}")
 

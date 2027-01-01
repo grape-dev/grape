@@ -334,21 +334,16 @@ def distributed_locks_store_readonly(is_readonly, is_degraded, debug=None) -> bo
 
 
 def guard_port_binding_status(debug=None) -> dict:
-    try:
-        from src.api.contracts_wiring import guard_pipeline_binding_status
-    except (ImportError, AttributeError) as e:
-        _debug(debug,
-               f"branch guard port status helper unavailable "
-               f"({e.__class__.__name__}: {e})")
-    else:
-        try:
-            return guard_pipeline_binding_status()
-        except Exception as e:
-            _debug(debug,
-                   f"branch guard port status probe failed "
-                   f"({e.__class__.__name__}: {e})")
-            return {"pipeline_bound": False, "tokens_bound": False,
-                    "missing_ports": ["pipeline", "tokens"]}
+    """读端口绑定状态。
+
+    原先这里先 `from src.api.contracts_wiring import guard_pipeline_binding_status`，
+    而 `contracts_wiring` 只有 `bind_all` / `ensure_bound` / `_PORTS`，从来没有这个
+    函数。ImportError 被 except 接住，于是**永远**走下面那段兜底 —— 兜底本身是对的
+    （直接看 `_PORTS` 里每个端口 `is_bound()`），但它被一段必然失败的代码挡在前面，
+    读代码的人会以为主路径在生效。
+
+    删掉那段死分支，只留真正在跑的实现。
+    """
     try:
         from src.kernel.ports import pipeline, tokens
         from src.api import contracts_wiring as _cw

@@ -180,9 +180,13 @@ def _pick_platform_token(user: dict) -> tuple[str, str]:
         if _tok:
             return _p, _tok
     # 身份行/PAT 绑定行缺失时回落到既有自动选平台入口（登录来源 → 默认优先序）。
+    # 这里原先 import 的是 `get_user_provider_and_token`，而 `repos.py` 里只有带下划线
+    # 的 `_get_user_provider_and_token`（`org_provision.py` 用的也是这个名字）。于是
+    # ImportError 被下面的 except 吞掉，回落分支**每次都直接返回 ("","")**：模板选择
+    # 平台时永远拿不到 token，只能靠上层报「没有可用平台」，看不出真正原因。
     try:
-        from src.domains.mgmt.routes.repos import get_user_provider_and_token
-        return get_user_provider_and_token(_uname, _login, _uid)
+        from src.domains.mgmt.routes.repos import _get_user_provider_and_token
+        return _get_user_provider_and_token(_uname, _login, _uid)
     except Exception as _e:  # noqa: BLE001 - 目录/凭据读取失败按无可用平台返回
         log.warning(f"pick_platform_token fallback failed: {type(_e).__name__}: {_e}")
         return "", ""
