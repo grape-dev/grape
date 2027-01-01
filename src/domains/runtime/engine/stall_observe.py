@@ -284,6 +284,11 @@ def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
 _TOOL_USE_TYPES = _liveness_module.TOOL_USE_EVENT_TYPES
 _TOOL_RESULT_TYPES = _liveness_module.TOOL_RESULT_EVENT_TYPES
 
+# 任务仍可能产生新进展的状态（与 evaluate_stall 的短路口径一致）。
+# 只有这两种状态才存在"工具正在跑"；其余状态已终态，最后一条 tool_use 即使没有
+# 配对结果也只是历史残留，不代表在途执行。
+_RUNNING_STATUSES = ("running", "pending_self_report")
+
 
 def compute_progress_snapshot(task: Dict[str, Any],
                               messages: Optional[Iterable[Dict[str, Any]]] = None,
@@ -326,6 +331,13 @@ def compute_progress_snapshot(task: Dict[str, Any],
             continue
         tool_open_since = _ts if _mt in _TOOL_USE_TYPES else None
         break
+    # 终态任务不存在"正在执行"的工具：最后一条 tool 消息若是没有配对的 tool_use
+    # （引擎崩溃、结果消息缺失、流被截断都会这样），上面这段会让 tool_in_flight
+    # 永远为真、tool_in_flight_sec 无限增长 —— 已完成的任务在面板上一直显示
+    # "工具执行中 1109 秒"。这与同一次响应里的 status=completed 自相矛盾，也让
+    # 人以为该去等一个永远不会来的结果。运行态判定与 evaluate_stall 保持同一口径。
+    if str(task.get("status") or "").lower() not in _RUNNING_STATUSES:
+        tool_open_since = None
 
     heartbeat = _parse_ts(task.get("heartbeat_at") or task.get("last_seen_at"))
     if heartbeat is None and runtime:
