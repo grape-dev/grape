@@ -236,7 +236,7 @@
     "toast_repo_required": "仓库范围需填写仓库 owner/repo",
     "token_warning": "⚠️ token 仅展示一次，请立即保存（凭据名: {{name}}，范围: {{scope}}）：",
     "install_hint": "📦 在 Worker 机器（普通用户）一键安装接入：",
-    "install_desc": "该命令从主控下载运行包（grape-worker.tar.gz）解压到用户家目录，自动写入凭据与主控地址并后台启动注册；免 root。重复执行可升级。",
+    "install_desc": "该命令从主控下载运行包（grape-worker.tar.gz）解压到用户家目录，自动写入凭据与主控地址并后台启动注册；免 root。重复执行可升级。任务目录默认在 ~/grape-workspaces，可用 DEVOPS_WORKSPACE_DIR 覆盖（其次 CHAT_CWD_BASE）；历史逻辑前缀可用 RUNTIME_CWD_PREFIX_MAP 映射（源=目标，逗号分隔）。",
     "manual_start": "或手动启动 RuntimeAgent：",
     "manual_start_desc": "需在安装根目录（运行包解压目录）下执行上述命令，请勿进入 src 目录执行。",
     "win_install_hint": "🖥️ Windows 设备接入（PowerShell）：",

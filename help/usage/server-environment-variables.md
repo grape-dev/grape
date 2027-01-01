@@ -85,6 +85,9 @@
 | `RUNTIME_DEVICE_NAME` | Worker 设备名 | 空 | `runtime/agent.py` |
 | `RUNTIME_ROOT_MODE` / `GRAPE_AGENT_SANDBOX` | 特权/沙箱模式开关 | `off` | `runtime/agent.py`、`config.py` |
 | `RUNTIME_EXTRA_SKILL_DIRS` | 额外技能目录（冒号分隔） | 空 | `runtime/agent.py` |
+| `DEVOPS_WORKSPACE_DIR` | Worker 任务根目录（最高显式优先级；任务 cwd 与技能物化同源派生） | `~/grape-workspaces` | `kernel/config.py`、`engine/os_adapter.py` |
+| `CHAT_CWD_BASE` | `DEVOPS_WORKSPACE_DIR` 未设时的任务根回退 | 空（回退 `~/grape-workspaces`） | `engine/os_adapter.py` |
+| `RUNTIME_CWD_PREFIX_MAP` | 历史逻辑前缀映射（`源前缀=目标前缀`，逗号分隔），显式映射优先于默认 remap | 空 | `engine/os_adapter.py` |
 | `TRUSTED_PROXY_IPS` | 可信反向代理 IP（逗号分隔，支持 CIDR）：仅这些代理的 `X-Forwarded-For` 才用于 runtime 鉴权失败预算/封禁键；**未显式配置时 fail-closed**（不采信任何 XFF，来源取 TCP 对端） | 空 | `domains/mgmt/auth/client_ip.py` |
 | `TRUSTED_PROXY_MARK` | 反代身份标记头 `X-Grape-Proxy-Mark` 的密钥：配置后 XFF 采信须「对端在 `TRUSTED_PROXY_IPS` 内 且 标记头匹配」；由 `deploy/install-nginx-grape-gateway.sh` 生成，nginx 片段与 `grape.env` 同值（env 为权威） | 空 | `domains/mgmt/auth/client_ip.py` |
 | `RUNTIME_AUTH_FAIL_MINUTE_LIMIT` | 同 IP 每 60s 鉴权失败上限，超过返回 429 | `10` | `domains/runtime/routes/auth_failure_budget.py` |

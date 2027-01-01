@@ -371,11 +371,20 @@ DELIVERY_FAILED_ERROR_TYPE = "DeliveryFailed"
 DELIVERY_FAILED_CODE = _WorkspaceErrorCode.DELIVERY_FAILED.value
 _WORKSPACE_BASELINE_UNAVAILABLE_CODE = "WORKSPACE_BASELINE_UNAVAILABLE"
 _WORKSPACE_BASELINE_MISMATCH_CODE = "WORKSPACE_BASELINE_MISMATCH"
+_WORKSPACE_PATH_CODE = _WorkspaceErrorCode.WORKSPACE_PATH.value
+_WORKSPACE_PERMISSION_CODE = _WorkspaceErrorCode.WORKSPACE_PERMISSION.value
+_PREFLIGHT_WORKSPACE_CODES = frozenset((
+    _WORKSPACE_PATH_CODE, _WORKSPACE_PERMISSION_CODE))
 _WORKSPACE_ERROR_CODES = frozenset((
     _WORKSPACE_BASELINE_UNAVAILABLE_CODE, _WORKSPACE_BASELINE_MISMATCH_CODE,
     CREDENTIAL_UNAVAILABLE_CODE,
     _WorkspaceErrorCode.GIT_DISK_FULL.value,
-    _WorkspaceErrorCode.WORKSPACE_NO_SPACE.value))
+    _WorkspaceErrorCode.WORKSPACE_NO_SPACE.value,
+    _WORKSPACE_PATH_CODE, _WORKSPACE_PERMISSION_CODE))
+_WORKSPACE_EVIDENCE_KEYS = (
+    "workspace", "path", "permission", "reason", "root", "expected",
+    "actual", "original_exception",
+)
 
 PLATFORM_ROOT_CAUSES = frozenset({
     _ROOT_CAUSE_TIMEOUT, "dispatch", WORKSPACE_PHASE, "repo_state", DELIVERY_PHASE,
@@ -533,13 +542,15 @@ def _term_cause_text(message: str, exit_code=None, cause_label: str = "") -> str
     return f"cause={label}"
 
 
-def _stage_override(message: str, exit_code=None, upstream: str = "") -> dict:
+def _stage_override(message: str, exit_code=None, upstream: str = "",
+                    code: str = "") -> dict:
     cause = _term_cause_text(message, exit_code)
     if not upstream:
         upstream = infer_error_type(
             exit_code, classify_phase(exit_code, message, workspace_hint=False), message)
-    out = {"error_type": WORKSPACE_SETUP_ERROR, "phase": WORKSPACE_PHASE}
-    if upstream and upstream != WORKSPACE_SETUP_ERROR:
+    error_type = code if code in _PREFLIGHT_WORKSPACE_CODES else WORKSPACE_SETUP_ERROR
+    out = {"error_type": error_type, "phase": WORKSPACE_PHASE}
+    if upstream and upstream != error_type:
         out["upstream_error_type"] = upstream
     if cause:
         out["cause"] = cause
@@ -575,7 +586,10 @@ def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
     if is_credential_unavailable_error(stage_text or message):
         return WORKSPACE_PHASE, CREDENTIAL_UNAVAILABLE_ERROR_TYPE, upstream, ""
     if is_workspace_stage_error(stage_text or message):
-        stage = _stage_override(stage_text or message, exit_code, upstream=upstream)
+        _stage_value = stage_text or message
+        stage = _stage_override(
+            _stage_value, exit_code, upstream=upstream,
+            code=_error_code(_stage_value))
         return (stage["phase"], stage["error_type"],
                 stage.get("upstream_error_type", upstream), stage.get("cause", ""))
     # ：仓库归档是外部状态故障，优先于退出码推断（fail_task 的 -1
@@ -1374,6 +1388,30 @@ def _normalize_upstream_evidence(raw) -> dict:
     return out
 
 
+def _workspace_evidence_fields(error_frames=None, errors=None) -> dict:
+    for entry in list(error_frames or []) + list(errors or []):
+        if not isinstance(entry, dict):
+            continue
+        code = str(entry.get("error_code") or entry.get("error_type") or "")
+        if code not in _PREFLIGHT_WORKSPACE_CODES:
+            continue
+        out = {}
+        if entry.get("error_type"):
+            out["error_type"] = str(entry.get("error_type"))
+        if entry.get("error_code"):
+            out["error_code"] = str(entry.get("error_code"))
+        for key in _WORKSPACE_EVIDENCE_KEYS:
+            val = entry.get(key)
+            if val not in (None, ""):
+                out[key] = val
+        if entry.get("original_error") and not out.get("original_exception"):
+            out["original_exception"] = entry.get("original_error")
+        if not out.get("workspace") and out.get("path"):
+            out["workspace"] = out["path"]
+        return out
+    return {}
+
+
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
@@ -1402,7 +1440,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        evidence=None, runtime_health: str = "",
                        attempt=None, secondary=None,
                        timeout_snapshot=None, upstream_evidence=None,
-                       session_start_status: str = "") -> dict:
+                       session_start_status: str = "", workspace_error=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue ：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1593,6 +1631,19 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         info["secondary"] = _secondary
     info.update(_normalize_timeout_snapshot(timeout_snapshot))
     info.update(_normalize_upstream_evidence(upstream_evidence))
+    _we = workspace_error if isinstance(workspace_error, dict) else {}
+    if _we:
+        _we_clean = {}
+        for key in ("error_type", "error_code", *_WORKSPACE_EVIDENCE_KEYS):
+            val = _we.get(key)
+            if val not in (None, ""):
+                _we_clean[key] = _clip(val, MAX_MESSAGE)
+        if _we_clean:
+            info["workspace_error"] = _we_clean
+            for key in _WORKSPACE_EVIDENCE_KEYS:
+                val = _we_clean.get(key)
+                if val not in (None, "") and not info.get(key):
+                    info[key] = val
     return info
 
 
@@ -1820,6 +1871,18 @@ def parse_failure_info(raw) -> dict:
     if data.get("session_start_status"):
         out["session_start_status"] = _clip(
             data.get("session_start_status"), MAX_PHASE).lower()
+    if isinstance(data.get("workspace_error"), dict) and data.get("workspace_error"):
+        _we = data.get("workspace_error")
+        _we_out = {}
+        for _k in ("error_type", "error_code", *_WORKSPACE_EVIDENCE_KEYS):
+            _val = _we.get(_k)
+            if _val not in (None, ""):
+                _we_out[_k] = _clip(_val, MAX_MESSAGE)
+        if _we_out:
+            out["workspace_error"] = _we_out
+    for _k in _WORKSPACE_EVIDENCE_KEYS:
+        if data.get(_k) not in (None, ""):
+            out[_k] = _clip(data.get(_k), MAX_MESSAGE)
     return out
 
 
@@ -1948,6 +2011,10 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         secondary=(info.get("secondary")
                    or engine_failure_secondary(error_frames=error_frames, errors=errors)),
         session_start_status=info.get("session_start_status", ""),
+        workspace_error=(info.get("workspace_error")
+                         or _workspace_evidence_fields(
+                             error_frames, list(errors or []) + [result])
+                         or None),
     )
     for _key in ("verdict", "blocked_reason", "resume_entry"):
         if info.get(_key):
@@ -2332,6 +2399,12 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         phase = _in_phase
     if _in_error_type:
         error_type = _in_error_type
+    _workspace_error = _workspace_evidence_fields(error_frames, errors)
+    _ws_code = str(_workspace_error.get("error_code")
+                   or _workspace_error.get("error_type") or "")
+    if _ws_code in _PREFLIGHT_WORKSPACE_CODES and not _explicit and not _in_error_type:
+        phase = WORKSPACE_PHASE
+        error_type = _ws_code
     if (not _explicit and not _blocked_fields
             and _cause in TERM_CAUSES and _is_real_termination(exit_code)):
         if f"cause={_cause}" not in message:
@@ -2417,7 +2490,8 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         patch_delivery=_structured.get("patch_delivery"),
         evidence=evidence, runtime_health=runtime_health, attempt=attempt,
         secondary=engine_failure_secondary(error_frames=error_frames, errors=errors),
-        upstream_evidence=_upstream)
+        upstream_evidence=_upstream,
+        workspace_error=_workspace_error or None)
     _wb_attr = _work_branch_attribution(errors, error_frames)
     if _wb_attr:
         _info.update(_wb_attr)
@@ -2496,9 +2570,14 @@ def failure_info_for_cascade(*, task_status: str = "", result: str = "",
         default_phase = classify_phase(exit_code, text)
         if default_phase in ("execution", "unknown"):
             default_phase = "recover"
+    _workspace_error = _workspace_evidence_fields(None, errors)
     _phase, error_type, upstream, cause = _resolve_attribution(
         text, exit_code, cause_label=parse_term_cause(text),
         phase=default_phase, stage_text=_stage_evidence(errors, result))
+    _ws_code = str(_workspace_error.get("error_code")
+                   or _workspace_error.get("error_type") or "")
+    if _ws_code in _PREFLIGHT_WORKSPACE_CODES:
+        _phase, error_type = WORKSPACE_PHASE, _ws_code
     return build_failure_info(
         error_type=error_type,
         phase=_phase,
@@ -2518,7 +2597,8 @@ def failure_info_for_cascade(*, task_status: str = "", result: str = "",
         vcs_error_code=str(_entry.get("vcs_error_code") or ""),
         ledger_vcs_mismatch=_entry.get("ledger_vcs_mismatch"),
         repo_key=str(_entry.get("repo_key") or ""),
-        patch_delivery=_entry.get("patch_delivery"))
+        patch_delivery=_entry.get("patch_delivery"),
+        workspace_error=_workspace_error or None)
 
 
 def normalize_task_errors(errors) -> list:

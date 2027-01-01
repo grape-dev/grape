@@ -1122,6 +1122,7 @@ if (_delivery_ctx or _pr_num) else "",
     try:
         from src.domains.runtime.engine.dependency_check import (
             DependencyError as _WsDepError, validate_workspace_execution_env,
+            workspace_preflight_failure,
         )
         validate_workspace_execution_env(
             {"id": task_id, "agent_type": agent_type, "issue_id": issue_id,
@@ -1131,16 +1132,23 @@ if (_delivery_ctx or _pr_num) else "",
         _ws_msg = (f"[workspace_unavailable] Issue #{_gnum or '?'} {agent_type} "
                    f"工作区前置检查失败：{_wsde}")
         log.error(f"Exec agent: {_ws_msg}")
+        _ws_payload = workspace_preflight_failure(_wsde)
         if task_id:
             try:
                 from src.domains.runtime.engine.service import fail_task as _fail_ws
-                _fail_ws(task_id, _ws_msg, exit_code=1)
+                _fail_ws(
+                    task_id, _ws_msg, exit_code=1,
+                    error_code=str(_ws_payload.get("_error_code") or ""),
+                    task_errors=_ws_payload.get("diagnostics") or None)
             except Exception as _fwe:
                 log.warning(f"Exec agent: fail_task for workspace preflight failed: {_fwe}")
-        _fail_event(seq, _ws_msg, diag={
+        _diag = {
             "code": "workspace_unavailable", "agent_type": agent_type,
             "repo_key": repo_key, "issue_number": str(_gnum),
-            "reason": str(_wsde)[:300]})
+            "reason": str(_wsde)[:300]}
+        if _ws_payload.get("workspace_error"):
+            _diag["workspace_error"] = _ws_payload["workspace_error"]
+        _fail_event(seq, _ws_msg, diag=_diag)
         return
     except Exception as _wsde_e:
         log.warning(f"Exec agent: workspace preflight check skipped: {_wsde_e}")

@@ -19,6 +19,24 @@
 - Worker 自动注册并定期心跳上报（CPU/内存/磁盘/探活结果）
 - 系统监控页面展示每个引擎的探活状态（CLI 测试对话延迟）
 
+## Worker 任务目录解析与启动前预检
+
+Worker 把 A2A 下发的逻辑任务目录统一解析为本机任务根，技能物化目录（`<cwd>/.skills`）与引擎启动 cwd 共用同一解析结果。解析优先级固定为：
+
+1. 显式 `workspace_dir` 参数（内部调用）；
+2. `DEVOPS_WORKSPACE_DIR`；
+3. `CHAT_CWD_BASE`；
+4. 默认 `~/grape-workspaces`。
+
+`RUNTIME_CWD_PREFIX_MAP` 用于把历史逻辑前缀映射到本机目录，格式 `源前缀=目标前缀`，多项逗号分隔，显式映射优先于默认规则。macOS 接入示例：
+
+```bash
+export DEVOPS_WORKSPACE_DIR="$HOME/grape-workspaces"
+export RUNTIME_CWD_PREFIX_MAP="/root=$HOME,/home/grape=$HOME"
+```
+
+引擎启动前会校验任务根与任务目录存在且可写、`.skills` 目录可写、已存在的 `SKILL.md` 可读；失败时任务在启动前失败，`failure_info` 带 `error_type` / `error_code` 为 `workspace_path` 或 `workspace_permission`，并携带 `root`、`expected`、`actual`、`original_exception` 等结构化字段，不再仅表现为 `ProcessKilled`。
+
 ## 指定引擎执行（场景节点 engine_runtime_ids）
 
 在场景（流水线）的节点配置中，`engine_runtime_ids` 是**派发硬约束**：为某个 Agent 节点配置引擎 ID 列表后，该节点的任务只会派发给列表中的引擎（自建/专用 Worker 的"指定机器执行"能力）。

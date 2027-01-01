@@ -461,46 +461,68 @@ def bun_cache_fallback_dir() -> str:
 
 def resolve_task_root(workspace_dir: str = "") -> str:
     """Resolve the local task root directory: explicit > DEVOPS_WORKSPACE_DIR > CHAT_CWD_BASE > ~/grape-workspaces."""
-    for candidate in (
-        workspace_dir,
-        os.environ.get("DEVOPS_WORKSPACE_DIR", ""),
-        os.environ.get("CHAT_CWD_BASE", ""),
-    ):
-        val = (candidate or "").strip()
-        if val:
-            return os.path.expanduser(val)
-    return os.path.join(home_dir(), "grape-workspaces")
+    from src.kernel.workspace_paths import resolve_task_root as _resolve_task_root
+    return _resolve_task_root(workspace_dir, home_func=home_dir)
+
+
+def _apply_cwd_prefix_map(path: str) -> str:
+    mapping = (os.environ.get("RUNTIME_CWD_PREFIX_MAP") or "").strip()
+    if not mapping:
+        return ""
+    for pair in mapping.split(","):
+        pair = pair.strip()
+        if "=" not in pair:
+            continue
+        src, dst = pair.split("=", 1)
+        src, dst = src.strip(), dst.strip()
+        if src and path.startswith(src):
+            return dst + path[len(src):]
+    return ""
+
+
+def _is_under(path: str, root: str) -> bool:
+    if not root:
+        return False
+    if path == root:
+        return True
+    return path.startswith(root.rstrip(os.sep) + os.sep)
 
 
 def remap_cwd(path: str) -> str:
     if not path:
         return path
+    mapped = _apply_cwd_prefix_map(path)
+    if mapped:
+        return mapped
     local_home = home_dir()
     task_root = resolve_task_root()
 
     if _IS_WINDOWS:
         marker = "/grape-workspaces"
         idx = path.find(marker)
-        if idx > 0:
+        if idx >= 0:
             rel = path[idx + len(marker):].lstrip("/").replace("/", os.sep)
             return os.path.join(task_root, rel) if rel else task_root
         default_src = "/home/grape"
         if path.startswith(default_src):
             return local_home + os.sep + path[len(default_src):].lstrip("/").replace("/", os.sep)
-        if os.path.isabs(path) and (path[1:3] == ":\\" or path.startswith("\\\\")):
-            return path
         return path
 
-    if path.startswith(task_root) or path.startswith(local_home):
+    if _is_under(path, task_root):
         return path
     marker = "/grape-workspaces"
     idx = path.find(marker)
-    if idx > 0:
+    if idx >= 0:
         rel = path[idx + len(marker):].lstrip("/")
         return os.path.join(task_root, rel) if rel else task_root
+    if _is_under(path, local_home):
+        return path
     for default_src in ("/home/grape", "/root"):
-        if path.startswith(default_src + "/") and local_home != default_src:
-            return local_home + path[len(default_src):]
+        if local_home == default_src:
+            continue
+        if path == default_src or path.startswith(default_src + "/"):
+            suffix = path[len(default_src):].lstrip("/")
+            return os.path.join(local_home, suffix) if suffix else local_home
     return path
 
 

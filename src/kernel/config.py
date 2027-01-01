@@ -306,13 +306,8 @@ EXAMPLE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."
 
 
 def _resolve_workspace_dir() -> str:
-    env = os.environ.get("DEVOPS_WORKSPACE_DIR", "").strip()
-    if env:
-        return os.path.abspath(env)
-    home = os.path.expanduser("~")
-    if home and os.path.isdir(home):
-        return os.path.join(home, "grape-workspaces")
-    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data/workspaces"))
+    from src.kernel.workspace_paths import resolve_task_root
+    return os.path.abspath(resolve_task_root())
 
 
 WORKSPACE_DIR = _resolve_workspace_dir()

@@ -3030,19 +3030,7 @@ def _remap_cwd(path: str) -> str:
     if not path:
         return path
     from src.domains.runtime.engine.os_adapter import remap_cwd as _os_remap
-    import os as _os
-    mapping = _os.environ.get("RUNTIME_CWD_PREFIX_MAP", "")
-    if not mapping:
-        return _os_remap(path)
-    for pair in mapping.split(","):
-        pair = pair.strip()
-        if "=" not in pair:
-            continue
-        src, dst = pair.split("=", 1)
-        src, dst = src.strip(), dst.strip()
-        if src and path.startswith(src):
-            return dst + path[len(src):]
-    return path
+    return _os_remap(path)
 
 
 def _backend_for_engine(engine_name: str | None = "") -> str:
@@ -5206,47 +5194,6 @@ def _with_worker_workspace(fn):
     return scoped
 
 
-class WorkspacePreflightError(RuntimeError):
-    """Structured workspace path/permission error raised before launching an engine."""
-
-    def __init__(self, error_type: str, path: str, reason: str, original_error: Exception | None = None):
-        self.error_type = error_type
-        self.path = path
-        self.reason = reason
-        self.original_error = original_error
-        orig = f" ({type(original_error).__name__}: {original_error})" if original_error else ""
-        super().__init__(f"[{error_type}] workspace={path}: {reason}{orig}")
-
-    def to_dict(self) -> dict:
-        return {
-            "error_type": self.error_type,
-            "workspace": self.path,
-            "reason": self.reason,
-            "original_error": f"{type(self.original_error).__name__}: {self.original_error}"
-            if self.original_error else "",
-        }
-
-
-def preflight_task_workspace(cwd: str, skill_dir: str = "") -> None:
-    """Verify task cwd exists and is writable (and skill_dir/SKILL.md is readable if present)."""
-    if not cwd:
-        raise WorkspacePreflightError("workspace_path", "", "empty task cwd")
-    try:
-        os.makedirs(cwd, exist_ok=True)
-    except PermissionError as exc:
-        raise WorkspacePreflightError("workspace_permission", cwd, "cannot create workspace directory", exc) from exc
-    except OSError as exc:
-        raise WorkspacePreflightError("workspace_path", cwd, "cannot create workspace directory", exc) from exc
-    if not os.path.isdir(cwd):
-        raise WorkspacePreflightError("workspace_path", cwd, "workspace path is not a directory")
-    if not os.access(cwd, os.W_OK | os.X_OK):
-        raise WorkspacePreflightError("workspace_permission", cwd, "workspace directory is not writable")
-    if skill_dir:
-        skill_md = os.path.join(skill_dir, "SKILL.md")
-        if os.path.exists(skill_md) and not os.access(skill_md, os.R_OK):
-            raise WorkspacePreflightError("workspace_permission", skill_md, "SKILL.md is not readable")
-
-
 @_with_worker_workspace
 async def _execute_task_impl(client, task, engine_name: str = "", *, workspace):
     import os as _os
@@ -5322,18 +5269,6 @@ async def _execute_task_impl(client, task, engine_name: str = "", *, workspace):
         os.path.expanduser("~/.cache/hermes-iso-*"),
     ]:
         _res.track_tmp_pattern(pat)
-
-    try:
-        preflight_task_workspace(cwd)
-    except WorkspacePreflightError as _wpe:
-        log.error(f"task {tid}: workspace preflight failed: {_wpe}")
-        _res.dispose()
-        return {
-            "_error": str(_wpe),
-            "_started": False,
-            "error_type": _wpe.error_type,
-            "workspace_error": _wpe.to_dict(),
-        }
 
     from src.domains.runtime.engine.dependency_check import validate_task_dependencies, DependencyError
     try:
@@ -5884,12 +5819,15 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     try:
         from src.domains.runtime.engine.dependency_check import (
             validate_workspace_execution_env,
+            workspace_preflight_failure,
         )
-        validate_workspace_execution_env(task, env)
+        validate_workspace_execution_env(task, env, cwd=cwd)
     except DependencyError as _wsde:
         log.error(f"task {tid}: workspace preflight failed: {_wsde}")
         _res.dispose()
-        return {"_error": str(_wsde), "_started": False}
+        _cleanup_task_workdir(task, env)
+        _ws_payload = workspace_preflight_failure(_wsde)
+        return {"_error": str(_wsde), "_started": False, **_ws_payload}
     except Exception as _wsde_e:
         log.warning(f"task {tid}: workspace preflight check skipped: {_wsde_e}")
     try:

@@ -10,6 +10,8 @@ class WorkspaceErrorCode(str, Enum):
     WORKSPACE_NO_SPACE = "WORKSPACE_NO_SPACE"
     CREDENTIAL_UNAVAILABLE = "CREDENTIAL_UNAVAILABLE"
     DELIVERY_FAILED = "DELIVERY_FAILED"
+    WORKSPACE_PATH = "workspace_path"
+    WORKSPACE_PERMISSION = "workspace_permission"
 
 
 CAPACITY_ERROR_CODES = frozenset((

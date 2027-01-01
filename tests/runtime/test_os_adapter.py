@@ -380,35 +380,45 @@ class TestOpencodeGetEnvBunCache:
 
 
 class TestRemapCwd:
+    def _isolate_default_root(self, monkeypatch):
+        monkeypatch.delenv("DEVOPS_WORKSPACE_DIR", raising=False)
+        monkeypatch.delenv("CHAT_CWD_BASE", raising=False)
+        monkeypatch.delenv("RUNTIME_CWD_PREFIX_MAP", raising=False)
+
     def test_empty_path(self):
         assert os_adapter.remap_cwd("") == ""
 
-    def test_unix_grape_home_prefix(self):
+    def test_unix_grape_home_prefix(self, monkeypatch):
+        self._isolate_default_root(monkeypatch)
         with patch.object(os_adapter, "_IS_WINDOWS", False):
             with patch("os.path.expanduser", return_value="/home/testuser"):
                 result = os_adapter.remap_cwd("/home/grape/chat/repo")
                 assert result == "/home/testuser/chat/repo"
 
-    def test_unix_grape_workspaces_marker(self):
+    def test_unix_grape_workspaces_marker(self, monkeypatch):
+        self._isolate_default_root(monkeypatch)
         with patch.object(os_adapter, "_IS_WINDOWS", False):
             with patch("os.path.expanduser", return_value="/home/testuser"):
                 result = os_adapter.remap_cwd("/home/otheruser/grape-workspaces/issues/1/coding")
                 assert result == "/home/testuser/grape-workspaces/issues/1/coding"
 
-    def test_unix_already_local(self):
+    def test_unix_already_local(self, monkeypatch):
+        self._isolate_default_root(monkeypatch)
         with patch.object(os_adapter, "_IS_WINDOWS", False):
             with patch("os.path.expanduser", return_value="/home/testuser"):
                 result = os_adapter.remap_cwd("/home/testuser/project")
                 assert result == "/home/testuser/project"
 
-    def test_windows_grape_home_prefix(self):
+    def test_windows_grape_home_prefix(self, monkeypatch):
+        self._isolate_default_root(monkeypatch)
         with patch.object(os_adapter, "_IS_WINDOWS", True):
             with patch("os.path.expanduser", return_value=r"C:\Users\test"):
                 result = os_adapter.remap_cwd("/home/grape/chat/repo")
                 expected = os.path.join(r"C:\Users\test", "chat", "repo")
                 assert result == expected
 
-    def test_windows_grape_workspaces_marker(self):
+    def test_windows_grape_workspaces_marker(self, monkeypatch):
+        self._isolate_default_root(monkeypatch)
         with patch.object(os_adapter, "_IS_WINDOWS", True):
             with patch("os.path.expanduser", return_value=r"C:\Users\test"):
                 result = os_adapter.remap_cwd("/home/otheruser/grape-workspaces/issues/1")

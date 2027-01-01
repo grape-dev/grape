@@ -236,7 +236,7 @@
     "toast_repo_required": "Repo scope requires repo owner/repo",
     "token_warning": "⚠️ Token is shown only once. Save it now (name: {{name}}, scope: {{scope}}):",
     "install_hint": "📦 Install on the Worker machine (regular user) with one command:",
-    "install_desc": "This command downloads the runtime package (grape-worker.tar.gz) from the controller, extracts it to the home directory, writes the credential and controller address, and starts registration in the background; no root needed. Re-run to upgrade.",
+    "install_desc": "This command downloads the runtime package (grape-worker.tar.gz) from the controller, extracts it to the home directory, writes the credential and controller address, and starts registration in the background; no root needed. Re-run to upgrade. Task directories default to ~/grape-workspaces and can be overridden with DEVOPS_WORKSPACE_DIR (then CHAT_CWD_BASE); map legacy logical prefixes with RUNTIME_CWD_PREFIX_MAP (src=dst, comma-separated).",
     "manual_start": "Or start RuntimeAgent manually:",
     "manual_start_desc": "Run the command above from the installation root directory (where the runtime package is extracted), not from inside the src directory.",
     "win_install_hint": "🖥️ Windows setup (PowerShell):",

@@ -203,8 +203,10 @@ class TestOsAdapter:
                 assert result.startswith(r"C:\Users\test")
                 assert "chat/test" in result or r"chat\test" in result
 
-    def test_remap_cwd_windows_maps_grape_workspaces(self):
+    def test_remap_cwd_windows_maps_grape_workspaces(self, monkeypatch):
         from src.domains.runtime.engine.os_adapter import remap_cwd
+        monkeypatch.delenv("DEVOPS_WORKSPACE_DIR", raising=False)
+        monkeypatch.delenv("CHAT_CWD_BASE", raising=False)
         with patch("src.domains.runtime.engine.os_adapter._IS_WINDOWS", True):
             with patch("src.domains.runtime.engine.os_adapter.home_dir", return_value=r"C:\Users\test"):
                 result = remap_cwd("/home/someuser/grape-workspaces/issue/1")

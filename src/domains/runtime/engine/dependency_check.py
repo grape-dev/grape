@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -16,10 +17,154 @@ log = logging.getLogger("devops-bot")
 
 class DependencyError(Exception):
 
-    def __init__(self, missing: list[str]):
+    def __init__(self, missing: list[str], *, workspace_error: dict | None = None):
         self.missing = missing
+        self.workspace_error = workspace_error or {}
         details = "; ".join(missing)
         super().__init__(f"dependency check failed: {details}")
+
+
+WORKSPACE_PATH_CODE = "workspace_path"
+WORKSPACE_PERMISSION_CODE = "workspace_permission"
+_WORKSPACE_PERMISSION_ERRNOS = frozenset((
+    errno.EACCES, errno.EPERM, errno.EROFS))
+
+
+class WorkspacePreflightError(RuntimeError):
+
+    def __init__(self, error_type: str, path: str, reason: str, *,
+                 original_error: Exception | None = None, workspace: str = "",
+                 root: str = "", expected: str = "", actual: str = "",
+                 permission: str = ""):
+        self.error_type = error_type
+        self.path = path
+        self.reason = reason
+        self.original_error = original_error
+        self.workspace = workspace or path
+        self.root = root
+        self.expected = expected
+        self.actual = actual
+        self.permission = permission
+        self.original_exception = (
+            f"{type(original_error).__name__}: {original_error}"
+            if original_error is not None else "")
+        orig = f" ({self.original_exception})" if self.original_exception else ""
+        super().__init__(
+            f"[{error_type}] workspace={self.workspace} error_code={error_type}: "
+            f"{reason}{orig}")
+
+    def to_dict(self) -> dict:
+        return {
+            "error_type": self.error_type,
+            "error_code": self.error_type,
+            "workspace": self.workspace,
+            "path": self.path,
+            "permission": self.permission,
+            "reason": self.reason,
+            "root": self.root,
+            "expected": self.expected,
+            "actual": self.actual,
+            "original_exception": self.original_exception,
+        }
+
+
+def workspace_preflight_failure(exc: DependencyError) -> dict:
+    we = getattr(exc, "workspace_error", None)
+    if not isinstance(we, dict) or not we:
+        return {}
+    code = str(we.get("error_code") or we.get("error_type") or WORKSPACE_PATH_CODE)
+    frame = {
+        "frame_type": "error",
+        "error_type": code,
+        "error_code": code,
+        "phase": "workspace",
+        "message": str(exc),
+        "error_kind": code,
+        "error_source": "worker_preflight",
+    }
+    for key in ("workspace", "path", "permission", "reason", "root",
+                "expected", "actual", "original_exception"):
+        val = we.get(key)
+        if val not in (None, ""):
+            frame[key] = val
+    return {
+        "_error_code": code,
+        "error_type": code,
+        "workspace_error": we,
+        "error_frames": [frame],
+        "diagnostics": [dict(we, message=str(exc))],
+    }
+
+
+def _workspace_error_type_for_exc(exc: BaseException) -> str:
+    if isinstance(exc, PermissionError):
+        return WORKSPACE_PERMISSION_CODE
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _WORKSPACE_PERMISSION_ERRNOS:
+        return WORKSPACE_PERMISSION_CODE
+    return WORKSPACE_PATH_CODE
+
+
+def _probe_workspace_dir(path: str, *, purpose: str, root: str,
+                        create: bool = False) -> WorkspacePreflightError | None:
+    expected = f"{purpose} directory exists and is writable"
+    if not path:
+        return WorkspacePreflightError(
+            WORKSPACE_PATH_CODE, "", f"{purpose} path is empty",
+            workspace=path, root=root, expected=expected, actual="empty",
+            permission="write")
+    if create:
+        try:
+            os.makedirs(path, exist_ok=True)
+        except Exception as exc:
+            return WorkspacePreflightError(
+                _workspace_error_type_for_exc(exc), path,
+                f"cannot create {purpose} directory", original_error=exc,
+                workspace=path, root=root, expected=expected,
+                actual=f"{type(exc).__name__}: {exc}", permission="write")
+    if not os.path.isdir(path):
+        return WorkspacePreflightError(
+            WORKSPACE_PATH_CODE, path, f"{purpose} path is not a directory",
+            workspace=path, root=root, expected=expected,
+            actual="not a directory", permission="write")
+    if not os.access(path, os.W_OK | os.X_OK):
+        return WorkspacePreflightError(
+            WORKSPACE_PERMISSION_CODE, path,
+            f"{purpose} directory is not writable",
+            workspace=path, root=root, expected=expected,
+            actual="not writable", permission="write")
+    return None
+
+
+def check_task_workspace(cwd: str, *, root: str = "",
+                         skill_dir: str = "") -> list[WorkspacePreflightError]:
+    from src.domains.runtime.engine.os_adapter import resolve_task_root
+    _root = root or resolve_task_root()
+    errors: list[WorkspacePreflightError] = []
+    root_err = _probe_workspace_dir(
+        _root, purpose="task root", root=_root, create=True)
+    if root_err:
+        errors.append(root_err)
+    if cwd and os.path.normpath(cwd) != os.path.normpath(_root):
+        cwd_err = _probe_workspace_dir(
+            cwd, purpose="task workspace", root=_root, create=True)
+        if cwd_err:
+            errors.append(cwd_err)
+    if skill_dir:
+        if os.path.exists(skill_dir):
+            skill_err = _probe_workspace_dir(
+                skill_dir, purpose="skill", root=_root, create=False)
+            if skill_err:
+                errors.append(skill_err)
+            if not skill_err:
+                skill_md = os.path.join(skill_dir, "SKILL.md")
+                if os.path.exists(skill_md) and not os.access(skill_md, os.R_OK):
+                    errors.append(WorkspacePreflightError(
+                        WORKSPACE_PERMISSION_CODE, skill_md,
+                        "SKILL.md is not readable",
+                        workspace=skill_dir, root=_root,
+                        expected="SKILL.md readable", actual="not readable",
+                        permission="read"))
+    return errors
 
 
 _WORKSPACE_GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
@@ -694,10 +839,27 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None,
     env = env if isinstance(env, dict) else {}
     tid = task.get("id", "")
     agent_type = task.get("agent_type") or ""
-    if agent_type not in _WORKSPACE_GIT_AGENTS:
-        return
-
     missing: list[str] = []
+    workspace_errors: list[WorkspacePreflightError] = []
+    _cwd = cwd or str(task.get("cwd") or task.get("worktree_dir") or "")
+    if _cwd:
+        try:
+            from src.domains.runtime.engine.os_adapter import resolve_task_root
+            _root = resolve_task_root()
+        except Exception as _rtr_e:
+            _root = ""
+            log.warning(f"task root resolve failed (task={tid}): {_rtr_e}")
+        _skill_dir = os.path.join(_cwd, ".skills")
+        workspace_errors = check_task_workspace(
+            _cwd, root=_root or "", skill_dir=_skill_dir)
+        missing.extend(str(_we) for _we in workspace_errors)
+
+    if agent_type not in _WORKSPACE_GIT_AGENTS:
+        if missing:
+            log.error(f"Workspace preflight FAILED for task={tid} agent={agent_type}: "
+                      f"{'; '.join(missing)}")
+            raise DependencyError(missing, workspace_error=workspace_errors[0].to_dict())
+        return
     if env.get("GRAPE_GIT_WORKSPACE_MISSING") == "true":
         missing.append(f"workspace git dir missing (task={tid}, agent={agent_type})")
         missing.append(_WORKSPACE_MISSING_DEGRADE_HINT)
@@ -754,7 +916,9 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None,
     if missing:
         log.error(f"Workspace preflight FAILED for task={tid} agent={agent_type}: "
                   f"{'; '.join(missing)}")
-        raise DependencyError(missing)
+        raise DependencyError(missing,
+                              workspace_error=(workspace_errors[0].to_dict()
+                                               if workspace_errors else None))
 
     log.info(f"Workspace preflight OK for task={tid} agent={agent_type}")
 
