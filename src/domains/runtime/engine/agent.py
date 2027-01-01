@@ -5206,6 +5206,47 @@ def _with_worker_workspace(fn):
     return scoped
 
 
+class WorkspacePreflightError(RuntimeError):
+    """Structured workspace path/permission error raised before launching an engine."""
+
+    def __init__(self, error_type: str, path: str, reason: str, original_error: Exception | None = None):
+        self.error_type = error_type
+        self.path = path
+        self.reason = reason
+        self.original_error = original_error
+        orig = f" ({type(original_error).__name__}: {original_error})" if original_error else ""
+        super().__init__(f"[{error_type}] workspace={path}: {reason}{orig}")
+
+    def to_dict(self) -> dict:
+        return {
+            "error_type": self.error_type,
+            "workspace": self.path,
+            "reason": self.reason,
+            "original_error": f"{type(self.original_error).__name__}: {self.original_error}"
+            if self.original_error else "",
+        }
+
+
+def preflight_task_workspace(cwd: str, skill_dir: str = "") -> None:
+    """Verify task cwd exists and is writable (and skill_dir/SKILL.md is readable if present)."""
+    if not cwd:
+        raise WorkspacePreflightError("workspace_path", "", "empty task cwd")
+    try:
+        os.makedirs(cwd, exist_ok=True)
+    except PermissionError as exc:
+        raise WorkspacePreflightError("workspace_permission", cwd, "cannot create workspace directory", exc) from exc
+    except OSError as exc:
+        raise WorkspacePreflightError("workspace_path", cwd, "cannot create workspace directory", exc) from exc
+    if not os.path.isdir(cwd):
+        raise WorkspacePreflightError("workspace_path", cwd, "workspace path is not a directory")
+    if not os.access(cwd, os.W_OK | os.X_OK):
+        raise WorkspacePreflightError("workspace_permission", cwd, "workspace directory is not writable")
+    if skill_dir:
+        skill_md = os.path.join(skill_dir, "SKILL.md")
+        if os.path.exists(skill_md) and not os.access(skill_md, os.R_OK):
+            raise WorkspacePreflightError("workspace_permission", skill_md, "SKILL.md is not readable")
+
+
 @_with_worker_workspace
 async def _execute_task_impl(client, task, engine_name: str = "", *, workspace):
     import os as _os
@@ -5283,9 +5324,16 @@ async def _execute_task_impl(client, task, engine_name: str = "", *, workspace):
         _res.track_tmp_pattern(pat)
 
     try:
-        _os.makedirs(cwd, exist_ok=True)
-    except Exception:
-        pass
+        preflight_task_workspace(cwd)
+    except WorkspacePreflightError as _wpe:
+        log.error(f"task {tid}: workspace preflight failed: {_wpe}")
+        _res.dispose()
+        return {
+            "_error": str(_wpe),
+            "_started": False,
+            "error_type": _wpe.error_type,
+            "workspace_error": _wpe.to_dict(),
+        }
 
     from src.domains.runtime.engine.dependency_check import validate_task_dependencies, DependencyError
     try:

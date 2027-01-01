@@ -459,16 +459,31 @@ def bun_cache_fallback_dir() -> str:
     return os.path.join(tempfile.gettempdir(), "grape", "bun-compile")
 
 
+def resolve_task_root(workspace_dir: str = "") -> str:
+    """Resolve the local task root directory: explicit > DEVOPS_WORKSPACE_DIR > CHAT_CWD_BASE > ~/grape-workspaces."""
+    for candidate in (
+        workspace_dir,
+        os.environ.get("DEVOPS_WORKSPACE_DIR", ""),
+        os.environ.get("CHAT_CWD_BASE", ""),
+    ):
+        val = (candidate or "").strip()
+        if val:
+            return os.path.expanduser(val)
+    return os.path.join(home_dir(), "grape-workspaces")
+
+
 def remap_cwd(path: str) -> str:
     if not path:
         return path
     local_home = home_dir()
+    task_root = resolve_task_root()
 
     if _IS_WINDOWS:
         marker = "/grape-workspaces"
         idx = path.find(marker)
         if idx > 0:
-            return local_home + path[idx:].replace("/", os.sep)
+            rel = path[idx + len(marker):].lstrip("/").replace("/", os.sep)
+            return os.path.join(task_root, rel) if rel else task_root
         default_src = "/home/grape"
         if path.startswith(default_src):
             return local_home + os.sep + path[len(default_src):].lstrip("/").replace("/", os.sep)
@@ -476,15 +491,16 @@ def remap_cwd(path: str) -> str:
             return path
         return path
 
-    if path.startswith(local_home):
+    if path.startswith(task_root) or path.startswith(local_home):
         return path
     marker = "/grape-workspaces"
     idx = path.find(marker)
     if idx > 0:
-        return local_home + path[idx:]
-    default_src = "/home/grape"
-    if path.startswith(default_src) and local_home != default_src:
-        return local_home + path[len(default_src):]
+        rel = path[idx + len(marker):].lstrip("/")
+        return os.path.join(task_root, rel) if rel else task_root
+    for default_src in ("/home/grape", "/root"):
+        if path.startswith(default_src + "/") and local_home != default_src:
+            return local_home + path[len(default_src):]
     return path
 
 
