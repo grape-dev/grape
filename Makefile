@@ -104,6 +104,7 @@ lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + du
 	"$$LINT_PYTHON" scripts/check_lock_heavy_ops.py; \
 	"$$LINT_PYTHON" scripts/check_read_path_lock.py; \
 	"$$LINT_PYTHON" scripts/check_pipeline_contract.py; \
+	"$$LINT_PYTHON" scripts/check_migration_versions.py; \
 	"$$LINT_PYTHON" scripts/check_im_seen_dedup.py; \
 	"$$LINT_PYTHON" scripts/engine_descriptor_drift.py; \
 	"$$LINT_PYTHON" scripts/sandbox_manifest_drift.py; \
@@ -123,6 +124,7 @@ lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + du
 		tests/scripts/test_check_metric_collectable.py \
 		tests/scripts/test_check_secrets_sql_literals.py \
 		tests/scripts/test_check_import_boundaries.py \
+		tests/scripts/test_check_migration_versions.py \
 		tests/scripts/test_check_comment_hygiene.py \
 		tests/runtime/test_issue_8289_browser_cache_fallback.py \
 		tests/runtime/test_issue_7358_native_arch_preflight.py \
