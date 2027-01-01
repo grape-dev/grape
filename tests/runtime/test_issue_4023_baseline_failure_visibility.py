@@ -20,10 +20,31 @@ BASELINE_TEXT = (
 )
 
 
+# 这些用例跑在共享库里（session_manager.db），events.seq 是全局主键。硬编码 seq
+# 会被流水线自动生成的回执事件抢占：fail_task 触发 runtime_blocked 回执时按
+# max(seq)+1 落库，于是「第 i 次」硬编码的 40240+i 正好被「第 i-1 次」的回执占掉，
+# 报 UNIQUE constraint failed: events.seq（且顺序依赖、只在跑过一轮后才红）。
+# 改为每轮从当前 MAX(seq) 之后整块预留，块内按 stride 步进，给自动回执留足空位。
+_SEQ = {"base": 0}
+_SEQ_STRIDE = 1000
+
+
+def _reserve_seq_base():
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT COALESCE(MAX(seq), 0) FROM events")
+        _SEQ["base"] = int(c.fetchone()[0] or 0) + _SEQ_STRIDE
+
+
+def _seq(i=0):
+    return _SEQ["base"] + _SEQ_STRIDE * i
+
+
 @pytest.fixture(autouse=True)
 def _isolate():
     _clear_state()
     _wipe()
+    _reserve_seq_base()
     yield
     _wipe()
     _clear_state()
@@ -152,8 +173,8 @@ class TestFailureErrorFormatting:
 class TestFailTaskBaselineVisibility:
     def test_task_failed_log_and_structured_errors(self, caplog):
         caplog.set_level(logging.INFO)
-        _insert_event(40231)
-        _insert_task("t_4023_visible", 40231)
+        _insert_event(_seq(0))
+        _insert_task("t_4023_visible", _seq(0))
 
         service.fail_task("t_4023_visible", BASELINE_TEXT, exit_code=-1)
 
@@ -170,9 +191,17 @@ class TestFailTaskBaselineVisibility:
         assert "reason=diverged" in msg
 
         errors = _task_errors("t_4023_visible")
-        rec = errors[0]
+        # Issue #6696 起，fail_task 会在 errors **最前面**插入一条
+        # TERMINATION_ATTRIBUTION（信号终止归因，见 service._fail_task_errors_and_status_update
+        # 的 `_term_extra + [_new_err] + _incoming`），所以基线错位记录已不在 [0]。
+        # 断言语义不变：基线结构化条目必须落库且字段完整；只是不再假设它的下标。
+        baseline = [e for e in errors
+                    if isinstance(e, dict)
+                    and e.get("error_code") == "WORKSPACE_BASELINE_MISMATCH"]
+        assert len(baseline) == 1, \
+            f"完整错误应结构化落库且只落一条（JSON 优先），实际 {len(errors)} 条：{errors}"
+        rec = baseline[0]
         assert isinstance(rec, dict), "完整错误应结构化落库（JSON 优先）"
-        assert rec["error_code"] == "WORKSPACE_BASELINE_MISMATCH"
         assert rec["issue"] == "3564"
         assert rec["path"] == PATH
         assert rec["expected_baseline"] == "arch-weekly-11-ljt"
@@ -184,7 +213,7 @@ class TestFailTaskBaselineVisibility:
 
 
 def _fail_once(i):
-    seq = 40240 + i
+    seq = _seq(i)
     tid = f"t_4023_repeat_{i}"
     _insert_event(seq)
     _insert_task(tid, seq)
