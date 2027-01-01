@@ -2444,12 +2444,39 @@ def _fn_repo_platforms_webhook_secret_columns() -> None:
         _c_db.commit()
 
 
+def _fn_repo_platforms_webhook_shape() -> None:
+    from src.kernel.session_manager import db as _c_db, db_lock as _c_lock
+    with _c_lock:
+        # 跨平台能力位（Gitea 批次）：验签头名/前缀 + 建钩子报文形态。
+        # importer 按列名校验平台配置，缺列会把整张卡判为"未知配置键"直接拒绝，
+        # 平台随之 orphaned/enabled=0（用户面仓库列表整页为空）——所以必须补列，不能只放文件卡。
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms",
+                       "webhook_sig_header", "TEXT DEFAULT ''")
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms",
+                       "webhook_sig_prefix", "TEXT DEFAULT ''")
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms",
+                       "webhook_create_form", "TEXT DEFAULT ''")
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms", "owner_is_namespace", "TEXT DEFAULT ''")
+        _ensure_column(_c_db.cursor(), "grape_t_repo_platforms", "clone_url_template", "TEXT DEFAULT ''")
+        _c_db.commit()
+
+
 register_migration(
     version="202612310001",
     name="repo-platforms-webhook-secret-columns",
     kind="safe",
     domains=("mgmt",),
     fn=_fn_repo_platforms_webhook_secret_columns,
+)
+
+# 原号 202612280001 在 rebase 时已被上游 voice-unified-feedback-columns 占用，
+# 按「日期+序号顺延」改到未占用号（门禁见 tests/api/test_migration_versions_unique.py）。
+register_migration(
+    version="202701010003",
+    name="repo-platforms-webhook-shape-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_repo_platforms_webhook_shape,
 )
 
 

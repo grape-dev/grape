@@ -19,16 +19,33 @@ from src.domains.runtime.vcs.card_defaults import (
 )
 
 
-_VALID_DIALECTS = ("github", "gitlab")
-_VALID_API_AUTH = {"query_token", "bearer_header", "token_header", "private_token"}
+_VALID_DIALECTS = ("github", "gitlab", "azuredevops")
+# basic_pat：HTTP Basic，用户名留空、PAT 当密码（Azure DevOps 的 PAT、Bitbucket app password
+# 都是这个形态）。与 private_token/bearer_header 的差别只在请求头怎么拼，不影响接口家族。
+_VALID_API_AUTH = {"query_token", "bearer_header", "token_header", "private_token", "basic_pat"}
 _VALID_ISSUE_WRITE_FORM = {"repo_path", "owner_param"}
 _VALID_BRANCH_CREATE_FORM = {"form", "refs_sha"}
-_VALID_WEBHOOK_VERIFY = ("hmac", "token_compare")
-_VALID_WEBHOOK_DIALECTS = ("github_web", "gitee_v5", "gitlab_v4")
+# basic_auth：共享口令放在 Authorization: Basic base64(<用户名>:<口令>) 里（Azure DevOps
+# Service Hooks 的"webhook 口令"就是这种形态，用户名不固定，只比对冒号后的口令）。
+# 刻意不提供 "none"：那等于对已托管仓库放行任何调用方，与本仓 fail-closed 的取向冲突；
+# 平台若真的不带凭据，应当由管理员关掉该仓库的 webhook 而不是留一个后门。
+_VALID_WEBHOOK_VERIFY = ("hmac", "token_compare", "basic_auth")
+_VALID_WEBHOOK_DIALECTS = ("github_web", "gitee_v5", "gitlab_v4", "azure_devops")
+# webhook 创建报文形态。同一 webhook_dialect 下各平台建钩子的 body 并不一样：
+# GitHub 是 {name, events, config:{url, secret}}，Gitea 是 {type, events, config:{url, secret}}。
+# 把它做成卡能力位，就不用为 Gitea 再开一个 webhook_dialect（那会把创建侧的一堆
+# 方言表全撞一遍，而载荷解析其实完全复用 github_web）。
+_VALID_WEBHOOK_CREATE_FORM = ("github", "gitea", "azure_devops_service_hooks")
 _VALID_CLONE_AUTH = ("x_access_token", "oauth2", "basic_password")
 
 _PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
+_SIG_HEADER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+_SIG_PREFIX_RE = re.compile(r"^[a-z0-9=]{0,16}$")
+# clone URL 模板里的占位符：只允许下列名字，其余一律整卡拒绝。
+# api_path = api_base 的路径段（Azure DevOps 把 org 放在这里，git URL 也要复用它）。
+_CLONE_TPL_PLACEHOLDERS = ("scheme", "host", "owner", "repo", "api_path")
+_CLONE_TPL_PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")
 
 
 @dataclass(frozen=True)
@@ -44,6 +61,18 @@ class PlatformCard:
     api_auth: str
     webhook_verify: str = "hmac"
     webhook_dialect: str = ""
+    # 验签头不再写死 X-Hub-Signature-256（Gitea 发 X-Gitea-Signature、Bitbucket 发 X-Hub-Signature，
+    # 且 Gitea 的值是裸 hex 没有 "sha256=" 前缀）。空=沿用 GitHub 约定。
+    webhook_sig_header: str = ""
+    webhook_sig_prefix: str = ""
+    # 建钩子的报文形态（github=name+config，gitea=type+config）。见 _VALID_WEBHOOK_CREATE_FORM。
+    webhook_create_form: str = "github"
+    # repo_key 的 owner 段是否允许含斜杠（按最后一段切分）。GitLab 子组、Azure DevOps 的
+    # org/project 都是多级路径；其余平台 owner 恒为单段。
+    owner_is_namespace: bool = False
+    # clone URL 形状。空=默认 "{scheme}://{host}/{owner}/{repo}.git"，只有 Azure DevOps
+    # （{scheme}://{host}/{owner}/_git/{repo}）这类形状不同的平台才声明。
+    clone_url_template: str = ""
     webhook_path_b: bool = False
     webhook_secret_mode: str = "token_compare"
     webhook_owner_required: bool = False
@@ -723,6 +752,44 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     # 查询 401/404 可操作 502 详情 + 支持随机密钥轮换重建（v5 hooks 回显
     # password）。卡 raw 可显式覆盖（新平台复用 v5 家族时自动获得，非 v5 平台
     # 默认关闭）。调用点只读能力位（provider 中立门禁 #5993）。
+    webhook_sig_header = str(raw.get("webhook_sig_header") or "").strip()
+    webhook_sig_prefix = raw.get("webhook_sig_prefix")
+    webhook_sig_prefix = "" if webhook_sig_prefix is None else str(webhook_sig_prefix)
+    if webhook_sig_header or webhook_sig_prefix:
+        if webhook_verify != "hmac":
+            raise PlatformCardError(
+                f"{provider}: webhook_sig_header/webhook_sig_prefix 只对 webhook_verify='hmac' 有意义，"
+                f"当前 webhook_verify={webhook_verify!r}")
+        if webhook_sig_header and not _SIG_HEADER_RE.match(webhook_sig_header):
+            raise PlatformCardError(
+                f"{provider}: webhook_sig_header 非法: {webhook_sig_header!r}（应为 HTTP 头名）")
+        if webhook_sig_prefix and not _SIG_PREFIX_RE.match(webhook_sig_prefix):
+            raise PlatformCardError(
+                f"{provider}: webhook_sig_prefix 非法: {webhook_sig_prefix!r}"
+                f"（允许空串或形如 sha256= 的短前缀）")
+    webhook_create_form = str(raw.get("webhook_create_form") or "github").strip()
+    if webhook_create_form not in _VALID_WEBHOOK_CREATE_FORM:
+        raise PlatformCardError(
+            f"{provider}: webhook_create_form 必须是 "
+            f"{'/'.join(_VALID_WEBHOOK_CREATE_FORM)}: {webhook_create_form!r}")
+    # owner 段是否多级：GitLab 子组默认多级（历史行为，保持兼容），其余平台按声明。
+    owner_is_namespace = bool(raw.get("owner_is_namespace", dialect == "gitlab"))
+    clone_url_template = str(raw.get("clone_url_template") or "").strip()
+    if clone_url_template:
+        _bad = [p for p in _CLONE_TPL_PLACEHOLDER_RE.findall(clone_url_template)
+                if p not in _CLONE_TPL_PLACEHOLDERS]
+        if _bad:
+            raise PlatformCardError(
+                f"{provider}: clone_url_template 含未知占位符 {sorted(set(_bad))}"
+                f"（只允许 {'/'.join(_CLONE_TPL_PLACEHOLDERS)}）")
+        if "{repo}" not in clone_url_template:
+            raise PlatformCardError(
+                f"{provider}: clone_url_template 必须含 {{repo}}: {clone_url_template!r}")
+        if "://" not in clone_url_template:
+            raise PlatformCardError(
+                f"{provider}: clone_url_template 必须是完整 URL（含 ://）: {clone_url_template!r}")
+    webhook_path_b = bool(raw.get("webhook_path_b", False)) or (webhook_dialect == "gitlab_v4") \
+        or (provider == "gitcode")
     webhook_query_40x_detail = bool(raw.get("webhook_query_40x_detail", False)) \
         or (webhook_dialect == "gitee_v5")
     webhook_secret_rotation = bool(raw.get("webhook_secret_rotation", False)) \
@@ -802,6 +869,11 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         api_auth=api_auth,
         webhook_verify=webhook_verify,
         webhook_dialect=webhook_dialect,
+        webhook_sig_header=webhook_sig_header,
+        webhook_sig_prefix=webhook_sig_prefix,
+        webhook_create_form=webhook_create_form,
+        owner_is_namespace=owner_is_namespace,
+        clone_url_template=clone_url_template,
         webhook_path_b=webhook_path_b,
         webhook_secret_mode=_webhook_secret_mode,
         webhook_owner_required=webhook_owner_required,
@@ -1090,6 +1162,8 @@ _PLATFORM_CARD_COLUMNS = (
     "user_images_base", "brand_color", "ca_bundle",
     "webhook_action_map", "webhook_body_paths", "webhook_content_key_paths",
     "webhook_redact_keys", "webhook_object_family_paths",
+    "webhook_sig_header", "webhook_sig_prefix", "webhook_create_form",
+    "owner_is_namespace", "clone_url_template",
 )
 
 

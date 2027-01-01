@@ -36,7 +36,7 @@ FROZEN = {
         'host-status.js': '1',
         'marked.min.js': '1',
         'oauth-buttons.js': '2',
-        'platform-icons.js': '3',
+        'platform-icons.js': '4',
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',

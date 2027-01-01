@@ -111,7 +111,21 @@ def clone_url(repo_key: str) -> str:
     if not owner or not repo:
         raise CloneEndpointError(provider or "?", f"repo_key 无法解析: {repo_key!r}",
                                  code="repo_key_invalid")
+    _tpl = str(getattr(_card(provider), "clone_url_template", "") or "").strip()
+    if _tpl:
+        # 形状特殊的平台由卡声明模板（Azure DevOps: {scheme}://{host}{api_path}/{owner}/_git/{repo}）
+        return _tpl.format(scheme=clone_scheme(provider), host=clone_host(provider),
+                           owner=owner, repo=repo, api_path=_api_path(provider))
     return f"{clone_scheme(provider)}://{clone_host(provider)}/{owner}/{repo}.git"
+
+
+def _api_path(provider: str) -> str:
+    """api_base 的路径段（不含首尾斜杠以外的处理）：ADO 的 org 段放在这里。"""
+    from urllib.parse import urlsplit
+
+    card = _card(provider)
+    base = str(getattr(card, "api_base", "") or "") if card is not None else ""
+    return urlsplit(base).path.rstrip("/")
 
 
 def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",

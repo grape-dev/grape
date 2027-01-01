@@ -1,0 +1,81 @@
+{
+  "_readme": [
+    "仓库托管平台卡（真源）。优先级：meta.vcs_providers_config 逐键覆盖 > 本文件 > 代码兜底。",
+    "只管托管能力位；OAuth 登录配置在 configs/oauth-providers.json（两类字段互不渗透）。凭据不写在这里（见 SCHEMA.md）。",
+    "Azure DevOps 与 GitHub 族一处分叉都没有：REST 是 {org}/{project}/_apis/git/repositories/{repo}，",
+    "鉴权是 HTTP Basic + PAT（用户名位必须留空），webhook 是 Service Hooks 订阅（不签名、只带回 Basic 口令）。",
+    "org 落在 api_base 的路径段里 —— 一个 org 一张卡：把 api_base 的 your-org 换成自己的组织名，",
+    "或在管理台的平台配置里只覆盖 api_base 这一键（meta.vcs_providers_config 逐键覆盖，不必改文件）。",
+    "多组织请复制本文件改名（如 azuredevops-corp-a.json / azuredevops-corp-b.json），一 org 一卡。",
+    "repo_key 形态：azuredevops:<project>/<repo>（org 在卡上，project 是 owner 段）。",
+    "下划线前缀键=文档键，加载器跳过。"
+  ],
+  "_fields": {
+    "dialect": "API 方言族：azuredevops=REST 7.1（{project}/_apis/git/repositories/{repo} 路径族）",
+    "api_base": "组织根：https://dev.azure.com/{org} —— org 段同时被 clone_url_template 的 {api_path} 复用",
+    "api_auth": "令牌传递形态：basic_pat=Authorization: Basic base64(':PAT')（用户名位必须留空）",
+    "webhook_verify": "验签方式：basic_auth=只比对 Authorization: Basic 里冒号后的口令（Service Hooks 不签名）",
+    "webhook_dialect": "载荷族：azure_devops=Service Hooks 信封（eventType + resource，无事件头）",
+    "webhook_create_form": "建钩子报文形态：azure_devops_service_hooks=/_apis/hooks/subscriptions 订阅（一个事件一条）",
+    "clone_auth": "clone 凭据形态：basic_password=用户名由令牌派生 + PAT 当密码",
+    "clone_url_template": "clone URL 形状：ADO 是 {host}{api_path}/{owner}/_git/{repo}（没有 .git 后缀）",
+    "git_tree_family": "v5=沿用默认树读取方言（ADO 的 trees/items 接口尚未接入，见 issue #92）",
+    "token_storage_field": "显式空串=无 managed_repos 物理列，凭据走 grape_t_repo_credentials 单表",
+    "webhook_token_field": "同上（webhook 凭据）",
+    "issue_write_form": "ink: ADO 的工单是 Work Items，走 issue_write_form 已登记的形态；Work Items 接线见 issue #92"
+  },
+  "name": "Azure DevOps",
+  "dialect": "azuredevops",
+  "host": "dev.azure.com",
+  "pr_web_path": "pullrequests",
+  "api_base": "https://dev.azure.com/your-org",
+  "api_auth": "basic_pat",
+  "webhook_path": "/webhook/azuredevops",
+  "webhook_verify": "basic_auth",
+  "webhook_dialect": "azure_devops",
+  "webhook_create_form": "azure_devops_service_hooks",
+  "clone_auth": "basic_password",
+  "clone_url_template": "{scheme}://{host}{api_path}/{owner}/_git/{repo}",
+  "branch_create_form": "form",
+  "issue_write_form": "repo_path",
+  "issue_search": false,
+  "git_tree_family": "v5",
+  "workflows_write": false,
+  "create_repo_options": true,
+  "token_storage_field": "",
+  "webhook_token_field": "",
+  "bot_username": "",
+  "brand_color": "#0078D4",
+  "pat_create_url": "https://dev.azure.com/your-org/_usersSettings/tokens",
+  "webhook_action_map": {
+    "git.push": "push",
+    "git.pullrequest.created": "pull_request_opened",
+    "git.pullrequest.merged": "pull_request_merged",
+    "git.pullrequest.updated": "pull_request_updated",
+    "ms.vss-code.git.pullrequestcomment.created": "note_hook_pr",
+    "ms.vss-code.git.pullrequestcomment.updated": "note_hook_pr",
+    "workitem.created": "issue_opened",
+    "workitem.updated": "issue_updated",
+    "workitem.deleted": "issue_closed",
+    "workitem.commented": "issue_comment"
+  },
+  "webhook_redact_keys": [
+    "password",
+    "hook_password",
+    "webhook_password",
+    "basicAuthPassword"
+  ],
+  "webhook_body_paths": [
+    "resource.message.markdown",
+    "resource.message.text",
+    "resource.comment.content",
+    "resource.fields.System.Description"
+  ],
+  "webhook_content_key_paths": [
+    "resource.comment.id",
+    "resource.pullRequest.pullRequestId"
+  ],
+  "webhook_object_family_paths": [
+    "resource.pullRequest"
+  ]
+}

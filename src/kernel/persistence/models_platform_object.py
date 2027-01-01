@@ -89,6 +89,14 @@ class RepoPlatformModel(Base):
     webhook_content_key_paths = Column("webhook_content_key_paths", Text, default="")
     webhook_redact_keys = Column("webhook_redact_keys", Text, default="")
     webhook_object_family_paths = Column("webhook_object_family_paths", Text, default="")
+    # 跨平台能力位（Gitea/ADO 批次）：验签头名/前缀、建钩子报文形态。
+    # 落列而不是只留在文件卡，是为了 importer 不整条拒绝（它按列名校验），
+    # 同时表驱动部署也能读到；旧行缺值由 card_sources._CARD_EXTENSION_FIELDS 回落文件卡。
+    webhook_sig_header = Column("webhook_sig_header", Text, default="")
+    webhook_sig_prefix = Column("webhook_sig_prefix", Text, default="")
+    webhook_create_form = Column("webhook_create_form", Text, default="")
+    owner_is_namespace = Column("owner_is_namespace", Text, default="")
+    clone_url_template = Column("clone_url_template", Text, default="")
     source = Column("source", Text, default="config")
     config_hash = Column("config_hash", Text, default="")
     enabled = Column("enabled", Integer, default=1)

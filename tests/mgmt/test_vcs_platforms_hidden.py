@@ -48,7 +48,10 @@ def test_empty_hidden_list_keeps_all(monkeypatch):
     monkeypatch.setattr(user_db, "get_meta_value", lambda k: "" )
     out = settings_routes.list_vcs_platforms_public()
     providers = [p["provider"] for p in out["platforms"]]
-    assert set(providers) == {"gitcode", "gitee", "github", "gitlab"}, \
+    # 本用例钉的是「目录=平台卡全量」这条语义（可见性唯一权威是 enabled），
+    # 所以字面集合要跟着仓内平台卡一起长：新增卡时这里同步加名字。
+    assert set(providers) == {"gitcode", "gitee", "github", "gitlab",
+                              "gitea", "azuredevops"}, \
         "隐藏名单为空 = 全部平台卡可见（可见性唯一权威）"
 
 

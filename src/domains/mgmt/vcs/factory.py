@@ -42,6 +42,10 @@ def resolve_provider(provider: str):
         from .gitlab import GitLabProvider
 
         return GitLabProvider(card)
+    if getattr(card, "dialect", "") == "azuredevops":
+        from .azuredevops import AzureDevOpsProvider
+
+        return AzureDevOpsProvider(card)
     from .base import GenericVcsProvider
 
     return GenericVcsProvider(card)

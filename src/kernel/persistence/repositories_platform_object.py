@@ -24,7 +24,13 @@ _SEED_ONCE_DEFINITION = frozenset({
     "webhook_redact_keys", "webhook_object_family_paths",
 })
 _JSON_TEXT_COLUMNS = _SEED_ONCE_DEFINITION
-DEFAULT_HIDDEN_PLATFORMS = frozenset({"gitlab"})
+# 新装平台行的默认可见性（UC-D110-18：可见性写在初始化代码，平台卡不承载）。
+# gitlab：历来默认不展示，部署方按需在管理台开启。
+# gitea / azuredevops：跨方言扩展卡。它们的 api_base 依赖「实例/组织」而不是固定 SaaS
+# （Gitea 自建实例域名各异，Azure DevOps 还多一层 org/project 路径），引导页直接放出会
+# 产生"点了就能绑、绑完全是 404"的假可用平台，所以默认关闭，由管理员在管理台确认
+# 主机与凭据形态后开启（管理台列表不受本集合影响，始终能看到全部平台行）。
+DEFAULT_HIDDEN_PLATFORMS = frozenset({"gitlab", "gitea", "azuredevops"})
 
 
 def _now() -> str:
