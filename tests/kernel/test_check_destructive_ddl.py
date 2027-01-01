@@ -33,8 +33,12 @@ class TestLineClassification:
 
 
 class TestMainVerdict:
-    def test_current_diff_passes(self, capsys):
-        rc = cdd.main(["check-destructive-ddl", cdd._detect_base()])
+    def test_current_diff_passes(self, monkeypatch, capsys):
+        # 固定成「HEAD 对自己」的空 diff：本用例守的是 main() 的判决流程
+        # （resolver → _added_lines → _commit_count → PASS），不该随当前分支上
+        # 有没有未收口的危险 DDL 而红绿抖动。
+        monkeypatch.setattr(cdd, "_diff_ref_candidates", lambda base: ["HEAD"])
+        rc = cdd.main(["check-destructive-ddl", "HEAD"])
         out = capsys.readouterr().out
         assert rc == 0
         assert "PASS" in out or "WARN" in out
@@ -107,12 +111,45 @@ class TestClassifierFalsePositives:
 class TestBaseResolution:
 
     def test_detect_base_env_override(self, monkeypatch):
+        # `_detect_base()` 返回 (base, source) 二元组，不是裸字符串 —— 之前这里
+        # 断言的是旧契约，函数改成带 source 之后用例没跟着改，于是长期红着。
         monkeypatch.setenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "dev-branch")
-        assert cdd._detect_base() == "dev-branch"
+        assert cdd._detect_base() == ("dev-branch", "pr_metadata")
         monkeypatch.delenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
         monkeypatch.setenv("GRAPE_WORK_BRANCH", "weekly-09")
-        assert cdd._detect_base() == "weekly-09"
+        assert cdd._detect_base() == ("weekly-09", "pr_metadata")
         monkeypatch.delenv("GRAPE_WORK_BRANCH")
+
+    def test_ref_exists(self):
+        assert cdd._ref_exists("HEAD") is True
+        assert cdd._ref_exists("no-such-ref-xyz-536") is False
+        assert cdd._ref_exists("") is False
+
+    def test_repo_default_branch_returns_str(self):
+        assert isinstance(cdd._repo_default_branch(), str)
+
+    def test_no_base_no_env_does_not_crash(self, monkeypatch, capsys):
+        """`check-all.sh` 的 else 分支就是这条调用：不给 base、也没有 CI 环境变量。
+
+        修之前这里直接 NameError（`_repo_default_branch` 从未定义），门禁第一步
+        就崩；现在必须正常给出判决。
+        """
+        for env in ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GRAPE_WORK_BRANCH"):
+            monkeypatch.delenv(env, raising=False)
+        monkeypatch.setattr(cdd, "_repo_default_branch", lambda: "HEAD")
+        monkeypatch.setattr(cdd, "_diff_ref_candidates", lambda base: ["HEAD"])
+        rc = cdd.main(["check-destructive-ddl"])
+        assert rc == 0
+        assert "PASS" in capsys.readouterr().out
+
+    def test_unresolvable_default_branch_fails_closed(self, monkeypatch, capsys):
+        """默认分支解析不出来时必须 FAIL（退出码 2），不能猜一个分支继续跑。"""
+        for env in ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GRAPE_WORK_BRANCH"):
+            monkeypatch.delenv(env, raising=False)
+        monkeypatch.setattr(cdd, "_repo_default_branch", lambda: "")
+        rc = cdd.main(["check-destructive-ddl"])
+        assert rc == 2
+        assert "FAIL" in capsys.readouterr().out
 
     def test_unresolvable_base_fails_closed(self, capsys):
         rc = cdd.main(["check-destructive-ddl", "no-such-base-xyz-536"])
