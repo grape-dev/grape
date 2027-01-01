@@ -24,6 +24,7 @@
   --hover-card:#fbfbfd;                  /* 卡片/仓库卡 hover */
   --hover-accent:#f0f5ff;                /* accent 按钮/加号卡 hover 浅蓝底 */
   --chip-bg:rgba(0,0,0,.05);             /* 中性小标签/分段底 */
+  --bg2:var(--chip-bg);
   --on-accent:#fff;                      /* 彩色底上的字（两主题同值） */
   --scrim:rgba(0,0,0,.28);               /* 弹窗遮罩 */
   --a-text:#0071e3;                      /* 强调「文字」色：light=填充同色，dark 提亮到 #5cb2ff */

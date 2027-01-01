@@ -9495,7 +9495,7 @@ onBeforeUnmount(function () {
   font-size: 11px;
   padding: 3px 6px;
   border-radius: 8px;
-  border: 1px solid var(--bd);
+  border: 1px solid var(--b);
   background: var(--c);
   color: var(--t2);
   cursor: pointer;

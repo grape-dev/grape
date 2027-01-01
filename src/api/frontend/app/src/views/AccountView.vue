@@ -2721,7 +2721,7 @@ onMounted(function () {
 }
 .ac__keyperm-link {
   margin-left: 6px;
-  color: var(--p);
+  color: var(--a);
   cursor: pointer;
   text-decoration: underline;
 }

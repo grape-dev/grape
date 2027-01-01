@@ -3652,9 +3652,9 @@ body .a-modal:has(.sm__modal) .sm__nameerr {
 <style scoped>
 /* 概览两卡 + 配置要求 + 同步开关 */
 .sm__card-wrap {
-  border: 1px solid var(--border);
+  border: 1px solid var(--b);
   border-radius: 12px;
-  background: var(--card);
+  background: var(--c);
   padding: 14px 16px;
 }
 .sm__reqblock {

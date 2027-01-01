@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '606',
+        'all-views.css': '607',
         'api.js': '47',
         'app.css': '33',
         'app.js': '420',
@@ -40,7 +40,7 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'tokens.css': '14',
+        'tokens.css': '15',
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '19',
         'workbench-views.css': '188',
@@ -48,10 +48,10 @@ FROZEN = {
         'worker-name.js': '2',
     },
     'admin.html': {
-        'admin-view.css': '15',
+        'admin-view.css': '16',
         'ag-ui.css': '1',
         'pwd-blocklist.js': '3',
-        'tokens.css': '14',
+        'tokens.css': '15',
     },
     'register.html': {
         'api.js': '47',
@@ -178,7 +178,8 @@ def test_register_and_forgot_agree():
 # 2026-12-31（单独打开的旧事件链接按事件所属需求兜底面包屑）：EventView 再改动，598→599，重算指纹。
 # 2026-12-31（单独打开/刷新需求详情深链默认回落需求看板）：IssuesView 改动，599→600，重算指纹。
 # 2026-12-31（单独打开事件详情页点面包屑需求默认回看板）：EventView 改动，600→601，重算指纹。
-ALL_VIEWS = ('606', 'c0e6fbadf4aaff9e')
+# 2027-01-01（issue #86 孤儿 CSS 变量）：tokens.css 补 --bg2，DashboardView/SceneMarket/ObservabilityView/AccountView/ProviderDynamicFields 改用既有令牌，606→607，重算指纹。
+ALL_VIEWS = ('607', '2d1bd4d217f38291')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
