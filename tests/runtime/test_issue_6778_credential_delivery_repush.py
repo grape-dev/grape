@@ -346,6 +346,12 @@ class TestRepushRoute:
         from src.domains.runtime.routes import issues as issues_routes
         monkeypatch.setattr(issues_routes, "_rt_db", _FakeRepushDb(row))
         monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+        # 路由侧写权限闸门是模块级导入的 check_repo_write_access（issues.py:31），只 patch
+        # src.api.deps 的同名符号对它无效；它的判据是「用户带 id 才查 authz」，本套用例的
+        # 假用户只有 username，于是先撞 403 而走不到被测的 409/审计分支。鉴权本身由
+        # test_requires_repo_access_403 单独覆盖，这里放行写权限闸门。
+        monkeypatch.setattr(issues_routes, "check_repo_write_access",
+                            lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.public.get_gitcode_token",
                             lambda **k: token)
         events = []
@@ -365,8 +371,10 @@ class TestRepushRoute:
     def test_requires_repo_access_403(self, monkeypatch):
         from fastapi import HTTPException
         issues_routes, _ = self._setup(monkeypatch, ("gitcode:o/r", "6778"))
+        # 与路由实际调用的同一个符号（模块级导入），否则这个「无权限」用例会因为别的
+        # 原因拿到 403 而假绿。
         monkeypatch.setattr(
-            "src.api.deps.check_repo_access",
+            issues_routes, "check_repo_write_access",
             lambda *a, **k: (_ for _ in ()).throw(HTTPException(
                 status_code=403, detail={"code": 403, "message": "No permission"})))
         with pytest.raises(HTTPException) as ei:
