@@ -66,6 +66,7 @@ jobs:
         # 用例均显式注入形态。
         run: |
           python -m pytest -q tests/runtime/test_worker_auto_upgrade.py \
+                            tests/runtime/test_issue_6647_upgrade_diagnostics.py \
             tests/runtime/test_os_adapter.py \
             tests/scripts/test_issue_3602_root_engine_env.py
       - name: Runtime heartbeat grading and concurrent occupancy regression (issue #7470)

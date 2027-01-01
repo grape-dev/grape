@@ -6408,7 +6408,8 @@ async def _presence_heartbeat_loop(client, runtime_ids, interval: float,
             _metrics = None
             if busy_slots_fn is not None:
                 _metrics = {"busy_slots": int(busy_slots_fn())}
-            _resp = await client.heartbeat(runtime_ids, metrics=_metrics, upgrading=_worker_upgrading())
+            _resp = await client.heartbeat(runtime_ids, metrics=_metrics, upgrading=_worker_upgrading(),
+                                         upgrade_status=_get_upgrade_status())
             if on_heartbeat is not None:
                 on_heartbeat(_resp)
         except Exception as _e:
@@ -7667,10 +7668,15 @@ async def _perform_upgrade(
                  "-o", tmp_script, "-w", "%{http_code}"] + _curl_tls + [install_script_url],
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30
             )
-            raw_code = (r.stdout or "").strip()
-            if raw_code.isdigit():
+            raw_code = r.stdout.strip() if isinstance(getattr(r, "stdout", None), str) else ""
+            if len(raw_code) == 3 and raw_code.isdigit():
                 http_code = int(raw_code)
-            download_ok = (r.returncode == 0 and http_code is not None and 200 <= http_code < 300)
+                if raw_code == "000":
+                    download_ok = False
+                else:
+                    download_ok = (r.returncode == 0 and 200 <= http_code < 300)
+            else:
+                download_ok = (r.returncode == 0)
 
         if not download_ok:
             failure_class = _classify_upgrade_http_error(http_code, r.returncode)

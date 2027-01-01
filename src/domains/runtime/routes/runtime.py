@@ -815,6 +815,7 @@ class _HeartbeatBodyBase(BaseModel):
 
     runtime_ids: list[int] = []
     upgrading: bool | None = None
+    upgrade_status: dict | None = None
     cpu_percent: float | None = None
     memory_percent: float | None = None
     disk_percent: float | None = None

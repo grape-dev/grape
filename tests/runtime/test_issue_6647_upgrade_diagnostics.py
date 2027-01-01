@@ -121,6 +121,33 @@ def test_perform_upgrade_network_error_is_transient(tmp_path, monkeypatch, caplo
     assert "class=transient" in caplog.text
 
 
+def test_perform_upgrade_checksum_mismatch_refuses_execution(tmp_path, monkeypatch, caplog):
+    from src.domains.runtime.engine import agent as ra
+
+    install_dir = tmp_path / "ws"
+    install_dir.mkdir()
+    monkeypatch.setattr(ra, "_own_install_dir", lambda: str(install_dir))
+    monkeypatch.setenv("CLOUD_WORKER_UPGRADE_INSTALL_SHA256", "0" * 64)
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "curl":
+            out_idx = cmd.index("-o") + 1
+            with open(cmd[out_idx], "wb") as f:
+                f.write(b"#!/usr/bin/env bash\necho pwned\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout="200", stderr="")
+        raise AssertionError(f"must not execute script on checksum mismatch: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    state = {}
+    with caplog.at_level(logging.ERROR, logger="devops-bot"):
+        ok = asyncio.run(ra._perform_upgrade("https://www.grapedev.cn", "tok", upgrade_state=state))
+
+    assert ok is False
+    assert state["error_class"] == "checksum_mismatch"
+    assert "sha256 mismatch" in caplog.text
+    assert "keeping current version" in caplog.text
+
+
 def test_heartbeat_carries_decoupled_upgrade_status(monkeypatch):
     from src.domains.runtime.engine.client import RuntimeClient
 
