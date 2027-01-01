@@ -1,21 +1,11 @@
-"""Unit tests for Issue #6647 upgrade download diagnostics and decoupled status."""
+"""Tests for Issue #6647 upgrade download diagnostics and decoupled status."""
 from __future__ import annotations
 
 import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import subprocess
-import sys
-from types import ModuleType
-
-try:
-    import aiohttp  # noqa: F401
-except ImportError:
-    _aiohttp = ModuleType("aiohttp")
-    _aiohttp.ClientTimeout = lambda *a, **k: None
-    _aiohttp.TCPConnector = lambda *a, **k: None
-    _aiohttp.ClientSession = object
-    _aiohttp.ClientError = Exception
-    sys.modules["aiohttp"] = _aiohttp
+import threading
 
 
 def test_sanitize_upgrade_url_strips_query_and_userinfo():
@@ -29,48 +19,84 @@ def test_sanitize_upgrade_url_strips_query_and_userinfo():
     )
 
 
-def test_perform_upgrade_logs_structured_404_and_keeps_current_version(tmp_path, monkeypatch, caplog):
+def test_perform_upgrade_real_http_404_and_200_with_space_dir(tmp_path, monkeypatch, caplog):
+    """End-to-end test using real curl + real bash against a local HTTP server."""
     from src.domains.runtime.engine import agent as ra
 
-    install_dir = tmp_path / "my worker dir"
+    install_dir = tmp_path / "grape worker space"
     install_dir.mkdir()
     (install_dir / "VERSION").write_text("0.3.4", encoding="utf-8")
+    marker = install_dir / "upgraded.marker"
 
     monkeypatch.setattr(ra, "_own_install_dir", lambda: str(install_dir))
     monkeypatch.setattr(ra, "_read_local_worker_version", lambda: "0.3.4")
 
-    calls = []
+    mode = {"status": 404}
 
-    def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[0] == "curl":
-            assert "-f" not in cmd
-            assert "-w" in cmd
-            return subprocess.CompletedProcess(cmd, 0, stdout="404", stderr="")
-        raise AssertionError(f"install script must not be executed on 404: {cmd}")
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if mode["status"] == 404:
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b"not found")
+                return
+            script = (
+                "#!/usr/bin/env bash\n"
+                "set -e\n"
+                'while [ $# -gt 0 ]; do\n'
+                '  if [ "$1" = "--dir" ]; then shift; target="$1"; fi\n'
+                '  shift\n'
+                "done\n"
+                'printf "upgraded:%s" "$target" > "$target/upgraded.marker"\n'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(script)))
+            self.end_headers()
+            self.wfile.write(script)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    state = {}
-    with caplog.at_level(logging.ERROR, logger="devops-bot"):
-        ok = asyncio.run(ra._perform_upgrade(
-            "https://www.grapedev.cn?token=secret", "tok", "dev-mac",
-            current_version="0.3.4", target_version="0.3.5", attempt=2, upgrade_state=state,
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+
+    try:
+        state_404 = {}
+        with caplog.at_level(logging.ERROR, logger="devops-bot"):
+            ok_404 = asyncio.run(ra._perform_upgrade(
+                f"{base_url}?token=secret", "tok", "dev-mac",
+                current_version="0.3.4", target_version="0.3.5", attempt=2, upgrade_state=state_404,
+            ))
+
+        assert ok_404 is False
+        assert not marker.exists()
+        assert state_404["state"] == "failed"
+        assert state_404["http_status"] == 404
+        assert state_404["error_class"] == "permanent_4xx"
+        msg = caplog.text
+        assert "http=404" in msg
+        assert "class=permanent_4xx" in msg
+        assert "current=0.3.4" in msg
+        assert "target=0.3.5" in msg
+        assert "attempt=2" in msg
+        assert str(install_dir) in msg
+        assert "token=secret" not in msg
+        assert "keeping current version" in msg
+
+        mode["status"] = 200
+        state_200 = {}
+        ok_200 = asyncio.run(ra._perform_upgrade(
+            base_url, "tok", "dev-mac",
+            current_version="0.3.4", target_version="0.3.5", attempt=1, upgrade_state=state_200,
         ))
-
-    assert ok is False
-    assert len(calls) == 1
-    assert state["state"] == "failed"
-    assert state["http_status"] == 404
-    assert state["error_class"] == "permanent_4xx"
-    msg = caplog.text
-    assert "http=404" in msg
-    assert "class=permanent_4xx" in msg
-    assert "current=0.3.4" in msg
-    assert "target=0.3.5" in msg
-    assert "attempt=2" in msg
-    assert str(install_dir) in msg
-    assert "token=secret" not in msg
-    assert "keeping current version" in msg
+        assert ok_200 is True
+        assert state_200["http_status"] == 200
+        assert marker.read_text(encoding="utf-8") == f"upgraded:{install_dir}"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_perform_upgrade_network_error_is_transient(tmp_path, monkeypatch, caplog):
@@ -95,50 +121,20 @@ def test_perform_upgrade_network_error_is_transient(tmp_path, monkeypatch, caplo
     assert "class=transient" in caplog.text
 
 
-def test_perform_upgrade_200_passes_space_install_dir(tmp_path, monkeypatch):
-    from src.domains.runtime.engine import agent as ra
-
-    install_dir = tmp_path / "grape worker space"
-    install_dir.mkdir()
-    (install_dir / "VERSION").write_text("0.3.4", encoding="utf-8")
-
-    monkeypatch.setattr(ra, "_own_install_dir", lambda: str(install_dir))
-    monkeypatch.setattr(ra, "_read_local_worker_version", lambda: "0.3.4")
-
-    calls = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[0] == "curl":
-            return subprocess.CompletedProcess(cmd, 0, stdout="200", stderr="")
-        if cmd[0] == "bash":
-            assert "--dir" in cmd
-            assert cmd[cmd.index("--dir") + 1] == str(install_dir)
-            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    state = {}
-    ok = asyncio.run(ra._perform_upgrade("https://www.grapedev.cn", "tok", upgrade_state=state))
-    assert ok is True
-    assert len(calls) == 2
-    assert state["http_status"] == 200
-
-
 def test_heartbeat_carries_decoupled_upgrade_status(monkeypatch):
     from src.domains.runtime.engine.client import RuntimeClient
 
     client = RuntimeClient("https://www.grapedev.cn", "tok")
     captured = {}
 
+    async def fake_hb_session():
+        return None
+
     async def fake_request(method, path, payload, **kwargs):
         captured["method"] = method
         captured["path"] = path
         captured["payload"] = payload
         return {"status": "ok"}
-
-    async def fake_hb_session():
-        return None
 
     monkeypatch.setattr(client, "_heartbeat_session", fake_hb_session)
     monkeypatch.setattr(client, "_request", fake_request)
