@@ -13,7 +13,7 @@
 |---|---|---|
 | Docker Engine | 能运行 `docker compose` 的版本（仓库未声明最低版本，以 Docker 官方支持矩阵为准） | `docker version` |
 | Docker Compose | `docker compose` 子命令；compose 文件用了 `env_file` 的 `path`/`required` 长语法，旧版解析会失败 | `docker compose version` |
-| 网络 | 构建时要能访问 pip 源（镜像在本地构建，不拉官方镜像） | `pip` 源可达即可 |
+| 网络 | 构建时要能访问 pip 源（镜像在本地构建，不拉官方镜像）。内网 / 离线环境见 [离线与内网部署](./04-offline-intranet.md) | `pip` 源可达即可 |
 | 端口 | 宿主 `80` 空闲（nginx 对外唯一端口；`38080`-`38083` 只在 compose 网络内） | `ss -lntp \| grep :80` |
 
 首次构建会在本地编译镜像（含 bcrypt / cffi 等 C 扩展），`deploy/Dockerfile` 里已经装了 `gcc` / `g++`，宿主机不用装。
@@ -75,6 +75,9 @@ docker compose --env-file ../.env logs -f grape-worker-server
 | `grape-worker-server` | `src.api.grape_worker_server`（runtime 协议 / tasks / chat 执行） | `38082` |
 | `grape-insight-server` | `src.api.grape_insight_server`（可观测性 / 仪表盘） | `38083` |
 | `grape-nginx` | nginx 按路径分流 | `80` |
+| `grape-alloy` | Grafana Alloy，采集容器日志（挂 `docker.sock` 与 `/var/lib/docker/containers`） | 无对外端口 |
+
+> `grape-alloy` 不是可选项：`deploy/docker-compose.yml` 里它是常驻服务，`up -d` 会一起起来，镜像从 Docker Hub 拉（`grafana/alloy:v1.5.1`）。不需要日志采集时，把该服务从 compose 里注释掉再 `up`；离线导入镜像时**不要漏掉它**，见 [离线与内网部署](./04-offline-intranet.md)。
 
 ## 2.4 验证
 
