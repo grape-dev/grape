@@ -394,7 +394,7 @@ onBeforeUnmount(() => {
   margin-left: auto;
 }
 .rp-stale {
-  color: var(--o);
+  color: var(--y);
   font-size: 11px;
 }
 .rp-failed {
@@ -477,7 +477,7 @@ onBeforeUnmount(() => {
   color: var(--r);
 }
 .rp-orange {
-  color: var(--o);
+  color: var(--y);
 }
 .rp-green {
   color: var(--g);

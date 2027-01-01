@@ -27,5 +27,5 @@ const props = defineProps(['groups', 'model'])
 </script>
 
 <style scoped>
-.gw-hint{display:block;margin-top:4px;color:var(--gw-text-3);font-size:12px;line-height:1.4}
+.gw-hint{display:block;margin-top:4px;color:var(--gw-faint);font-size:12px;line-height:1.4}
 </style>

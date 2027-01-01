@@ -154,7 +154,7 @@
                     '/' + (opsWorkers.total === null ? '—' : opsWorkers.total),
                 })
               }}</span>
-              <span v-if="opsStale" class="ts t3" style="margin-left: 8px; color: var(--o)">
+              <span v-if="opsStale" class="ts t3" style="margin-left: 8px; color: var(--y)">
                 {{ opsFailedAt ? t('obs_stale_since', { time: opsFailedAt }) : t('obs_partial') }}
               </span>
             </div>
@@ -7694,7 +7694,7 @@ onBeforeUnmount(function () {
   font-size: 12px;
 }
 .obv-stale {
-  color: var(--o);
+  color: var(--y);
 }
 @media (max-width: 1440px) {
   .obv-kpigrid {
