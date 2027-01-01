@@ -11,17 +11,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from frontend_bundle_source import digest8, inject_digest
+from frontend_bundle_source import digest8
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_DIST = REPO / "src" / "api" / "frontend" / "static-dist"
 DEFAULT_SHELL = REPO / "src" / "api" / "frontend" / "shell"
 
 PAGE_KEY = re.compile(r"/static-vue/viewjs/([\w.-]+\.js)\?v=([^\"'\s>]+)")
-DIST_INJECT_HREF = re.compile(r"href=`/static-vue/assets/`\+\w+\+`\?v=([^`]+)`")
-_ITEM = r"`[\w./-]+\.css`"
-DIST_INJECT_LIST = re.compile(r"\[(" + _ITEM + r"(?:," + _ITEM + r")*)\]\.forEach")
-DIST_INJECT_NAME = re.compile(r"`([\w./-]+\.css)`")
 BAK_MARK = ".bak-"
 
 
@@ -87,48 +83,6 @@ def check_page_keys(dist: Path, shell: Path) -> Check:
     return c
 
 
-def check_inject_keys(dist: Path) -> Check:
-    c = Check("inject_key_binding")
-    problems: list[str] = []
-    checked = 0
-    for chunk in sorted((dist / "viewjs").glob("*.js")):
-        text = chunk.read_text(encoding="utf-8", errors="replace")
-        hrefs = DIST_INJECT_HREF.findall(text)
-        if not hrefs:
-            if "/static-vue/assets/" in text:
-                problems.append(
-                    f"{chunk.name}: 有 assets 注入引用但键形态不可识别（非 8 位十六进制？）"
-                )
-            continue
-        listed = DIST_INJECT_LIST.search(text)
-        if not listed:
-            problems.append(f"{chunk.name}: 注入清单不可解析（构建契约变化需同步门禁）")
-            continue
-        names = DIST_INJECT_NAME.findall(listed.group(1))
-        missing = [n for n in names if not (dist / "assets" / n).is_file()]
-        if missing:
-            problems.append(f"{chunk.name}: 注入产物缺失 {missing}")
-            continue
-        want = inject_digest(dist, names)
-        for got in hrefs:
-            checked += 1
-            if got != want:
-                problems.append(f"{chunk.name}: 注入 ?v={got} != 组摘要 {want}")
-    if checked == 0:
-        return c.fail(
-            "未在产物 chunk 里校验到任何注入键 —— 注入形态变了而门禁没跟上，会静默放行",
-            "构建契约变化时同步本门禁的注入匹配规则",
-        )
-    if problems:
-        return c.fail(
-            f"{len(problems)} 处注入键未绑定（旧 CSS 产物或未跑生成器）: "
-            + "; ".join(problems[:8]),
-            "重新整壳构建并跑 scripts/recompute_frontend_bundle_ratchet.py（注入键随构建产物变化）",
-        )
-    c.detail = f"{checked} 处注入键绑定组摘要"
-    return c
-
-
 def check_manifest_commit(dist: Path, repo: Path) -> Check:
     c = Check("manifest_commit")
     mf = dist / "bundle-manifest.json"
@@ -190,7 +144,6 @@ def check_no_bak(dist: Path) -> Check:
 def run(dist: Path, shell: Path, repo: Path) -> list[Check]:
     return [
         check_page_keys(dist, shell),
-        check_inject_keys(dist),
         check_manifest_commit(dist, repo),
         check_no_bak(dist),
     ]

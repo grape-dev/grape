@@ -14,18 +14,12 @@ TEST_FILE = REPO / "tests" / "api" / "test_frontend_bundle_source_ratchet.py"
 SHELL = REPO / "src" / "api" / "frontend" / "shell"
 DIST = REPO / "src" / "api" / "frontend" / "static-dist"
 VIEWJS = DIST / "viewjs"
-ASSETS = DIST / "assets"
 MANIFEST = DIST / "bundle-manifest.json"
 
 SOURCE_ROOTS = (
     "src/api/frontend/app/src",
     "src/api/frontend/shell",
 )
-
-LOOSE_INJECT_KEY = re.compile(
-    r"(link\.href\s*=\s*'/static-vue/assets/'\s*\+\s*f\s*\+\s*'\?v=)[0-9a-fA-F]{1,32}(?=['\"])")
-INJECT_LIST = re.compile(r"\[\s*((?:'[\w./-]+\.css'\s*,?\s*)+)\]")
-CSS_NAME = re.compile(r"'([\w./-]+\.css)'")
 
 
 def _load_ratchet():
@@ -55,19 +49,6 @@ def _write_page_keys(targets: dict) -> dict:
     for page, text in texts.items():
         if text != page.read_text(encoding="utf-8"):
             _write_lf(page, text)
-    return written
-
-
-def _write_inject_keys(entries: dict, inject_keys: dict) -> dict:
-    written = {}
-    for bundle, entry in entries.items():
-        if bundle not in inject_keys:
-            continue
-        text = entry.read_text(encoding="utf-8")
-        new = LOOSE_INJECT_KEY.sub(lambda m: m.group(1) + inject_keys[bundle], text, count=1)
-        if new != text:
-            _write_lf(entry, new)
-        written[bundle] = inject_keys[bundle]
     return written
 
 
@@ -148,21 +129,13 @@ def main(argv=None) -> int:
     actual = shared.bundles()
     frozen = _load_ratchet().FROZEN
 
-    page_targets, inject_keys = {}, {}
+    page_targets = {}
     missing = [b for b in entries if not (VIEWJS / b).is_file()]
     if missing:
         print(f"产物缺 chunk: {sorted(missing)}（构建过期，先 npm run build）")
         return 2
-    for bundle, entry in entries.items():
+    for bundle in entries:
         page_targets[bundle] = shared.digest8(VIEWJS / bundle)
-        block = INJECT_LIST.search(entry.read_text(encoding="utf-8"))
-        if block:
-            names = CSS_NAME.findall(block.group(1))
-            missing_css = [n for n in names if not (ASSETS / n).is_file()]
-            if missing_css:
-                print(f"注入产物缺失: {missing_css}（构建不完整，先 npm run build）")
-                return 2
-            inject_keys[bundle] = shared.inject_digest(DIST, names)
 
     changed = [b for b, row in actual.items()
                if b in frozen and (row.src_sha != frozen[b][2] or row.srcs != frozen[b][3])]
@@ -184,9 +157,7 @@ def main(argv=None) -> int:
         return 1
 
     written_pages = _write_page_keys(page_targets)
-    written_inject = _write_inject_keys(entries, inject_keys)
     print(f"页面键已按产物摘要写入 {len(written_pages)} 个 chunk")
-    print(f"注入键已按注入 CSS 组摘要写入 {len(written_inject)} 个 chunk")
 
     actual = shared.bundles()
     _rewrite_tables(actual)
