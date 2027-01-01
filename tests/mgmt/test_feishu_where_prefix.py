@@ -7,6 +7,11 @@ from unittest.mock import AsyncMock, patch
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
+# 飞书 IM 属可选 extra（`pip install 'grape[im]'`），requirements-local.txt 按设计不含它。
+# 缺包时下面这行模块级导入会在收集期抛 ModuleNotFoundError，把整轮 pytest 标记为
+# Interrupted，连带 tests/mgmt + tests/api 的一万多条用例一条都不执行。
+pytest.importorskip("lark_oapi", reason="飞书 IM 属可选 extra（grape[im]），未安装时跳过")
+
 from src.domains.runtime.im.feishu_async import BotContext
 from src.kernel.session_manager import (
     db, db_lock,

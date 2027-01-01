@@ -5,6 +5,14 @@ import asyncio
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
+import pytest
+
+# 飞书 IM 依赖属可选 extra（`pip install 'grape[im]'`），而 requirements-local.txt
+# 按设计「不含 OBS/MySQL/飞书」。缺包时模块级 `from ... import feishu_async` 会在
+# **收集期**抛 ModuleNotFoundError，pytest 把整轮标记为 Interrupted——一个缺包会让
+# tests/mgmt + tests/api 的一万多条用例一条都不执行。这里先跳过，避免波及无辜。
+pytest.importorskip("lark_oapi", reason="飞书 IM 属可选 extra（grape[im]），未安装时跳过")
+
 from src.api.db_setup import init_database
 from src.domains.runtime.im import bot_lease as bl
 from src.domains.runtime.im import feishu_async as fa
