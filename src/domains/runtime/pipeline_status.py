@@ -862,3 +862,351 @@ def attach_observability(target, repo_keys, events, issue_state="", stage="",
                                                REVIEW_STATUS_UNKNOWN):
                 holder["review_status"] = REVIEW_STATUS_BLOCKED
     return target
+
+
+_SUMMARY_PROGRESS_LIMIT = _RESULT_SUMMARY_LIMIT
+_SUMMARY_FIELD_GROUPS = ("events", "segments")
+_EVENT_VIEW_FIELDS = frozenset({
+    "seq", "issue_id", "event_type", "agent_type", "title", "actor", "summary",
+    "status", "created_at", "runtime", "skill", "completed_at", "started_at",
+    "result", "exit_code", "duration", "failed_node", "failure_info",
+    "finish_reason", "terminal", "stalled", "cascade", "result_kind",
+    "is_agent_conclusion", "seq_source", "task_status", "status_source",
+    "status_updated_at", "status_conflict", "files", "guard_impact",
+    "payload_omitted", "output", "logs", "output_truncated", "logs_truncated",
+    "is_trace", "trace_kind", "receipt_kind", "origin_event_seq", "trace_marks",
+    "retry_count", "conclusion",
+})
+_SEGMENT_VIEW_FIELDS = frozenset({
+    "seq", "agent", "event_type", "status", "created_at", "completed_at",
+    "runtime", "skill", "output", "logs", "finish_reason", "terminal",
+    "stalled", "cascade", "result_kind", "is_agent_conclusion", "seq_source",
+    "failed_node", "summary", "conclusion", "failure_info", "task_ref",
+    "result_ref",
+})
+_OUTPUT_VIEW_FIELDS = frozenset({
+    "conclusion", "next_step", "actions", "artifacts", "issue_summary",
+    "task_ref", "result_ref", "failure_info", "progress", "finish_reason",
+    "terminal", "stalled", "test_evidence",
+})
+_FAILURE_INFO_VIEW_FIELDS = frozenset({
+    "error_code", "error_type", "phase", "phase_label", "message", "runtime",
+    "agent", "error_kind", "error_source", "upstream_error_type", "cause",
+    "progress", "finish_reason", "stalled", "failure_category",
+    "failure_layer", "request_id", "failed_at", "recovery", "reason",
+    "termination_signal", "termination_source", "gateway_name", "session_id",
+    "resume_outcome", "root_cause", "disconnect_reason", "recoverable",
+    "repo_state_fault", "module", "port", "first_frame", "error_class",
+    "retryable", "suggested_action", "action_label", "exit_code", "sandbox_id",
+    "upstream_message", "task_complete_calls", "last_agent_message",
+    "manual_redispatch_required", "compensation_attempted",
+    "compensation_exhausted", "suggested_command", "worker_context",
+    "worktree_archive", "started_at", "completed_at", "elapsed_sec",
+    "timeout_sec",
+})
+_TASK_REF_VIEW_FIELDS = frozenset({
+    "task_id", "task_status", "query_path", "finish_reason", "terminal",
+    "stalled",
+})
+_RESULT_REF_VIEW_FIELDS = frozenset({
+    "status", "summary", "finish_reason", "terminal", "stalled",
+})
+_CASCADE_VIEW_FIELDS = frozenset({
+    "system_cascade", "report_missing", "cascade_reason",
+    "cascade_triggered_by", "cascade_task_status", "cascade_prev_event_status",
+    "cascade_label", "result_kind", "is_agent_conclusion",
+})
+
+
+class IssueViewFieldError(ValueError):
+    def __init__(self, invalid, allowed):
+        self.invalid = list(invalid)
+        self.allowed = sorted(allowed)
+        super().__init__(
+            "invalid fields: " + ", ".join(self.invalid)
+            + " (use events.<field> or segments.<field>; e.g. "
+              "events.seq,events.status,segments.output.conclusion)")
+
+
+def _selector_valid(group, path):
+    allowed = _EVENT_VIEW_FIELDS if group == "events" else _SEGMENT_VIEW_FIELDS
+    parts = path.split(".")
+    root = parts[0]
+    if root not in allowed:
+        return False
+    if len(parts) == 1:
+        return True
+    rest = parts[1:]
+    if root == "failure_info":
+        return len(rest) == 1 and rest[0] in _FAILURE_INFO_VIEW_FIELDS
+    if root == "output":
+        if rest[0] not in _OUTPUT_VIEW_FIELDS:
+            return False
+        if len(rest) == 1:
+            return True
+        sub = rest[0]
+        if len(rest) != 2:
+            return False
+        if sub == "failure_info":
+            return rest[1] in _FAILURE_INFO_VIEW_FIELDS
+        if sub == "task_ref":
+            return rest[1] in _TASK_REF_VIEW_FIELDS
+        if sub == "result_ref":
+            return rest[1] in _RESULT_REF_VIEW_FIELDS
+        return False
+    if root == "cascade":
+        return len(rest) == 1 and rest[0] in _CASCADE_VIEW_FIELDS
+    if root == "trace_marks":
+        return len(rest) == 1
+    return False
+
+
+def parse_issue_view_fields(raw_fields):
+    text = str(raw_fields or "").strip()
+    if not text:
+        return None
+    groups = {}
+    invalid = []
+    for token in text.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if token in _SUMMARY_FIELD_GROUPS:
+            groups[token] = ["*"]
+            continue
+        if "." not in token:
+            invalid.append(token)
+            continue
+        group, path = token.split(".", 1)
+        if group not in _SUMMARY_FIELD_GROUPS or not path or not _selector_valid(group, path):
+            invalid.append(token)
+            continue
+        if "*" not in groups.get(group, []):
+            groups.setdefault(group, []).append(path)
+    if invalid:
+        allowed = [f"events.{f}" for f in _EVENT_VIEW_FIELDS]
+        allowed += [f"segments.{f}" for f in _SEGMENT_VIEW_FIELDS]
+        raise IssueViewFieldError(invalid, allowed)
+    return groups or None
+
+
+def _clone_value(value):
+    if isinstance(value, dict):
+        return {k: _clone_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_value(v) for v in value]
+    return value
+
+
+def _project_by_paths(source, paths):
+    if not isinstance(source, dict):
+        return source
+    out = {}
+    for path in paths:
+        if path == "*":
+            return _clone_value(source)
+        parts = path.split(".")
+        current = source
+        found = True
+        for part in parts:
+            if not isinstance(current, dict) or part not in current:
+                found = False
+                break
+            current = current[part]
+        if not found:
+            continue
+        target = out
+        for part in parts[:-1]:
+            target = target.setdefault(part, {})
+        target[parts[-1]] = _clone_value(current)
+    return out
+
+
+def _clip_progress_value(value):
+    if isinstance(value, str):
+        if len(value) <= _SUMMARY_PROGRESS_LIMIT:
+            return value
+        return value[:_SUMMARY_PROGRESS_LIMIT] + "..."
+    if isinstance(value, dict):
+        return {k: _clip_progress_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clip_progress_value(v) for v in value]
+    return value
+
+
+def _trim_progress_tree(value):
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key == "progress":
+                out[key] = _clip_progress_value(item)
+            else:
+                out[key] = _trim_progress_tree(item)
+        return out
+    if isinstance(value, list):
+        return [_trim_progress_tree(item) for item in value]
+    return value
+
+
+def _event_conclusion(event):
+    value = event.get("conclusion")
+    if isinstance(value, str) and value.strip():
+        return extract_result_summary(value)
+    output = event.get("output")
+    if isinstance(output, dict):
+        for key in ("conclusion", "issue_summary"):
+            value = output.get(key)
+            if isinstance(value, str) and value.strip():
+                return extract_result_summary(value)
+    result = event.get("result")
+    if result:
+        conclusion = extract_result_summary(str(result))
+        if conclusion:
+            return conclusion
+    summary = event.get("summary") or event.get("title") or ""
+    if isinstance(summary, str) and summary.strip():
+        return extract_result_summary(summary)
+    return ""
+
+
+def _summary_event(event):
+    if not isinstance(event, dict):
+        return event
+    out = {
+        "seq": event.get("seq"),
+        "event_type": event.get("event_type"),
+        "status": event.get("status"),
+        "conclusion": _event_conclusion(event),
+    }
+    failure_info = event.get("failure_info")
+    if isinstance(failure_info, dict) and failure_info.get("error_code") not in (None, ""):
+        out["failure_info"] = {"error_code": failure_info.get("error_code")}
+    return out
+
+
+def _project_event(event, summary, paths):
+    if not isinstance(event, dict):
+        return event
+    if not summary and paths is None:
+        return event
+    base = _summary_event(event) if summary else _clone_value(event)
+    if paths is None or "*" in paths:
+        return base
+    return _project_by_paths(base, paths)
+
+
+def _segment_conclusion(segment):
+    output = segment.get("output")
+    if isinstance(output, dict):
+        for key in ("conclusion", "issue_summary"):
+            value = output.get(key)
+            if isinstance(value, str) and value.strip():
+                return extract_result_summary(value)
+    for key in ("summary", "conclusion"):
+        value = segment.get(key)
+        if isinstance(value, str) and value.strip():
+            return extract_result_summary(value)
+    return ""
+
+
+def _summary_segment(segment):
+    if not isinstance(segment, dict):
+        return segment
+    out = {}
+    for key in ("seq", "agent", "event_type", "status", "seq_source",
+                "finish_reason", "terminal", "stalled"):
+        if key in segment:
+            out[key] = segment[key]
+    output = segment.get("output") if isinstance(segment.get("output"), dict) else {}
+    conclusion = _segment_conclusion(segment)
+    summary_text = ""
+    raw_summary = output.get("issue_summary")
+    if isinstance(raw_summary, str) and raw_summary.strip():
+        summary_text = extract_result_summary(raw_summary)
+    projected_output = {"conclusion": conclusion}
+    if summary_text and summary_text != conclusion:
+        projected_output["issue_summary"] = summary_text
+    task_ref = output.get("task_ref")
+    if isinstance(task_ref, dict):
+        projected_output["task_ref"] = _clone_value(task_ref)
+    result_ref = output.get("result_ref")
+    if isinstance(result_ref, dict):
+        projected_output["result_ref"] = _clone_value(result_ref)
+    failure_info = output.get("failure_info")
+    if isinstance(failure_info, dict) and failure_info.get("error_code") not in (None, ""):
+        projected_output["failure_info"] = {"error_code": failure_info.get("error_code")}
+    out["output"] = projected_output
+    return out
+
+
+def _project_segment(segment, summary, paths):
+    if not isinstance(segment, dict):
+        return segment
+    if not summary and paths is None:
+        return segment
+    base = _summary_segment(segment) if summary else _clone_value(segment)
+    if paths is None or "*" in paths:
+        return base
+    return _project_by_paths(base, paths)
+
+
+def _project_pipeline(pipeline, summary, event_paths, segment_paths):
+    if not isinstance(pipeline, dict):
+        return pipeline
+    out = dict(pipeline)
+    segments = out.get("segments")
+    if isinstance(segments, list) and (summary or segment_paths is not None):
+        out["segments"] = [_project_segment(seg, summary, segment_paths) for seg in segments]
+    if isinstance(out.get("events"), list) and (summary or event_paths is not None):
+        out["events"] = [_project_event(ev, summary, event_paths) for ev in out["events"]]
+    if isinstance(out.get("latest_event"), dict) and (summary or event_paths is not None):
+        out["latest_event"] = _project_event(out["latest_event"], summary, event_paths)
+    if summary and isinstance(out.get("observability"), dict):
+        out["observability"] = _trim_progress_tree(out["observability"])
+    return out
+
+
+def project_issue_view(payload, summary=False, fields=None):
+    if not isinstance(payload, dict):
+        return payload
+    event_paths = fields.get("events") if isinstance(fields, dict) else None
+    segment_paths = fields.get("segments") if isinstance(fields, dict) else None
+    active_events = bool(summary) or event_paths is not None
+    active_segments = bool(summary) or segment_paths is not None
+    if not active_events and not active_segments:
+        return payload
+    out = dict(payload)
+    if isinstance(out.get("pipeline"), dict):
+        out["pipeline"] = _project_pipeline(
+            out["pipeline"], summary, event_paths, segment_paths)
+    if isinstance(out.get("segments"), list) and active_segments:
+        out = _project_pipeline(out, summary, event_paths, segment_paths)
+    if isinstance(out.get("events"), list) and active_events:
+        projected_events = [_project_event(ev, summary, event_paths) for ev in out["events"]]
+        out["events"] = projected_events
+    else:
+        projected_events = out.get("events") if isinstance(out.get("events"), list) else []
+    if isinstance(out.get("latest_event"), dict) and active_events:
+        out["latest_event"] = _project_event(out["latest_event"], summary, event_paths)
+    if isinstance(out.get("nodes"), list) and active_events:
+        by_seq = {}
+        for ev in projected_events:
+            if isinstance(ev, dict) and ev.get("seq") is not None:
+                by_seq[ev.get("seq")] = ev
+        projected_nodes = []
+        for node in out["nodes"]:
+            if not isinstance(node, dict):
+                projected_nodes.append(node)
+                continue
+            node_copy = dict(node)
+            latest = node_copy.get("latest_event")
+            if isinstance(latest, dict):
+                seq = latest.get("seq")
+                node_copy["latest_event"] = (
+                    by_seq.get(seq) if seq in by_seq
+                    else _project_event(latest, summary, event_paths))
+            projected_nodes.append(node_copy)
+        out["nodes"] = projected_nodes
+    if summary and isinstance(out.get("observability"), dict):
+        out["observability"] = _trim_progress_tree(out["observability"])
+    return out

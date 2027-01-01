@@ -356,3 +356,29 @@ def test_qa_prompt_tells_consumer_to_run_pytest_in_delivery_tree():
     prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
     assert "`GRAPE_DELIVERY_TREE` is non-empty" in prompt
     assert "run `pytest` inside that directory" in prompt
+
+
+def test_vcs_client_get_tree_and_get_blob_bytes_contract(monkeypatch):
+    """Real VcsApiClient must expose both tree dict and blob bytes methods."""
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+
+    client = VcsApiClient("gitcode", "tok", "owner", "repo")
+    calls = []
+    monkeypatch.setattr(client, "_dialect_is_gitlab", lambda: False)
+
+    def _fake_card_request(method, path):
+        calls.append((method, path))
+        if "/git/trees/" in path:
+            return {"sha": "abc", "tree": [{"path": "a.txt", "type": "blob"}]}
+        if "/git/blobs/" in path:
+            return {"content": "aGVsbG8=", "encoding": "base64"}
+        return {}
+
+    monkeypatch.setattr(client, "_card_request", _fake_card_request)
+    tree = client.get_tree("abc", recursive=True, page=2, per_page=100)
+    assert isinstance(tree, dict) and "tree" in tree
+    assert hasattr(client, "get_blob_bytes")
+    assert client.get_blob_bytes("blob1") == b"hello"
+    assert any("/git/trees/abc?recursive=1&page=2&per_page=100" in path
+               for _m, path in calls)
+    assert any("/git/blobs/blob1" in path for _m, path in calls)

@@ -28,6 +28,7 @@ from src.domains.mgmt.autopilot_state import (
     AUTOPILOT_STATE_BLOCKED_EMPTY_INSTRUCTION as _MGMT_STATE_BLOCKED_EMPTY_INSTRUCTION,
     AUTOPILOT_STATE_BLOCKED_PAYLOAD as _MGMT_STATE_BLOCKED_PAYLOAD,
     AUTOPILOT_STATE_BLOCKED_PAYLOAD_REPEAT as _MGMT_STATE_BLOCKED_PAYLOAD_REPEAT,
+    payload_reason_with_kinds as _payload_reason_with_kinds,
 )
 
 from src.domains.runtime.engine import payload_guard as _payload_guard
@@ -469,7 +470,31 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
     repository = from_repo_key(repo_key) or repo_key
     repository = _sanitize_autopilot_repository(repository, repo_key)
 
-    engine_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0)
+    from src.domains.runtime.engine.repo_dispatch_policy import repo_is_private
+    _autopilot_uid = task.get("created_by") or 0
+    _autopilot_private = bool(repo_key and repo_is_private(repo_key))
+    _autopilot_scene = ""
+    _priv_blocked_reason = ""
+    if _autopilot_private:
+        from src.domains.runtime.engine.repo_dispatch_policy import (
+            private_repo_loop_scene,
+        )
+        _autopilot_scene, _autopilot_scene_uid, _autopilot_scene_err = (
+            private_repo_loop_scene(repo_key))
+        if not _autopilot_uid:
+            _autopilot_uid = _autopilot_scene_uid or 0
+        if _autopilot_scene_err:
+            _priv_blocked_reason = (
+                f"私有仓库 {repo_key} Loop 场景解析失败"
+                f"（reason_code={_autopilot_scene_err}），"
+                f"仅允许 Loop 绑定的专属 workagent 执行")
+            log.warning(f"Autopilot exec {exec_id}: {_priv_blocked_reason}")
+            engine_id = None
+        else:
+            engine_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0,
+                                    scene_id=_autopilot_scene, user_id=_autopilot_uid)
+    else:
+        engine_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0)
     if engine_id is None:
         try:
             _raw_ids = task.get("engine_runtime_ids") or ""
@@ -479,9 +504,17 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
                     _engines_by_ids, _health_ok, _norm_repo, load_engine_selection,
                     _filter_by_tmp_headroom,
                 )
+                from src.domains.runtime.engine.repo_dispatch_policy import (
+                    REASON_PRIVATE_REPO_UNBOUND,
+                    private_repo_guard,
+                )
                 _members = _engines_by_ids(
                     [int(x) for x in _ids if str(x).strip().isdigit()],
                     _norm_repo(repo_key), load_engine_selection())
+                _is_private = _autopilot_private
+                _members, _priv_reason, _priv_dropped = private_repo_guard(
+                    _members, repo_key, user_id=_autopilot_uid, enforce_loop=True,
+                    scene_id=_autopilot_scene, agent_type=agent_type)
                 _healthy = _filter_by_tmp_headroom(
                     [m for m in _members if _health_ok(m)])
                 if _healthy:
@@ -489,8 +522,26 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
                     engine_id = _random.choice(_healthy)["runtime_id"]
                     log.info(f"Autopilot exec {exec_id}: picked random task engine "
                              f"id={engine_id} from {len(_healthy)} healthy")
+                elif _is_private:
+                    _priv_blocked_reason = (
+                        f"私有仓库 {repo_key} 禁止派发到公共 worker"
+                        f"（reason_code={_priv_reason or REASON_PRIVATE_REPO_UNBOUND}，"
+                        f"dropped={_priv_dropped}），仅允许 Loop 绑定的专属 workagent 执行")
         except Exception as _se:
             log.warning(f"Autopilot exec {exec_id}: task engine pick failed: {_se}")
+    if engine_id is None and not _priv_blocked_reason:
+        try:
+            from src.domains.runtime.engine.repo_dispatch_policy import (
+                REASON_PRIVATE_REPO_UNBOUND,
+                repo_is_private,
+            )
+            if repo_key and repo_is_private(repo_key):
+                _priv_blocked_reason = (
+                    f"私有仓库 {repo_key} 未绑定可用的 Loop 专属 workagent，禁止降级公共 worker"
+                    f"（reason_code={REASON_PRIVATE_REPO_UNBOUND}），"
+                    f"仅允许 Loop 绑定的专属 workagent 执行")
+        except Exception as _priv_chk_e:
+            log.warning(f"Autopilot exec {exec_id}: private repo guard check failed: {_priv_chk_e}")
     if engine_id is None:
         _probe = _probe_task_binding(task, repo_key)
         _code, _msg = _binding_failure_code(_probe)
@@ -512,6 +563,20 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
         _kind = EXEC_MODE_DIRECT if (not is_plugin_mode() or get_execution_mode() == EXEC_MODE_DIRECT) else "broadcast"
     _is_broadcast = (_kind == "broadcast")
     _is_direct = (_kind == EXEC_MODE_DIRECT)
+    if _is_direct and _autopilot_private:
+        from src.domains.runtime.engine.repo_dispatch_policy import (
+            private_repo_direct_block_reason,
+        )
+        _priv_direct_reason = private_repo_direct_block_reason(
+            repo_key, scene_id=_autopilot_scene, agent_type=agent_type,
+            user_id=_autopilot_uid, engine_id=engine_id)
+        _priv_direct_msg = (
+            f"私有仓库 {repo_key} 禁止降级本机直跑"
+            f"（reason_code={_priv_direct_reason}），仅允许 Loop 绑定的专属 workagent 执行")
+        log.warning(f"Autopilot exec {exec_id}: {_priv_direct_msg}")
+        _update_execution_result(exec_id, "failed", error=_priv_direct_msg,
+                                 error_code="PRIVATE_REPO_NO_DEDICATED_ENGINE")
+        return
 
     ws = get_agent_workdir(repo_key, agent_type, "")
     os.makedirs(ws, exist_ok=True)
@@ -817,6 +882,32 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
     _pool_engine_ids = ""
     _pool_engine_source = ""
     _pool_explicit = 0
+    _loop_scene = ""
+    _loop_scene_uid = 0
+    _loop_scene_err = ""
+    if repo_key:
+        try:
+            from src.domains.runtime.engine.repo_dispatch_policy import (
+                REASON_PRIVATE_REPO_UNAVAILABLE,
+                private_repo_loop_scene,
+                repo_is_private,
+            )
+            if repo_is_private(repo_key):
+                _loop_scene, _loop_scene_uid, _loop_scene_err = (
+                    private_repo_loop_scene(repo_key))
+        except Exception as _loop_scene_e:
+            log.warning(f"Autopilot exec {exec_id}: repo scene resolve failed: "
+                        f"{_loop_scene_e}")
+            _loop_scene_err = REASON_PRIVATE_REPO_UNAVAILABLE
+    if _loop_scene_err:
+        _loop_msg = (
+            f"私有仓库 {repo_key} Loop 场景解析失败"
+            f"（reason_code={_loop_scene_err}），"
+            f"仅允许 Loop 绑定的专属 workagent 执行")
+        log.warning(f"Autopilot exec {exec_id}: {_loop_msg}")
+        _update_execution_result(exec_id, "failed", error=_loop_msg,
+                                 error_code="PRIVATE_REPO_NO_DEDICATED_ENGINE")
+        return
     if engine_id == 0:
         _probe = _probe_task_binding(task, repo_key)
         if _probe.get("mode") and _probe.get("error"):
@@ -827,7 +918,32 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
             return
         if _probe.get("mode"):
             if _probe.get("healthy"):
-                _pool_engine_ids = json.dumps([m["runtime_id"] for m in _probe["healthy"]])
+                from src.domains.runtime.engine.repo_dispatch_policy import (
+                    REASON_PRIVATE_REPO_UNBOUND,
+                    private_repo_guard,
+                )
+                _healthy_members = list(_probe["healthy"])
+                _priv_reason = ""
+                _priv_dropped = []
+                try:
+                    _healthy_members, _priv_reason, _priv_dropped = private_repo_guard(
+                        _healthy_members, repo_key,
+                        user_id=task.get("created_by") or _loop_scene_uid or 0,
+                        enforce_loop=True, scene_id=_loop_scene, agent_type=agent_type)
+                except Exception as _priv_e:
+                    log.warning(f"Autopilot exec {exec_id}: private repo pool filter failed: {_priv_e}")
+                    _healthy_members = []
+                    _priv_reason = REASON_PRIVATE_REPO_UNBOUND
+                if not _healthy_members:
+                    _reason = _priv_reason or REASON_PRIVATE_REPO_UNBOUND
+                    _msg = (f"私有仓库 {repo_key} 禁止派发到公共 worker"
+                            f"（reason_code={_reason}，dropped={_priv_dropped}），"
+                            f"仅允许 Loop 绑定的专属 workagent 执行")
+                    log.warning(f"Autopilot exec {exec_id}: {_msg}")
+                    _update_execution_result(exec_id, "failed", error=_msg,
+                                             error_code="PRIVATE_REPO_NO_DEDICATED_ENGINE")
+                    return
+                _pool_engine_ids = json.dumps([m["runtime_id"] for m in _healthy_members])
                 _pool_engine_source = _PS_DIRECTED
                 _pool_explicit = 1
                 log.info(f"Autopilot exec {exec_id}: task 级限定（{_probe['mode']} 模式）"
@@ -836,6 +952,31 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
                 _code, _msg = _binding_failure_code(_probe)
                 _update_execution_result(exec_id, "failed", error=_msg, error_code=_code)
                 return
+        else:
+            from src.domains.runtime.engine.repo_dispatch_policy import (
+                REASON_PRIVATE_REPO_UNBOUND,
+                repo_is_private,
+            )
+            if repo_key and repo_is_private(repo_key):
+                from src.domains.runtime.engine.engine_select import (
+                    private_repo_scene_pool_ids)
+                _loop_ids, _loop_reason, _loop_dropped = private_repo_scene_pool_ids(
+                    _loop_scene, agent_type, repo_key,
+                    user_id=task.get("created_by") or _loop_scene_uid or 0)
+                if not _loop_ids:
+                    _reason = _loop_reason or REASON_PRIVATE_REPO_UNBOUND
+                    _msg = (f"私有仓库 {repo_key} 未绑定可用的 Loop 专属 workagent，"
+                            f"禁止降级公共 worker（reason_code={_reason}，"
+                            f"dropped={_loop_dropped}），仅允许 Loop 绑定的专属 workagent 执行")
+                    log.warning(f"Autopilot exec {exec_id}: {_msg}")
+                    _update_execution_result(exec_id, "failed", error=_msg,
+                                             error_code="PRIVATE_REPO_NO_DEDICATED_ENGINE")
+                    return
+                _pool_engine_ids = json.dumps(_loop_ids)
+                _pool_engine_source = _PS_DIRECTED
+                _pool_explicit = 1
+                log.info(f"Autopilot exec {exec_id}: 私有仓 Loop 专属池"
+                         f"engines={_pool_engine_ids} pool_explicit=1")
 
     log.info(f"Autopilot exec {exec_id}: enqueuing remote agent={agent_type} engine={inst_name} pool_tag={_pool_tag}")
 
@@ -1856,7 +1997,8 @@ def _payload_scan_state(task: dict) -> tuple[str, str]:
     _kinds = _payload_guard.blocked_kinds(_instr)
     if not _kinds:
         return ("", "")
-    return (_MGMT_STATE_BLOCKED_PAYLOAD, "payload_rejected:" + ",".join(_kinds))
+    return (_MGMT_STATE_BLOCKED_PAYLOAD,
+            _payload_reason_with_kinds(_MGMT_STATE_BLOCKED_PAYLOAD, _kinds))
 
 
 def _payload_dispatch_gate(task: dict) -> dict:
@@ -2861,7 +3003,7 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             resolve_skill_dir)
         skill_root = resolve_skill_dir(os.path.join(ws, ".skills"), repo_dir=ws,
                                        log_tag="requeue_preflight")
-        # Issue #6837：就绪预检按绑定档位判定，同名跨档目录并存时不传档位会误判 not_ready。
+        # 就绪预检按绑定档位判定，同名跨档目录并存时不传档位会误判 not_ready。
         _tier_scope, _tier_owner = _requeue_skill_tier(skill_id, task_id)
         # 就绪即跳过（不重复建树/物化）；技能只认绑定名（异名/stale 缓存不得冒充就绪）
         if not _assert_requeue_workspace_ready(
@@ -3486,9 +3628,9 @@ def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None, 
     from src.domains.runtime.engine import liveness
     from src.domains.runtime.engine.task_activity import epoch_of, progress_timestamps
 
-    # Issue #5165 复审：进展判据排除 heartbeat 事件——四类时间戳里
+    # 复审：进展判据排除 heartbeat 事件——四类时间戳里
     # last_effective_progress_at 只认工具调用/消息产出，不会把周期心跳洗成进展。
-    # Issue #5222 复审 F2：sweeper 同一轮已读过四类时间戳，复用传入值——
+    # 复审 F2：sweeper 同一轮已读过四类时间戳，复用传入值——
     # 重复调用会让每任务每轮多 4 次 SELECT，运行任务多时拉长整轮扫描。
     _ts = ts if ts is not None else progress_timestamps(cursor, task_id)
     last_heartbeat = None
@@ -3613,7 +3755,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         return 0
     _reset_no_progress_scan_failure_streak()
     requeued = 0
-    # Issue #7137：锁内只保留上面的 running 快照；逐任务读 task_messages 全部搬到
+    # 锁内只保留上面的 running 快照；逐任务读 task_messages 全部搬到
     # 锁外免锁读通道（bulk_read.reader：SQLite 短连接 WAL 并发读，MySQL 域连接不占
     # 进程锁）。先在锁外一次批量取回所有候选任务的时间戳，再逐任务做纯计算与短事务
     # 写入；个别任务读超护栏即本轮跳过并打点。
@@ -3691,7 +3833,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             progress = None
             _t0 = time.monotonic()
             try:
-                # Issue #4902：心跳判据的来源（仅远端任务采信 runtime.last_seen_at；
+                # 心跳判据的来源（仅远端任务采信 runtime.last_seen_at；
                 # direct/降级按 unknown，见 _heartbeat_trustworthy）。
                 _exec_mode = None
                 if _rt_id:
@@ -3700,7 +3842,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                         _exec_mode = runtime_execution_kind(_rt_id)
                     except Exception as _ee:
                         log.debug(f"no_progress: execution kind resolve failed for {tid}: {_ee}")
-                # Issue #5165：结构化心跳（worker 无 stdout 时周期上报）是新增「进程存活」
+                # 结构化心跳（worker 无 stdout 时周期上报）是新增「进程存活」
                 # 信号，与「有效进展」两轨独立；无心跳字段（旧 worker）返回 None → 回退旧口径。
                 _batch_row = _batch.get(str(tid)) if _batch is not None else None
                 if _batch_row and not _batch_row.get("needs_fallback"):
@@ -3731,7 +3873,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     _eff_threshold = float(threshold)
                 if _task_hb_epoch is not None:
                     _heartbeat_alive = (now - float(_task_hb_epoch)) <= _eff_threshold
-                # Issue #5222：有效进展判据的单一来源——四类时间戳由 task_activity 读，
+                # 有效进展判据的单一来源——四类时间戳由 task_activity 读，
                 # 三态判定由 liveness.classify_progress 单点给出（任务侧/事件侧同一把尺子）。
                 # 窗口取生效值 _eff_threshold（= no_progress 阈值，被 stale 只收紧不放宽）。
                 progress = lv.classify_progress(
@@ -3742,7 +3884,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     last_effective_progress_at=_ts.get("last_effective_progress_at"),
                     tool_open_since=_ts.get("tool_open_since"),
                     exemption_max_seconds=lv.reasoning_exemption_max(_eff_threshold))
-                # Issue #4902 组合关系：stall_verdict = 心跳判据（heartbeat_missing）
+                # 组合关系：stall_verdict = 心跳判据（heartbeat_missing）
                 # + classify_progress 的有效进展判据（no_progress），同一份时间戳；
                 # 仅用于诊断的 stall_reason/heartbeat_age 与 legacy 兼容窗口判定。
                 # （权威判死结论取上面的 progress，窗口是该任务生效阈值。）
@@ -3767,19 +3909,19 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     continue
             except Exception as _sweep_err:  # noqa: BLE001 - 单任务排障失败不得拖垮整批扫描
                 # 不能静默 continue：判据签名/数据漂移会伪装成「本任务无需回炉」
-                #（Issue #2793 用例曾因 ts 参数漂移整批返回 0，却看不到任何痕迹）。
+                #（用例曾因 ts 参数漂移整批返回 0，却看不到任何痕迹）。
                 log.warning(f"no-progress sweep skipped task {tid}: "
                             f"{type(_sweep_err).__name__}: {_sweep_err}")
                 continue
             _verdict = (progress or {}).get("progress_verdict")
             if _verdict == lv.PROGRESS_VERDICT_PROGRESS and repeated is None:
                 continue
-            # Issue #6726：reasoning 持续流式（reasoning_active=true）是唯一豁免——不重派 /
-            # 不耗尽 / 不判死。「无 reasoning 流」是判死三条件之一，指纹重复步（#3741）在
+            # reasoning 持续流式（reasoning_active=true）是唯一豁免——不重派 /
+            # 不耗尽 / 不判死。「无 reasoning 流」是判死三条件之一，指纹重复步在
             # reasoning 仍流式时让位于任务总时长预算，否则会把长推理流误杀成 NO_PROGRESS_FAILED。
             # 豁免上限只决定诊断口径（reasoning_idle：窗内；reasoning_held：已超上限），
             # 收口交给 task_timeout。
-            # Issue #6792：hold/redispatch/finalize 由公共层 stall_disposition 裁决。hold 即
+            # hold/redispatch/finalize 由公共层 stall_disposition 裁决。hold 即
             # reasoning 豁免，只落诊断不重派；其余裁决在后续分支执行重派或收口。
             errs = parse_task_errors(errors)
             # 重派计数存于 errors 槽位：上限按槽位数截断（超配上限后计数会被截断丢失 → 无限重派）
@@ -3810,7 +3952,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                              f"{progress.get('reasoning_exemption_max_sec')}s) "
                              f"-> {_reasoning_code} (no requeue)"))
                 continue
-            # Issue #6466：无有效进展但任务仍有子进程活动（npm install 等长命令）
+            # 无有效进展但任务仍有子进程活动（npm install 等长命令）
             # 时不回炉。任务总超时仍由 timeout sweep 收口，本豁免不延长寿命。
             if no_activity:
                 try:
@@ -3830,7 +3972,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 except Exception as _ca_probe_e:  # noqa: BLE001 - 探测失败保持旧判据
                     log.debug(f"no_progress: child activity probe failed for {tid}: "
                               f"{_ca_probe_e}")
-            # Issue #6614：工具在飞（引擎正在等一条长命令/长终端输出）是云沙箱与
+            # 工具在飞（引擎正在等一条长命令/长终端输出）是云沙箱与
             # opencode 这类长命令分支唯一的非致命信号——这些分支没有 executor 的进程
             # 心跳，工具在飞期间也没有任何新进展。只写诊断、不重派；超过在飞上限后
             # verdict 转 stalled，回到原判死/重派路径（有界豁免，不是永不判死）。
@@ -3851,19 +3993,19 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                              f"{progress.get('tool_in_flight_max_sec')}s) "
                              f"-> diagnostic only, no requeue"))
                 continue
-            # Issue #5165 双轨判活：仅「无有效进展」且「无新心跳」才判无进展回炉。
+            # 双轨判活：仅「无有效进展」且「无新心跳」才判无进展回炉。
             # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，
             # 兼容窗口（HEARTBEAT_ENFORCE_AFTER 默认关闭）退化为旧 stdout 口径。
-            # 窗口结束（开关打开）后恢复 #4902 语义：runtime 心跳缺失也算 stalled——
+            # 窗口结束（开关打开）后恢复 语义：runtime 心跳缺失也算 stalled——
             # 这是有意的口径收敛：旧 `not _stall.get("stalled")` 短路在兼容窗口内会把
             # 「缺心跳字段」误当 stalled，与 AC4 冲突；现改由开关控制、默认关闭。
             _legacy_heartbeat_stall = bool(
                 _enforce_heartbeat and _task_hb_epoch is None and _stall.get("stalled"))
-            # Issue #6705：心跳只证明执行流活着，不证明有产出。心跳存活且有效进展 age
+            # 心跳只证明执行流活着，不证明有产出。心跳存活且有效进展 age
             # 超过 exemption_max 时进入有界升级——先留诊断，达到上限再收口；仍在产出
-            # 有效进展的任务不受影响（#5165 双轨语义）。
+            # 有效进展的任务不受影响（5165 双轨语义）。
             # exemption 基数取 no_progress 阈值而非被心跳收紧的 stale 窗口，否则静默
-            # 构建（只发心跳的长工具）会在 ~5min 内被误杀，回退 #5165 的合法长任务语义。
+            # 构建（只发心跳的长工具）会在 ~5min 内被误杀，回退 的合法长任务语义。
             _eff_progress_age = progress.get("last_effective_progress_sec")
             _exemption_cap = lv.reasoning_exemption_max(threshold)
             try:
@@ -3883,7 +4025,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 _append_disabled_diagnostic(tid, silent_sec, threshold, errs)
                 continue
             if _heartbeat_escalation:
-                # Issue #6705：有界升级——先逐轮留诊断，达到上限后走下方收口；不重派
+                # 有界升级——先逐轮留诊断，达到上限后走下方收口；不重派
                 # 仍在心跳的执行，避免把合法长任务当成死任务回炉。
                 _esc_code = "NO_PROGRESS_HEARTBEAT_ALIVE"
                 _esc_prior = [e for e in errs if isinstance(e, dict)
@@ -3912,7 +4054,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     continue
             from src.domains.runtime.engine.recovery_budget import max_recovery_attempts
             _recovery_exhausted = bool(recovery_used) and recovery_used >= max_recovery_attempts()
-            # Issue #6792：stall_disposition 的 finalize 裁决在此执行；恢复预算耗尽与心跳
+            # stall_disposition 的 finalize 裁决在此执行；恢复预算耗尽与心跳
             # 有界升级各自独立触发收口。
             if (_disposition == _npp.DISPOSITION_FINALIZE
                     or _recovery_exhausted or _heartbeat_escalation):
@@ -3944,13 +4086,13 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                             **lv.diagnostic_fields(progress)})
                     except Exception as _ae:
                         log.warning(f"no_progress: exhausted diagnostic failed for {tid}: {_ae}")
-                # Issue #3741：重派上限耗尽后不再「留给原失败路径」——原路径要等 3600s 超时，
+                # 重派上限耗尽后不再「留给原失败路径」——原路径要等 3600s 超时，
                 # 期间空转任务继续占用独占引擎。此处直接收口 failed(reason=no_progress)。
                 _final_diag = {
                     "error_code": "NO_PROGRESS_FAILED",
                     "root_cause": _final_root_cause,
                     "task_id": tid,
-                    # Issue #6745：终态诊断自带结构化三元组，补偿路径无需再从文案猜阶段。
+                    # 终态诊断自带结构化三元组，补偿路径无需再从文案猜阶段。
                     "phase": tt.NO_PROGRESS_FAILURE_PHASE,
                     "stalled": True,
                     "retryable": True,
@@ -3992,7 +4134,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                         f"after {len(prior)} requeue(s); "
                         f"reason={_no_progress_reason(repeated, no_activity, _stall)} {_detail}")
                 continue
-            # Issue #6792：停摆先重派+换引擎。仅在任务显式圈定引擎集合时选具体替代引擎，
+            # 停摆先重派+换引擎。仅在任务显式圈定引擎集合时选具体替代引擎，
             # 且候选需在线可认领（离线/熔断目标不钉扎，退回池派发），切换目标写入诊断供观测。
             _switch_to = _npp.select_switch_engine(task, _rt_id, attempt=len(prior) + 1,
                                                    claimable=_switch_target_claimable)

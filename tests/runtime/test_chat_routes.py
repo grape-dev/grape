@@ -315,7 +315,7 @@ class TestSend:
         assert r.status_code == 200
         assert r.json()["reply"] == "联通成功"
 
-    def test_task_conversation_uses_task_prompt(self, _client):
+    def test_task_conversation_uses_task_prompt(self, _client, public_repo_privacy):
         rid = _local_engine_id()
         cid = "ctask-%s" % uuid.uuid4().hex[:4]
         with db_lock:

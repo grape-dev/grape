@@ -10210,7 +10210,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/events/{seq}/a2a-redo/scene": {
@@ -24344,6 +24344,175 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/issues/{owner}/{repo}/loop-stats": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Repo scene loop stats (aggregated)",
+        "description": "Read-only per-scene aggregation for Dashboard loop cards, Issue #7924. Returns {scene_id: {total, closed, rate}} from one GROUP BY over real issues (PR subscription carrier rows, synthetic cards and confirmed-deleted cards excluded; empty issue scene falls back to the repo default scene; closed means status=completed; rate is rounded half-up percentage). Reuses the repo read guard and session scope checks.",
+        "operationId": "issues_loop_stats",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/issues/{owner}/{repo}/{number}": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Issue detail (stage+events+pipeline)",
+        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events. Issue #7088: top-level `priority`/`issue_type` are the VCS issue values read back through the same channel as `state`/`labels` (degraded to null/empty when the VCS read is unavailable). Issue #7840: optional query `summary` (default false) returns a compact events/segments projection without duplicate result bodies or long progress strings, and `fields` accepts a comma-separated events.<field>/segments.<field> allowlist; invalid fields return 400 INVALID_FIELDS.",
+        "operationId": "issues_detail",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Number"
+            }
+          },
+          {
+            "name": "seq_domain",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged",
+              "default": "auto",
+              "title": "Seq Domain"
+            },
+            "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"
+          },
+          {
+            "name": "summary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Issue #7840 compact readout: when true, events keep seq/event_type/status/conclusion/failure_info.error_code (result body omitted), segments keep summary with task_ref/result_ref (actions, artifacts, logs and progress bodies omitted), and progress long strings are trimmed. Default false keeps the full response unchanged",
+              "default": false,
+              "title": "Summary"
+            },
+            "description": "Issue #7840 compact readout: when true, events keep seq/event_type/status/conclusion/failure_info.error_code (result body omitted), segments keep summary with task_ref/result_ref (actions, artifacts, logs and progress bodies omitted), and progress long strings are trimmed. Default false keeps the full response unchanged"
+          },
+          {
+            "name": "fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #7840 optional comma-separated field allowlist for events/segments, using events.<field> or segments.<field> (nested paths allowed, e.g. events.seq,events.status,segments.output.conclusion). Unknown fields return 400 INVALID_FIELDS",
+              "default": "",
+              "title": "Fields"
+            },
+            "description": "Issue #7840 optional comma-separated field allowlist for events/segments, using events.<field> or segments.<field> (nested paths allowed, e.g. events.seq,events.status,segments.output.conclusion). Unknown fields return 400 INVALID_FIELDS"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis": {
       "get": {
         "tags": [
@@ -25341,7 +25510,7 @@
           "issues"
         ],
         "summary": "Issue pipeline roadmap (by issue.id)",
-        "description": "Returns the issue pipeline info and event history for the detail page. Issue #539: adds optional business status fields (`issue_stage`/`issue_task_status`/`review_status`, pending_review = awaiting human confirmation) and `sre_result` (task_ref + result_ref with explicit enums) so the detail page distinguishes 'stage execution finished' from 'awaiting review'.",
+        "description": "Returns the issue pipeline info and event history for the detail page. Issue #539: adds optional business status fields (`issue_stage`/`issue_task_status`/`review_status`, pending_review = awaiting human confirmation) and `sre_result` (task_ref + result_ref with explicit enums) so the detail page distinguishes 'stage execution finished' from 'awaiting review'. Issue #7840: optional query `summary` (default false) returns a compact events/segments projection without duplicate result bodies or long progress strings, and `fields` accepts a comma-separated events.<field>/segments.<field> allowlist; invalid fields return 400 INVALID_FIELDS.",
         "operationId": "issues_pipeline_detail",
         "parameters": [
           {
@@ -25352,6 +25521,30 @@
               "type": "integer",
               "title": "Issue Id"
             }
+          },
+          {
+            "name": "summary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Issue #7840 compact readout: when true, events keep seq/event_type/status/conclusion/failure_info.error_code (result body omitted), segments keep summary with task_ref/result_ref (actions, artifacts, logs and progress bodies omitted), and progress long strings are trimmed. Default false keeps the full response unchanged",
+              "default": false,
+              "title": "Summary"
+            },
+            "description": "Issue #7840 compact readout: when true, events keep seq/event_type/status/conclusion/failure_info.error_code (result body omitted), segments keep summary with task_ref/result_ref (actions, artifacts, logs and progress bodies omitted), and progress long strings are trimmed. Default false keeps the full response unchanged"
+          },
+          {
+            "name": "fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #7840 optional comma-separated field allowlist for events/segments, using events.<field> or segments.<field> (nested paths allowed, e.g. events.seq,events.status,segments.output.conclusion). Unknown fields return 400 INVALID_FIELDS",
+              "default": "",
+              "title": "Fields"
+            },
+            "description": "Issue #7840 optional comma-separated field allowlist for events/segments, using events.<field> or segments.<field> (nested paths allowed, e.g. events.seq,events.status,segments.output.conclusion). Unknown fields return 400 INVALID_FIELDS"
           }
         ],
         "responses": {
@@ -27375,89 +27568,6 @@
         "x-token-scope": "dual"
       }
     },
-    "/api/issues/{owner}/{repo}/{number}": {
-      "get": {
-        "tags": [
-          "issues"
-        ],
-        "summary": "Issue detail (stage+events+pipeline)",
-        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events. Issue #7088: top-level `priority`/`issue_type` are the VCS issue values read back through the same channel as `state`/`labels` (degraded to null/empty when the VCS read is unavailable).",
-        "operationId": "issues_detail",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Owner"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "number",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Number"
-            }
-          },
-          {
-            "name": "seq_domain",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged",
-              "default": "auto",
-              "title": "Seq Domain"
-            },
-            "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
     "/api/issues/{owner}/{repo}/{number}/events": {
       "get": {
         "tags": [
@@ -27535,7 +27645,7 @@
           "issues"
         ],
         "summary": "Issue pipeline roadmap",
-        "description": "Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'. Issue #5378: `segments[].seq_source` labels each segment domain; top-level `seq_source` (`live`/`archive`/`merged`), `seq_sources`, `as_of`, `latest_seq` describe the readout; optional query `seq_domain` (auto/live/archive/merged) selects the domain and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` flags archive-only reads while live events exist.",
+        "description": "Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'. Issue #5378: `segments[].seq_source` labels each segment domain; top-level `seq_source` (`live`/`archive`/`merged`), `seq_sources`, `as_of`, `latest_seq` describe the readout; optional query `seq_domain` (auto/live/archive/merged) selects the domain and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` flags archive-only reads while live events exist. Issue #7840: optional query `summary` (default false) returns compact segments keeping summary with task_ref/result_ref while trimming progress long strings, and `fields` accepts a comma-separated events.<field>/segments.<field> allowlist; invalid fields return 400 INVALID_FIELDS.",
         "operationId": "issues_pipeline",
         "parameters": [
           {
@@ -27576,6 +27686,30 @@
               "title": "Seq Domain"
             },
             "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"
+          },
+          {
+            "name": "summary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Issue #7840 compact readout: when true, events keep seq/event_type/status/conclusion/failure_info.error_code (result body omitted), segments keep summary with task_ref/result_ref (actions, artifacts, logs and progress bodies omitted), and progress long strings are trimmed. Default false keeps the full response unchanged",
+              "default": false,
+              "title": "Summary"
+            },
+            "description": "Issue #7840 compact readout: when true, events keep seq/event_type/status/conclusion/failure_info.error_code (result body omitted), segments keep summary with task_ref/result_ref (actions, artifacts, logs and progress bodies omitted), and progress long strings are trimmed. Default false keeps the full response unchanged"
+          },
+          {
+            "name": "fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #7840 optional comma-separated field allowlist for events/segments, using events.<field> or segments.<field> (nested paths allowed, e.g. events.seq,events.status,segments.output.conclusion). Unknown fields return 400 INVALID_FIELDS",
+              "default": "",
+              "title": "Fields"
+            },
+            "description": "Issue #7840 optional comma-separated field allowlist for events/segments, using events.<field> or segments.<field> (nested paths allowed, e.g. events.seq,events.status,segments.output.conclusion). Unknown fields return 400 INVALID_FIELDS"
           }
         ],
         "responses": {
@@ -48470,6 +48604,12 @@
             "title": "Body",
             "default": ""
           },
+          "description": {
+            "type": "string",
+            "title": "Issue description",
+            "description": "Equivalent to body; description wins when both are provided.",
+            "default": ""
+          },
           "assignee": {
             "type": "string",
             "title": "Assignee",
@@ -54617,6 +54757,7 @@
       "/api/issues/{issue_id}/workspace/repush",
       "/api/issues/{issue_id}/workspace/reset",
       "/api/issues/{owner}/{repo}/comment-attachments/proxy",
+      "/api/issues/{owner}/{repo}/loop-stats",
       "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
       "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
       "/api/issues/{owner}/{repo}/scene-options",
@@ -55029,7 +55170,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 566,
+  "x-endpoint-count": 567,
   "x-groups": [
     "a2a",
     "agents",
@@ -55076,6 +55217,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "9e2388058e",
-  "x-generated-at": "2026-12-31T13:40:50.655255+00:00"
+  "x-source-commit": "a6fb94315922c9f6bc7a5ef80bf286628440ec2d",
+  "x-generated-at": "2027-01-01T07:53:10.369681+00:00"
 }

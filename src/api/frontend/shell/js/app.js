@@ -1463,7 +1463,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       try {
         if (window.history && window.history.replaceState) {
           window.history.replaceState(window.history.state, '',
-            (ctx.prefix || '') + '/' + (window.location.search || ''));
+            (ctx.prefix || '') + '/app/' + (window.location.search || ''));
         }
       } catch (e) {}
       showToast(_tSafe('app.deeplink.repo_not_found', null, '无法通过该链接进入：仓库不存在、未托管或你没有权限'), '', 6000);
@@ -1561,7 +1561,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _syncAppPathToRoot() {
     try {
       if (!_appPathCtx()) return;
-      const rootPath = _appPathPrefix() + '/';
+      const rootPath = _appPathPrefix() + '/app/';
       const next = rootPath + (window.location.hash || '');
       if ((window.location.pathname || '') === rootPath && !window.location.hash) return;
       window.history.replaceState(window.history.state, '', next);

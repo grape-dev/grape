@@ -81,6 +81,30 @@ def is_gateway_disconnect(text=None, data=None) -> bool:
     return bool(_GATEWAY_DISCONNECT_RE.search(str(text or "")))
 
 
+_EMPTY_OUTPUT_SIGNATURE_RE = re.compile(
+    r"\bexit(?:ed)?\s*[=:]?\s*0\s+with\s+empty\s+(?:output|text)\b"
+    r"|\bexit(?:ed)?\s*[=:]?\s*0\s+with\s+no\s+(?:verified\s+)?output\b"
+    r"|\binvalid\s+completion\b[\s\S]{0,160}"
+    r"(?:empty\s+(?:output|text)|\b0\s+text\b|\bexit\s*[=:]?\s*0\b"
+    r"|model\s+stream\s+anomaly)"
+    r"|\bmodel\s+stream\s+anomaly\b"
+    r"|exit_code\s*=\s*0[\s\S]{0,12}0\s*文本",
+    re.I)
+
+
+def is_empty_output_signature(text) -> bool:
+    return bool(_EMPTY_OUTPUT_SIGNATURE_RE.search(str(text or "")))
+
+
+def frames_indicate_empty_output(error_frames) -> bool:
+    for frame in error_frames or []:
+        if not isinstance(frame, dict):
+            continue
+        if str(frame.get("error_class") or "").strip() == EMPTY_OUTPUT:
+            return True
+    return False
+
+
 def frames_indicate_gateway_disconnect(error_frames) -> bool:
     for frame in error_frames or []:
         if not isinstance(frame, dict):
@@ -101,7 +125,7 @@ LLM_WAF_BLOCKED = "llm_waf_blocked"
 TASK_FAILURE = "task_failure"
 SKILL_MATERIALIZE = SKILL_REPULL_CAUSE
 
-# ── Issue #6236：可恢复 stop_reason（模型自陷，独立于上游抖动）──────────
+# ── ：可恢复 stop_reason（模型自陷，独立于上游抖动）──────────
 # 循环守卫（ToolLoopDetected）/ 无进展（NoProgress）是可自愈的「模型自陷」，
 # 与 TRANSIENT_PATTERNS 的「上游抖动」语义不同，单独维护白名单，避免两类重试
 # 口径混淆。命中后交由同一 attempts/退避/写副作用证据闸门收敛。
@@ -138,7 +162,7 @@ def is_recoverable_stop_reason(text) -> bool:
     """文案回放兜底：文本是否整词命中可恢复 stop_reason 白名单。"""
     return bool(recoverable_stop_reason(text))
 
-# ── Issue #3822 轨 C-1：同一 task 24h 内 Model not found ≥2 次 → 配置故障告警 ──
+# ── 轨 C-1：同一 task 24h 内 Model not found ≥2 次 → 配置故障告警 ──
 #: 累计计数载体（agent_tasks.errors 的结构化条目，同一 task 只保留一条）
 MODEL_CONFIG_ALERT = "MODEL_CONFIG_ALERT"
 MODEL_CONFIG_ALERT_WINDOW_SEC = 24 * 3600
@@ -177,7 +201,7 @@ def resolve_failure_retry_record(errors) -> dict:
 def attach_retry_context(failure_info, record) -> dict:
     """把可恢复 stop_reason 与重试次数附到 failure_info（看板/回放可见）。
 
-    Issue #6236：耗尽后落终态时，failure_info 需要保留 stop_reason 与 attempts，
+    Issue ：耗尽后落终态时，failure_info 需要保留 stop_reason 与 attempts，
     供排障区分「循环守卫耗尽」与普通执行失败。无分类记录时原样返回。
     """
     if not isinstance(failure_info, dict) or not record:
@@ -248,10 +272,11 @@ def failure_hints(error_class: str) -> dict:
 
 def classify_for_failure_info(exit_code, message: str) -> dict:
     _txt = str(message or "").strip()
-    if not _txt:
+    if not _txt and exit_code != 0:
         return {"error_class": "", "retryable": False, "suggested_action": ACTION_MANUAL}
     try:
-        cls = classify_stream_failure(exit_code, _txt, has_output=True)
+        cls = classify_stream_failure(
+            exit_code, _txt, has_output=not (exit_code == 0 or is_empty_output_signature(_txt)))
         out = {"error_class": cls["error_class"]}
         out.update(failure_hints(cls["error_class"]))
         return out
@@ -259,13 +284,13 @@ def classify_for_failure_info(exit_code, message: str) -> dict:
         return {"error_class": "", "retryable": False, "suggested_action": ACTION_MANUAL}
 
 
-def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dict:
-    _txt = (error_text or "").strip()
+def _classify_priority_failure(exit_code, _txt: str, has_output: bool):
+    # 配置类错误优先（401/token 过期）——即便文本同时带 retry 字样也不盲目重试
     try:
         from src.kernel.token_service import is_auth_401_error
         if _txt and is_auth_401_error(_txt):
             return {"error_class": AUTH_CONFIG, "transient": False, "reason": _txt[:300],
-                    "category": "config_error"}
+                    "category": "config_error"}, "config_error"
     except Exception:
         pass
     if _txt:
@@ -276,13 +301,14 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                     "reason": _txt[:300], "category": "timeout"}
     if _txt and SKILL_MATERIALIZE in _txt:
         return {"error_class": SKILL_MATERIALIZE, "transient": True, "reason": _txt[:300],
-                "category": "skill_materialize"}
+                "category": "skill_materialize"}, "skill_materialize"
+    # 3820：模型名不存在（404 + Model not found）→ config_error，不可重试
     if _txt:
         try:
             from src.domains.runtime.engine.engine_model import is_model_not_found_error
             if is_model_not_found_error(_txt):
                 return {"error_class": CONFIG_ERROR, "transient": False, "reason": _txt[:300],
-                        "category": "config_error"}
+                        "category": "config_error"}, "config_error"
         except Exception as e:
             log.warning(f"transient_retry: model-not-found detection failed: {e}")
     try:
@@ -298,18 +324,16 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                 "waf_event_id": _mf.get("waf_event_id", "")}
     if _txt and is_quota_exhausted_error(_txt):
         return {"error_class": QUOTA_EXHAUSTED, "transient": False, "reason": _txt[:300],
-                "category": _category}
-    # Issue #6236：可恢复 stop_reason（ToolLoopDetected / NoProgress）是模型自陷，
-    # 优先于「永久原因」判定——守卫文案不得被当成真实执行错误判死。
-    if _txt:
-        _stop_hit = recoverable_stop_reason(_txt)
-        if _stop_hit:
-            return {"error_class": RECOVERABLE_STOP, "transient": True,
-                    "reason": _txt[:300], "category": _category,
-                    "stop_reason": _stop_hit}
+                "category": _category}, _category
+    # 5068：明确的永久原因优先于传输层动作，避免 "request terminated:
+    # validation error" 等被近邻动作误判为瞬时抖动。
     if _txt and _PERMANENT_CAUSE_RE.search(_txt):
         return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300],
-                "category": _category}
+                "category": _category}, _category
+    # 6583：基础设施失败（sandbox_evict / SIGKILL / exit=-9 / OOM / 执行器不可达）
+    # 归入可重试的 infra 层，走退避重派 + 告警，不在首跳直接终态 failed。
+    # 6009：配额与永久原因先于 infra 判定，带 infra 特征文本的配额/永久失败
+    # 不得被误重试；infra 判定只在两者都不命中后生效。
     try:
         from src.domains.runtime.pipeline.dispatch_closure import (
             classify_dispatch_failure_layer, is_infra_failure)
@@ -321,11 +345,29 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                                f"{_txt[:240]}") if _txt else
                               f"基础设施失败（{_layer.get('detail') or 'infra'}，"
                               f"exit_code={exit_code}）",
-                    "category": _category}
+                    "category": _category}, _category
     except Exception as _le:
         log.warning(f"transient_retry: infra classification failed: {_le}")
     if _txt and is_gateway_disconnect(_txt):
         return {"error_class": GATEWAY_DISCONNECTED, "transient": False, "reason": _txt[:300],
+                "category": _category}, _category
+    return None, _category
+
+
+def classify_priority_failure(exit_code, error_text: str, has_output: bool = True) -> dict | None:
+    """优先于 empty_output 的分类结果；未命中返回 None。"""
+    _txt = (error_text or "").strip()
+    _res, _ = _classify_priority_failure(exit_code, _txt, has_output)
+    return _res
+
+
+def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dict:
+    _txt = (error_text or "").strip()
+    _res, _category = _classify_priority_failure(exit_code, _txt, has_output)
+    if _res is not None:
+        return _res
+    if _txt and is_empty_output_signature(_txt):
+        return {"error_class": EMPTY_OUTPUT, "transient": True, "reason": _txt[:300],
                 "category": _category}
     if _txt and _TRANSIENT_RE.search(_txt):
         return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300],
@@ -846,10 +888,23 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
             error_text = str(_stored_errors)
 
     _cls = classify_stream_failure(exit_code, error_text, has_output)
+    _cls_class = _cls.get("error_class")
+    _priority_failure = (
+        _cls_class in (AUTH_CONFIG, SKILL_MATERIALIZE, CONFIG_ERROR, QUOTA_EXHAUSTED)
+        or (_cls_class == TASK_FAILURE and bool(_PERMANENT_CAUSE_RE.search(error_text or ""))))
+    # 结构化归因帧优先于文本签名：拍平文案受 300 字符预算截断，长 message 下网关
+    # 断连签名（在 error.data 里）会被裁掉而回落成瞬时分类 → 自动重派与「turn 可能
+    # 已完成、不要再发一遍」相悖。帧里的 error_class 是收尾侧同一判定的原始结论。
     if (frames_indicate_gateway_disconnect(error_frames)
-            and _cls.get("error_class") != GATEWAY_DISCONNECTED):
+            and _cls_class != GATEWAY_DISCONNECTED and not _priority_failure):
         _cls = {"error_class": GATEWAY_DISCONNECTED, "transient": False,
                 "reason": _cls.get("reason") or "",
+                "category": _cls.get("category") or "unknown"}
+    elif (frames_indicate_empty_output(error_frames)
+            and _cls_class != EMPTY_OUTPUT and not _priority_failure
+            and _cls_class != GATEWAY_DISCONNECTED):
+        _cls = {"error_class": EMPTY_OUTPUT, "transient": True,
+                "reason": _cls.get("reason") or (error_text or "")[:300],
                 "category": _cls.get("category") or "unknown"}
     if not _cls["transient"]:
         if _cls["error_class"] in _NON_TRANSIENT_RECORD_CODES:

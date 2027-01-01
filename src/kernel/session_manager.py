@@ -270,7 +270,7 @@ _schema_bootstrapped = False
 def _ensure_distributed_locks_schema() -> None:
     """启动自检兜底：守卫依赖的 distributed_locks / branch_guard_state 在 worker 本地库也必须存在。
 
-    Issue #7196 / #8022：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这些表 ——
+    Issue  / ：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这些表 ——
     守卫抢锁/读写状态时 `no such table` 后只能 fail-closed。这里复用 runtime 域的唯一
     ensure/verify（DDL 单一来源），DDL 落在调用方本地库；失败只记 ERROR + 修复指引，
     由 worker 启动自检主体阻断启动。
@@ -391,7 +391,7 @@ def get_history_file_list(repo_key: str, account: str = "") -> list[str]:
             for f in sorted(os.listdir(hist_dir), reverse=True):
                 if f.endswith(".json"):
                     files.append(os.path.join(hist_dir, f))
-    except:
+    except Exception:
         pass
     return files or []
 
@@ -564,7 +564,7 @@ def _create_general_after_duplicate(exc: Exception, insert, *, user_id: int,
 
     重试换的是 cid，也就是唯一可能变的那个键：能过说明冲突与业务键无关（主键/瞬时
     并发），过不去说明库上仍是旧的四列全列唯一索引（迁移 010 未执行），general 会话
-    必然撞键——此时显式失败，绝不复用旧会话（#5444：general 每次新建都是新窗口）。
+    必然撞键——此时显式失败，绝不复用旧会话（：general 每次新建都是新窗口）。
     """
     import uuid
     from src.kernel import chat_conv_index_metrics as _dup_metrics
@@ -652,6 +652,11 @@ def get_conversation(conv_id: str) -> dict | None:
     return _conv_row_to_dict(row) if row else None
 
 
+def conversation_issue_id(conv) -> str:
+    data = conv or {}
+    return str(data.get("issue_number") or data.get("issue_id") or "")
+
+
 def get_conversation_by_im(im_channel_id: str, user_id: str = "") -> dict | None:
     if str(user_id or "") not in ("", "0"):
         row = _im.read_one_any("conversation_by_im_user", (im_channel_id, user_id))
@@ -699,8 +704,21 @@ GEN_STATUS_STOPPED = 4
 
 
 def add_message(conversation_id: str, role: str, content: str, task_id: str = "", generate_status: int = None,
-                plugins=None) -> int:
-    return _im.append_chat_message(conversation_id, role, content, task_id, generate_status, plugins)
+                plugins=None, structured_result=None) -> int:
+    # chat_messages 归运行域：写原语返回自增主键（任意拓扑，两条插入分支保持在 owner 域）
+    # ：plugins 记录本条消息实际携带插件（JSON 字符串数组）
+    return _im.append_chat_message(conversation_id, role, content, task_id, generate_status,
+                                   plugins, structured_result)
+
+
+def _parse_structured_result(raw) -> dict | None:
+    if not raw:
+        return None
+    try:
+        val = json.loads(raw) if isinstance(raw, str) else raw
+        return val if isinstance(val, dict) else None
+    except Exception:
+        return None
 
 
 def _parse_plugins(raw) -> list:
@@ -714,10 +732,16 @@ def _parse_plugins(raw) -> list:
 
 
 def _row_to_msg(r) -> dict:
-    return {"id": r[0], "conversation_id": r[1], "role": r[2], "content": r[3],
-            "created_at": normalize_event_time(r[4]), "task_id": r[5] or "",
-            "generate_status": r[6], "deleted": int(r[7] or 0),
-            "plugins": _parse_plugins(r[8]) if len(r) > 8 else []}
+    columns = _im.CHAT_MESSAGE_COLUMNS
+    values = dict(zip(columns, r))
+    return {"id": values.get("id"), "conversation_id": values.get("conversation_id"),
+            "role": values.get("role"), "content": values.get("content"),
+            "created_at": normalize_event_time(values.get("created_at")),
+            "task_id": values.get("task_id") or "",
+            "generate_status": values.get("generate_status"),
+            "deleted": int(values.get("deleted") or 0),
+            "plugins": _parse_plugins(values.get("plugins")),
+            "structured_result": _parse_structured_result(values.get("structured_result"))}
 
 
 def get_message(msg_id: int) -> dict | None:

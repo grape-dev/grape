@@ -505,6 +505,11 @@ class PRMergeBody(BaseModel):
 class IssueCreateBody(BaseModel):
     title: str
     body: str = ""
+    description: str = Field(
+        "",
+        title="Issue description",
+        description="Equivalent to body; description wins when both are provided.",
+    )
     assignee: str = ""
     # Issue #7088：企业空间高级 Issue 字段。GitCode 以 issue_severity（优先级 ID
     # 文本）与 issue_type 承载；未声明原生映射的平台显式传值会被拒绝。
@@ -1583,11 +1588,13 @@ def _agent_pull_cross_issue_denied(number) -> HTTPException:
 
 
 def _agent_pull_foreign_denied(number: int, task_issue: int) -> HTTPException:
+    """Issue #6383/#7664：非本任务 PR 拒绝（任务归属校验，非 token 权限不足）。"""
     return _agent_write_error(
         SESSION_TOKEN_SCOPE_DENIED,
-        f"PR #{number} 不属于本任务（Issue #{task_issue}）：会话 token 只能更新本任务 PR 的 "
+        f"PR #{number} 不属于本任务（Issue #{task_issue}）：非本任务 PR（任务归属校验拒绝，"
+        f"非 token 权限不足），会话 token 只能更新本任务 PR 的 "
         f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))}。",
-        reason=SESSION_TOKEN_SCOPE_DENIED,
+        reason="pulls_update_foreign_pr",
         required_credential="user_level",
         next_step=(f"确认 PR #{number} 是否本任务产出（关联 Issue #{task_issue}、由本会话创建，"
                    f"或 head 分支为 feat/issue-{task_issue}）；更改其他 PR 请由维护者用用户级凭据"
@@ -1683,6 +1690,9 @@ def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
         log.warning(f"pulls update ownership unverifiable (upstream detail unavailable, "
                     f"fail-closed deny): {owner}/{repo}#{number} task=#{_anchor}")
         return _agent_pull_ownership_unverifiable(number, _anchor)
+    if (_anchor in _pr_carried_issue_nums(pr_detail)
+            and _pr_own_issue_num(pr_detail) == _anchor):
+        return None
     if _session_repo:
         _head = pr_detail.get("head") if isinstance(pr_detail, dict) else None
         if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_anchor}":
@@ -1801,6 +1811,26 @@ def _pr_explicit_issue_nums(pr_detail) -> list[int]:
         return []
     return [it["number"] for it in _linked
             if isinstance(it, dict) and isinstance(it.get("number"), int) and it["number"] > 0]
+
+
+def _pr_carried_issue_nums(pr_detail) -> list[int]:
+    """PR 结构化关联 Issue 号（issues / inner_issue_nums），不含 head 分支推断。"""
+    _nums: list[int] = []
+    if not isinstance(pr_detail, dict):
+        return _nums
+    _linked = pr_detail.get("issues")
+    if isinstance(_linked, list):
+        for _it in _linked:
+            _raw = _it.get("number") if isinstance(_it, dict) else _it
+            try:
+                _n = int(str(_raw).strip())
+            except (TypeError, ValueError):
+                _n = 0
+            if _n > 0:
+                _nums.append(_n)
+    from src.domains.runtime.vcs.issue_ref_filter import parse_inner_issue_nums
+    _nums.extend(parse_inner_issue_nums(pr_detail.get("inner_issue_nums")))
+    return list(dict.fromkeys(_nums))
 
 
 def _pr_linked_issue_nums(pr_detail) -> list[int]:
@@ -4340,8 +4370,8 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
                  p: str = Depends(_provider)):
     # Issue #7088：字段先归一/校验，未声明原生映射的平台在写前拒绝，避免静默默认值。
     from src.domains.runtime.vcs.issue_create_fields import (
-        IssueFieldError, classify_issue_create_readback, issue_field_not_applied_detail,
-        prepare_issue_create_fields)
+        IssueFieldError, issue_body_not_applied_detail, issue_field_not_applied_detail,
+        normalize_issue_body, prepare_issue_create_fields, verify_issue_create_result)
     try:
         _priority, _issue_type, _native_fields = prepare_issue_create_fields(
             p, body.priority, body.issue_type)
@@ -4354,7 +4384,7 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
         })
     # Issue #372 §30: issue body 追加 grape-auto-comment 标记
     _capability_guard(owner, repo, user, p, CAP_ISSUES_CREATE)
-    _body = body.body or ""
+    _body = (body.description or body.body or "")
     _guard_ctx = _release_guard_reject(user, operation="issues create", body=_body,
                                        operation_kind="issues_create",
                                        allow_cross_issue=body.allow_cross_issue,
@@ -4421,29 +4451,38 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     resp = _vcs_req(p, "POST", _url, _write_token, payload)
     # Issue #7088：上游可能 200 静默忽略字段 → 写后回读是唯一可信判据。先算出
     # 不一致，但要等台账入账后再抛 422：已建单必须可按号对账，不能脱离台账。
-    _field_not_applied = None
+    _want_readback = bool(_native_fields) or bool(normalize_issue_body(_body))
+    _verification = None
     _rb_num = None
-    if _native_fields:
+    if _want_readback:
         if isinstance(resp, dict):
             _rb_num = resp.get("number") or resp.get("iid") or resp.get("id")
         if _rb_num in (None, ""):
-            log.warning(f"create_issue field readback skipped (no issue number) "
+            log.warning(f"create_issue readback skipped (no issue number) "
                         f"{owner}/{repo} provider={p}")
         else:
-            _rb_issue = None
-            try:
-                _rb_issue = _vcs_req(
+            def _read_issue():
+                return _vcs_req(
                     p, "GET", _vcs_url(owner, repo, f"/issues/{_rb_num}", None, p),
                     _write_token)
-            except Exception as _rb_err:
-                log.warning(f"create_issue field readback unavailable "
-                            f"{owner}/{repo}#{_rb_num}: {_rb_err}")
-            else:
-                _field_not_applied, _rb_unavailable = classify_issue_create_readback(
-                    _rb_issue, _priority, _issue_type)
-                if _rb_unavailable:
-                    log.warning(f"create_issue field readback unavailable "
-                                f"{owner}/{repo}#{_rb_num}")
+
+            def _compensate_body():
+                _comp_payload = translate_inbound(
+                    p, "issues", "update", {"body": _body},
+                    {"owner_repo": f"{owner}/{repo}"})
+                if _pflag(p, "ISSUE_UPDATE_OWNER_PATH"):
+                    _comp_payload.setdefault(
+                        "repo", repo if _pflag(p, "ISSUE_BODY_REPO_BARE")
+                        else f"{owner}/{repo}")
+                    _comp_payload.setdefault("title", body.title)
+                _vcs_req(p, "PATCH", _issue_write_url(owner, repo, _rb_num, p),
+                         _write_token, _comp_payload)
+
+            _verification = verify_issue_create_result(
+                _rb_num, sent_body=_body, priority=_priority, issue_type=_issue_type,
+                read_issue=_read_issue, update_body=_compensate_body,
+                warn=lambda _msg: log.warning(
+                    f"create_issue {_msg} {owner}/{repo} provider={p}"))
     # Issue #453 代发台账（S12 写入点1）：建 Issue 入账，webhook 回流按编号对账
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
@@ -4453,10 +4492,17 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
                         content_hash=content_hash_md5(_body))
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_issue) failed: {_e}")
-    if _field_not_applied:
+    if _verification and _verification.field_problem:
         raise HTTPException(
             status_code=422,
-            detail=issue_field_not_applied_detail(_rb_num, _field_not_applied))
+            detail=issue_field_not_applied_detail(
+                _rb_num, _verification.field_problem))
+    if _verification and _verification.body_problem:
+        raise HTTPException(
+            status_code=422,
+            detail=issue_body_not_applied_detail(
+                _rb_num, _verification.body_problem,
+                compensated=_verification.body_compensated))
     return resp
 
 
@@ -5723,6 +5769,11 @@ def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_cu
 
 
 def _materialize_allowed_roots() -> list:
+    """物化目标目录白名单（Issue #6807）：工作区 + 临时目录，可用 env 追加。
+
+    服务端按请求里的 `dir` 落盘，不能成为任意路径写原语；只允许平台工作区与本机
+    临时目录，运维需要额外根目录时用 ``GRAPE_MATERIALIZE_ROOTS``（os.pathsep 分隔）。
+    """
     roots: list = []
     raw = (os.environ.get("GRAPE_MATERIALIZE_ROOTS") or "").strip()
     if raw:
@@ -5788,6 +5839,7 @@ def materialize_pull(owner: str, repo: str, number: int,
                      user: dict = Depends(get_current_user_or_api_key),
                      p: str = Depends(_provider)):
     _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
+    _capability_guard(owner, repo, user, p, CAP_READ)
     _token = _repo_token(owner, repo, user, p)
     _sha = (sha or "").strip()
     if not _sha:
@@ -6758,7 +6810,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
             # PR comment channel (and the linked Issue that can still take the comment)
             # instead of silently writing to another object.
             _linked_number, _lookup_status, _lookup_err = _resolve_pull_linked_issue(
-                p, owner, repo, number, _token)
+                p, owner, repo, number, _token, source_issue=body.source_issue)
             if not body.allow_merged_fallback:
                 log.warning(f"Issue #7056 PR comment 405 closed-channel fail-closed "
                             f"{owner}/{repo}#{number} linked_issue={_linked_number} "
@@ -6937,11 +6989,13 @@ def _pull_comment_primary_scope(p: str) -> str:
 
 
 def _resolve_pull_linked_issue(p: str, owner: str, repo: str, number: int,
-                               token: str) -> tuple[int | None, int | None, Exception | None]:
+                               token: str,
+                               source_issue="") -> tuple[int | None, int | None, Exception | None]:
     """解析 PR 评论回退的唯一关联 Issue，供终裁与创建两入口复用。
 
     终裁在评论写入返回 404/405 时调用，创建在返回 405 时调用；取 PR 原始详情与 PR
-    评论后交给 ``unique_linked_issue`` 统一关联口径，避免任一处自行实现导致口径分叉；
+    评论后交给 ``_fallback_linked_issue`` 分级优先级解析（显式合法 source_issue >
+    结构化硬证据 > 标题/正文/评论引用），避免任一处自行实现导致口径分叉；
     评论读取失败降级为仅按详情/标题解析。返回 ``(linked, lookup_status, lookup_error)``：
     ``lookup_error`` 非空表示详情读取失败；``linked`` 为空且无错误表示无唯一关联 Issue
     （fail-closed）。
@@ -6951,7 +7005,7 @@ def _resolve_pull_linked_issue(p: str, owner: str, repo: str, number: int,
             p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
     except HTTPException as exc:
         return None, getattr(exc, "status_code", None), exc
-    from src.domains.runtime.vcs.issue_ref_filter import unique_linked_issue
+    from src.domains.runtime.vcs.issue_ref_filter import _fallback_linked_issue
     _comments = None
     try:
         _fetched = _fetch_pull_comments(p, owner, repo, number, token)
@@ -6963,7 +7017,8 @@ def _resolve_pull_linked_issue(p: str, owner: str, repo: str, number: int,
     except Exception as _ce:  # noqa: BLE001 - 评论读取失败降级为仅按详情/标题解析
         log.warning(f"PR comment fallback linked-issue comments fetch failed "
                     f"{owner}/{repo}#{number}: {_ce}")
-    return unique_linked_issue(_pr_detail, _comments), None, None
+    return _fallback_linked_issue(_pr_detail, _comments,
+                                  source_issue=source_issue), None, None
 
 
 def _normalize_comment_id_or_422(comment_id: str) -> str:

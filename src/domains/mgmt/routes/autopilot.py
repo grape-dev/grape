@@ -25,6 +25,7 @@ from src.domains.mgmt.autopilot_state import (
     AUTOPILOT_STATE_BLOCKED_PAYLOAD_REPEAT,
     AUTOPILOT_STATE_OK,
     dispatch_reason,
+    payload_kinds_from_reason,
     reason_for_state,
 )
 
@@ -400,7 +401,7 @@ def _payload_rejection(instruction: str, action: str, task_id: int = 0,
                        username: str = "") -> dict | None:
     from src.domains.runtime.engine import payload_guard as _pg
 
-    _kinds = _pg.blocked_kinds(instruction)
+    _kinds, _findings_detail = _pg.blocked_review(instruction)
     if not _kinds:
         return None
     log.error(
@@ -412,6 +413,7 @@ def _payload_rejection(instruction: str, action: str, task_id: int = 0,
         "message": "指令命中安全载荷审查，已拒绝入库",
         "reason_code": "payload_rejected",
         "findings": _kinds,
+        "findings_detail": _findings_detail,
     }
 
 
@@ -458,6 +460,9 @@ def _row_to_task(row) -> dict:
     elif _payload_blocked:
         dispatch_state_reason = dispatch_state_reason or reason_for_state(dispatch_state)
     _dispatch_reason = dispatch_reason(_instr, dispatch_state) or dispatch_state_reason
+    _payload_kinds: list[str] = (
+        payload_kinds_from_reason(dispatch_state_reason)
+        if _payload_blocked else [])
     return {
         "id": row[0],
         "name": row[1],
@@ -481,6 +486,7 @@ def _row_to_task(row) -> dict:
         "dispatch_state": dispatch_state,
         "dispatch_state_reason": _dispatch_reason,
         "dispatch_state_at": dispatch_state_at,
+        "payload_kinds": _payload_kinds,
     }
 
 class CreateTaskBody(BaseModel):

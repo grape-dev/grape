@@ -176,6 +176,7 @@ def test_unified_create_passes_fields(monkeypatch):
         return {"ok": True, "issue_number": 1, "created": True}
 
     monkeypatch.setattr(issues_center, "create_task_via_issue", _fake_create)
+    monkeypatch.setattr(issues_mod, "check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(org_context, "validate_org_scene_entry", lambda *a, **k: None)
     out = asyncio.run(issues_mod.create_issue(
         "test", "i7088",
@@ -195,6 +196,7 @@ def test_unified_create_rejects_invalid_field(monkeypatch):
         return {}
 
     monkeypatch.setattr(issues_center, "create_task_via_issue", _fake_create)
+    monkeypatch.setattr(issues_mod, "check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(org_context, "validate_org_scene_entry", lambda *a, **k: None)
     with pytest.raises(HTTPException) as exc:
         asyncio.run(issues_mod.create_issue(

@@ -22,6 +22,15 @@ from src.kernel.session_manager import db
 from src.kernel.repo_key import repo_key_in_params, repo_key_claim_fold
 from src.kernel.org_scope import normalize_org_id
 from src.domains.runtime.engine.agent_tags import load_engine_tags
+from src.domains.runtime.engine.repo_dispatch_policy import (
+    REASON_PRIVATE_REPO_PUBLIC_WORKER,
+    REASON_PRIVATE_REPO_UNAVAILABLE,
+    REASON_PRIVATE_REPO_UNBOUND,
+    _member_private_repo_auth_reason,
+    private_repo_dropped_reason,
+    private_repo_guard,
+    repo_is_private,
+)
 
 _ENGINE_SELECTION_PATH = os.path.join(CONFIG_DIR, "engine-selection.json")
 
@@ -113,12 +122,15 @@ def _selector_match(selector: dict, engine_tags: set) -> bool:
 
 
 def get_scene_engine_selector(scene_id: str, agent_type: str, repo_key: str = "",
-                              user_id: int = 0) -> dict | None:
+                              user_id: int = 0, state_out: dict | None = None) -> dict | None:
     try:
         from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config(scene_id, repo_key=repo_key)
     except Exception as e:
         log.warning(f"get_scene_engine_selector: scene query failed: {e}")
+        if state_out is not None:
+            state_out["query_failed"] = True
+            state_out["error"] = str(e)[:200]
         return None
     if not cfg or cfg.get("fallback"):
         return None
@@ -127,6 +139,156 @@ def get_scene_engine_selector(scene_id: str, agent_type: str, repo_key: str = ""
             sel = n.get("engine_selector")
             return sel if isinstance(sel, dict) and sel.get("tags") else None
     return None
+
+
+def get_scene_strict_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
+                                    user_id: int = 0) -> bool:
+    if not scene_id:
+        return False
+    try:
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
+        cfg = get_pipeline_config(scene_id, repo_key=repo_key)
+    except Exception as e:
+        log.warning(f"get_scene_strict_engine_binding: scene query failed: {e}")
+        cfg = None
+    if cfg and not cfg.get("fallback"):
+        for n in cfg.get("nodes") or []:
+            if not isinstance(n, dict):
+                continue
+            if n.get("id") == agent_type or n.get("tag") == agent_type:
+                return bool(n.get("strict_engine_binding"))
+    if user_id:
+        return _strict_binding_user_nodes(scene_id, agent_type, user_id)
+    return False
+
+
+def _strict_binding_user_nodes(scene_id: str, agent_type: str, user_id: int) -> bool:
+    try:
+        from src.domains.mgmt.pipeline_config import _query_user_market_scene_nodes
+        from src.domains.runtime.public import node_matches_agent_role
+        for n in (_query_user_market_scene_nodes(scene_id, user_id) or []):
+            if isinstance(n, dict) and node_matches_agent_role(n, agent_type):
+                return bool(n.get("strict_engine_binding"))
+    except Exception as _e_strict:
+        log.warning(f"engine_select: strict binding query failed for scene={scene_id} user={user_id}, fail-closed: {_e_strict}")
+        return True
+    return False
+
+
+def _runtime_selector_matches(runtime_id: int, selector: dict) -> bool:
+    try:
+        db_, lock_ = _db()
+        with lock_:
+            c = db_.cursor()
+            tags = load_engine_tags(c, int(runtime_id))
+    except Exception as e:
+        log.warning(f"private_repo_loop_allows: selector tag lookup failed "
+                    f"runtime={runtime_id}: {e}")
+        return False
+    return _selector_match(selector, tags)
+
+
+def _parse_pool_ids(raw) -> list[int]:
+    import json as _json
+    if not raw:
+        return []
+    try:
+        values = _json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return []
+    out: list[int] = []
+    for item in values or []:
+        try:
+            rid = int(item)
+        except (TypeError, ValueError):
+            continue
+        if rid > 0 and rid not in out:
+            out.append(rid)
+    return out
+
+
+def _parse_pool_selector(raw) -> dict | None:
+    import json as _json
+    if not raw:
+        return None
+    try:
+        selector = _json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return None
+    if isinstance(selector, dict) and (selector.get("tags") or []):
+        return selector
+    return None
+
+
+def private_repo_loop_allows(member: dict, repo_key: str, *, scene_id: str = "",
+                             agent_type: str = "", user_id: int = 0,
+                             pool_engine_ids: str = "",
+                             pool_selector: str = "") -> bool:
+    try:
+        rid = int((member or {}).get("runtime_id") or 0)
+    except (TypeError, ValueError):
+        rid = 0
+    if rid <= 0:
+        return False
+    if scene_id and agent_type:
+        try:
+            from src.domains.mgmt.pipeline_config import get_scene_engine_binding
+            binding = get_scene_engine_binding(
+                scene_id, agent_type, repo_key=repo_key, user_id=user_id) or {}
+        except Exception as e:
+            log.warning(f"private_repo_loop_allows: scene binding lookup failed "
+                        f"scene={scene_id} agent={agent_type}: {e}")
+            return False
+        if binding.get("query_failed"):
+            log.warning(f"private_repo_loop_allows: scene binding query failed "
+                        f"scene={scene_id} agent={agent_type}: {binding.get('error') or ''}")
+            return False
+        status = str(binding.get("status") or "")
+        if status == "bound":
+            bound_ids = []
+            for raw in binding.get("engine_ids") or []:
+                try:
+                    val = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if val > 0:
+                    bound_ids.append(val)
+            if bound_ids:
+                return rid in bound_ids
+            bound_uids = [str(u or "").strip().lower()
+                          for u in (binding.get("engine_uids") or [])
+                          if str(u or "").strip()]
+            if bound_uids:
+                try:
+                    members = _engines_by_uids(
+                        bound_uids, _norm_repo(repo_key), load_engine_selection())
+                except Exception as e:
+                    log.warning(f"private_repo_loop_allows: bound uid resolve failed "
+                                f"scene={scene_id} agent={agent_type}: {e}")
+                    return False
+                return rid in {int(m.get("runtime_id") or 0) for m in members}
+            return False
+        _sel_state: dict = {}
+        try:
+            selector = get_scene_engine_selector(
+                scene_id, agent_type, repo_key=repo_key, user_id=user_id,
+                state_out=_sel_state)
+        except Exception as e:
+            log.warning(f"private_repo_loop_allows: scene selector lookup failed "
+                        f"scene={scene_id} agent={agent_type}: {e}")
+            return False
+        if _sel_state.get("query_failed"):
+            return False
+        if selector and (selector.get("tags") or []):
+            return _runtime_selector_matches(rid, selector)
+        return False
+    bound_ids = _parse_pool_ids(pool_engine_ids)
+    if bound_ids:
+        return rid in bound_ids
+    selector = _parse_pool_selector(pool_selector)
+    if selector:
+        return _runtime_selector_matches(rid, selector)
+    return False
 
 
 def get_scene_engine_uids(scene_id: str, agent_type: str, repo_key: str = "",
@@ -142,19 +304,28 @@ def get_scene_engine_uids(scene_id: str, agent_type: str, repo_key: str = "",
 
 def resolve_redispatch_pool(*, scene_authoritative: bool, scene_engine_ids,
                             scene_selector: dict | None,
+                            scene_engine_uids=None,
                             snapshot_engine_ids: str = "",
+                            snapshot_engine_uids: str = "",
                             snapshot_selector: str = "") -> tuple:
     import json as _json
+    _uids_json = ""
+    if scene_engine_uids:
+        _uids_json = _json.dumps(
+            [str(u or "").strip().lower() for u in scene_engine_uids if str(u or "").strip()])
     if scene_authoritative:
         if scene_selector and (scene_selector.get("tags") or []):
-            return "", _json.dumps(scene_selector, ensure_ascii=False)
+            return "", "", _json.dumps(scene_selector, ensure_ascii=False)
         if scene_engine_ids is None:
-            return None, ""
-        return (scene_engine_ids or ""), ""
+            return None, "", ""
+        return (scene_engine_ids or ""), _uids_json, ""
     ids = (snapshot_engine_ids or "").strip()
     if ids and ids != "[]":
-        return snapshot_engine_ids, ""
-    return (snapshot_engine_ids or ""), (snapshot_selector or "")
+        return snapshot_engine_ids, "", ""
+    uids = (snapshot_engine_uids or "").strip()
+    if uids and uids != "[]":
+        return "", uids, ""
+    return (snapshot_engine_ids or ""), "", (snapshot_selector or "")
 
 
 def _all_engines_snapshot() -> list:
@@ -193,7 +364,7 @@ def _all_engines_snapshot() -> list:
             "last_seen_at": r[6] or "", "scope": (r[10] or r[7] or "global"),
             "owner_id": (r[11] or r[8] or ""),
             "role_tags": r[9] or "", "broadcast_enabled": r[12]} for r in rows]
-    # Issue #5294：开关开启后本机直连行（credential_id=0）不进入任何候选底表——
+    # 开关开启后本机直连行（credential_id=0）不进入任何候选底表——
     # 场景引擎候选、命中预览、派发池都以本快照为底，此处分层过滤后下游零本机引擎。
     # 判定在列表外取一次，避免逐成员重复读配置文件（快照是列表/派发热路径）。
     if disable_recognize_local_engine():
@@ -229,7 +400,9 @@ def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0,
 
 def selector_candidate_engines(selector: dict, agent_type: str,
                                repo_key: str = "", user_id: int = 0,
-                               repo_sets: dict | None = None) -> tuple:
+                               repo_sets: dict | None = None, *,
+                               scene_id: str = "",
+                               enforce_loop: bool = False) -> tuple:
     from src.domains.runtime.engine.health import (
         RUNTIME_STATUS_UPGRADING as _UPGRADING,
         upgrading_claim_block_reason as _upgrading_block_reason,
@@ -243,6 +416,13 @@ def selector_candidate_engines(selector: dict, agent_type: str,
         for m in members:
             if (m.get("credential_id") or 0) and (m.get("scope") or "").strip().lower() == "repo":
                 _repo_scope_names(m.get("credential_id"), m.get("owner_id"), repo_sets)
+    _private_repo = bool(repo_key and repo_is_private(repo_key))
+    _priv_allowed_ids: set[int] = set()
+    if _private_repo:
+        _priv_allowed, _, _ = private_repo_guard(
+            members, repo_key, user_id=user_id, repo_sets=repo_sets,
+            enforce_loop=enforce_loop, scene_id=scene_id, agent_type=agent_type)
+        _priv_allowed_ids = {m["runtime_id"] for m in _priv_allowed}
     db, lock = _db()
     matched, dropped = [], []
     with lock:
@@ -253,6 +433,10 @@ def selector_candidate_engines(selector: dict, agent_type: str,
             if not _selector_match(selector, tags):
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "selector"})
                 _record_broadcast_drop("selector")
+                continue
+            if _private_repo and rid not in _priv_allowed_ids:
+                dropped.append({"runtime_id": rid, "name": m["name"],
+                                "reason": REASON_PRIVATE_REPO_PUBLIC_WORKER})
                 continue
             if is_agent_role(agent_type) and not engine_allows_role(rid, agent_type):
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "role"})
@@ -274,7 +458,7 @@ def selector_candidate_engines(selector: dict, agent_type: str,
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": why})
                 _record_broadcast_drop(why)
                 continue
-            if _selector_scope_blocks(m, repo_key=repo_key, user_id=user_id,
+            if not _private_repo and _selector_scope_blocks(m, repo_key=repo_key, user_id=user_id,
                                       repo_sets=repo_sets):
                 dropped.append({"runtime_id": rid, "name": m["name"], "reason": "scope"})
                 _record_broadcast_drop("scope")
@@ -290,13 +474,31 @@ def selector_candidate_engines(selector: dict, agent_type: str,
 
 def selector_enqueue_failure_reason(selector: dict, agent_type: str,
                                     repo_key: str = "", user_id: int = 0,
-                                    repo_sets: dict | None = None) -> str:
+                                    repo_sets: dict | None = None, *,
+                                    scene_id: str = "",
+                                    enforce_loop: bool = False) -> str:
     matched, dropped = selector_candidate_engines(selector, agent_type,
                                                   repo_key=repo_key, user_id=user_id,
-                                                  repo_sets=repo_sets)
+                                                  repo_sets=repo_sets, scene_id=scene_id,
+                                                  enforce_loop=enforce_loop)
     if matched:
         return ""
     tags = ", ".join(str(t) for t in ((selector or {}).get("tags") or []))
+    if repo_key and repo_is_private(repo_key):
+        _priv_reason = private_repo_dropped_reason(dropped)
+        if _priv_reason == REASON_PRIVATE_REPO_PUBLIC_WORKER:
+            return (f"私有仓库禁止派发到公共 worker（reason_code={REASON_PRIVATE_REPO_PUBLIC_WORKER}，"
+                    f"tags=[{tags}]）：仅允许 Loop 绑定的专属 workagent 执行，禁止降级公共 worker")
+        if _priv_reason == REASON_PRIVATE_REPO_UNAVAILABLE:
+            if any(d.get("reason") in ("offline", "stale") for d in dropped):
+                return (f"命中标签 [{tags}] 的专属引擎当前均不在线，可能正在重启——任务暂不入队，"
+                        f"稍后 redispatch 重试（Issue #1208，"
+                        f"reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}）")
+            return (f"私有仓库 Loop 绑定的专属 workagent 不可用"
+                    f"（reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}，tags=[{tags}]）："
+                    f"请检查专属引擎状态与能力标签配置")
+        return (f"私有仓库未绑定 Loop 专属 workagent（reason_code={REASON_PRIVATE_REPO_UNBOUND}，"
+                f"tags=[{tags}]）：禁止降级公共 worker")
     if any(d.get("reason") in ("offline", "stale", "upgrading") for d in dropped):
         return (f"命中标签 [{tags}] 的引擎当前均不在线，可能正在重启——任务暂不入队，"
                 f"稍后 redispatch 重试（Issue #1208）")
@@ -1271,13 +1473,28 @@ POOL_SOURCE_SCENE_MISSING = "scene_missing"
 POOL_EXPLICIT_SOURCES = (POOL_SOURCE_SCENE, POOL_SOURCE_DIRECTED)
 
 
+def single_engine_pool_fields(engine_id) -> dict:
+    try:
+        rid = int(engine_id or 0)
+    except (TypeError, ValueError):
+        rid = 0
+    return {
+        "pool_engine_ids": json.dumps([rid]),
+        "pool_engine_source": POOL_SOURCE_AUTO,
+        "pool_explicit": 1,
+    }
+
+
 def resolve_pool_explicit(pool_engine_ids, pool_engine_source: str = "",
-                          scene_id: str = "", hint: int | None = None) -> int:
+                          scene_id: str = "", hint: int | None = None,
+                          pool_engine_uids: str = "") -> int:
     if hint is not None:
         return 1 if int(hint) else 0
     _ids = (pool_engine_ids or "").strip() if isinstance(pool_engine_ids, str) else (
         "1" if pool_engine_ids else "")
-    if not _ids or _ids == "[]":
+    _uids = (pool_engine_uids or "").strip() if isinstance(pool_engine_uids, str) else (
+        "1" if pool_engine_uids else "")
+    if (not _ids or _ids == "[]") and (not _uids or _uids == "[]"):
         return 0
     _src = (pool_engine_source or "").strip()
     if _src in POOL_EXPLICIT_SOURCES:
@@ -1387,7 +1604,8 @@ def parse_engine_config_runtime_id(engine_config) -> int:
     return _rid if _rid > 0 else 0
 
 
-def resolve_directive_engine(engine_config, repo_key: str, agent_type: str = "") -> dict:
+def resolve_directive_engine(engine_config, repo_key: str, agent_type: str = "",
+                             user_id: int = 0, scene_id: str = "") -> dict:
     _out = {"requested": 0, "runtime_id": 0, "hit": False, "reason": "",
             "engine_name": "", "tag_mismatch": False}
     requested = parse_engine_config_runtime_id(engine_config)
@@ -1416,6 +1634,18 @@ def resolve_directive_engine(engine_config, repo_key: str, agent_type: str = "")
         else:
             _out["reason"] = f"stale_heartbeat>{_RUNTIME_STALE_SECONDS}s"
         return _out
+    if repo_key and repo_is_private(repo_key):
+        if not user_id:
+            user_id = _repo_user_id(repo_key)
+        _priv_reason = _member_private_repo_auth_reason(
+            m, repo_key, user_id=user_id, enforce_loop=True,
+            scene_id=scene_id, agent_type=agent_type)
+        if _priv_reason:
+            _out["reason"] = _priv_reason
+            log.warning(f"dispatch_directed: private repo {repo_key} rejects "
+                        f"public/unauthorized/unbound target runtime_id={requested} "
+                        f"scene={scene_id or '-'} reason_code={_priv_reason}")
+            return _out
     _out.update({"runtime_id": requested, "hit": True, "reason": "hit"})
     if agent_type:
         try:
@@ -1499,26 +1729,71 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
     if not cfg.get("enabled", True):
         _log_pick_decision("disabled")
         return None
-    try:
-        from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
-        if is_plugin_mode():
-            _log_pick_decision("plugin_broadcast")
-            return 0
-    except Exception:
-        pass
+    _private_repo = bool(repo_key and repo_is_private(repo_key))
     repo = _norm_repo(repo_key)
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
+    _plugin_mode = False
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
+        _plugin_mode = bool(is_plugin_mode())
+    except Exception:
+        _plugin_mode = False
+    if _plugin_mode and not _private_repo:
+        _log_pick_decision("plugin_broadcast")
+        return 0
+    _binding_status = ""
     if scene_id:
         try:
             from src.domains.mgmt.pipeline_config import get_scene_engine_binding
             _binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo, user_id=user_id)
             engine_ids = (_binding or {}).get("engine_ids") or []
             engine_uids = (_binding or {}).get("engine_uids") or []
+            _binding_status = str((_binding or {}).get("status") or "")
         except Exception:
             engine_ids, engine_uids = [], []
+            _binding_status = ""
     else:
         engine_ids, engine_uids = [], []
+    _binding_declared = bool(engine_uids or engine_ids)
+    if _private_repo and not _binding_declared and scene_id:
+        _scene_selector = None
+        try:
+            _scene_selector = get_scene_engine_selector(
+                scene_id, agent_type, repo_key=repo, user_id=user_id)
+        except Exception as _sel_e:
+            log.warning(f"pick_engine: private repo {repo_key} scene selector lookup failed: {_sel_e}")
+        if _scene_selector and (_scene_selector.get("tags") or []):
+            _matched, _sel_dropped = selector_candidate_engines(
+                _scene_selector, agent_type, repo_key=repo_key, user_id=user_id,
+                scene_id=scene_id, enforce_loop=True)
+            if not _matched:
+                _sel_reason = private_repo_dropped_reason(_sel_dropped)
+                log.warning(f"pick_engine: private repo {repo_key} scene={scene_id} "
+                            f"agent={agent_type} selector has no authorized dedicated workagent "
+                            f"reason_code={_sel_reason} dropped={_sel_dropped}")
+                _log_pick_decision("engine_unavailable", reason=_sel_reason, members=[])
+                return None
+            _rid, _scope = _select_rid_from_members(
+                _matched, cfg, repo_key, agent_type, scene_id,
+                log_members=_matched, repo_sets={})
+            if _rid is not None:
+                if _plugin_mode:
+                    _log_pick_decision("plugin_broadcast")
+                    return 0
+                return _rid
+            _log_pick_decision("engine_unavailable",
+                               reason=REASON_PRIVATE_REPO_UNAVAILABLE,
+                               members=_matched)
+            return None
+    if _private_repo and not _binding_declared:
+        log.warning(f"pick_engine: private repo {repo_key} scene={scene_id or '-'} "
+                    f"agent={agent_type} has no explicit dedicated workagent binding "
+                    f"(status={_binding_status or 'none'}), refuse fallback "
+                    f"reason_code={REASON_PRIVATE_REPO_UNBOUND}")
+        _log_pick_decision("engine_unavailable", reason=REASON_PRIVATE_REPO_UNBOUND,
+                           members=[])
+        return None
     all_members: list[dict] = []
     repo_sets: dict = {}
     if engine_uids:
@@ -1529,6 +1804,18 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
         all_members = _filter_by_device_capacity(all_members, decision_out)
         if not all_members and decision_out is not None:
             decision_out["capacity_blocked"] = True
+    if _private_repo and _binding_declared:
+        all_members, _priv_reason, _priv_dropped = private_repo_guard(
+            all_members, repo_key, user_id=user_id)
+        if not all_members:
+            _bind_reason = _priv_reason or REASON_PRIVATE_REPO_UNBOUND
+            log.warning(f"pick_engine: private repo {repo_key} scene={scene_id or '-'} "
+                        f"agent={agent_type} binding has no authorized dedicated workagent "
+                        f"reason_code={_bind_reason} dropped={_priv_dropped}")
+            _log_pick_decision("engine_unavailable",
+                               reason=_bind_reason,
+                               members=all_members)
+            return None
     if engine_uids or engine_ids:
         members = _filter_by_tags(all_members, agent_type)
         if members:
@@ -1537,7 +1824,18 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                                                    log_members=all_members,
                                                    repo_sets=repo_sets)
             if rid is not None:
+                if _plugin_mode:
+                    _log_pick_decision("plugin_broadcast")
+                    return 0
                 return rid
+            return None
+        if _private_repo:
+            log.warning(f"pick_engine: private repo {repo_key} scene={scene_id or '-'} "
+                        f"agent={agent_type} bound workagent role unavailable, refuse fallback "
+                        f"reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}")
+            _log_pick_decision("engine_unavailable",
+                               reason=REASON_PRIVATE_REPO_UNAVAILABLE,
+                               members=all_members)
             return None
     if fallback_runtime_id:
         if not local_engine_recognition_enabled(cfg) and not _engines_by_ids(
@@ -1634,10 +1932,18 @@ def _record_scene_broadcast_disabled(scene_id: str, agent_type: str,
 def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = "", user_id: int = 0,
                               issue_creator: str = "", source_out: dict | None = None) -> str | None:
     import json
+    _private_repo = bool(repo_key and repo_is_private(repo_key))
     if source_out is not None:
         source_out["broadcast_disabled_members"] = []
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
+    if _private_repo and not scene_id:
+        log.warning(f"get_scene_pool_engine_ids: private repo {repo_key} agent={agent_type} "
+                    f"has no Loop binding, refuse public worker fallback "
+                    f"reason_code={REASON_PRIVATE_REPO_UNBOUND}")
+        if source_out is not None:
+            source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNBOUND
+        return None
     if scene_id:
         if repo_key:
             try:
@@ -1654,14 +1960,39 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
             _binding_653 = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
             ids = (_binding_653 or {}).get("engine_ids") or []
             _bound_uids = (_binding_653 or {}).get("engine_uids") or []
+            _query_err = str((_binding_653 or {}).get("error") or "") \
+                if (_binding_653 or {}).get("query_failed") else ""
         except Exception as e:
             log.warning(f"get_scene_pool_engine_ids: scene query failed: {e}")
-            if _strict_653:
+            if _private_repo and source_out is not None:
+                source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNAVAILABLE
+            if _strict_653 or _private_repo:
                 _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
                               scene_id=scene_id, bound_engine_ids=[], healthy_ids=[],
                               result="query_failed_strict")
                 return None
             return ""
+        if (_binding_653 or {}).get("query_failed"):
+            log.warning(f"get_scene_pool_engine_ids: scene query failed: {_query_err}")
+            if _private_repo and source_out is not None:
+                source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNAVAILABLE
+            if _strict_653 or _private_repo:
+                _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
+                              scene_id=scene_id, bound_engine_ids=[], healthy_ids=[],
+                              result="query_failed_strict")
+                return None
+            return ""
+        _binding_status_priv = str((_binding_653 or {}).get("status") or "")
+        if _private_repo and _binding_status_priv in ("no_scene", "no_node", "unbound", ""):
+            log.warning(f"get_scene_pool_engine_ids: private repo {repo_key} scene={scene_id} "
+                        f"agent={agent_type} Loop binding status={_binding_status_priv or 'missing'}, "
+                        f"refuse public worker fallback reason_code={REASON_PRIVATE_REPO_UNBOUND}")
+            if source_out is not None:
+                source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNBOUND
+            _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
+                          scene_id=scene_id, bound_engine_ids=[], healthy_ids=[],
+                          result="private_repo_unbound")
+            return None
         if _bound_uids:
             members = dedupe_engines(_engines_by_uids(_bound_uids, _norm_repo(repo_key),
                                                       load_engine_selection()))
@@ -1670,7 +2001,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                           healthy_ids=[m["runtime_id"] for m in members if _health_ok(m)],
                           result="uid_pool_resolved")
             if not members:
-                if not _strict_653:
+                if not _strict_653 and not _private_repo:
                     log.warning(f"get_scene_pool_engine_ids: scene={scene_id} agent={agent_type} "
                                 f"bound uids {_bound_uids} missing in agent_runtimes, fallback to "
                                 f"broadcast (strict_scene_engines=off, Issue #653)")
@@ -1678,12 +2009,27 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                 _decision_log("pool_engine_uids", repo_key=repo_key, agent_type=agent_type,
                               scene_id=scene_id, bound_engine_uids=_bound_uids, healthy_ids=[],
                               result="bound_engines_missing")
+                if _private_repo and source_out is not None:
+                    source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNAVAILABLE
                 return None
             if members:
                 _pre_role = list(members)
                 members = _filter_by_role(members, agent_type)
                 if not members:
                     _log_role_no_candidates("pool_engine_uids", repo_key, agent_type, scene_id, _pre_role)
+                    if _private_repo and source_out is not None:
+                        source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNAVAILABLE
+                    return None
+            if _private_repo:
+                members, _priv_reason, _priv_dropped = private_repo_guard(
+                    members, repo_key, user_id=user_id)
+                if not members:
+                    _pool_priv_reason = _priv_reason or REASON_PRIVATE_REPO_UNBOUND
+                    log.warning(f"get_scene_pool_engine_ids: private repo {repo_key} scene={scene_id} "
+                                f"agent={agent_type} has no authorized dedicated workagent "
+                                f"reason_code={_pool_priv_reason} dropped={_priv_dropped}")
+                    if source_out is not None:
+                        source_out["private_repo_reason"] = _pool_priv_reason
                     return None
             _claimable = _backend_claimable(members)
             if _claimable is not None:
@@ -1704,6 +2050,8 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
             _decision_log("pool_engine_uids", repo_key=repo_key, agent_type=agent_type,
                           scene_id=scene_id, bound_engine_uids=_bound_uids, healthy_ids=[],
                           result="all_offline")
+            if _private_repo and source_out is not None:
+                source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNAVAILABLE
             return None
         if ids:
             members = dedupe_engines(_engines_by_ids(ids, _norm_repo(repo_key), load_engine_selection()))
@@ -1716,12 +2064,27 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                 _decision_log("pool_engine_ids", repo_key=repo_key, agent_type=agent_type,
                               scene_id=scene_id, bound_engine_ids=ids, healthy_ids=[],
                               result="bound_engines_missing")
+                if _private_repo and source_out is not None:
+                    source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNAVAILABLE
                 return None
             _pre_role = list(members)
             members = _filter_by_role(members, agent_type)
             if not members:
                 _log_role_no_candidates("pool_engine_ids", repo_key, agent_type, scene_id, _pre_role)
+                if _private_repo and source_out is not None:
+                    source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNAVAILABLE
                 return None
+            if _private_repo:
+                members, _priv_reason, _priv_dropped = private_repo_guard(
+                    members, repo_key, user_id=user_id)
+                if not members:
+                    _pool_priv_reason = _priv_reason or REASON_PRIVATE_REPO_UNBOUND
+                    log.warning(f"get_scene_pool_engine_ids: private repo {repo_key} scene={scene_id} "
+                                f"agent={agent_type} has no authorized dedicated workagent "
+                                f"reason_code={_pool_priv_reason} dropped={_priv_dropped}")
+                    if source_out is not None:
+                        source_out["private_repo_reason"] = _pool_priv_reason
+                    return None
             _claimable = _backend_claimable(members)
             _dropped = []
             for m in members:
@@ -1762,6 +2125,8 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
                           scene_id=scene_id, bound_engine_ids=ids,
                           healthy_ids=[], dropped=_dropped,
                           result="all_offline")
+            if _private_repo and source_out is not None:
+                source_out["private_repo_reason"] = REASON_PRIVATE_REPO_UNAVAILABLE
             return None
     return ""
 
@@ -2487,12 +2852,92 @@ def scene_binding_is_bound(scene_id: str, agent_type: str, repo_key: str = "",
     return (binding or {}).get("status") == "bound"
 
 
+def private_repo_failure_reason(scene_id: str, agent_type: str,
+                                repo_key: str = "", user_id: int = 0,
+                                issue_creator: str = "") -> str:
+    if not scene_id:
+        return REASON_PRIVATE_REPO_UNBOUND
+    if not user_id:
+        user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
+    _sel_state: dict = {}
+    try:
+        sel = get_scene_engine_selector(scene_id, agent_type, repo_key=repo_key,
+                                        user_id=user_id, state_out=_sel_state)
+    except Exception as e:
+        log.warning(f"private_repo_failure_reason: selector lookup failed "
+                    f"scene={scene_id} agent={agent_type}: {e}")
+        return REASON_PRIVATE_REPO_UNAVAILABLE
+    if _sel_state.get("query_failed"):
+        log.warning(f"private_repo_failure_reason: selector query failed "
+                    f"scene={scene_id} agent={agent_type}: {_sel_state.get('error')}")
+        return REASON_PRIVATE_REPO_UNAVAILABLE
+    if sel and (sel.get("tags") or []):
+        _matched, dropped = selector_candidate_engines(
+            sel, agent_type, repo_key=repo_key, user_id=user_id,
+            scene_id=scene_id, enforce_loop=True)
+        return private_repo_dropped_reason(dropped)
+    diag = scene_binding_stage(scene_id, agent_type, repo_key=repo_key,
+                               user_id=user_id)
+    if diag.get("reason_code"):
+        return str(diag["reason_code"])
+    if diag.get("stage") == "query_failed":
+        return REASON_PRIVATE_REPO_UNAVAILABLE
+    if diag.get("stage") == "private_repo_public_worker":
+        return REASON_PRIVATE_REPO_PUBLIC_WORKER
+    return REASON_PRIVATE_REPO_UNBOUND
+
+
+def private_repo_scene_pool_ids(scene_id: str, agent_type: str, repo_key: str, *,
+                                user_id: int = 0, issue_creator: str = ""
+                                ) -> tuple[list[int], str, list[dict]]:
+    if not repo_key or not repo_is_private(repo_key):
+        return [], "", []
+    _sel = None
+    _sel_state: dict = {}
+    if scene_id:
+        try:
+            _sel = get_scene_engine_selector(scene_id, agent_type,
+                                             repo_key=repo_key, user_id=user_id,
+                                             state_out=_sel_state)
+        except Exception as _se:
+            log.warning(f"private_repo_scene_pool_ids: selector lookup failed "
+                        f"scene={scene_id}: {_se}")
+            _sel_state["query_failed"] = True
+    if _sel_state.get("query_failed"):
+        log.warning(f"private_repo_scene_pool_ids: selector query failed "
+                    f"scene={scene_id}: {_sel_state.get('error') or ''}")
+        return [], REASON_PRIVATE_REPO_UNAVAILABLE, []
+    if _sel and (_sel.get("tags") or []):
+        _matched, _dropped = selector_candidate_engines(
+            _sel, agent_type, repo_key=repo_key, user_id=user_id,
+            scene_id=scene_id, enforce_loop=True)
+        if _matched:
+            return [m["runtime_id"] for m in _matched], "", _dropped
+        return [], private_repo_dropped_reason(_dropped), _dropped
+    import json as _json
+    _src: dict = {}
+    _pool = get_scene_pool_engine_ids(
+        scene_id, agent_type, repo_key=repo_key, user_id=user_id,
+        issue_creator=issue_creator, source_out=_src)
+    if _pool:
+        try:
+            return [int(x) for x in _json.loads(_pool)], "", []
+        except Exception as _pe:
+            log.warning(f"private_repo_scene_pool_ids: pool parse failed "
+                        f"repo={repo_key}: {_pe}")
+            return [], REASON_PRIVATE_REPO_UNAVAILABLE, []
+    return [], _src.get("private_repo_reason") or REASON_PRIVATE_REPO_UNBOUND, []
+
+
 def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
                         user_id: int = 0, issue_creator: str = "") -> dict:
     out = {"stage": "", "binding_status": "", "engine_ids": [], "engine_uids": [],
            "healthy_ids": [], "details": []}
+    _private_repo = bool(repo_key and repo_is_private(repo_key))
     if not scene_id:
         out["stage"] = "no_scene"
+        if _private_repo:
+            out["reason_code"] = REASON_PRIVATE_REPO_UNBOUND
         return out
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
@@ -2503,6 +2948,14 @@ def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
     except Exception as e:
         out["stage"] = "query_failed"
         out["error"] = str(e)[:200]
+        if _private_repo:
+            out["reason_code"] = REASON_PRIVATE_REPO_UNAVAILABLE
+        return out
+    if (binding or {}).get("query_failed"):
+        out["stage"] = "query_failed"
+        out["error"] = str((binding or {}).get("error") or "")[:200]
+        if _private_repo:
+            out["reason_code"] = REASON_PRIVATE_REPO_UNAVAILABLE
         return out
     binding = binding or {}
     out["binding_status"] = binding.get("status") or "no_scene"
@@ -2511,12 +2964,16 @@ def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
     status = out["binding_status"]
     if status in ("no_scene", "no_node", "unbound"):
         out["stage"] = status
+        if _private_repo:
+            out["reason_code"] = REASON_PRIVATE_REPO_UNBOUND
         return out
     members, ids, uids = _scene_binding_members(binding, repo_key, cfg)
     out["engine_ids"] = ids
     out["engine_uids"] = uids
     if not members:
         out["stage"] = "deregistered"
+        if _private_repo:
+            out["reason_code"] = REASON_PRIVATE_REPO_UNAVAILABLE
         return out
     role_members = _filter_by_role(list(members), agent_type) or []
     if not role_members:
@@ -2526,6 +2983,8 @@ def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
              "reason": f"tag_mismatch({','.join(_member_role_tags(m)) or 'none'})"}
             for m in members
         ]
+        if _private_repo:
+            out["reason_code"] = REASON_PRIVATE_REPO_UNAVAILABLE
         return out
     tmp_ratios: dict = {}
     if _tmp_headroom_guard_on():
@@ -2566,20 +3025,28 @@ def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
         out["stage"] = "heartbeat"
     else:
         out["stage"] = "all_offline"
+    if _private_repo:
+        out["reason_code"] = REASON_PRIVATE_REPO_UNAVAILABLE
     return out
 
 
 def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str = "",
                                   user_id: int = 0, issue_creator: str = "") -> str:
+    _private_repo = bool(repo_key and repo_is_private(repo_key))
     if not scene_id:
+        if _private_repo:
+            return (f"私有仓库 {repo_key} 未绑定 Loop 专属 workagent，禁止降级公共 worker"
+                    f"（reason_code={REASON_PRIVATE_REPO_UNBOUND}, agent={agent_type}），请先为任务绑定场景并配置专属引擎")
         return f"场景未绑定引擎（scene=空, agent={agent_type}），请先为任务绑定场景"
     if repo_key:
         try:
             from src.domains.mgmt.pipeline_config import scene_exists_in_repo
             if not scene_exists_in_repo(scene_id, repo_key, user_id=user_id):
+                _priv = (f"，私有仓库禁止降级公共 worker（reason_code={REASON_PRIVATE_REPO_UNBOUND}）"
+                         if _private_repo else "")
                 return (f"场景 {scene_id} 仓内不存在（仓库 {repo_key}，可能绑定了模板场景名"
                         f"而非仓内副本，Issue #541），请重新应用场景后再派发（agent={agent_type}，"
-                        f"stage=no_scene）")
+                        f"stage=no_scene{_priv}）")
         except Exception as _e:
             log.warning(f"scene_dispatch_failure_reason: repo existence check failed: {_e}")
     diag = scene_binding_stage(scene_id, agent_type, repo_key=repo_key,
@@ -2589,33 +3056,63 @@ def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str 
     uids = diag.get("engine_uids") or []
     _bind = ids or uids
     if stage == "query_failed":
+        _priv = (f"，私有仓库禁止降级公共 worker（reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}）"
+                 if _private_repo else "")
         return (f"场景引擎查询失败（scene={scene_id}, agent={agent_type}，"
-                f"{diag.get('error') or 'unknown'}，stage=query_failed），"
+                f"{diag.get('error') or 'unknown'}，stage=query_failed{_priv}），"
                 f"严格模式下宁失败不派发（Issue #653），请检查数据库后重试")
     if stage == "no_scene":
-        return (f"场景配置不存在（scene={scene_id}, agent={agent_type}, stage=no_scene），"
+        _priv = (f"，私有仓库禁止降级公共 worker（reason_code={REASON_PRIVATE_REPO_UNBOUND}）"
+                 if _private_repo else "")
+        return (f"场景配置不存在（scene={scene_id}, agent={agent_type}, stage=no_scene{_priv}），"
                 f"请重新应用场景后再派发")
     if stage == "no_node":
-        return (f"场景 {scene_id} 无该 Agent 节点（agent={agent_type}, stage=no_node），"
+        _priv = (f"，私有仓库禁止降级公共 worker（reason_code={REASON_PRIVATE_REPO_UNBOUND}）"
+                 if _private_repo else "")
+        return (f"场景 {scene_id} 无该 Agent 节点（agent={agent_type}, stage=no_node{_priv}），"
                 f"请检查场景节点配置")
     if stage == "unbound":
+        if _private_repo:
+            return (f"私有仓库 {repo_key} 的 Loop 未绑定专属 workagent，禁止降级公共 worker"
+                    f"（scene={scene_id}, agent={agent_type}, stage=unbound, "
+                    f"reason_code={REASON_PRIVATE_REPO_UNBOUND}），请在场景中为该 Agent 配置专属引擎")
         return f"场景未绑定引擎（scene={scene_id}, agent={agent_type}, stage=unbound），请在场景中为该 Agent 配置引擎"
+    if stage in ("private_repo_public_worker", "private_repo_unavailable"):
+        _detail = "; ".join(
+            f"{d.get('name') or '?'}(id={d.get('runtime_id')}):{d.get('reason')}"
+            for d in (diag.get("details") or []))
+        _stage_code = str(diag.get("reason_code") or "")
+        if _stage_code not in (REASON_PRIVATE_REPO_PUBLIC_WORKER,
+                               REASON_PRIVATE_REPO_UNAVAILABLE,
+                               REASON_PRIVATE_REPO_UNBOUND):
+            _stage_code = REASON_PRIVATE_REPO_PUBLIC_WORKER
+        return (f"私有仓库 {repo_key} 的 Loop 绑定的引擎不含可用的已授权专属 workagent，"
+                f"禁止降级公共 worker"
+                f"（scene={scene_id}, agent={agent_type}, engines={_bind}, "
+                f"stage={stage}, reason_code={_stage_code}；"
+                f"{_detail or 'no dedicated engine'}），请改绑专属引擎后重试")
     if stage == "deregistered":
+        _priv_code = (f", reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}"
+                      if _private_repo else "")
         return (f"场景绑定的引擎已注销或不存在（scene={scene_id}, agent={agent_type}, "
-f"engines={_bind}，stage=deregistered），请检查引擎注册状态后重新配置（Issue #653）")
+f"engines={_bind}，stage=deregistered{_priv_code}），请检查引擎注册状态后重新配置（Issue #653）")
     if stage == "tag_filtered":
         _detail = "; ".join(
             f"{d.get('name') or '?'}(id={d.get('runtime_id')}):{d.get('reason')}"
             for d in (diag.get("details") or []))
+        _priv_code = (f", reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}"
+                      if _private_repo else "")
         return (f"场景绑定的引擎均不具备角色 '{agent_type}' 的能力标签"
-                f"（scene={scene_id}, agent={agent_type}, engines={_bind}, stage=tag_filtered；"
+                f"（scene={scene_id}, agent={agent_type}, engines={_bind}, stage=tag_filtered{_priv_code}；"
                 f"{_detail or 'no capability tags'}），请在场景中改绑具备该角色能力的引擎")
     if stage in ("heartbeat", "all_offline"):
         _detail = "; ".join(
             f"{d.get('name') or '?'}(id={d.get('runtime_id')}):{d.get('reason')}"
             for d in (diag.get("details") or []))
+        _priv_code = (f", reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}"
+                      if _private_repo else "")
         _reason = (f"场景绑定的引擎全部离线（scene={scene_id}, agent={agent_type}, engines={_bind}, "
-                   f"stage={stage}；{_detail or 'no healthy engine'}），请检查引擎在线状态与心跳"
+                   f"stage={stage}{_priv_code}；{_detail or 'no healthy engine'}），请检查引擎在线状态与心跳"
                    f"（可与 /engine-status 的 reachability 互证）")
         try:
             from src.domains.runtime.engine.dispatch_decision import (
@@ -2876,10 +3373,24 @@ def get_scene_bound_engine_ids(scene_id: str, agent_type: str, repo_key: str = "
         return []
     _uids = _binding.get("engine_uids") or []
     _ids = _binding.get("engine_ids") or []
+    _private_repo = bool(repo_key and repo_is_private(repo_key))
     if _uids:
         try:
             _members = dedupe_engines(
                 _engines_by_uids(_uids, _repo, load_engine_selection()))
+            if _private_repo:
+                _members, _, _ = private_repo_guard(
+                    _members, repo_key, user_id=user_id)
+            return [int(m["runtime_id"]) for m in _members if m.get("runtime_id")]
+        except Exception:
+            return []
+    if _private_repo and _ids:
+        try:
+            _members = dedupe_engines(
+                _engines_by_ids([int(x) for x in _ids if x], _repo,
+                                load_engine_selection()))
+            _members, _, _ = private_repo_guard(
+                _members, repo_key, user_id=user_id)
             return [int(m["runtime_id"]) for m in _members if m.get("runtime_id")]
         except Exception:
             return []

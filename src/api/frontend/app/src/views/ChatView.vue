@@ -1307,19 +1307,239 @@ function reEditRecalled(m) {
   })
 }
 
-function renderMsg(m) {
-  const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
-  // 流式转正气泡带 _html（SSE 阶段渲染好的 markdown），优先使用
-  if (m._html) return linkifyIssueNumbers(m._html, repoKey)
-  let rendered = renderMarkdown(m.content || '')
-  rendered = rendered.replace(/\[chat_img:([^\]]+)\]/g, function (match, url) {
-    if (!isChatImageUrl(url)) return ''
+const RESULT_SECTIONS = [
+  { key: 'actions', label: 'result.actions' },
+  { key: 'artifacts', label: 'result.artifacts' },
+  { key: 'next_step', label: 'result.next_step' },
+  { key: 'issue_summary', label: 'result.issue_summary' },
+  { key: 'conclusion', label: 'result.conclusion' },
+  { key: 'verdict', label: 'result.verdict' },
+  { key: 'test_evidence', label: 'result.test_evidence' },
+]
+const RESULT_FIELDS = RESULT_SECTIONS.map(function (sec) {
+  return sec.key
+})
+const AGENT_PREFIX_RE = /^\[[^\]]{1,60}\s+Agent\]\s*/i
+const NEXT_STEP_LABEL_KEYS = {
+  a2a_issue: 'result.action.a2a_issue',
+  reply_comment: 'result.action.reply_comment',
+  a2a_need_clarify: 'result.action.a2a_clarify',
+  a2a_clarify: 'result.action.a2a_clarify',
+  done: 'result.action.done',
+  a2a_qa: 'result.action.a2a_qa',
+  a2a_review: 'result.action.a2a_review',
+  a2a_coding: 'result.action.a2a_coding',
+  a2a_handoff: 'result.action.a2a_handoff',
+}
+const VERDICT_LABEL_KEYS = {
+  pass: 'result.verdict_value.pass',
+  fail: 'result.verdict_value.fail',
+  skipped: 'result.verdict_value.skipped',
+}
+
+function resultList(value) {
+  if (Array.isArray(value)) {
+    return value
+      .map(function (x) {
+        return x == null ? '' : String(x).trim()
+      })
+      .filter(Boolean)
+  }
+  if (value == null) return []
+  const text = String(value).trim()
+  return text ? [text] : []
+}
+
+function localizedCodeLabel(keys, value) {
+  const raw = String(value == null ? '' : value).trim()
+  if (!raw) return ''
+  const code = raw.toLowerCase().replace(/[\s-]+/g, '_')
+  const key = keys[code]
+  if (!key) return ''
+  const label = t(key)
+  return label === key ? '' : label
+}
+
+function nextStepLabels(value) {
+  return resultList(value)
+    .map(function (v) {
+      return localizedCodeLabel(NEXT_STEP_LABEL_KEYS, v)
+    })
+    .filter(Boolean)
+}
+
+function verdictLabels(value) {
+  return resultList(value)
+    .map(function (v) {
+      return localizedCodeLabel(VERDICT_LABEL_KEYS, v)
+    })
+    .filter(Boolean)
+}
+
+function evidenceLines(value) {
+  if (value == null) return []
+  if (typeof value !== 'object' || Array.isArray(value)) return resultList(value)
+  const parts = []
+  const commit = String(value.commit_sha || '').trim()
+  if (commit) parts.push(t('result.evidence.commit') + ': ' + commit)
+  const log = String(value.execution_log || '').trim()
+  if (log) parts.push(t('result.evidence.log') + ': ' + log)
+  const total = value.total != null ? value.total : value.method_count
+  if (total != null) parts.push(t('result.evidence.total') + ': ' + String(total))
+  if (value.added != null) parts.push(t('result.evidence.added') + ': ' + String(value.added))
+  if (Array.isArray(value.categories) && value.categories.length) {
+    const categories = value.categories
+      .map(function (category) {
+        if (!category || typeof category !== 'object') return ''
+        const name = String(category.name || '').trim()
+        if (!name) return ''
+        const count =
+          category.count != null
+            ? category.count
+            : Array.isArray(category.method_ids)
+              ? category.method_ids.length
+              : ''
+        return count === '' ? name : name + ' (' + count + ')'
+      })
+      .filter(Boolean)
+    if (categories.length) {
+      parts.push(t('result.evidence.categories') + ': ' + categories.join(', '))
+    }
+  }
+  return parts
+}
+
+function resultSectionValues(key, structured) {
+  if (key === 'next_step') return nextStepLabels(structured.next_step)
+  if (key === 'verdict') return verdictLabels(structured.verdict)
+  if (key === 'test_evidence') return evidenceLines(structured.test_evidence)
+  return resultList(structured[key])
+}
+
+function normalizeStructuredResult(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+  for (let i = 0; i < RESULT_FIELDS.length; i++) {
+    if (Object.prototype.hasOwnProperty.call(obj, RESULT_FIELDS[i])) return obj
+  }
+  return null
+}
+
+function parseStructuredContent(raw) {
+  let text = String(raw || '').trim()
+  if (!text) return null
+  text = text.replace(AGENT_PREFIX_RE, '').trim()
+  text = text.replace(/^```[a-zA-Z0-9_-]*\s*/, '').replace(/```\s*$/, '').trim()
+  if (text.charCodeAt(0) !== 123) return null
+  const start = text.indexOf(String.fromCharCode(123))
+  const end = text.lastIndexOf(String.fromCharCode(125))
+  if (end > start) text = text.slice(start, end + 1)
+  try {
+    return normalizeStructuredResult(JSON.parse(text))
+  } catch (e) {
+    return null
+  }
+}
+
+function parseStructuredResult(m) {
+  if (!m) return null
+  const stored = m.structured_result
+  if (stored && typeof stored === 'object') return normalizeStructuredResult(stored)
+  if (typeof stored === 'string' && stored.trim()) {
+    try {
+      return normalizeStructuredResult(JSON.parse(stored))
+    } catch (e) {
+      void e
+    }
+  }
+  if (m.role === 'user') return null
+  return parseStructuredContent(m.content || '')
+}
+
+function structuredSummaryText(m, structured) {
+  const content = String((m && m.content) || '').trim()
+  const prefixMatch = content.match(AGENT_PREFIX_RE)
+  const prefix = prefixMatch ? prefixMatch[0] : ''
+  const stripped = content.replace(AGENT_PREFIX_RE, '').trim()
+  const isRawJson = stripped.charCodeAt(0) === 123 && parseStructuredContent(content) !== null
+  if (content && !isRawJson) return content
+  const separatorKey = t('result.list_separator')
+  const separator = separatorKey && separatorKey !== 'result.list_separator' ? separatorKey : ', '
+  const candidates = [
+    structured.conclusion,
+    structured.issue_summary,
+    resultList(structured.actions).join(separator),
+    resultList(structured.artifacts).join(separator),
+    verdictLabels(structured.verdict).join(separator),
+    evidenceLines(structured.test_evidence).join(separator),
+  ]
+  for (let i = 0; i < candidates.length; i++) {
+    const value = candidates[i] == null ? '' : String(candidates[i]).trim()
+    if (value) return prefix + value
+  }
+  return ''
+}
+
+function renderStructuredFields(structured) {
+  const blocks = []
+  RESULT_SECTIONS.forEach(function (sec) {
+    const values = resultSectionValues(sec.key, structured)
+    if (!values.length) return
+    const lines = values
+      .map(function (v) {
+        return '<div class="cv__result-value">' + esc(v) + '</div>'
+      })
+      .join('')
+    blocks.push(
+      '<div class="cv__result-field"><div class="cv__result-label">' +
+        esc(t(sec.label)) +
+        '</div>' +
+        lines +
+        '</div>'
+    )
+  })
+  if (!blocks.length) return ''
+  return (
+    '<details class="cv__result-fields"><summary>' +
+    esc(t('result.details')) +
+    '</summary>' +
+    blocks.join('') +
+    '</details>'
+  )
+}
+
+function replaceChatImages(html) {
+  return String(html || '').replace(/\[chat_img:([^\]]+)\]/g, function (match, url) {
     return (
       '<img class="chat-img" data-chat-img="' +
       esc(url) +
       '" alt="" style="max-width:140px;max-height:140px;border-radius:6px;margin-top:4px;display:inline-block;cursor:pointer">'
     )
   })
+}
+
+function renderStructuredMessage(m) {
+  const structured = parseStructuredResult(m)
+  if (!structured) return replaceChatImages(renderMarkdown((m && m.content) || ''))
+  const summary = structuredSummaryText(m, structured)
+  const fieldsHtml = renderStructuredFields(structured)
+  return replaceChatImages((summary ? renderMarkdown(summary) : '') + fieldsHtml)
+}
+
+function renderResultText(text, structured) {
+  return renderStructuredMessage({ role: 'agent', content: text, structured_result: structured || null })
+}
+
+function renderStreamText(text) {
+  const stripped = String(text || '').replace(AGENT_PREFIX_RE, '').trim()
+  if (stripped.charCodeAt(0) === 123 && !parseStructuredContent(text)) return ''
+  return renderResultText(text)
+}
+
+function renderMsg(m) {
+  const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
+  // 流式转正气泡带 _html（SSE 阶段渲染好的 markdown），优先使用
+  if (m._html) return linkifyIssueNumbers(m._html, repoKey)
+  let rendered = renderStructuredMessage(m)
   // Issue #7346：刷新后已停止的回复仍带「已停止」标记（generate_status=4）
   if (m.role === 'agent' && Number(m.generate_status) === 4) {
     rendered += '<div class="chat-stopped-hint">' + esc(t('stopped')) + '</div>'
@@ -1788,7 +2008,7 @@ function finishStream(html, convId) {
 function stoppedBubbleHtml(serverText, localText) {
   const text = serverText || localText || ''
   return (
-    (text ? renderMarkdown(text) : '') +
+    (text ? renderResultText(text) : '') +
     '<div class="chat-stopped-hint">' + esc(t('stopped')) + '</div>'
   )
 }
@@ -1867,7 +2087,8 @@ async function startStream(taskId, convId) {
           const d = JSON.parse(line.substring(6))
           if (d.type === 'done') {
             finalText = d.text || finalText
-            upsertBubble(renderMarkdown(finalText) || t('no_reply'))
+            const doneContent = d.text || (d.structured_result ? '' : finalText)
+            upsertBubble(renderResultText(doneContent, d.structured_result) || t('no_reply'))
             streaming.value = null
           } else if (d.type === 'cancelled') {
             // Issue #7346：撤回（cause=recall）删除该轮回复，不追加「已停止」标记；
@@ -1884,7 +2105,11 @@ async function startStream(taskId, convId) {
             streaming.value = null
           } else if (d.type === 'text' && d.text) {
             finalText += d.text
-            upsertBubble(renderMarkdown(finalText))
+            upsertBubble(renderStreamText(finalText))
+          } else if (d.text && streaming.value) {
+            // 中间步骤 → ticker + dots 动画
+            const prefix = d.type === 'step_start' ? '▸ ' : d.type === 'step_finish' ? '✓ ' : ''
+            streaming.value.stepText = prefix + d.text
           }
         } catch (e) {
           /* ignore：与老代码同款静默降级 */
@@ -3010,5 +3235,41 @@ onMounted(function () {
   text-align: center;
   font-size: 10px;
   color: var(--c-text-3);
+}
+.chat-msg-time {
+  display: block;
+  margin-top: 4px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--c-text-3);
+  text-align: right;
+}
+.msg.r .chat-msg-time {
+  color: color-mix(in srgb, var(--on-accent) 78%, transparent);
+}
+.msg.r.chat-msg-recalled .chat-msg-time {
+  color: var(--c-text-3);
+}
+.cv__result-fields {
+  margin-top: 6px;
+  border-top: 1px solid var(--c-border-2);
+  padding-top: 6px;
+  font-size: 12px;
+}
+.cv__result-fields summary {
+  cursor: pointer;
+  color: var(--c-text-3);
+}
+.cv__result-field {
+  margin-top: 6px;
+}
+.cv__result-label {
+  font-size: 11px;
+  color: var(--c-text-3);
+  margin-bottom: 2px;
+}
+.cv__result-value {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 </style>

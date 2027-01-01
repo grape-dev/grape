@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '607',
+        'all-views.css': '608',
         'api.js': '47',
         'app.css': '33',
-        'app.js': '420',
+        'app.js': '421',
         'auth.css': '4',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -179,7 +179,7 @@ def test_register_and_forgot_agree():
 # 2026-12-31（单独打开/刷新需求详情深链默认回落需求看板）：IssuesView 改动，599→600，重算指纹。
 # 2026-12-31（单独打开事件详情页点面包屑需求默认回看板）：EventView 改动，600→601，重算指纹。
 # 2026-12-31（#6668 DashboardView 调度块映射收敛）：DashboardView.vue scoped 样式改动，606→607，重算指纹。
-ALL_VIEWS = ('607', '7b15a9ee72a6b4a1')
+ALL_VIEWS = ('608', 'cce3458974cd1029')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -211,7 +211,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('420', '260958a3d65d9ba8')
+APP_JS = ('421', '0deda44d3d284a4a')
 
 def _app_js_fingerprint() -> str:
     import hashlib

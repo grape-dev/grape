@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 566,
-  "min_endpoint_count": 509,
+  "endpoint_count": 567,
+  "min_endpoint_count": 510,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #5151: document PR head check-runs resolution, ref_kind, diagnostics, and pagination dedup semantics",
-  "source_commit": "64413d5005"
+  "change_reason": "Issue #7924 add issues_loop_stats endpoint and per_page=0 full-list guard",
+  "source_commit": "a6fb94315922c9f6bc7a5ef80bf286628440ec2d"
 }

@@ -2031,6 +2031,30 @@ def set_repo_scene_verified(repo_key: str, scene_id: str) -> dict:
     return {"ok": True, "dev_scene": readback, "error": ""}
 
 
+def _read_repo_scene_row(repo_key: str) -> tuple[str, str]:
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
+        c.execute("SELECT dev_scene FROM managed_repos WHERE repo_key=?", (repo_key,))
+        row = c.fetchone()
+        _scene = (row[0] or "") if row else ""
+    return repo_key, _scene
+
+def _resolve_repo_scene(repo_key: str, scene: str) -> str:
+    if not scene:
+        return ""
+    try:
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
+        _cfg = get_pipeline_config(scene, repo_key=repo_key, use_cache=False)
+        if not _cfg or _cfg.get("fallback"):
+            log.warning(f"Repo dev_scene dangling: repo={repo_key} scene={scene}"
+                        f" -> treated as unset")
+            return ""
+    except Exception as e:
+        log.warning(f"Repo dev_scene validity check failed ({repo_key}/{scene}): {e}")
+    return scene
+
 def get_repo_scene(repo_key: str) -> str:
     """仓库默认开发场景的有效值（仅认仓内 devops_pipeline_scene 副本）。
 
@@ -2046,6 +2070,11 @@ def get_repo_scene(repo_key: str) -> str:
         log.warning(f"Get repo scene failed: {e}")
         return ""
 
+
+def get_repo_scene_strict(repo_key: str) -> str:
+    """读取仓库开发场景；managed_repos 读取失败时抛出，不吞成「未配置」。"""
+    repo_key, _scene = _read_repo_scene_row(repo_key)
+    return _resolve_repo_scene(repo_key, _scene)
 
 def get_scene_recommend_config(repo_key: str) -> dict:
     """读取仓库智能推荐配置（managed_repos.scene_recommend_config）。

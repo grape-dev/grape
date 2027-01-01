@@ -141,8 +141,14 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
     PR 可知时附带 ``target_base_sha_pr``；全部失败把低层错误归并为
     ``no_associated_pr`` / ``pr_base_missing`` / ``vcs_error``；失败态若
     ``target_base_ref`` 为空，用默认分支作候选提示（sha 仍为空、unresolved 保持真）。
+    PR ``base.ref`` / 目标分支的 tip → 已有快照。命中返回 ``resolved_snapshot_fields``
+    （已清除 unresolved/error），并在来源 PR 可知时附带 ``target_base_sha_pr``；
+    全部失败把低层错误归并为 ``target_branch_unresolved`` / ``no_associated_pr`` /
+    ``pr_base_missing`` / ``vcs_error``，**不回落到仓库默认分支**；失败态若
+    ``target_base_ref`` 为空，用默认分支作候选提示
+    （sha 仍为空、unresolved 保持真）。
 
-    ``not_applicable=True`` 时（非代码/文档类卡片，Issue #7177）直接返回显式
+    ``not_applicable=True`` 时（非代码/文档类卡片，Issue ）直接返回显式
     not_applicable 字段并短路整条解析链；不进入 open PR / 分支 tip 查询。
 
     ``associated_pr_number`` 为调用方已知的关联 PR（显式派发 PR 或 open PR 预检结果），
@@ -150,7 +156,7 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
     判定 VCS 语义）；``branch_resolver(repo_key, branch) -> {sha, ref, source, error}`` 可注入，
     默认 ``repogit.resolve_branch_tip_sha``；``open_pr_resolver(repo_key, issue_number)
     -> {base_sha, base_ref, ...}`` 默认不启用，由派发/只读入口显式传入。
-    Issue #7722：``empty_repo_probe(repo_key) -> bool | None`` 探测远端是否无任何
+    Issue ：``empty_repo_probe(repo_key) -> bool | None`` 探测远端是否无任何
     引用；未提供目标分支时命中空仓也返回确定性 ``empty_repo`` 而非 unresolved。
     """
     stamp = str(resolved_at or "").strip() or datetime.now(timezone.utc).isoformat()
@@ -164,13 +170,20 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
         return _with_source_pr(resolved_snapshot_fields(
             pr_sha, str(pr_base_ref or ref).strip(), SOURCE_API, stamp),
             source_pr, SOURCE_API)
-    open_pr_error = ""
+    # 同 Issue 的在途 open PR 是建 PR 卡最确定的 base 来源，其 base.ref
+    # 优先于场景 work branch；同 Issue open PR 预检缺失且场景未配 work branch 时落
+    # unresolved。
     if open_pr_resolver is not None and str(issue_number or "").strip():
         try:
             _open_pr = open_pr_resolver(repo_key, issue_number) or {}
-        except Exception as exc:
-            _open_pr = {"error": f"open_pr_precheck_failed: {exc}"}
-        open_pr_error = str(_open_pr.get("error") or "").strip()
+            _precheck_error = str(_open_pr.get("error") or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 预检失败继续走分支 tip
+            _precheck_error = f"open_pr_precheck_unavailable: {exc}"
+            _open_pr = {}
+        if _precheck_error:
+            log.warning(f"a2a sha authority: open PR precheck unavailable "
+                         f"repo={repo_key} issue={issue_number}: "
+                         f"{_precheck_error[:160]}")
         _open_pr_no = normalize_pr_ref(_open_pr.get("pr_number"))
         _open_ref = str(_open_pr.get("base_ref") or "").strip()
         _open_sha = str(_open_pr.get("base_sha") or "").strip()
@@ -207,7 +220,7 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
             branch_error = str(tip.get("error") or "target_branch_not_found")
             if (tip.get(EMPTY_REPO_FIELD)
                     or branch_error == ERROR_EMPTY_REPO):
-                # Issue #7722：空仓是无引用合法初始态，不是 target_base_sha_unresolved。
+                # ：空仓是无引用合法初始态，不是 target_base_sha_unresolved。
                 return empty_repo_snapshot_fields(
                     str(tip.get("ref") or ref).strip(), stamp)
             if branch_error == ERROR_TARGET_BRANCH_NOT_FOUND:
@@ -271,12 +284,17 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
             _candidate = ""
         if _candidate:
             out[SNAPSHOT_REF_FIELD] = _candidate
+    # 关联 PR 查询失败是 VCS 异常：分支 tip 同样不可得时不能落 no_associated_pr
+    # （下游会误判「无关联 PR」），必须归到 vcs_error。同 Issue open PR 预检失败
+    # 仅代表该辅助来源不可用，保留真实原因并继续以分支 tip / 既有快照为主。
     failure_error = branch_error or ERROR_NO_BASE_SHA
-    for _query_error in (associated_pr_error, open_pr_error):
-        if _query_error and classify_base_sha_error(
-                _query_error, has_associated_pr=has_associated_pr) == ERROR_VCS:
-            failure_error = _query_error
-            break
+    if associated_pr_error and classify_base_sha_error(
+            associated_pr_error, has_associated_pr=has_associated_pr) == ERROR_VCS:
+        failure_error = associated_pr_error
+    _has_open_pr_context = bool(str(issue_number or "").strip()) or open_pr_resolver is not None
+    if (not has_associated_pr and not _has_open_pr_context
+            and failure_error == ERROR_TARGET_BRANCH_NOT_FOUND):
+        failure_error = ERROR_NO_BASE_SHA
     out[SNAPSHOT_ERROR_FIELD] = classify_base_sha_error(
         failure_error, has_associated_pr=has_associated_pr)
     return out
@@ -421,7 +439,7 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
             fields[SNAPSHOT_ERROR_FIELD] = base_error or ERROR_NO_BASE_SHA
     if delivery_ref:
         fields["delivery_ref"] = delivery_ref
-        # Issue #6873：显式携带 PR head ref，供下游工具核对本地分支与目标一致性。
+        # ：显式携带 PR head ref，供下游工具核对本地分支与目标一致性。
         fields["pr_head_ref"] = delivery_ref
     if original_sha:
         fields["context_sha_original"] = original_sha
@@ -483,7 +501,7 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "base_sha_mismatch_reason": str(payload.get("base_sha_mismatch_reason") or ""),
         "base_sha_mismatch_at": str(payload.get("base_sha_mismatch_at") or ""),
         "base_sha_redispatched": bool(payload.get("base_sha_redispatched")),
-        # Issue #7017：基线三元一致性解析标注（冲突 / 未声明 / sha 不可解析）。
+        # ：基线三元一致性解析标注（冲突 / 未声明 / sha 不可解析）。
         "baseline_reason": str(payload.get("baseline_reason") or ""),
         "baseline_source": str(payload.get("baseline_source") or ""),
         "baseline_conflict": bool(payload.get("baseline_conflict")),

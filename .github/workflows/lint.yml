@@ -1649,6 +1649,10 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_6470_probe_sandbox.py \
                             tests/mgmt/test_issue_8110_probe_admin_gate.py
+      - name: "Issue #7967 static defects + engine modal test pollution guard"
+        run: |
+          python -m pytest -q tests/arch/test_issue_7967_static_defects.py \
+                            tests/runtime/test_issue_227_engine_modal.py
 
 
   frontend-browser-baseline:

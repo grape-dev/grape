@@ -216,9 +216,9 @@ def _refuse_skill_consistency(*, seq: int, task_id: str, agent_type: str,
     提取自原嵌套分支（CS2-09）：拒绝决定只走这一条早返回路径，调用方不再在
     判定体内继续展开回队、落库与事件写入。
 
-    Issue #6695：注册源在、本轮工位没落地（带 ``SKILL_REPULL_CAUSE``）属派发
+    Issue ：注册源在、本轮工位没落地（带 ``SKILL_REPULL_CAUSE``）属派发
     途中的错误，交另一次派发（换引擎/worker 会重新下发取包通道）；重试预算耗尽
-    或绑定非法（无原因码）才落判死，保持 #887 拒执行终态。
+    或绑定非法（无原因码）才落判死，保持  拒执行终态。
     """
     try:
         from src.domains.runtime.engine.skill_materialize import (
@@ -602,7 +602,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _exec_done_error_frames = []
     _exec_term_attr = None
     _exec_done_stderr = ""
-    # Issue #5362：引擎协议失败面与证据包随 done 事件透传到 failure_info。
+    # ：引擎协议失败面与证据包随 done 事件透传到 failure_info。
     _exec_done_evidence: dict = {}
     _exec_done_error_code = ""
     _exec_done_error_type = ""
@@ -705,7 +705,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             "backend": _wb_entry.get("backend") or (backend or "")})
         return
 
-    # Issue #7705：engine 会话启动前登记——同 task 已有活跃会话先收敛，失败则拒绝启动。
+    # ：engine 会话启动前登记——同 task 已有活跃会话先收敛，失败则拒绝启动。
     _engine_session_id = ""
     if task_id:
         try:
@@ -1095,7 +1095,7 @@ if (_delivery_ctx or _pr_num) else "",
                             f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"Exec agent: maven workspace env inject failed: {_mv_e}")
-    # Issue #7735：npm/pnpm/yarn 依赖源覆盖 + 可写缓存 + 按锁文件 seed；不可达时预检告警。
+    # ：npm/pnpm/yarn 依赖源覆盖 + 可写缓存 + 按锁文件 seed；不可达时预检告警。
     try:
         from src.domains.runtime.engine.workspace_cache_env import maybe_inject_npm_env
         _npm = maybe_inject_npm_env(env_extra, ws)
@@ -1111,7 +1111,7 @@ if (_delivery_ctx or _pr_num) else "",
                 env_extra, workdir=ws)
     except Exception as _npm_e:
         log.warning(f"Exec agent: npm workspace env inject failed: {_npm_e}")
-    # Issue #7358：direct 路径同样按架构分目录并清理异架构存量浏览器缓存。
+    # ：direct 路径同样按架构分目录并清理异架构存量浏览器缓存。
     try:
         from src.domains.runtime.engine.workspace_cache_env import (
             maybe_inject_native_cache_env_logged,
@@ -2032,6 +2032,7 @@ if (_delivery_ctx or _pr_num) else "",
             try:
                 from src.kernel.repo_key import to_repo_key
                 from src.kernel.session_manager import db as _db, db_lock as _dl, add_message as _am
+                from src.domains.runtime.engine.result_display import normalize_chat_result
                 _rk = to_repo_key(repo_key)
                 with _dl:
                     _c = _db.cursor()
@@ -2039,7 +2040,9 @@ if (_delivery_ctx or _pr_num) else "",
                                (_rk, _issue_num))
                     _row = _c.fetchone()
                 if _row and _row[0]:
-                    _am(_row[0], "agent", f"[{agent_type.upper()} Agent] {result_text[:3000]}")
+                    _display, _structured = normalize_chat_result(result_text)
+                    _am(_row[0], "agent", f"[{agent_type.upper()} Agent] {_display[:3000]}",
+                        structured_result=_structured)
                     log.info(f"Exec agent: synced result to task conversation {_row[0]} (issue #{_issue_num})")
             except Exception as _e:
                 log.warning(f"Exec agent: sync to task conversation failed: {_e}")

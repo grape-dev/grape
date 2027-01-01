@@ -216,7 +216,7 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
     """判定本体（纯计算 + 经 ``busy_fn``/``worker_fn``/``cap_fn`` 取外部事实，无 mgmt 读）。
 
     ``busy_fn(runtime_id, max_concurrent) -> dict``、
-    ``worker_fn(credential_id) -> dict | None``（worker 维度 active/max，Issue #6734）与
+    ``worker_fn(credential_id) -> dict | None``（worker 维度 active/max，Issue ）与
     ``cap_fn(runtime_id, runtime_type, runtime_info) -> dict | None`` 均为惰性调用：只在
     健康档/执行器闸全部通过后才取值（成本从低到高）；批量路径传入查表闭包
     （零查询）。
@@ -250,7 +250,7 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
         "dispatch_block_label_key": "",
         "dispatch_block_detail_key": "",
         "dispatch_block_detail_params": {},
-        # Issue #6734：worker（凭据）维度 active/max；无 worker（本机直连 credential_id=0）
+        # worker（凭据）维度 active/max；无 worker（本机直连 credential_id=0）
         # 或未配置时为 None/0。
         "worker_active": None,
         "worker_max_concurrent": 0,
@@ -374,7 +374,7 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
             dispatch_reason = REASON_DISPATCH_ENGINE_SATURATED
             block_detail = dict(busy, runtime_id=rid)
         else:
-            # Issue #6734：引擎有空槽后，再看同凭据下全部引擎合计是否已到 worker 上限。
+            # ：引擎有空槽后，再看同凭据下全部引擎合计是否已到 worker 上限。
             worker = (worker_fn(row.get("credential_id") or 0)
                       if worker_fn else None)
             if worker:
@@ -477,7 +477,7 @@ def evaluate_engine_dispatch_batch(runtime_ids: list, thresholds: dict | None = 
         rids.append(_rid)
     rows_map, failed_map = _load_engine_rows(rids)
     busy_map = _engine_task_busy_batch(rows_map)
-    # Issue #6734：worker 维度按凭据批量取（一次上限 + 一次分组计数）。
+    # ：worker 维度按凭据批量取（一次上限 + 一次分组计数）。
     worker_map = _worker_task_busy_batch(
         {row.get("credential_id") for row in rows_map.values() if row})
     caps_map: dict = {}
@@ -508,9 +508,10 @@ def evaluate_engine_dispatch_batch(runtime_ids: list, thresholds: dict | None = 
     return out
 
 def evaluate_dispatch_candidates(runtime_ids: list[int], thresholds: dict | None = None,
-                                 allow_compute: bool = False) -> list[dict]:
+                                 allow_compute: bool = False,
+                                 provider_capacity_reader=None) -> list[dict]:
     th = thresholds or dispatch_thresholds()
-    out, seen = [], set()
+    rids, seen = [], set()
     for rid in runtime_ids or []:
         try:
             _rid = int(rid)
@@ -520,9 +521,69 @@ def evaluate_dispatch_candidates(runtime_ids: list[int], thresholds: dict | None
         if not _rid or _rid in seen:
             continue
         seen.add(_rid)
-        out.append(evaluate_engine_dispatch(_rid, thresholds=th,
-                                            allow_compute=allow_compute))
-    return out
+        rids.append(_rid)
+    verdicts = evaluate_engine_dispatch_batch(
+        rids, thresholds=th, allow_compute=allow_compute,
+        provider_capacity_reader=provider_capacity_reader)
+    return [verdicts[rid] for rid in rids]
+
+
+def select_dispatchable_candidate(runtime_ids: list[int],
+                                  thresholds: dict | None = None,
+                                  allow_compute: bool = False,
+                                  provider_capacity_reader=None) -> dict:
+    """按统一派发判定选取首个可派引擎（保持候选顺序，Issue #7826）。
+
+    手工重派等非认领链选机必须与认领链/engine-status 同尺子：复用
+    ``evaluate_engine_dispatch`` 的 ``dispatch_blocked``（健康分/连败/心跳/执行器/
+    并发/worker 上限/provider 容量）。无可用候选时返回原因码与逐候选排除明细，
+    调用方据此回执或记录，不再静默选中已屏蔽 worker。
+    """
+    th = thresholds or dispatch_thresholds()
+    candidates = evaluate_dispatch_candidates(
+        runtime_ids, thresholds=th, allow_compute=allow_compute,
+        provider_capacity_reader=provider_capacity_reader)
+    selected = None
+    blocked, codes = [], []
+    for c in candidates:
+        if not c.get("dispatch_blocked"):
+            if selected is None:
+                selected = c
+            continue
+        reason = (c.get("dispatch_block_reason") or c.get("reason_code") or "")
+        if reason and reason not in codes:
+            codes.append(reason)
+        blocked.append({
+            "runtime_id": c.get("engine_id"),
+            "name": c.get("name") or "",
+            "reason_code": reason,
+            "health_score": c.get("health_score"),
+            "health_threshold": c.get("health_threshold"),
+            "detail": c.get("dispatch_block_detail") or {},
+        })
+    if selected is not None:
+        return {
+            "runtime_id": int(selected.get("engine_id") or 0),
+            "reason_code": "eligible",
+            "reason_codes": [],
+            "blocked": blocked,
+            "candidates": [_candidate_summary(c) for c in candidates],
+        }
+    if not candidates:
+        return {
+            "runtime_id": 0,
+            "reason_code": "no_candidates",
+            "reason_codes": [],
+            "blocked": [],
+            "candidates": [],
+        }
+    return {
+        "runtime_id": 0,
+        "reason_code": codes[0] if codes else "dispatch_blocked",
+        "reason_codes": codes,
+        "blocked": blocked,
+        "candidates": [_candidate_summary(c) for c in candidates],
+    }
 
 
 def candidate_line(candidate: dict) -> str:

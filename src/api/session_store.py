@@ -393,7 +393,8 @@ def _session_engine_uid_rt(runtime_id) -> str:
 
 
 def get_or_create_agent_session(repo_key: str, agent_type: str,
-                                 backend: str = "", runtime_id: int = 0) -> dict:
+                                 backend: str = "", runtime_id: int = 0,
+                                 scene_id: str = "", user_id: int = 0) -> dict:
     row = None
     row = _session_row_read(repo_key, agent_type)
 
@@ -415,10 +416,37 @@ def get_or_create_agent_session(repo_key: str, agent_type: str,
     runtime_id = int(runtime_id or 0)
     if not runtime_id and backend:
         from src.domains.runtime.engine.engine_select import pick_engine
-        runtime_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0) or 0
-        if not runtime_id:
+        from src.domains.runtime.engine.repo_dispatch_policy import (
+            private_repo_loop_scene,
+            repo_is_private,
+        )
+        _private_repo = bool(repo_key and repo_is_private(repo_key))
+        _pick_scene, _pick_uid = scene_id, user_id
+        _pick_scene_err = ""
+        if _private_repo:
+            if not _pick_scene:
+                _pick_scene, _scene_uid, _pick_scene_err = private_repo_loop_scene(repo_key)
+                if _pick_scene_err:
+                    log.warning(
+                        f"get_or_create_agent_session: private repo {repo_key} "
+                        f"loop scene resolve failed agent={agent_type} "
+                        f"reason_code={_pick_scene_err}")
+                elif not _pick_uid:
+                    _pick_uid = _scene_uid or 0
+            if _pick_scene_err:
+                runtime_id = 0
+            else:
+                runtime_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0,
+                                         scene_id=_pick_scene, user_id=_pick_uid) or 0
+        else:
+            runtime_id = pick_engine(repo_key, agent_type, fallback_runtime_id=0) or 0
+        if not runtime_id and not _private_repo:
             from src.domains.mgmt.user.db import get_runtime_id_by_name, ensure_default_backend
             runtime_id = get_runtime_id_by_name(backend) or ensure_default_backend(backend) or 0
+        elif not runtime_id and _private_repo:
+            log.warning(f"get_or_create_agent_session: private repo {repo_key} "
+                        f"agent={agent_type} has no authorized dedicated workagent, "
+                        f"refuse public default engine fallback")
     _enable = get_agent_type_enable(agent_type)
     _sess_uid = _session_engine_uid_rt(runtime_id)
     _uid_written: list = []

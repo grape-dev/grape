@@ -2410,6 +2410,15 @@ def _batch_issues_with_active_tasks(repo_issue_keys, cursor=None) -> set:
 
 
 def _batch_latest_pipeline_event_status(repo_issue_keys, cursor=None) -> dict:
+    """返回 ``{(repo_key, '#num'): (最新流水线事件 status, completed_at)}``（Issue #5087）。
+
+    只统计流水线信号事件（``event_type`` 不在
+    ``_PIPELINE_SIGNAL_IGNORED_EVENT_TYPES``，且为 agent 执行事件或 ``issue_comment``），
+    跳过 ``skipped``/``deduped`` 留痕。实体维度按 ``entity_type='issue'`` 过滤（Issue
+    #3375 口径）：PR 事件（``entity_type='pull_request'``，issue_id 指向关联需求）不得
+    污染需求最新流水线态。每个 issue 只取 ``max(seq)`` 一条——即该需求当前流水线真实
+    收尾态。
+    """
     from src.domains.runtime.pipeline_status import DEDUP_LEFTOVER_STATUSES
     from src.domains.runtime.event_store import _entity_type_where
     out: dict = {}
@@ -6535,24 +6544,24 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         # Issue #7088：字段是否真的落地只能以回读为准（上游对不支持的字段可能
         # 200 静默忽略）。先算出不一致，等台账入账/建档之后再抛 422——已建单
         # 不能脱离台账与建档，否则重试有重复建单风险。
-        _field_not_applied = None
-        if body.priority is not None or body.issue_type:
-            from src.domains.runtime.vcs.issue_create_fields import (
-                classify_issue_create_readback, issue_field_not_applied_detail)
+        from src.domains.runtime.vcs.issue_create_fields import (
+            issue_body_not_applied_detail, issue_field_not_applied_detail,
+            normalize_issue_body, verify_issue_create_result)
+        _verification = None
+        if (body.priority is not None or body.issue_type
+                or normalize_issue_body(_desc_with_attach)):
             from src.domains.runtime.vcs.api_client import VcsApiClient as _VcsRb
-            _rb: dict | None = None
-            try:
-                _rb = await asyncio.to_thread(
-                    _VcsRb(_provider, api_token, owner, rname).get_issue, issue_num)
-            except Exception as _rb_err:
-                log.warning(f"create_task: issue field readback unavailable "
-                            f"{owner}/{rname}#{issue_num}: {_rb_err}")
-            else:
-                _field_not_applied, _rb_unavailable = classify_issue_create_readback(
-                    _rb, body.priority, body.issue_type)
-                if _rb_unavailable:
-                    log.warning(f"create_task: issue field readback unavailable "
-                                f"{owner}/{rname}#{issue_num}")
+            _rb_client = _VcsRb(_provider, api_token, owner, rname)
+            _verification = await asyncio.to_thread(
+                verify_issue_create_result, issue_num,
+                sent_body=_desc_with_attach,
+                priority=body.priority,
+                issue_type=body.issue_type,
+                read_issue=lambda: _rb_client.get_issue(issue_num),
+                update_body=lambda: _rb_client.update_issue_body(
+                    issue_num, _desc_with_attach, title=body.title.strip()),
+                warn=lambda _msg: log.warning(
+                    f"create_task {owner}/{rname}#{issue_num}: {_msg}"))
         # Issue #453 代发台账（写点6/7，前端建单入口）：入账
         try:
             from src.kernel.outbound_ledger import record_outbound, content_hash_md5
@@ -6570,7 +6579,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                                       description=body.description or "",
                                       creator=_creator_login)
         # Issue #7088：台账/建档已落地，此时才抛回读不一致，已建单可按号对账。
-        if _field_not_applied:
+        if _verification and _verification.field_problem:
             try:
                 from src.kernel.repo_key import to_repo_key, um_column_for_repo
                 from src.domains.runtime.public import ensure_issue_card
@@ -6584,7 +6593,25 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                             f"{repo_key}#{issue_num}: {_card_err}")
             raise HTTPException(
                 status_code=422,
-                detail=issue_field_not_applied_detail(issue_num, _field_not_applied))
+                detail=issue_field_not_applied_detail(
+                    issue_num, _verification.field_problem))
+        if _verification and _verification.body_problem:
+            try:
+                from src.kernel.repo_key import to_repo_key, um_column_for_repo
+                from src.domains.runtime.public import ensure_issue_card
+                ensure_issue_card(
+                    to_repo_key(repo_key), str(issue_num), assignee or "",
+                    um_column_for_repo(repo_key),
+                    title=body.title.strip(), description=body.description or "",
+                    creator=_creator_login)
+            except Exception as _card_err:
+                log.warning(f"create_task: issue card ensure on body mismatch failed "
+                            f"{repo_key}#{issue_num}: {_card_err}")
+            raise HTTPException(
+                status_code=422,
+                detail=issue_body_not_applied_detail(
+                    issue_num, _verification.body_problem,
+                    compensated=_verification.body_compensated))
         # Issue #3250：把新标题写回查重索引，批量造单后续不必再翻页
         try:
             from src.domains.runtime.vcs.api_client import remember_open_issue_title
@@ -7365,6 +7392,18 @@ def resolve_issues_page_params(page, per_page) -> tuple[int, int]:
             per_page = issues_default_per_page()
     per_page = max(0, min(int(per_page), ISSUES_PER_PAGE_MAX))
     return page, per_page
+
+
+def issues_full_list_max_rows() -> int | None:
+    """Env-required full-list guard limit; unset/invalid -> None (route fails closed 503)."""
+    raw = (os.environ.get("ISSUES_FULL_LIST_MAX_ROWS") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+        return value if value >= 0 else None
+    except ValueError:
+        return None
 
 
 def _batch_fetch_pr_issue_keys(keys: list) -> set:

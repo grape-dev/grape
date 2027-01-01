@@ -47,8 +47,8 @@
   /** 反向拼路径：buildAppPath('octo','demo') → '/app/octo/demo/'（host 与 hash 由调用方拼）。
    *  prefix='/en' 时拼成 /en/app/octo/demo/（保持英文站的语言前缀）。 */
   function buildAppPath(owner, repo, prefix) {
-    if (!owner || !repo) return '/';
     var pfx = prefix === '/en' ? '/en' : '';
+    if (!owner || !repo) return pfx + '/app/';
     return pfx + '/app/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/';
   }
 

@@ -372,11 +372,11 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
     ctx = context or {}
     if ctx.get("upgrade_window"):
         return "upgrade_restart"
+    if code == -9:
+        return "external_kill"
     if (not has_structured_reason and not had_output and elapsed_seconds is not None
             and 0 <= float(elapsed_seconds) <= startup_grace_seconds()):
         return "startup_kill"
-    if code == -9:
-        return "external_kill"
     threshold = silent_timeout_seconds
     if threshold is None:
         try:

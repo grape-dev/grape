@@ -94,17 +94,58 @@ def _schedule_attempt(n: int, p: dict, attempts: int, base_delay=None) -> None:
     t.start()
 
 def _pick_ready_engine(p: dict):
-    from src.domains.runtime.engine.engine_select import get_scene_pool_engine_ids, pick_engine
+    import json as _json
+    from src.domains.runtime.engine.engine_select import (
+        get_scene_pool_engine_ids, get_scene_engine_selector,
+        selector_candidate_engines, pick_engine, repo_is_private,
+        private_repo_scene_pool_ids)
+    repo_key = p["repo_key"]
+    scene_id = p["scene_id"]
+    agent_type = p["agent_type"]
+    user_id = p["scene_uid"]
+    if repo_key and repo_is_private(repo_key):
+        _priv_ids, _priv_reason, _ = private_repo_scene_pool_ids(
+            scene_id, agent_type, repo_key, user_id=user_id)
+        if not _priv_ids:
+            return None, None
+        pool = _json.dumps(_priv_ids)
+        p["_pool_engine_source"] = "private_repo"
+        engine_id = pick_engine(repo_key, agent_type,
+                                fallback_runtime_id=p["runtime_id"] or 0,
+                                scene_id=scene_id, user_id=user_id)
+        if engine_id is None or str(engine_id) not in (str(i) for i in _priv_ids):
+            return None, None
+        return engine_id, pool
+    _sel = None
+    try:
+        _sel = get_scene_engine_selector(scene_id, agent_type,
+                                         repo_key=repo_key, user_id=user_id)
+    except Exception:
+        _sel = None
+    if _sel and (_sel.get("tags") or []):
+        _matched, _ = selector_candidate_engines(
+            _sel, agent_type, repo_key=repo_key, user_id=user_id,
+            scene_id=scene_id, enforce_loop=True)
+        if not _matched:
+            return None, None
+        pool = _json.dumps([m["runtime_id"] for m in _matched])
+        p["_pool_engine_source"] = "selector"
+        engine_id = pick_engine(repo_key, agent_type,
+                                fallback_runtime_id=p["runtime_id"] or 0,
+                                scene_id=scene_id, user_id=user_id)
+        if engine_id is None:
+            return None, None
+        return engine_id, pool
     _src: dict = {}
-    pool = get_scene_pool_engine_ids(p["scene_id"], p["agent_type"],
-                                     repo_key=p["repo_key"], user_id=p["scene_uid"],
+    pool = get_scene_pool_engine_ids(scene_id, agent_type,
+                                     repo_key=repo_key, user_id=user_id,
                                      source_out=_src)
     p["_pool_engine_source"] = _src.get("pool_engine_source", "") or ""
     if pool is None:
         return None, None
-    engine_id = pick_engine(p["repo_key"], p["agent_type"],
+    engine_id = pick_engine(repo_key, agent_type,
                             fallback_runtime_id=p["runtime_id"] or 0,
-                            scene_id=p["scene_id"], user_id=p["scene_uid"])
+                            scene_id=scene_id, user_id=user_id)
     if engine_id is None:
         return None, None
     return engine_id, pool
@@ -197,8 +238,8 @@ def _dispatch_picked(p: dict, engine_id: int, pool: str) -> None:
     _pool_src = _resolve_pool_engine_source(
         pool, p.get("_pool_engine_source", "") or "", _src_ctx)
     try:
-        from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_496
-        _pool_exp = _rpe_496(pool, _pool_src, scene_id=p.get("scene_id") or "")
+        from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _resolve_pool_exp
+        _pool_exp = _resolve_pool_exp(pool, _pool_src, scene_id=p.get("scene_id") or "")
     except Exception as _rpe_exc:
         log.warning(f"resolve_pool_explicit fallback failed, defaulting "
                     f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
@@ -220,13 +261,25 @@ def _dispatch_picked(p: dict, engine_id: int, pool: str) -> None:
         raise RuntimeError(f"missing dispatch params backend={_be!r} "
                            f"skill={p['skill_name']!r}")
     from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
-    if runtime_execution_kind(engine_id) != EXEC_MODE_DIRECT:
+    _kind = runtime_execution_kind(engine_id)
+    if _kind != EXEC_MODE_DIRECT:
         _enqueue_pipeline_task(p["repo_key"], seq, p["agent_type"], _be,
                                p["skill_name"], p["evt"], p["skill_id"],
                                p["skill_path"], engine_id, p["issue_id"],
                                pool_engine_ids=pool, user_id=p["scene_uid"],
                                pool_engine_source=_pool_src, pool_explicit=_pool_exp)
         return
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        private_repo_direct_block_reason,
+        repo_is_private,
+    )
+    if p["repo_key"] and repo_is_private(p["repo_key"]):
+        _priv_block = private_repo_direct_block_reason(
+            p["repo_key"], scene_id=p.get("scene_id") or "",
+            agent_type=p.get("agent_type") or "", user_id=p.get("scene_uid") or 0,
+            engine_id=engine_id, pool_engine_ids=pool or "")
+        raise RuntimeError(
+            f"私有仓库 {p['repo_key']} 禁止本机直跑（reason_code={_priv_block}）")
     from src.domains.runtime.pipeline.event_pipeline import _create_direct_task
     from src.domains.runtime.engine.direct_executor import start_direct_agent, _execute_agent
     tid = _create_direct_task(p["repo_key"], seq, p["agent_type"], _be,

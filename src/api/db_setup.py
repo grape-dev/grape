@@ -11836,6 +11836,19 @@ register_migration(
     post_check=_post_chat_conv_soft_delete,
 )
 
+from src.domains.runtime.migrations.chat_message_structured_result import (  # noqa: E402
+    add_chat_message_structured_result as _fn_chat_msg_structured_result,
+    verify_chat_message_structured_result as _post_chat_msg_structured_result,
+)
+register_migration(
+    version="202612240001",
+    name="issue7822-chat-message-structured-result",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_chat_msg_structured_result,
+    post_check=_post_chat_msg_structured_result,
+)
+
 from src.domains.mgmt.migrations.plugin_registry_scope import (
     add_plugin_registry_scope as _fn_plugin_registry_scope,
     verify_plugin_registry_scope as _post_plugin_registry_scope,

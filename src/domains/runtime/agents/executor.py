@@ -1,6 +1,6 @@
 """Runtime/worker 任务执行器。
 
-数值来源（Issue #4921 B2 台账）：
+数值来源（Issue  B2 台账）：
 - _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
 - _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值；
 - _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC 负责 atomcode 版本探针的 3s 上限：来源=厂商 CLI 行为+实测（版本探针为本地亚秒级调用，3s 为卡死兜底；超时即回退空版本，不阻断执行）。
@@ -26,7 +26,7 @@ from src.kernel.prompt_untrusted import (
     COMMAND_BLOCKED_ERROR_CODE,
     POLICY_BLOCKED_ERROR_CODE,
 )
-from src.kernel.host_identity import engine_host  # Issue #5362 F2：引擎/设备身份唯一入口
+from src.kernel.host_identity import engine_host  # F2：引擎/设备身份唯一入口
 from .base import AgentBackend
 from .failure_info import (
     ENGINE_ANOMALY_ERROR_CODE,
@@ -104,7 +104,7 @@ def _note_bwrap_fail_once(message: str) -> None:
 def _env_int_optional(name: str) -> "int | None":
     """Optional positive int env: unset/invalid = no explicit measurement value.
 
-    Issue #8330 / PR #5206 B2: pending five-source evidence, see
+    Issue  / B2: pending five-source evidence, see
     docs/issue-8330/pending-values.md.  Explicit env values override the
     structural diagnostics bounds; when unset the serialization boundary still
     applies the existing failure_info.MAX_MESSAGE bound so diagnostics and
@@ -240,7 +240,7 @@ _FRAME_STRUCTURED_KEYS = (
     "error_kind", "error_class", "upstream_gateway",
     "upstream_http_status", "upstream_retry_attempts", "upstream_retry_max",
 )
-# B2 数值五源（架构守护 MR !4448 复审，Issue #7179）：
+# B2 数值五源（架构守护 MR !4448 复审，）：
 # 五源注释（pending-values 登记：docs/issue-7179/pending-values.md）：
 #   1. 取值来源：本批 executor.py 新增，非既有配置迁移
 #   2. 上游约束：无——本服务自管
@@ -458,9 +458,11 @@ def _engine_diag_fields(source, **overrides) -> dict:
 
 def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
                           parsed_count=0, text_count=0, tool_count=0,
-                          termination_attr=None, retry_attempt=None,
-                          retry_outcome: str = "", side_effects: str = "",
-                          diagnostics=None) -> dict:
+                          stdout_tail: str = "", termination_attr=None,
+                          retry_attempt=None, retry_outcome: str = "",
+                          side_effects: str = "", diagnostics=None,
+                          error_class: str = "",
+                          retriable: bool = False) -> dict:
     diag = diagnostics if isinstance(diagnostics, dict) else {}
     record = {
         "error_code": ENGINE_ANOMALY_ERROR_CODE,
@@ -501,6 +503,10 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
         record["retry_outcome"] = retry_outcome
     if side_effects:
         record["side_effects"] = side_effects
+    if error_class:
+        record["error_class"] = error_class
+    if retriable:
+        record["retriable"] = True
     return _bound_diag_record(record)
 
 
@@ -622,7 +628,7 @@ def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
         else:
             audit_credential_file_event("cleanup_remove", source="cleanup",
                                         task_id=task_id, path=_path, result="ok")
-        # Issue #4758：shim 与凭据文件同 stem（<auth>.sh），随本任务文件一并收口。
+        # ：shim 与凭据文件同 stem（<auth>.sh），随本任务文件一并收口。
         if _path.endswith(".tok"):
             _shim = _path[:-4] + ".sh"
             try:
@@ -1547,7 +1553,7 @@ def _wait_group_gone(pgid: int, deadline: float, step: float = 0.1) -> bool:
 
 _ACTIVE_MARKER_SUBDIR = ".grape-active-tasks"
 
-# ── Issue #5362：引擎协议失败证据与运行时健康 ──
+# ── ：引擎协议失败证据与运行时健康 ──
 # 零输出瞬退（exit!=0、parsed=0、stderr 空、短耗时）与有帧无终态是两种可处置动作；
 # 同 runtime 窗口内连续命中零输出形态 → runtime_health=degraded 并告警。
 _RUNTIME_HEALTH_LOCK = threading.Lock()
@@ -1597,7 +1603,7 @@ _ATOMCODE_VERSION_CACHE: dict[str, str] = {}
 # on target hosts, 3s cap bounds worst-case startup without blocking task execution.
 _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC = 3
 
-# Issue #5362 复审 F3（REQ-C2/C3）：degraded 只写不读 → 补 Prometheus 指标（#4082 probe 先例）
+# 复审 F3（REQ-C2/C3）：degraded 只写不读 → 补 Prometheus 指标（ probe 先例）
 # 供 /metrics 与告警规则消费。worker 包闭包内无 prometheus_client/insight → 首次命中时
 # 惰性构造；仅 import/registry 不可用时永久降级为 None（不阻断执行），并发首调由锁保护。
 _RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR = "_grape_runtime_zero_output_degraded_total"
@@ -1678,7 +1684,7 @@ def _degraded_metric():
 def _runtime_health_key(env: dict | None = None) -> str:
     """健康窗口身份键：``engine_host()``（GRAPE_HOSTNAME 优先）+ ``GRAPE_RUNTIME_ID``（同源判据）。
 
-    Issue #5362 复审 F2（REQ-D14/C1）：身份必须复用 ``src/kernel/host_identity.engine_host()``
+    Issue  复审 F2（REQ-D14/C1）：身份必须复用 ``src/kernel/host_identity.engine_host()``
     （容器/Pod 重建后 GRAPE_HOSTNAME 保持不变），不得自建 HOSTNAME/uname 回退链；同 host 上
     多 runtime 并跑时必须靠平台运行态身份 ``GRAPE_RUNTIME_ID`` 区分计数。两来源均为
     「任务 env 优先、进程 env 同源兜底」，不读非同一来源的第三套 host 判据。
@@ -1699,7 +1705,7 @@ def reset_runtime_health_state() -> None:
 def runtime_health_snapshot(now: float | None = None) -> dict:
     """当前窗口内各 runtime 的零输出命中数（可查询面；只读，不改变状态）。
 
-    Issue #5362 复审 F3（REQ-C2）：degraded 此前只剩一条 ``log.warning``，进程内亦无可查询
+    Issue  复审 F3（REQ-C2）：degraded 此前只剩一条 ``log.warning``，进程内亦无可查询
     入口；本函数让运维/巡检可直接读取窗口态，与 ``grape_runtime_zero_output_degraded_total``
     指标（跨进程汇总）互补。
     """
@@ -1726,7 +1732,7 @@ def record_runtime_zero_output(env: dict | None = None,
                                now: float | None = None) -> dict:
     """登记一次零输出瞬退，返回窗口内命中次数与健康标记。
 
-    Issue #5362：同一 runtime 在 10 分钟内累计 3 次命中 → ``runtime_health=degraded``
+    Issue ：同一 runtime 在 10 分钟内累计 3 次命中 → ``runtime_health=degraded``
     并写告警日志。每次命中都会登记（即使受控重试成功），因为瞬退本身是运行时
     不稳定的信号，需要可见。
     """
@@ -2461,7 +2467,7 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
-    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    # ：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
     normalize_session_token_env(env, source=f"{label}task env", cwd=cwd,
                                 task_id=str(env.get("GRAPE_TASK_ID") or ""))
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
@@ -2499,17 +2505,17 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     if _guard_path:
         _task_env_file = _guard_path
 
-    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # ：prepare_env 之后才记录，清单才包含它落盘的
     # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
     _log_task_env_keys(env, label=label,
                        backend_name=(getattr(backend, "name", "") or ""))
 
-    # Issue #6562：唯一发布点——只认 prepare_env 的返回值（不回读 env），
+    # ：唯一发布点——只认 prepare_env 的返回值（不回读 env），
     # 避免 prepare_env 失败时把 ambient/上一任务残留的合规文件当凭据。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
-    # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
+    # ：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
     _auth_contract = _check_auth_env_contract(
         env, file_channel=_auth_file_channel, label=label,
         backend_name=(getattr(backend, "name", "") or ""), required=_require_token)
@@ -2558,7 +2564,7 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                     data["input"] = _redact_text(json.dumps(data.get("input", {}), ensure_ascii=False, default=str))
                 yield ("tool_use", data)
             elif evt_type == "tool_result":
-                # Issue #7639：dict 契约（text/tool/tool_call_id）逐字段脱敏并保持
+                # ：dict 契约（text/tool/tool_call_id）逐字段脱敏并保持
                 # dict 透传；直接 str() 会丢 tool_call_id 且把 output 落成字典 repr。
                 if isinstance(data, dict):
                     for _k in ("text", "content", "tool", "stdout_tail",
@@ -2588,7 +2594,7 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                             _pr["stderr_tail"] = _redact_text(_pr.get("stderr_tail", ""))
                             if "summary" in _pr:
                                 _pr["summary"] = _redact_text(_pr.get("summary", ""))
-                    # Issue #7639：progress_snapshot.last_step 等字段可能携带
+                    # ：progress_snapshot.last_step 等字段可能携带
                     # 原始文本中的 token，需逐字段脱敏。
                     _ps = data.get("progress_snapshot")
                     if isinstance(_ps, dict):
@@ -2710,7 +2716,7 @@ _RUNTIME_CONTRACT_ENV = env_policy.RUNTIME_CONTRACT_ENV_KEYS
 
 _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
-# Issue #5030 / #7751：按适用性降级的条件变量——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域任务、
+# / ：按适用性降级的条件变量——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域任务、
 # 事件无 issue 行）/ 卡片未建时确无卡片 id 可取；GRAPE_WORK_BRANCH 在无场景声明且无
 # 注入/回退基线的 PR 任务或派发侧标不适用的推荐任务上降级，只打 debug 并计独立
 # not-applicable；有场景声明时仍按声明补齐并告警不一致。
@@ -3182,26 +3188,26 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     - ACCOUNT 缺失时回退调用方 account，但拒绝把仓库标识（含 `/`/`:`）误当账号；
     - GRAPE_ISSUE_ID 缺失时按 ISSUE_NUMBER（仓库 Issue 编号）解析内部卡片 id，
       语义与 ISSUE_NUMBER 区分：前者是 issue 表主键，后者是仓库 Issue 编号；
-    - GRAPE_WORK_BRANCH 缺失/不一致时以场景声明为准补齐并显式告警（Issue #6419，
+    - GRAPE_WORK_BRANCH 缺失/不一致时以场景声明为准补齐并显式告警（Issue ，
       见 ``_injected_wb``/``_declared_wb`` 一致性校验；查询故障经 strict=True 上抛）；
     - REPO_FULL_NAME/REPO_OWNER/REPO_NAME 逐变量 setdefault 补齐（derive_repo_identity
       同源派生，不再以 REPO_OWNER 存在性为整块闸门）；
-    - pnpm store/home 按 setdefault 落到会话暂存目录并当场探活可写性（Issue #7600，
+    - pnpm store/home 按 setdefault 落到会话暂存目录并当场探活可写性（Issue ，
       见 ``_apply_pnpm_store_env_contract``；不属于下方缺失评级集合）。
     - GRAPE_AUTH_READY 不在本函数推导：就绪标记统一由装配入口在凭据就绪后发布
-      （``_publish_auth_ready``），避免同一判据多处实现、语义分叉（#6562）。
+      （``_publish_auth_ready``），避免同一判据多处实现、语义分叉（）。
     任一必需变量仍缺失 → WARNING（只列变量名 + 引擎/agent 标签，不打印值），不阻断；
-    Issue #3905 / #6299：非 Issue 域任务（autopilot / chat）只校验 DEVOPS_EVENT_TYPE +
+    Issue  / ：非 Issue 域任务（autopilot / chat）只校验 DEVOPS_EVENT_TYPE +
     ACCOUNT（见 ``_runtime_contract_scope`` 显式 agent_type/label_kind 分级），缺失同时
     进结构化指标，连续三变量全缺升级 ERROR。
-    Issue #5030 / #7751：**告警按适用性分级**——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域
+    Issue  / ：**告警按适用性分级**——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域
     任务、事件无 issue 行）/卡片未建时视为「不适用」；GRAPE_WORK_BRANCH 在 PR 伪卡片 /
     场景未选定的推荐任务上无场景基线且无可回退基线时同样不适用，只打 debug、不计缺失，
     另记独立结构化计数；其余变量（DEVOPS_EVENT_TYPE / ACCOUNT / 仓库三元组 / 有场景
     声明的 GRAPE_WORK_BRANCH）缺失仍打 WARNING，文案带 seq / task_id / issue / backend
     便于定位。
     """
-    # Issue #6851：本次真实 event_type 优先，其次 env 快照、最后 events 行按 seq 回查；
+    # ：本次真实 event_type 优先，其次 env 快照、最后 events 行按 seq 回查；
     # 解析结果回写 env，保证 direct 与 worker 两条路径同源同口径。
     event_type = _resolve_event_type(event_type, env, event_seq)
     if event_type:
@@ -3210,7 +3216,7 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         candidate = (account or "").strip()
         if candidate and "/" not in candidate and ":" not in candidate:
             env["ACCOUNT"] = candidate
-    # Issue #5030 / #7751：条件适用变量的不适用标记——只有确实无从取值时才置位，
+    # / ：条件适用变量的不适用标记——只有确实无从取值时才置位，
     # 解析异常（真故障）保持 applicable，继续按缺失告警。
     _task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
     _task_tag = f"[task {_task_id}] " if _task_id else ""
@@ -3278,10 +3284,10 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         log.warning(f"{label}runtime env contract: no declared scene baseline and no "
                     f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo default "
                     f"branch (backend={backend_name or '-'})")
-    # Issue #4363 / #4819：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
+    # / ：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
     # 不覆盖 env_extra 显式值；补齐后由同一入口做一致性收敛并留告警/标记。
-    # chat 的显式 REPO_* 视为用户意图（#4363），不参与收敛。
-    # Issue #6890：解释器路径按「执行侧主机」校验，派发主机与 worker/沙箱可能不同。
+    # chat 的显式 REPO_* 视为用户意图（），不参与收敛。
+    # ：解释器路径按「执行侧主机」校验，派发主机与 worker/沙箱可能不同。
     if _agent_type.strip().lower() == "qa":
         try:
             from src.domains.runtime.pipeline.dispatch_env_declaration import (
@@ -3313,7 +3319,7 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                    f"issue_id={_alert_issue_id or '-'} repo={_alert_repo or '-'} "
                    f"backend={backend_name or '-'} agent_type={_agent_type} "
                    f"event_type={_alert_event_type or '-'}")
-    # Issue #6851：DEVOPS_EVENT_TYPE 是运行侧入口分档的唯一权威来源，缺值不再静默——
+    # ：DEVOPS_EVENT_TYPE 是运行侧入口分档的唯一权威来源，缺值不再静默——
     # 单独打一条稳定可检索的告警（marker=DEVOPS_EVENT_TYPE_MISSING + 任务/事件定位），
     # 便于按 marker 聚合「哪条派发链路丢了事件类型」。该变量的缺失计数由下方
     # _record_contract_missing 按 _missing 统一上报，此处不得再单独计数——否则
@@ -3335,10 +3341,10 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
             log.warning(f"{label}runtime env contract missing: "
                         f"missing={','.join(_listed_missing)} "
                         f"({_alert_dims}); task continues with degraded env")
-        # Issue #3905：单行 WARNING 无法聚合/告警 → 结构化计数（backend/agent_type/var）
+        # ：单行 WARNING 无法聚合/告警 → 结构化计数（backend/agent_type/var）
         # + 连续三变量全缺升级 ERROR（派发侧整链丢 env 的确定性信号）。
         # 连续计数只统计 Issue 域任务（autopilot/chat 无 ISSUE 变量，不得稀释告警）。
-        # Issue #5030（PR 审查 Optional）：全缺判定只用 missing（真缺失），条件不适用
+        # （PR 审查 Optional）：全缺判定只用 missing（真缺失），条件不适用
         # 变量已从 missing 排除——若用 absent，PR 伪卡片任务会凑出误报 ERROR，
         # 稀释「派发整链丢 env」主信号。
         _record_contract_missing(_missing, backend_name, label,
@@ -3814,7 +3820,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                   user_id=user_id, repo_key=repo_key)
     if agent_name:
         env["AGENT_NAME"] = agent_name
-    # Issue #7464：与 ACP 入口同一判据——自报 task_env_file_channel 且有 prepare_env
+    # ：与 ACP 入口同一判据——自报 task_env_file_channel 且有 prepare_env
     # 钩子的引擎（dsh 原生后端）才分离命中清洗正则的任务级变量；不命中正则的键原样进 env。
     _file_channel = bool(getattr(backend, "task_env_file_channel", False)
                          and callable(getattr(backend, "prepare_env", None)))
@@ -3836,10 +3842,10 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
-    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    # ：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
     normalize_session_token_env(env, source=f"{label}task env", cwd=cwd,
                                 task_id=str(env.get("GRAPE_TASK_ID") or ""))
-    # Issue #7320：临时目录事件按引擎归属。
+    # ：临时目录事件按引擎归属。
     env.setdefault("GRAPE_ENGINE_NAME", getattr(backend, "name", "") or "")
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
@@ -3865,7 +3871,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             _auth_file = _call_prepare_env(_prepare_env, env, cwd, _task_env_items)
             if _auth_state is not None:
                 _auth_state["auth_file"] = _auth_file
-                # Issue #7464：记下本任务落盘的任务级 env 文件供 finally 显式删（同 _stream_acp）；
+                # ：记下本任务落盘的任务级 env 文件供 finally 显式删（同 _stream_acp）；
                 # 只认本次确有过分离 + 前缀一致 + mtime 不早于本任务起点。
                 if _file_channel:
                     _candidate = env.get(ENV_FILE_VAR) or ""
@@ -3882,16 +3888,16 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
                                     task_id=str(env.get("GRAPE_TASK_ID") or ""))
 
-    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # ：prepare_env 之后才记录，清单才包含它落盘的
     # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
     _log_task_env_keys(env, label=label,
                        backend_name=(getattr(backend, "name", "") or ""))
 
-    # Issue #6562：唯一发布点（同 _stream_acp）；只认 prepare_env 返回值。
+    # ：唯一发布点（同 _stream_acp）；只认 prepare_env 返回值。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
-    # Issue #6562：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
+    # ：发布后立即自检认证契约（AUTH_FILE / AUTH_READY / token 三通道），不满足只告警不阻断。
     _auth_contract = _check_auth_env_contract(
         env, file_channel=_auth_file_channel, label=label,
         backend_name=(getattr(backend, "name", "") or ""), required=_require_token)
@@ -4060,7 +4066,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             else:
                 yield (_we, _wd)
 
-    # ── Issue #5362：零输出瞬退受控重试（最多 1 次）──
+    # ── ：零输出瞬退受控重试（最多 1 次）──
     # 仅当「非零退出 + parsed_count==0 + stderr 空 + 耗时 <60s」时重试；有真实
     # stderr/长耗时/有帧无终态一律不重试，避免对真实错误做无效重试。
     # 幂等：重试复用同一事件执行（event_active_guard 已原子抢占），不新建事件/
@@ -4230,7 +4236,25 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
 
     _invalid_done = _is_invalid_completion(done)
 
-    if _invalid_done and not session_missing and not _waf_handled:
+    def _record_invalid_retry(target, first, *, retry_outcome, side_effects,
+                              error_class=""):
+        record = engine_anomaly_record(
+            message=(f"{backend.name} invalid completion (exit=0, empty text) - "
+                     f"auto-retry {retry_outcome}"
+                     + (f", side_effects={side_effects}" if side_effects else "")),
+            backend_name=backend.name, exit_code=first.get("exit_code"),
+            parsed_count=first.get("parsed_count"),
+            text_count=first.get("text_count"),
+            tool_count=first.get("tool_count"),
+            stdout_tail=first.get("stdout_tail") or first.get("text") or "",
+            retry_attempt=1, retry_outcome=retry_outcome,
+            side_effects=side_effects, error_class=error_class,
+            retriable=bool(error_class))
+        target.setdefault("diagnostics", [])
+        target["diagnostics"] = list(target["diagnostics"]) + [record]
+
+    if _invalid_done and not session_missing:
+        from src.domains.runtime.engine.transient_retry import EMPTY_OUTPUT
         _tc = done.get("text_count") or 0
         _kc = done.get("tool_count") or 0
         if backend.name == "atomcode":
@@ -4266,11 +4290,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     done = _retry_done
             if _recovered:
                 _record_invalid_retry(
-                    done, _first_invalid, backend_name=backend.name,
+                    done, _first_invalid,
                     retry_outcome=_retry_outcome,
-                    side_effects=_side_effects,
-                    retry=_retry_done,
-                    text_count=_text_total, tool_count=_tool_total)
+                    side_effects=_side_effects)
                 done.setdefault("errors", [])
                 done["errors"] = list(done["errors"]) + [
                     "recovered after AtomCode empty completion auto-retry "
@@ -4301,10 +4323,11 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             if done3 is not None:
                 _still_invalid = _is_invalid_completion(done3)
                 _outcome = "still_invalid" if _still_invalid else "recovered"
+                from src.domains.runtime.engine.transient_retry import EMPTY_OUTPUT
                 _record_invalid_retry(done3, _first_invalid,
-                                      backend_name=backend.name,
                                       retry_outcome=_outcome,
-                                      side_effects=_side_effects)
+                                      side_effects=_side_effects,
+                                      error_class=EMPTY_OUTPUT if _still_invalid else "")
                 if _still_invalid:
                     done3.setdefault("errors", []).append(
                         "invalid completion: engine exited 0 with empty output after "
@@ -4331,7 +4354,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     done,
                     engine_failure_category=ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
                     engine_failure_action=ENGINE_FAILURE_ACTION_RETRY_ONCE),
-                retry_outcome="no-retry")
+                retry_outcome="no-retry", error_class=EMPTY_OUTPUT, retriable=True)
             done.setdefault("diagnostics", [])
             done["diagnostics"] = list(done["diagnostics"]) + [record]
             log_engine_anomaly(
@@ -4678,7 +4701,7 @@ def _run_once_stream(ctx):
         from src.domains.runtime.engine import timeout_policy as _tp
         ctx._policy = _tp.resolve_policy_for_injection(task=None, task_env=ctx.env)
         ctx._policy_silent = float(ctx._policy["silent_window"])
-        # Issue #6094 F3：窗口/tier 解析与云沙箱分支同源（_resolve_cloud_silent_window
+        # F3：窗口/tier 解析与云沙箱分支同源（_resolve_cloud_silent_window
         # 单一实现，显式值经 _positive_float 归一）；心跳派生在调用侧单独处理。
         ctx._silent_window, ctx._timeout_tier = _resolve_cloud_silent_window(
             ctx.env, ctx.max_exec_seconds)
@@ -5348,7 +5371,7 @@ def _run_once_terminal(ctx):
                      f"signal={ctx._termination_attr.get('termination_signal')} "
                      f"source={ctx._termination_attr.get('termination_source')}")
 
-    # Issue #5362：退出收敛点无条件采集结构化证据包，并判定引擎协议失败面。
+    # ：退出收敛点无条件采集结构化证据包，并判定引擎协议失败面。
     _duration_ms = int((time.monotonic() - ctx._run_started_at) * 1000)
     _evidence_error_code = ""
     _evidence_error_type = ""
@@ -5774,7 +5797,7 @@ def _resolve_cloud_silent_window(proc_env, max_exec_seconds):
     优先级与 stream_agent 口径一致：任务级/进程级显式 ``AGENT_SILENT_WINDOW`` >
     ``timeout_policy`` 档位派生值（对大 max_exec_seconds 缩放）> 默认。
     显式值一律经 ``timeout_policy.normalize_positive_float`` 归一：非法（非数值/负/NaN）
-    回落策略派生值，不再对同一非法值二次 ``float()`` 抛未捕获 ValueError（#6094 F4）。
+    回落策略派生值，不再对同一非法值二次 ``float()`` 抛未捕获 ValueError（ F4）。
     返回 ``(silent_window, tier)``。
     """
     env = proc_env or {}
@@ -5989,7 +6012,7 @@ def _apply_cloudwaf_blocked_done(done: dict, *, attempts: int = 0) -> dict:
 
 
 _CLOUDWAF_RETRY_SLEEP_DEFAULT_SECONDS = 4.0
-# 来源=Issue #8538 §G 与 PR #5370 评论（comment id 215583626）：WAF 进程内最多重试 2 次、总预算 15s。
+# 来源= §G 与 评论（comment id 215583626）：WAF 进程内最多重试 2 次、总预算 15s。
 _CLOUDWAF_RETRY_MAX = 2
 _CLOUDWAF_RETRY_BUDGET_SECONDS = 15.0
 # 派生值：每次重试至少应分得共享预算的均等份（budget / (max + 1)），无独立魔数；

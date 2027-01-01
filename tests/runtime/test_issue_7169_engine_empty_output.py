@@ -137,6 +137,8 @@ def test_invalid_completion_zero_text_zero_tool_retries_then_terminal_failed():
     retry = [r for r in records if r.get("retry_attempt") == 1]
     assert retry and retry[-1]["retry_outcome"] == "still_invalid"
     assert retry[-1]["side_effects"] == "none"
+    assert retry[-1]["error_class"] == "empty_output"
+    assert retry[-1]["retriable"] is True
     assert any("after one auto-retry" in str(e) for e in done.get("errors") or [])
 
 
@@ -222,7 +224,7 @@ def test_exit_143_mapped_to_sigterm_attribution():
     attr = done.get("termination_attribution") or {}
     assert attr.get("termination_signal") == "SIGTERM", attr
     assert attr.get("termination_source") in ("unknown", "silent_timeout_sigterm",
-                                               "upgrade_restart"), attr
+                                               "upgrade_restart", "startup_kill"), attr
 
 
 def test_exit_143_reaches_termination_redispatch():

@@ -209,6 +209,29 @@ def _align_skill_binding(node, skill_name, skill_id, skill_path):
     return node_skill, int((node or {}).get("skill_id") or 0), node_skill
 
 
+def _pipeline_private_repo_error(repo_key: str, reason: str, agent_type: str) -> str:
+    return (f"私有仓库 {repo_key} 禁止降级公共 worker"
+            f"（reason_code={reason}，agent={agent_type}）")
+
+
+def _pipeline_no_engine_error(repo_key: str, scene_id: str, agent_type: str,
+                              user_id: int, issue_creator: str = "") -> dict:
+    try:
+        from src.domains.runtime.engine.repo_dispatch_policy import repo_is_private
+        if repo_key and repo_is_private(repo_key):
+            from src.domains.runtime.engine.engine_select import (
+                scene_dispatch_failure_reason,
+            )
+            reason = scene_dispatch_failure_reason(
+                scene_id, agent_type, repo_key=repo_key, user_id=user_id,
+                issue_creator=issue_creator)
+            if reason:
+                return {"error": reason}
+    except Exception as e:
+        log.warning(f"Pipeline emit: private repo failure reason resolve failed: {e}")
+    return {"error": "no engine available"}
+
+
 def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                           runtime_id, issue_id, pool_tag, skill_id=0, skill_path=""):
     try:
@@ -218,9 +241,12 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
             resolve_directive_engine, resolve_scene_user_scope,
         )
 
+        _dir_scene, _dir_uid = resolve_scene_user_scope(
+            repo_key, issue_id, evt.get("actor", ""))
         try:
             _directive = resolve_directive_engine(
-                (evt.get("payload") or {}).get("engine_config"), repo_key, agent_type)
+                (evt.get("payload") or {}).get("engine_config"), repo_key, agent_type,
+                user_id=_dir_uid, scene_id=_dir_scene)
         except Exception as _dir_e:
             log.warning(f"Pipeline emit: resolve engine_config directive failed: {_dir_e}")
             _directive = None
@@ -243,6 +269,25 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
             if not _runtime_public.runtime_heartbeat_alive_any(runtime_id):
                 log.info(f"Pipeline emit: runtime_id={runtime_id} offline or stale heartbeat, dropping to pool task (agent={agent_type})")
                 runtime_id = 0
+        if runtime_id and repo_key:
+            from src.domains.runtime.engine.repo_dispatch_policy import (
+                private_repo_filter_runtime,
+                private_repo_loop_scene,
+                repo_is_private,
+            )
+            if repo_is_private(repo_key):
+                _priv_scene, _priv_uid, _priv_scene_err = private_repo_loop_scene(
+                    repo_key, issue_id=str(issue_id or ""))
+                if _priv_scene_err:
+                    return {"error": _pipeline_private_repo_error(
+                        repo_key, _priv_scene_err, agent_type)}
+                runtime_id, _priv_reason = private_repo_filter_runtime(
+                    runtime_id, repo_key, user_id=_dir_uid or _priv_uid,
+                    enforce_loop=True, scene_id=_priv_scene, agent_type=agent_type,
+                    log_fn=log.warning, context=f"Pipeline emit seq={seq}")
+                if _priv_reason:
+                    return {"error": _pipeline_private_repo_error(
+                        repo_key, _priv_reason, agent_type)}
 
         _pool_eids = ""
         _pool_sel_a2a = ""
@@ -298,7 +343,9 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                 _picked, _pool_eids, _scene_id or "", agent_type,
                 repo_key or "", _scene_uid, _pool_src_a2a == _PSM_5098)
             if _picked is None:
-                return {"error": "no engine available"}
+                return _pipeline_no_engine_error(
+                    repo_key, _scene_id, agent_type, _scene_uid,
+                    evt.get("actor", ""))
             runtime_id = _picked
             if _pool_eids is None:
                 log.warning(f"Pipeline emit: scene={_scene_id} agent={agent_type} engines all offline (Issue #259)")
@@ -321,7 +368,9 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                 _picked, None, _scene_id or "", agent_type,
                 repo_key or "", _scene_uid, False)
             if _picked is None:
-                return {"error": "no engine available"}
+                return _pipeline_no_engine_error(
+                    repo_key, _scene_id, agent_type, _scene_uid,
+                    evt.get("actor", ""))
             runtime_id = _picked
 
         _enqueue_pipeline_task(

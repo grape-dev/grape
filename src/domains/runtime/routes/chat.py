@@ -58,6 +58,7 @@ from src.kernel.session_manager import (
     mark_task_processing_by_conversation,
     get_message, recall_message, recall_agent_replies_by_task, is_task_recalled,
     get_task_stop_state, is_task_stopped, mark_task_stopped,
+    conversation_issue_id,
     GEN_STATUS_DONE, GEN_STATUS_FAILED, GEN_STATUS_STOPPED,
 )
 
@@ -193,10 +194,35 @@ def _record_enqueue_failure(conv_id: str, message: str, *, task_id: str | None =
     log.warning(f"{log_ctx}: conv={conv_id}: {message}")
 
 
-def _resolve_chat_dispatch_target(cfg: dict, user: dict, repo_key: str) -> ChatDispatchTarget:
+def _chat_private_repo_reject(backend_name: str, repo_key: str, user: dict,
+                              rid: int, kind: str, issue_id: str = "") -> ChatDispatchTarget | None:
+    if not repo_key:
+        return None
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        private_repo_chat_dispatch_reason,
+    )
+    reason = private_repo_chat_dispatch_reason(
+        repo_key, agent_type="chat", user_id=int(user.get("id") or 0),
+        engine_id=int(rid or 0), kind=kind, issue_id=issue_id)
+    if not reason:
+        return None
+    return ChatDispatchTarget(
+        backend=backend_name, runtime_id=int(rid or 0),
+        error_code="PRIVATE_REPO_NO_DEDICATED_ENGINE", reason=reason,
+        error=(f"⚠️ 私有仓库 {repo_key} 禁止本机直跑/未授权派发，"
+               f"仅允许 Loop 绑定的专属 workagent 执行（reason_code={reason}）"))
+
+
+def _chat_guard_private_dispatch(target: ChatDispatchTarget, repo_key: str,
+                                 user: dict, guard_kind: str, issue_id: str):
+    reject = _chat_private_repo_reject(
+        target.backend, repo_key, user, target.runtime_id, guard_kind, issue_id)
+    return reject if reject is not None else target
+
+
+def _resolve_chat_dispatch_unchecked(cfg: dict, user: dict, repo_key: str):
     from src.domains.runtime.engine.service import (
-        EXEC_MODE_DIRECT, chat_target_claimable_reason, runtime_credential_id,
-        runtime_execution_kind)
+        EXEC_MODE_DIRECT, runtime_credential_id, runtime_execution_kind)
 
     backend_name = str(cfg.get("backend") or "")
     cfg_reason = str(cfg.get("reason") or "")
@@ -204,11 +230,11 @@ def _resolve_chat_dispatch_target(cfg: dict, user: dict, repo_key: str) -> ChatD
         code = "no_usable_engine" if cfg_reason == "engine_missing" else "chat_config_unbound"
         return ChatDispatchTarget(
             backend=backend_name, error_code=code, error=CHAT_ENGINE_UNAVAILABLE_REPLY,
-            reason=cfg_reason or "unbound")
+            reason=cfg_reason or "unbound"), "", False
     if not backend_name:
         return ChatDispatchTarget(
             error_code="chat_config_unbound", error=CHAT_ENGINE_UNAVAILABLE_REPLY,
-            reason=cfg_reason or "unbound")
+            reason=cfg_reason or "unbound"), "", False
 
     rid = int(cfg.get("runtime_id") or 0)
     _cfg_uid = cfg.get("engine_uid") or ""
@@ -231,7 +257,7 @@ def _resolve_chat_dispatch_target(cfg: dict, user: dict, repo_key: str) -> ChatD
     if not rid:
         return ChatDispatchTarget(
             backend=backend_name, error_code="no_usable_engine",
-            error=CHAT_ENGINE_UNAVAILABLE_REPLY)
+            error=CHAT_ENGINE_UNAVAILABLE_REPLY), "", False
 
     cid = int(runtime_credential_id(rid) or 0)
     kind = runtime_execution_kind(rid, credential_id=cid)
@@ -245,10 +271,11 @@ def _resolve_chat_dispatch_target(cfg: dict, user: dict, repo_key: str) -> ChatD
                 kind = runtime_execution_kind(rid, credential_id=cid)
         if cid == 0:
             if kind == EXEC_MODE_DIRECT:
-                return ChatDispatchTarget(backend=backend_name, runtime_id=rid, kind=kind)
+                return ChatDispatchTarget(
+                    backend=backend_name, runtime_id=rid, kind=kind), kind, False
             return ChatDispatchTarget(
                 backend=backend_name, runtime_id=rid, error_code="no_remote_engine",
-                error="⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎")
+                error="⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎"), kind, False
 
     if (runtime_credential_id(rid) or 0) != 0:
         from src.domains.runtime.engine.service import _remote_runtime_ready
@@ -260,19 +287,34 @@ def _resolve_chat_dispatch_target(cfg: dict, user: dict, repo_key: str) -> ChatD
                 cid = int(runtime_credential_id(rid) or 0)
                 kind = runtime_execution_kind(rid, credential_id=cid)
     if (runtime_credential_id(rid) or 0) == 0:
+        _guard_kind = runtime_execution_kind(rid, credential_id=0)
         return ChatDispatchTarget(
             backend=backend_name, runtime_id=rid, error_code="no_remote_engine",
-            error="⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎")
-    _unclaim = chat_target_claimable_reason(rid)
-    if _unclaim:
-        log.warning(f"Chat send rejected: runtime={rid} unclaimable "
-                    f"reason={_unclaim}")
-        return ChatDispatchTarget(
-            backend=backend_name, runtime_id=rid, error_code="ENGINE_UNCLAIMABLE",
-            reason=_unclaim, retryable=True,
-            error="⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态")
+            error="⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎"), _guard_kind, False
     kind = runtime_execution_kind(rid, credential_id=runtime_credential_id(rid))
-    return ChatDispatchTarget(backend=backend_name, runtime_id=rid, kind=kind)
+    return ChatDispatchTarget(
+        backend=backend_name, runtime_id=rid, kind=kind), kind, True
+
+
+def _resolve_chat_dispatch_target(cfg: dict, user: dict, repo_key: str,
+                                  issue_id: str = "") -> ChatDispatchTarget:
+    from src.domains.runtime.engine.service import chat_target_claimable_reason
+    target, guard_kind, check_unclaim = _resolve_chat_dispatch_unchecked(
+        cfg, user, repo_key)
+    guarded = _chat_guard_private_dispatch(
+        target, repo_key, user, guard_kind, issue_id)
+    if guarded is not target:
+        return guarded
+    if check_unclaim:
+        unclaim = chat_target_claimable_reason(target.runtime_id)
+        if unclaim:
+            log.warning(f"Chat send rejected: runtime={target.runtime_id} unclaimable "
+                        f"reason={unclaim}")
+            return ChatDispatchTarget(
+                backend=target.backend, runtime_id=target.runtime_id,
+                error_code="ENGINE_UNCLAIMABLE", reason=unclaim, retryable=True,
+                error="⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态")
+    return target
 
 
 class ChatMessage(BaseModel):
@@ -701,7 +743,7 @@ class NewConversationBody(BaseModel):
 def _create_conversation_or_http_error(user_id, repo_key: str = "", **kwargs) -> str:
     """新建会话；库上索引形态不对时给出结构化可恢复错误而不是裸 500。
 
-    Issue #6660：生产库残留全列唯一索引（迁移 010 未执行）时 general 会话必然撞键，
+    Issue ：生产库残留全列唯一索引（迁移 010 未执行）时 general 会话必然撞键，
     裸 500 只留一条 traceback、前端也无法提示可重试。索引形态本身由启动/巡检健康检查
     主动告警（见 `src/domains/runtime/migrations/chat_conv_index_health.py`）。
     """
@@ -1316,7 +1358,8 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
             add_message(conv_id, "assistant", _cmd_reply)
             return {"conversation_id": conv_id, "reply": _cmd_reply, "task_command": _cmd_key}
 
-    _dispatch = _resolve_chat_dispatch_target(cfg, user, repo_key)
+    _dispatch = _resolve_chat_dispatch_target(cfg, user, repo_key,
+                                              conversation_issue_id(conv))
     if _dispatch.rejected:
         _warn = _dispatch.error
         add_message(conv_id, "agent", _warn)
@@ -1460,7 +1503,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
                 _pName = display_name_for_repo_key(repo_key)
                 reply = f"⚠️ {_pName} Token 已过期或被撤销，请在设置页重新绑定 Token 后重试。"
 
-    add_message(conv_id, "agent", reply, plugins=_plugins)
+    _add_agent_message(conv_id, reply, plugins=_plugins)
     touch_conversation(conv_id)
     await _push_reply_to_feishu(conv, user, reply)
     if new_runtime_session_id:
@@ -1492,7 +1535,8 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     _plugins = _resolve_effective_plugins(body.plugins, cfg)
     _validate_plugins(_plugins, repo_key)
 
-    _dispatch = _resolve_chat_dispatch_target(cfg, user, repo_key)
+    _dispatch = _resolve_chat_dispatch_target(cfg, user, repo_key,
+                                              conversation_issue_id(conv))
     if _dispatch.rejected:
         _reply = _dispatch.error
         add_message(conv_id, "agent", _reply, plugins=_plugins)
@@ -1532,6 +1576,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     if kind != EXEC_MODE_DIRECT:
         import json as _json
         from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
+        from src.domains.runtime.engine.engine_select import single_engine_pool_fields
         from src.api.session_store import get_or_create_agent_session
 
         session = get_or_create_agent_session(f"chat:{user['id']}", "chat", backend_name, runtime_id=rid)
@@ -1546,7 +1591,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                     tid = enqueue_task(
                         agent_session_id=session.get("id") or "",
                         runtime_id=runtime_id,
-                        event_seq=None, issue_id="",
+                        event_seq=None, issue_id=conversation_issue_id(conv),
                         repo_key=repo_key or f"chat:{user['id']}", agent_type="chat",
                         skill=skill_name or "chat",
                         skill_id=skill_id,
@@ -1555,8 +1600,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                         event_type="chat",
                         account=user.get("username") or "", user_id=user["id"],
                         user_gitcode_token="",
-                        pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
-                        pool_explicit=1,
+                        **single_engine_pool_fields(runtime_id),
                         env_extra={**chat_session_env_extra(
                                       user["id"], conv_id, repo_key, runtime_id=runtime_id,
                                       issue_number=(conv or {}).get("issue_number") or ""),
@@ -1585,18 +1629,19 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                 except Exception:
                     new_sid = runtime_session_id
                 if final_text:
-                    yield f"data: {json.dumps({'type': '生成中', 'text': final_text, 'conversation_id': conv_id})}\n\n"
+                    _display, _ = _normalize_chat_result(final_text)
+                    yield f"data: {json.dumps({'type': '生成中', 'text': _display or final_text, 'conversation_id': conv_id})}\n\n"
             else:
                 log.warning(f"Chat stream: no runtime for backend={backend_name}, fallback reply")
 
             if not final_text:
                 final_text = f"收到您的消息：「{body.message}」\n\n当前使用 {backend_name} 后端处理。"
-            add_message(conv_id, "agent", final_text, task_id=chat_task_id, generate_status=2, plugins=_plugins)
+            _add_agent_message(conv_id, final_text, task_id=chat_task_id, generate_status=2, plugins=_plugins)
             touch_conversation(conv_id)
             await _push_reply_to_feishu(conv, user, final_text)
             if new_sid and new_sid != runtime_session_id:
                 update_conversation(conv_id, runtime_session_id=new_sid)
-            yield f"data: {json.dumps({'type': 'done', 'text': final_text, 'conversation_id': conv_id})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', **_chat_done_payload(final_text, conversation_id=conv_id)})}\n\n"
 
         return StreamingResponse(
             event_stream(),
@@ -1687,7 +1732,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                     if not final_text and not worker_error:
                         final_text = f"收到您的消息：「{body.message}」\n\n当前使用 {backend_name} 后端处理。"
                     if final_text:
-                        add_message(conv_id, "agent", final_text, plugins=_plugins)
+                        _add_agent_message(conv_id, final_text, plugins=_plugins)
                         touch_conversation(conv_id)
                         if captured_session:
                             update_conversation(conv_id, runtime_session_id=captured_session)
@@ -1707,7 +1752,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                 log.info(f"[Agent:chat|user:{user['username']}] agent_worker finished")
                 if _worker_final_text:
                     try:
-                        add_message(conv_id, "agent", _worker_final_text, task_id=chat_task_id, generate_status=2, plugins=_plugins)
+                        _add_agent_message(conv_id, _worker_final_text, task_id=chat_task_id, generate_status=2, plugins=_plugins)
                         touch_conversation(conv_id)
                         log.info(f"[Agent:chat|user:{user['username']}] DB saved in finally (task_id={chat_task_id}, final_text_len={len(_worker_final_text)})")
                     except Exception as _de:
@@ -1762,12 +1807,12 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
         if not final_text:
             final_text = f"收到您的消息：「{body.message}」\n\n当前使用 {backend_name} 后端处理。"
 
-        add_message(conv_id, "agent", final_text, task_id=chat_task_id, generate_status=2, plugins=_plugins)
+        _add_agent_message(conv_id, final_text, task_id=chat_task_id, generate_status=2, plugins=_plugins)
         touch_conversation(conv_id)
         await _push_reply_to_feishu(conv, user, final_text)
         if captured_session and not runtime_session_id:
             update_conversation(conv_id, runtime_session_id=captured_session)
-        yield f"data: {json.dumps({'type': 'done', 'text': final_text, 'conversation_id': conv_id, 'task_id': chat_task_id})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', **_chat_done_payload(final_text, conversation_id=conv_id, task_id=chat_task_id)})}\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -1778,12 +1823,15 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
 
 def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcode_token, image_data="", video_data="", plugins=None, file_data=""):
     from src.domains.runtime.engine.service import enqueue_task, get_execution_mode
+    from src.domains.runtime.engine.engine_select import single_engine_pool_fields
     from src.api.session_store import get_or_create_agent_session
     from src.kernel.config import log as _log
     import os as _os
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
-    _target = _resolve_chat_dispatch_target(cfg, user, repo_key)
+    conv = get_conversation(conv_id) if conv_id else None
+    _target = _resolve_chat_dispatch_target(cfg, user, repo_key,
+                                            conversation_issue_id(conv))
     if _target.rejected:
         return _dispatch_rejection_receipt(_target, conv_id, reply=True)
     runtime_id = int(_target.runtime_id or 0)
@@ -1794,7 +1842,6 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
 
     cwd = _get_chat_cwd(user["id"], repo_key, conv_id)
     _os.makedirs(cwd, exist_ok=True)
-    conv = get_conversation(conv_id) if conv_id else None
     history = get_messages(conv_id, limit=10) if conv_id else []
     acc = _get_acc(user.get("username") or "") or {}
     _rsid = session.get("runtime_session_id") or ""
@@ -1813,15 +1860,14 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
         tid = enqueue_task(
             agent_session_id=session.get("id") or "",
             runtime_id=runtime_id,
-            event_seq=None, issue_id="",
-            repo_key=f"chat:{user['id']}", agent_type="chat", skill=skill_name or "chat",
+            event_seq=None, issue_id=conversation_issue_id(conv),
+            repo_key=repo_key or f"chat:{user['id']}", agent_type="chat", skill=skill_name or "chat",
             skill_id=skill_id,
             prompt=prompt, cwd=cwd,
             runtime_session_id=_rsid,
             event_type="chat", account=user.get("username") or "", user_id=user["id"],
             repo_gitcode_token="",
-            pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
-            pool_explicit=1,
+            **single_engine_pool_fields(runtime_id),
             env_extra={**chat_session_env_extra(
                           user["id"], conv_id, repo_key, runtime_id=runtime_id,
                           issue_number=(conv or {}).get("issue_number") or ""),
@@ -2445,10 +2491,41 @@ def _format_chat_failure_text(enqueue_tid: str) -> str:
 _EMPTY_RESULT_TEXT = "本轮未生成答复（引擎返回了空结果），请重试或检查引擎配置"
 
 
+def _normalize_chat_result(text: str) -> tuple[str, dict | None]:
+    from src.domains.runtime.engine.result_display import normalize_chat_result
+    return normalize_chat_result(text)
+
+
+def _add_agent_message(conv_id: str, text: str, *, task_id: str = "",
+                       generate_status: int = None, plugins=None) -> int:
+    display, structured = _normalize_chat_result(text)
+    return add_message(conv_id, "agent", display, task_id=task_id,
+                       generate_status=generate_status, plugins=plugins,
+                       structured_result=structured)
+
+
+def _chat_done_payload(text: str, **extra) -> dict:
+    display, structured = _normalize_chat_result(text)
+    payload = {"text": display, **extra}
+    if structured is not None:
+        payload["structured_result"] = structured
+    return payload
+
+
+def _parse_structured_column(raw) -> dict | None:
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _persist_stopped_reply(conv_id: str, chat_task_id: str, text: str, plugins, source: str) -> None:
     try:
-        add_message(conv_id, "agent", text, task_id=chat_task_id,
-                    generate_status=GEN_STATUS_STOPPED, plugins=plugins)
+        _add_agent_message(conv_id, text, task_id=chat_task_id,
+                           generate_status=GEN_STATUS_STOPPED, plugins=plugins)
         touch_conversation(conv_id)
         log.info(f"[Chat submit {source}] task stopped, saved partial output "
                  f"task_id={chat_task_id} len={len(text)}")
@@ -2592,7 +2669,9 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                                 _ctm_error_detail = " ".join(str(e) for e in _d_errs) + " " + str(_d_stderr)
                             elif _d_stderr:
                                 _ctm_error_detail = str(_d_stderr)
-                        _done_payload = {"text": _final_text}
+                        # ：session 重试后仍无文本 → 三分类专属提示，
+                        # 不再把上游原文（如「模型不响应」）直接当作最终回复。
+                        _done_payload = _chat_done_payload(_final_text)
                         if not _final_text and (_last_error or _ctm_error_detail):
                             _elapsed_ms = int((time.time() - _ctm_started) * 1000)
                             try:
@@ -2606,18 +2685,17 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                                     elapsed_ms=_elapsed_ms, source="chat_submit")
                                 _final_text = format_user_message(
                                     _mf_done, elapsed_ms=_elapsed_ms, model=backend_name)
-                                _done_payload = {
-                                    "text": _final_text,
-                                    "error_code": _mf_done.get("category"),
-                                    "category": _mf_done.get("category"),
-                                    "upstream_status": _mf_done.get("upstream_status"),
-                                    "elapsed_ms": _elapsed_ms,
-                                    "retryable": _mf_done.get("retryable"),
-                                }
+                                _done_payload = _chat_done_payload(
+                                    _final_text,
+                                    error_code=_mf_done.get("category"),
+                                    category=_mf_done.get("category"),
+                                    upstream_status=_mf_done.get("upstream_status"),
+                                    elapsed_ms=_elapsed_ms,
+                                    retryable=_mf_done.get("retryable"))
                             except Exception as _mfe:
                                 log.warning(f"[Chat submit] model failure classify failed: {_mfe}")
                                 _final_text = _last_error
-                                _done_payload = {"text": _final_text}
+                                _done_payload = _chat_done_payload(_final_text)
                         yield ("done", _done_payload)
                     elif evt_type == "error":
                         _last_error = str(data)
@@ -2657,8 +2735,8 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                     _persist_stopped_reply(conv_id, chat_task_id, _final_text, _plugins, "direct")
                 elif _final_text:
                     try:
-                        add_message(conv_id, "agent", _final_text,
-                                    task_id=chat_task_id, generate_status=GEN_STATUS_DONE, plugins=_plugins)
+                        _add_agent_message(conv_id, _final_text,
+                                           task_id=chat_task_id, generate_status=GEN_STATUS_DONE, plugins=_plugins)
                         touch_conversation(conv_id)
                         log.info(f"[Chat submit] DB saved task_id={chat_task_id} len={len(_final_text)}")
                     except Exception as _de:
@@ -2691,13 +2769,14 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
         ChatTaskManager.submit(chat_task_id, conv_id, user["id"], user["username"], agent_fn)
     else:
         from src.domains.runtime.engine.service import enqueue_task
+        from src.domains.runtime.engine.engine_select import single_engine_pool_fields
         from src.api.session_store import get_or_create_agent_session
         session = get_or_create_agent_session(f"chat:{user['id']}", "chat", backend_name, runtime_id=rid)
         try:
             enqueue_tid = enqueue_task(
                 agent_session_id=session.get("id") or "",
                 runtime_id=rid,
-                event_seq=None, issue_id="",
+                event_seq=None, issue_id=conversation_issue_id(conv),
                 repo_key=repo_key or f"chat:{user['id']}", agent_type="chat",
                 skill=skill_name or "chat",
                 skill_id=skill_id,
@@ -2706,6 +2785,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                 event_type="chat",
                 account=user.get("username") or "", user_id=user["id"],
                 repo_gitcode_token="",
+                **single_engine_pool_fields(rid),
                 env_extra={**chat_session_env_extra(
                               user["id"], conv_id, repo_key, runtime_id=rid,
                               issue_number=(conv or {}).get("issue_number") or ""),
@@ -2774,8 +2854,8 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                 yield ("cancelled", {"text": _final_text, "cause": "stop"})
                 return
             try:
-                add_message(conv_id, "agent", _final_text,
-                           task_id=chat_task_id, generate_status=GEN_STATUS_DONE, plugins=_plugins)
+                _add_agent_message(conv_id, _final_text,
+                                   task_id=chat_task_id, generate_status=GEN_STATUS_DONE, plugins=_plugins)
                 touch_conversation(conv_id)
             except Exception as _de:
                 log.warning(f"[Chat submit remote] DB save failed: {_de}")
@@ -2784,7 +2864,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                 _dispatch_push_to_main_loop(_push_reply_to_feishu(conv, user, _final_text))
             except Exception:
                 pass
-            yield ("done", {"text": _final_text})
+            yield ("done", _chat_done_payload(_final_text))
 
         ChatTaskManager.submit(chat_task_id, conv_id, user["id"], user["username"], remote_agent_fn)
 
@@ -2827,6 +2907,10 @@ async def chat_task_stream(task_id: str, user: dict = Depends(require_no_session
                             evt_type, _err = _status_from_generate_status(r[2])
                             _payload = {'type': evt_type, 'text': content,
                                         'conversation_id': conv_id, 'task_id': task_id}
+                            _structured = _parse_structured_column(
+                                r[6] if len(r) > 6 else None)
+                            if _structured is not None:
+                                _payload['structured_result'] = _structured
                             if evt_type == 'cancelled':
                                 _payload['cause'] = 'stop'
                             yield f"data: {json.dumps(_payload)}\n\n"
@@ -2871,7 +2955,11 @@ async def chat_task_stream(task_id: str, user: dict = Depends(require_no_session
             yield f"data: {item}\n\n"
         final_text = task.final_text if task else ""
         if not (task and task.status == "cancelled"):
-            yield f"data: {json.dumps({'type': 'done', 'text': final_text, 'task_id': task_id})}\n\n"
+            _done_payload = _chat_done_payload(final_text)
+            _task_structured = getattr(task, "structured_result", None) if task else None
+            if _task_structured is not None:
+                _done_payload["structured_result"] = _task_structured
+            yield f"data: {json.dumps({'type': 'done', **_done_payload, 'task_id': task_id})}\n\n"
         ChatTaskManager.unsubscribe(task_id, q)
 
     return StreamingResponse(
@@ -2911,7 +2999,6 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 
-    import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
 
     cfg = _get_chat_config(user["id"])
@@ -2967,12 +3054,13 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     task_id = "chat_" + _uuid.uuid4().hex[:12]
     try:
         from src.domains.runtime.engine.service import enqueue_task
+        from src.domains.runtime.engine.engine_select import single_engine_pool_fields
         from src.api.session_store import get_or_create_agent_session
         session = get_or_create_agent_session(f"chat:{user['id']}", "chat", backend_name, runtime_id=rid)
         tid = enqueue_task(
             agent_session_id=session.get("id") or "",
             runtime_id=rid,
-            event_seq=None, issue_id="",
+            event_seq=None, issue_id=conversation_issue_id(conv),
             repo_key=repo_key or f"chat:{user['id']}", agent_type="chat",
             skill=skill_name or "chat",
             skill_id=skill_id,
@@ -2981,6 +3069,7 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
             event_type="chat",
             account=user.get("username") or "", user_id=user["id"],
             repo_gitcode_token="",
+            **single_engine_pool_fields(rid),
             env_extra={**chat_session_env_extra(
                           user["id"], conv_id, repo_key, runtime_id=rid,
                           issue_number=(conv or {}).get("issue_number") or ""),
@@ -3021,13 +3110,16 @@ async def _poll_worker(chat_task_id: str, enqueue_task_id: str, conv_id: str, pl
                 final_text = _EMPTY_RESULT_TEXT
             elif tk.get("status") == "failed":
                 final_text = _format_chat_failure_text(enqueue_task_id)
-            add_message(conv_id, "agent", final_text, plugins=plugins)
+            display, structured = _normalize_chat_result(final_text)
+            _add_agent_message(conv_id, final_text, plugins=plugins)
             touch_conversation(conv_id)
             with _chat_tasks_lock:
                 t = _chat_tasks.get(chat_task_id)
                 if t:
                     t["status"] = "done"
-                    t["result"] = final_text
+                    t["result"] = display
+                    if structured is not None:
+                        t["structured_result"] = structured
                     t["finished_at"] = _t.time()
             break
 
@@ -3061,8 +3153,17 @@ def _execute_chat_task(task_id: str):
         _exec_error = ""
         if _chat_local_direct_blocked(rid, cid):
             _raise_local_direct_disabled()
-
         if kind == EXEC_MODE_DIRECT:
+            _priv_target = _chat_private_repo_reject(
+                backend_name, repo_key, user, rid, kind, conversation_issue_id(conv))
+            if _priv_target is not None:
+                with _chat_tasks_lock:
+                    t = _chat_tasks.get(task_id)
+                    if t:
+                        t["status"] = "error"
+                        t["error"] = _priv_target.error
+                        t["finished_at"] = time.time()
+                return
             from src.domains.runtime.engine.executor import stream_agent
             final_text = ""
             try:
@@ -3107,12 +3208,13 @@ def _execute_chat_task(task_id: str):
                         t["error"] = str(e)[:500]
         else:
             from src.domains.runtime.engine.service import enqueue_task
+            from src.domains.runtime.engine.engine_select import single_engine_pool_fields
             from src.api.session_store import get_or_create_agent_session
             session = get_or_create_agent_session(f"chat:{user.get('id', 0)}", "chat", backend_name, runtime_id=rid)
             tid = enqueue_task(
                 agent_session_id=session.get("id") or "",
                 runtime_id=rid,
-                event_seq=None, issue_id="",
+                event_seq=None, issue_id=conversation_issue_id(conv),
                 repo_key=repo_key or f"chat:{user.get('id', 0)}", agent_type="chat",
                 skill=skill_name or "chat",
                 skill_id=skill_id,
@@ -3121,6 +3223,7 @@ def _execute_chat_task(task_id: str):
                 event_type="chat",
                 account=user.get("username") or "", user_id=user.get("id", 0),
                 repo_gitcode_token="",
+                **single_engine_pool_fields(rid),
                 env_extra={**chat_session_env_extra(
                               user.get("id", 0), conv_id, repo_key, runtime_id=rid,
                               issue_number=(conv or {}).get("issue_number") or ""),
@@ -3158,7 +3261,8 @@ def _execute_chat_task(task_id: str):
                     from src.kernel.config import log as _cte_log
                     _cte_log.warning(f"Chat task post-exec 401 detect failed: {_te}")
 
-        add_message(conv_id, "agent", final_text, plugins=plugins)
+        display, structured = _normalize_chat_result(final_text)
+        _add_agent_message(conv_id, final_text, plugins=plugins)
         touch_conversation(conv_id)
         try:
             _dispatch_push_to_main_loop(_push_reply_to_feishu(conv, user, final_text))
@@ -3171,9 +3275,11 @@ def _execute_chat_task(task_id: str):
             t = _chat_tasks.get(task_id)
             if t:
                 t["status"] = "done"
-                t["result"] = final_text
+                t["result"] = display
+                if structured is not None:
+                    t["structured_result"] = structured
                 t["finished_at"] = _t.time()
-                t["events"].append({"type": "done", "data": final_text})
+                t["events"].append({"type": "done", "data": display})
     except Exception as e:
         import time as _t
         with _chat_tasks_lock:
@@ -3197,6 +3303,7 @@ def chat_task_status(task_id: str, user: dict = Depends(require_no_session_token
             "status": mem["status"],
             "result": mem["text"],
             "text": mem["text"],
+            "structured_result": mem.get("structured_result"),
             "error": mem["error"],
             "source": "memory_v2",
         }
@@ -3211,6 +3318,7 @@ def chat_task_status(task_id: str, user: dict = Depends(require_no_session_token
                 "text": task.get("result", ""),
                 "error": task.get("error", ""),
                 "conversation_id": task.get("conv_id", ""),
+                "structured_result": task.get("structured_result"),
                 "elapsed_ms": int(_t.time() * 1000 - task.get("created_at", 0) * 1000),
                 "source": "memory_v1",
             }
@@ -3228,8 +3336,10 @@ def chat_task_status(task_id: str, user: dict = Depends(require_no_session_token
                 content = r[3] or ""
                 conv_id = r[4] or ""
                 status, err = _status_from_generate_status(r[2])
+                _structured = _parse_structured_column(r[6] if len(r) > 6 else None)
                 return {"task_id": task_id, "status": status, "result": content,
                         "text": content,
+                        "structured_result": _structured,
                         "conversation_id": conv_id, "error": err,
                         "source": "db"}
     if has_user and not has_assistant:

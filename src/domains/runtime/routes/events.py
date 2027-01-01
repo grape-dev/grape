@@ -8,7 +8,8 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel
 from src.kernel.log_dedupe import WindowDeduper
-from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
+from src.api.deps import (get_current_user_or_api_key, require_no_session_token,
+                          require_org_member, require_runtime_read)
 from src.kernel.config import log
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.issue_ident import (
@@ -547,24 +548,24 @@ class EventEngineAttribution:
         rid = 0
         try:
             from src.domains.mgmt.pipeline_config import get_scene_engine_binding
-            from src.domains.runtime.engine import engine_select as _es
             binding = get_scene_engine_binding(
-                sid, ev.get("agent_type") or "",
-                repo_key=ev.get("repo_key") or "")
-            _ids = binding.get("engine_ids") or []
-            if _ids:
-                rid = int(_ids[0])
+                sid, ev.get("agent_type") or "", repo_key=ev.get("repo_key") or "")
+            ids = (binding or {}).get("engine_ids") or []
+            if ids:
+                rid = int(ids[0])
             else:
-                _uids = binding.get("engine_uids") or []
-                if _uids:
-                    _resolved = _es.resolve_engine_uids_to_ids(
-                        _uids, repo_key=ev.get("repo_key") or "",
-                        healthy_only=False)
+                # 节点绑定为 engine_runtime_uids 时 id 列表恒空，旧读法会
+                # 落到 session 的陈旧引擎。uid 绑定才是权威，解析成现行 runtime 再归因。
+                uids = (binding or {}).get("engine_uids") or []
+                if uids:
+                    import json as _json_uid
+                    from src.domains.runtime.engine.engine_select import (
+                        resolve_engine_uids_to_ids)
+                    _ids_json = resolve_engine_uids_to_ids(
+                        uids, ev.get("repo_key") or "", healthy_only=False)
+                    _resolved = _json_uid.loads(_ids_json) if _ids_json else []
                     if _resolved:
-                        import json as _json
-                        _parsed = _json.loads(_resolved)
-                        if _parsed:
-                            rid = int(_parsed[0])
+                        rid = int(_resolved[0])
         except Exception:
             rid = 0
         self._scene_engine[key] = rid
@@ -783,6 +784,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         _base_cols = ("seq, repo_key, issue_id, event_type, source, agent_type, title, actor, "
                       "summary, payload, status, created_at, runtime, skill, exit_code, duration, "
                       "NULL AS agent_logs, started_at, completed_at, result, structured_output, scene_id")
+        # ：按列名探测决定是否选 failure_info（历史库/未迁移库无该列），
+        # 仅缺列降级，其他 DB 错误不吞并（交由调用方按真实错误处理）。
         from src.domains.runtime.event_store import _events_column_exists
         _has_failure_info = _events_column_exists(c, "failure_info")
         _select_cols = _base_cols + (", failure_info" if _has_failure_info else "")
@@ -793,7 +796,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     from src.api.deps import check_repo_access, guard_repo_read
     from src.kernel.issue_ident import event_seq_domain
 
-    # Issue #7546：autopilot 合成 seq 不落 live events 表，按其高位域路由到
+    # autopilot 合成 seq 不落 live events 表，按其高位域路由到
     # autopilot_executions 回读执行记录；命中即返回同形只读详情，不裸 404。
     if not row and event_seq_domain(seq) == "autopilot":
         _ap_detail = _load_autopilot_execution_detail(seq=seq)
@@ -801,7 +804,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
             check_repo_access(user, _ap_detail.get("repo_key") or "")
             return _ap_detail
 
-    # Issue #6617：任务行可能保留了非 live 域的 event_seq（历史脏数据），按该 seq
+    # 任务行可能保留了非 live 域的 event_seq（历史脏数据），按该 seq
     # 定位恒 404。请求带 task_id 时按其实际 event_seq 反查 live 事件，闭合审计链；
     # 仍查不到则在 404 里回带 task_id_fallback 结构化提示，不静默丢失定位线索。
     # 回退数据与成功分支同口径：写入 detail 前先按任务所属仓库校验访问权，未授权
@@ -832,7 +835,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                     else:
                         _task_id_fallback["status"] = "task_event_seq_missing"
                     if not row and (_fb_domain == "autopilot" or _fb_seq <= 0):
-                        # Issue #7546：任务行的 seq 属 autopilot 高位域（或已缺 seq）时，
+                        # 任务行的 seq 属 autopilot 高位域（或已缺 seq）时，
                         # 按 seq 域路由/agent_task_id 回链读执行记录，而不是二次查 live 表。
                         _ap_detail = _load_autopilot_execution_detail(
                             seq=_fb_seq if _fb_domain == "autopilot" else 0,
@@ -1008,7 +1011,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         from src.domains.runtime.pipeline_status import attach_trace_origins_for
         attach_trace_origins_for(db, db_lock, [result],
                                  reader=lambda: runtime_read(_rt_db))
-    except Exception as _trace_e:
+    except Exception as _trace_e:  # noqa: BLE001 - 展示增强，不得影响详情读取
         log.debug(f"event detail trace origins skipped seq={seq}: {_trace_e!r}")
     _skill_display_name = ""
     try:
@@ -1251,13 +1254,30 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
 
 
 def _redispatch_pool_columns(old: dict) -> tuple:
+    """重派池列解析（Issue #1208 补漏，2026-11-18；uid 池 Issue #6903）。
+
+    返回 6 元组 `(pool_engine_ids, pool_engine_uids, pool_selector, scene_id, scene_uid,
+    scene_authoritative)`：前两列是要落库的互斥池列（`None` = 场景绑定全灭，调用方按
+     fail-closed），后四列供调用方判定贴证闸门与报错文案。
+
+    重派此前只重读场景 id 池、selector 走旧任务快照透传 —— 场景改过配置后两者不同源：
+      · selector → id/uid 池：新 id 池 + 旧 selector 并存，claim 双闸门互斥，无人能认领；
+      · id/uid 池 → selector：场景 id/uid 池空、旧快照 selector 也空 → 两列皆空，圈池退化成广播。
+    本函数以「场景现行配置」为权威成对解析，未读到场景才回落快照，并交给
+    engine_select.resolve_redispatch_pool 做三列互斥归一。
+
+    快照只带 uid 池时先解析成健康引擎 id 镜像（uid 仍是绑定权威）；解析不到时按场景
+    `strict_engine_binding` 决定 fail-closed 或显式降级广播（Issue ）。
+    """
     repo_key = old.get("repo_key") or ""
     issue_id = old.get("issue_id") or ""
     agent_type = old.get("agent_type") or ""
     snapshot_ids = old.get("pool_engine_ids") or ""
+    snapshot_uids = old.get("pool_engine_uids") or ""
     snapshot_sel = old.get("pool_selector") or ""
     from src.domains.runtime.engine.engine_select import (
-        get_scene_engine_selector, get_scene_pool_engine_ids, resolve_redispatch_pool)
+        get_scene_engine_selector, get_scene_engine_uids, get_scene_pool_engine_ids,
+        resolve_engine_uids_to_ids, resolve_redispatch_pool)
     scene_id, scene_uid = "", 0
     try:
         from src.api.session_store import get_issue_scene
@@ -1267,37 +1287,139 @@ def _redispatch_pool_columns(old: dict) -> tuple:
     if scene_id:
         try:
             sel = get_scene_engine_selector(scene_id, agent_type, repo_key=repo_key, user_id=scene_uid)
+            scene_uids = [] if (sel and (sel.get("tags") or [])) else \
+                get_scene_engine_uids(scene_id, agent_type, repo_key=repo_key, user_id=scene_uid)
             ids = None if (sel and (sel.get("tags") or [])) else \
                 get_scene_pool_engine_ids(scene_id, agent_type, repo_key=repo_key, user_id=scene_uid)
-            ids, sel = resolve_redispatch_pool(
+            ids, uids, sel = resolve_redispatch_pool(
                 scene_authoritative=True, scene_engine_ids=ids, scene_selector=sel,
-                snapshot_engine_ids=snapshot_ids, snapshot_selector=snapshot_sel)
-            return ids, sel, scene_id, scene_uid, True
+                scene_engine_uids=scene_uids,
+                snapshot_engine_ids=snapshot_ids, snapshot_engine_uids=snapshot_uids,
+                snapshot_selector=snapshot_sel)
+            return _redispatch_private_pool_guard(
+                repo_key, ids, uids, sel, scene_id, scene_uid, True,
+                agent_type=agent_type)
         except Exception as e:
             log.warning(f"[redispatch] pool columns: scene={scene_id} read failed: {e}")
-    ids, sel = resolve_redispatch_pool(
+    ids, uids, sel = resolve_redispatch_pool(
         scene_authoritative=False, scene_engine_ids="", scene_selector=None,
-        snapshot_engine_ids=snapshot_ids, snapshot_selector=snapshot_sel)
-    return ids, sel, scene_id, scene_uid, False
+        snapshot_engine_ids=snapshot_ids, snapshot_engine_uids=snapshot_uids,
+        snapshot_selector=snapshot_sel)
+    if not (ids or "").strip() and (uids or "").strip():
+        _mirror = resolve_engine_uids_to_ids(uids, repo_key)
+        if _mirror:
+            ids = _mirror
+        else:
+            try:
+                from src.domains.runtime.engine.engine_select import (
+                    get_scene_strict_engine_binding)
+                _strict = get_scene_strict_engine_binding(
+                    scene_id, agent_type, repo_key=repo_key, user_id=scene_uid)
+            except Exception:
+                _strict = False
+            if _strict:
+                log.warning(f"[redispatch] strict binding: snapshot uid pool {uids} "
+                            f"unresolvable for {repo_key}/{agent_type}; fail-closed")
+                return None, "", "", scene_id, scene_uid, False
+            log.warning(f"[redispatch] snapshot uid pool {uids} has no healthy engine "
+                        f"for {repo_key}/{agent_type}; degrading to broadcast "
+                        f"(explicit binding_source=degraded_broadcast)")
+            uids = ""
+    return _redispatch_private_pool_guard(
+        repo_key, ids, uids, sel, scene_id, scene_uid, False,
+        agent_type=agent_type)
+
+
+def _redispatch_private_pool_guard(repo_key, ids, uids, sel, scene_id, scene_uid,
+                                   authoritative, *, agent_type: str = ""):
+    if not repo_key or ids is None:
+        return ids, uids, sel, scene_id, scene_uid, authoritative
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        REASON_PRIVATE_REPO_UNBOUND,
+        private_repo_pool_for_scene,
+        repo_is_private,
+    )
+    if not repo_is_private(repo_key):
+        return ids, uids, sel, scene_id, scene_uid, authoritative
+    _has_ids = (ids or "").strip() not in ("", "[]")
+    if not _has_ids:
+        if not (sel or "").strip():
+            log.warning(f"[redispatch] private repo {repo_key} has no Loop dedicated "
+                        f"engine pool, refuse public worker fallback "
+                        f"(reason_code={REASON_PRIVATE_REPO_UNBOUND})")
+            return None, "", sel, scene_id, scene_uid, authoritative
+        return ids, uids, sel, scene_id, scene_uid, authoritative
+    import json as _pool_json
+    try:
+        _parsed = _pool_json.loads(ids) if isinstance(ids, str) else list(ids or [])
+        _requested = [int(x) for x in _parsed if str(x).strip()]
+    except Exception as e:
+        log.warning(f"[redispatch] private repo {repo_key} pool snapshot parse failed: {e}; "
+                    f"refuse public worker fallback (reason_code={REASON_PRIVATE_REPO_UNBOUND})")
+        return None, "", sel, scene_id, scene_uid, authoritative
+    _allowed, _reason, _dropped = private_repo_pool_for_scene(
+        _requested, repo_key, scene_id=scene_id, scene_uid=scene_uid,
+        user_id=scene_uid, agent_type=agent_type,
+        log_fn=log.warning, context="[redispatch]")
+    if not _allowed:
+        log.warning(f"[redispatch] private repo {repo_key} pool {_requested} has no "
+                    f"authorized dedicated workagent, refuse public worker fallback "
+                    f"(reason_code={_reason})")
+        return None, "", sel, scene_id, scene_uid, authoritative
+    if len(_allowed) != len(_requested):
+        log.warning(f"[redispatch] private repo {repo_key} pool filtered "
+                    f"requested={_requested} allowed={_allowed} dropped={_dropped}")
+        uids = ""
+    return _pool_json.dumps(_allowed), uids, sel, scene_id, scene_uid, authoritative
 
 
 def _redispatch_selector_zero_hit(pool_selector, agent_type: str,
-                                  repo_key: str = "", user_id: int = 0) -> str:
+                                  repo_key: str = "", user_id: int = 0, *,
+                                  scene_id: str = "") -> str:
+    """selector 轨的入队前零命中校验（与首次派发 `_scene_pool_gate` 同尺）。
+
+    首次派发走 `_scene_pool_gate` → `selector_enqueue_failure_reason`：零命中**不入队**，
+    事件立即 failed（配置死/瞬时死文案分流）。重派此前没有这道闸：selector 模式照样
+    `runtime_id=0` 入队，任务 queued 挂到 `_check_stale_queued_tasks` 120s 才判死——与
+    「SRE 按引擎指定时空绑定立即 fail-closed」不同尺，也与首次派发不同尺。
+
+    返回 "" = 有健康命中引擎（可入队）；非空 = 人话原因（调用方不入队 + 事件 failed + 409）。
+    判据/文案复用 `selector_enqueue_failure_reason`，不在本处另写一套（防双尺漂移）。
+    """
     import json as _json_zh
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        REASON_PRIVATE_REPO_UNAVAILABLE,
+        repo_is_private,
+    )
+    _private_repo = bool(repo_key and repo_is_private(repo_key))
     sel = pool_selector
     if isinstance(sel, str):
         try:
             sel = _json_zh.loads(sel) if sel.strip() else {}
-        except Exception:
+        except Exception as e:
+            log.warning(f"[redispatch] selector config parse failed for "
+                        f"{repo_key}/{agent_type}: {e}")
+            if _private_repo:
+                return (f"selector 配置解析失败，拒绝入队"
+                        f"（reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}）")
             return ""
-    if not isinstance(sel, dict) or not (sel.get("tags") or []):
+    if not isinstance(sel, dict):
+        if _private_repo:
+            return (f"selector 配置格式非法，拒绝入队"
+                    f"（reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}）")
+        return ""
+    if not (sel.get("tags") or []):
         return ""
     try:
         from src.domains.runtime.engine.engine_select import selector_enqueue_failure_reason
         return selector_enqueue_failure_reason(
-            sel, agent_type, repo_key=repo_key, user_id=user_id) or ""
+            sel, agent_type, repo_key=repo_key, user_id=user_id,
+            scene_id=scene_id, enforce_loop=True) or ""
     except Exception as e:
         log.warning(f"[redispatch] selector zero-hit check failed for {repo_key}/{agent_type}: {e}")
+        if _private_repo:
+            return (f"selector 零命中校验异常，拒绝入队"
+                    f"（reason_code={REASON_PRIVATE_REPO_UNAVAILABLE}）")
         return ""
 
 
@@ -1317,6 +1439,20 @@ def _redispatch_pool_log_line(old: dict, pool_selector, pool_ids, scene_id) -> s
 
 def _redispatch_claims_by_pool(pool_selector, pool_ids, scene_authoritative: bool,
                                plugin_mode: bool) -> bool:
+    """重派任务是否只能由「生效池」圈定认领（Issue #1208 补漏·第二轮）。
+
+    两条轨道同一把尺：生效 selector 非空 → claim 侧 `_selector_guard_blocks` 圈池；场景权威
+    且 id/uid 池非空 + 插件模式（池任务可广播）→ claim 侧 `pool_engine_ids` 名单守卫圈池。
+    命中即表示任务不能进「无圈池的贴证链」——`old.runtime_id` / session 主引擎 / `pick_engine`
+    都会把 runtime_id 钉到某个具体引擎上；一旦该引擎不在生效池内，名单守卫 fail-closed、其它
+    引擎又认领不了 `runtime_id>0` 的任务 → 重派任务卡死、事件长挂 running。所以命中时先把
+    `runtime_id` 归零（池任务广播语义），id 池轨再由  的 tag-SQL 在**池名单内**定向贴证。
+
+    判定只看**解析后的生效值**（`_loop_pool_selector` / 场景权威的 `_loop_pool_ids`），禁止再看旧任务
+    快照 `old.get("pool_selector")`：场景改过模式后快照与生效模式不同源，按旧键判定会把
+    「绑定引擎 → 按标签」（快照 selector 空 → 三条闸门全放行 → 被贴证）与「按标签 → 绑定引擎」
+    （快照 selector 非空 → 三条闸门全跳过 → 沿用旧 runtime_id）两个方向整条放行。
+    """
     if (pool_selector or "").strip():
         return True
     if not plugin_mode or not scene_authoritative:
@@ -1448,6 +1584,13 @@ def terminate_event(seq: int, user: dict = Depends(require_no_session_token)):
 
 
 def _mark_event_redispatched(seq: int, new_seq, channel: str):
+    """Issue #600：重派接管后原事件标记为 cancelled（被新事件取代），而非 failed。
+
+    failed 属于失败终态，会永久残留为流水线卡片的红色失败段（重派成功后旧失败
+    仍未被覆盖）。cancelled 语义为「已被新 seq 接管」，不参与 any_failed 聚合，
+    流水线节点状态随新事件（同 agent 最新 seq）刷新。经 reset_event_terminal
+    重置后写入，绕开终态保护，与既有 redispatch 语义一致。
+    """
     from src.domains.runtime.event_store import reset_event_terminal, update_event_complete
     reset_event_terminal(seq)
     _ref = f" 新 seq={new_seq} 接管" if new_seq else " 无新事件接管"
@@ -1819,9 +1962,79 @@ class RedispatchBody(BaseModel):
     reason: str = ""
 
 
+def _worker_session_event_related(task_id: str, seq: int, evt: dict) -> bool:
+    if not task_id:
+        return False
+    try:
+        with runtime_read(_rt_db) as c:
+            c.execute("SELECT event_seq FROM agent_tasks WHERE id=? LIMIT 1", (task_id,))
+            row = c.fetchone()
+    except Exception as e:
+        log.warning(f"[redispatch] worker session task lookup failed task={task_id}: {e}")
+        return False
+    try:
+        caller_seq = int(row[0] or 0) if row else 0
+    except (TypeError, ValueError):
+        caller_seq = 0
+    if caller_seq <= 0:
+        return False
+    if caller_seq == int(seq or 0):
+        return True
+    from src.domains.runtime.event_store import a2a_event_round
+    payload = (evt or {}).get("payload")
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload or "{}")
+        except Exception:
+            payload = {}
+    return a2a_event_round(payload) == caller_seq
+
+
+def _worker_redispatch_forbidden(error_code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=403, detail={
+        "code": 403, "error_code": error_code, "message": message})
+
+
+def _worker_redispatch_guard(seq: int, user: dict, *, clear_self_loop: bool = False) -> None:
+    from src.api.auth_caps import (
+        bound_repo_key, is_worker_session, session_can_write_repo,
+    )
+    if not is_worker_session(user):
+        return
+    if clear_self_loop:
+        raise _worker_redispatch_forbidden(
+            "WORKER_REDISPATCH_USER_ONLY",
+            "worker session cannot clear self-loop markers; use user credentials")
+    session_key = str((user or {}).get("session_key") or "").strip()
+    if not session_key:
+        raise _worker_redispatch_forbidden(
+            "WORKER_REDISPATCH_FORBIDDEN",
+            "worker session token has no session binding")
+    if not bound_repo_key(user):
+        raise _worker_redispatch_forbidden(
+            "WORKER_REDISPATCH_REPO_MISSING",
+            "worker session token has no repository scope")
+    evt = _load_event(seq)
+    if not session_can_write_repo(user, str(evt.get("repo_key") or "")):
+        raise _worker_redispatch_forbidden(
+            "WORKER_REDISPATCH_REPO_FORBIDDEN",
+            "worker session may only redispatch events in its bound repository")
+    if not _worker_session_event_related(session_key, seq, evt):
+        raise _worker_redispatch_forbidden(
+            "WORKER_REDISPATCH_FORBIDDEN",
+            "worker session may only redispatch events related to its own session")
+
+
 def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bool,
                     clear_self_loop: bool = False, reason: str = "",
                     refresh_binding: bool = True):
+    """重派公共执行体（公共路由 / 内部通道共用）：回放 → 执行 → 单点审计 + 单点日志。
+
+    Issue ：受控清除并重派（clear_self_loop=True）必须跳过 30s 回放缓存——否则
+    普通重派刚被 409 拦截并写入回放缓存，owner 30s 内的清除请求会直接回放旧 409，
+    清除分支根本执行不到。清除动作也不写回放缓存，避免把 409/403 结论缓存给后续调用。
+    """
+    _worker_redispatch_guard(seq, user, clear_self_loop=clear_self_loop)
     if not skip_debounce and not clear_self_loop:
         _replay = _redispatch_replay_lookup(seq, local_only=local_only)
         if _replay:
@@ -1877,6 +2090,11 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
 
 
 def _guard_trace_target(seq: int) -> None:
+    """留痕事件不是执行载体：重派 / A2A 目标必须是真正的事件行。
+
+    前端已隐藏这两个入口，但接口语义必须自己守：否则 CLI / 脚本 / 旧缓存 chunk
+    对留痕 seq 建任务，会把任务挂到留痕行而不是原事件（QA  F-2）。
+    """
     from src.domains.runtime.pipeline_status import is_system_trace_event, trace_origin_resolver
     from src.kernel.session_manager import db_lock
     with db_lock:
@@ -1905,18 +2123,33 @@ def _guard_trace_target(seq: int) -> None:
 @audited
 def redispatch_event(seq: int, local_only: bool = False, refresh_binding: bool = True,
                      body: RedispatchBody | None = None,
-                     user: dict = Depends(require_no_session_token)):
-    try:
-        _guard_trace_target(seq)
-        return _run_redispatch(
-            seq, local_only=local_only, user=user, skip_debounce=False,
-            clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
-            reason=str(getattr(body, "reason", "") or ""),
-            refresh_binding=refresh_binding)
-    except HTTPException as _he:
-        if _he.status_code == 409:
-            _record_redispatch_409(seq, _he.detail)
-        raise
+                     user: dict = Depends(require_runtime_read)):
+    """手动重新派发事件任务（卡死 running>10min / failed 时人工收敛）。
+
+    见 event-redispatch-design.md §4.1.2：
+    - 关联任务非终态（dispatched/running）→ requeue 置回 queued；
+    - 关联任务终态/缺失（含事件 failed）→ 复用原 task 快照参数重新 enqueue_task；
+    - 事件状态回写 running。30s 内重复调用回放上一次回执（Issue ）。
+
+    local_only=True（本机重试）：强制使用原 task.runtime_id 同机重跑，
+    跳过 pick_engine，不换机器。原 runtime_id 不可用（下线/不健康）→ 返回 4xx 错误，不切换。
+
+    refresh_binding（Issue  / 6820）：默认 True = 按场景当前节点绑定重建 payload
+    （错档快照默认自愈，回执 binding_source=refreshed）；显式 False = 原样重放（沿用原
+    事件/任务载荷里的 skill/engine 绑定）。绑定读取失败时沿用原载荷并在回执/日志标注
+    降级（binding_source=original_payload）。
+
+    Issue ：入队失败一律显式 409/500（事件留可读失败原因），回执 task_id
+    只为真实任务 id 或 null（附 note），不再用 "(new)" 占位冒充成功。
+    Issue ：失败审计记 redispatch_failed + dispatch=failed（附 reason/
+    candidate_base_url），成功仅在真正派发成功时记 dispatch=ok；失败日志单点 emit。
+    """
+    _guard_trace_target(seq)
+    return _run_redispatch(
+        seq, local_only=local_only, user=user, skip_debounce=False,
+        clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
+        reason=str(getattr(body, "reason", "") or ""),
+        refresh_binding=refresh_binding)
 
 
 def redispatch_event_internal(seq: int, user: dict, refresh_binding: bool = True):
@@ -2022,7 +2255,7 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
     def _fail(reason: str, code: int, error_code: str = ""):
         # 重派入队失败走统一 fail-closed 收口：非结构化失败记
         # failure_info.error_code=CREATE_TASK_FAILED 并计入失败指标；结构化参数/路由
-        # 错误（Issue #7747）保留自身 error_code 并跳过创建任务失败指标。
+        # 错误保留自身 error_code 并跳过创建任务失败指标。
         log.error(f"[redispatch] seq={seq} enqueue not effective: {reason}")
         try:
             from src.domains.runtime.pipeline.event_pipeline import (
@@ -2400,13 +2633,42 @@ def _apply_refreshed_binding_to_row(cursor, task_id: str, old: dict, info: dict)
          int(old.get("skill_allow_user") or 0), old.get("prompt") or "", task_id))
 
 
+def _redispatch_private_repo_loop_guard_runtime(runtime_id, repo_key, *,
+                                                issue_id="", agent_type="",
+                                                user_id=0, seq=0,
+                                                pool_engine_ids="",
+                                                pool_selector="",
+                                                context=""):
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        private_repo_loop_runtime_guard)
+    _rid, _reason = private_repo_loop_runtime_guard(
+        runtime_id, repo_key, issue_id=issue_id, agent_type=agent_type,
+        user_id=user_id, pool_engine_ids=pool_engine_ids,
+        pool_selector=pool_selector, log_fn=log.warning,
+        context=context or f"[redispatch] seq={seq}")
+    return _rid, _reason
+
+
+def _redispatch_private_repo_loop_guard_pool(engine_ids, repo_key, *,
+                                             issue_id="", agent_type="",
+                                             user_id=0, seq=0, cursor=None,
+                                             context=""):
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        private_repo_loop_pool_guard)
+    _allowed, _reason, _dropped = private_repo_loop_pool_guard(
+        engine_ids, repo_key, issue_id=issue_id, agent_type=agent_type,
+        user_id=user_id, cursor=cursor, log_fn=log.warning,
+        context=context or f"[redispatch] seq={seq}")
+    return _allowed, _reason
+
+
 def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                       skip_debounce: bool = False, clear_self_loop: bool = False,
                       reason: str = "", refresh_binding: bool = True):
     """重派实现（公共路由 redispatch_event 与内部通道 redispatch_event_internal 共用）。
 
     skip_debounce=True 只允许服务内调用传入（takeover abort 的原子重派）；HTTP 路径恒为 False。
-    refresh_binding=True 时按场景当前 skill/engine 绑定重建任务载荷（Issue #5207）。
+    refresh_binding=True 时按场景当前 skill/engine 绑定重建任务载荷（Issue ）。
     """
     import json as _json
     from src.kernel.session_manager import db_lock
@@ -2431,7 +2693,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
 
     evt = _load_event(seq)
 
-    # Issue #6190：事件行 event_type 是复派发快照的真值；旧任务行在历史 a2a 复派发中可能为空，
+    # 事件行 event_type 是复派发快照的真值；旧任务行在历史 a2a 复派发中可能为空，
     # 不可用空串覆盖事件行，否则 DEVOPS_EVENT_TYPE 随本机直连/快照重建丢失。
     from src.domains.runtime.pipeline.event_pipeline import event_type_from_evt as _event_type_from_evt
     _evt_row_type = _event_type_from_evt(evt)
@@ -2439,7 +2701,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     from src.api.deps import check_repo_access
     check_repo_access(user, evt.get("repo_key", "") or "")
 
-    # Issue #2075：已折叠终结的 Issue 拒绝重派/重放（覆盖人工补发路径）。守卫放在
+    # 已折叠终结的 Issue 拒绝重派/重放（覆盖人工补发路径）。守卫放在
     # 鉴权之后——未授权请求不得先拿到 409 与承载 PR 信息，也不得先写 skip 审计。
     try:
         from src.domains.runtime.pr_issue_auto_close import (
@@ -2463,10 +2725,10 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     except Exception as _fold_e:  # noqa: BLE001 - 守卫失败按未命中放行
         log.warning(f"[redispatch] folded-terminal check failed: {_fold_e}")
 
-    # Issue #5207：无关联任务的路径也带默认绑定信息（有任务时下面按快照刷新）。
+    # 无关联任务的路径也带默认绑定信息（有任务时下面按快照刷新）。
     _, _binding_info = _refresh_task_binding(None, evt, refresh_binding)
 
-    # Issue #2547：旧版入口审计留痕已移至出口包装（成功 redispatch/失败 redispatch_failed
+    # 旧版入口审计留痕已移至出口包装（成功 redispatch/失败 redispatch_failed
     # 复用与快照重建、终态重建、无关联任务重触发等分支全部收敛到这一处，避免只在
     # 某个分支加判定而漏掉其余出口（重派会与本地接管会话双写同一 worktree）。
 
@@ -2498,8 +2760,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     # （该内容是我们代发的，与操作者无关）。留痕只在判据此刻不可用时兜底，不因同一
     # Issue 的历史留痕封禁同类型的正常事件。
     #
-    # Issue #4965：拦截命中时提供 owner/维护者的受控清除分支
+    # 拦截命中时提供 owner/维护者的受控清除分支
     # （clear_self_loop=True + 必填 reason + 仓库 owner/维护者强校验）。被拦事件无 agent_task，
+
     # 重派只能走 no-task 的 run_pipeline(replay=True)，故向本次重放传一次性放行坐标打破
     # 「清除等重派成功 / 重派等清除标记」死锁（详见 _self_loop_replay_bypass）；重派成功后
     # 再由 _run_redispatch 调 _finalize_self_loop_clear 清除标记并写审计（失败路径不删标记，
@@ -2537,7 +2800,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 "code": 409, "message": _msg, "self_service": _self_service,
             })
 
-    # 1.0b）Issue #4088：评论族事件重派的派发幂等守卫——(repo, agent, comment_id)
+    # 1.0b）：评论族事件重派的派发幂等守卫——(repo, agent, comment_id)
     # 命中且 event_seq 不同（跨 seq 重放）→ 拒绝重派并回显命中事件 seq（该评论
     # 已有首派事件，重复重派会再次送达同一 Agent 产生重复回执）；同 seq（本事件
     # 自身恢复）放行。无 cid / 非评论事件不拦截。
@@ -2577,7 +2840,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     except Exception as _e4088:
         log.warning(f"[redispatch] comment dispatch guard check failed (allow-through): {_e4088}")
 
-    # 1.5）onboarding 主事件重派 → 任务级自愈（Issue #46 重构后兼容）：
+    # 1.5）onboarding 主事件重派 → 任务级自愈（重构后兼容）：
     #     历史 onboarding_exp/onboarding_explore 事件仍可能被 redispatch；onboarding 后端已改为「按模板创建标准任务」，
     #     旧事件映射到新任务 type（onboarding_exp→experience，onboarding_explore→dev）后走 retry_onboarding_task 补建。
     _onb_target = (
@@ -2603,7 +2866,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         if not (_res or {}).get("ok"):
             raise HTTPException(status_code=409, detail={"code": 409,
                 "message": f"引导重派失败：{(_res or {}).get('reason', 'unknown')}"})
-        # Issue #2547：引导重派为任务级自愈（无新 agent 任务）——回执 task_id=None
+        # 引导重派为任务级自愈（无新 agent 任务）——回执 task_id=None
         # + note 说明，不再用 "(new)" 占位冒充任务 id。
         return _redispatch_success(None, (_res or {}).get("seq", 0), original_seq=seq,
                                    note="onboarding 重派走任务级自愈重建，不产生新 agent 任务（task_id 为空）",
@@ -2616,14 +2879,14 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         tr = c.fetchone()
         if tr:
             task_id, task_status, _orig_rid = tr[0], tr[1] or "", tr[2] or 0
-    # Issue #521：回执 task_id 一律返回收敛后实际有效任务（queued 复用=原 ID，终态重建=新 ID）
+    # 回执 task_id 一律返回收敛后实际有效任务（queued 复用=原 ID，终态重建=新 ID）
     _effective_task_id = task_id
     _effective_engine_id = _orig_rid if tr else 0
-    # Issue #4412（QA 第二轮）：终态重建时保存被取代的旧任务快照，供 retry_preview
+    # （QA 第二轮）：终态重建时保存被取代的旧任务快照，供 retry_preview
     # 保留历史 attempt/幂等键（见 _redispatch_success.prior_task）。
     _prior_task = None
 
-    # Issue #7705：上一轮 engine 会话未终态（活跃会话登记命中，或任务行处于执行中
+    # 上一轮 engine 会话未终态（活跃会话登记命中，或任务行处于执行中
     # 且带非空会话指针）→ 拒绝重派，避免旧会话未收敛时拉起第二个会话覆盖同一工区。
     if task_id:
         try:
@@ -2655,7 +2918,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             raise HTTPException(status_code=404, detail={"code": 404,
                 "message": "关联任务不存在，无法本机重试"})
         old, _binding_info = _refresh_task_binding(old, evt, refresh_binding)
-        # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
+        # 旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
         _evt_type = _evt_row_type or old.get("event_type") or ""
         _orig_rid = old.get("runtime_id") or 0
         if not _orig_rid:
@@ -2678,7 +2941,20 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             raise HTTPException(status_code=409, detail={"code": 409,
                 "message": "原执行机器不可用（远端引擎失联），无法本机重试"})
 
-        # Issue #521：旧任务仍为 queued → 同事务原子复用原任务行（同机重派不新建副本，
+        _guard_rid, _guard_reason = _redispatch_private_repo_loop_guard_runtime(
+            _orig_rid, old.get("repo_key") or "",
+            issue_id=old.get("issue_id") or "",
+            agent_type=old.get("agent_type") or "",
+            user_id=old.get("user_id") or 0, seq=seq,
+            pool_engine_ids=old.get("pool_engine_ids") or "",
+            pool_selector=old.get("pool_selector") or "",
+            context=f"[redispatch] seq={seq} local_only")
+        if _guard_reason:
+            raise HTTPException(status_code=409, detail={"code": 409,
+                "error_code": _guard_reason,
+                "message": f"私有仓重派授权失败（{_guard_reason}），已拒绝本机重试"})
+
+        # 旧任务仍为 queued → 同事务原子复用原任务行（同机重派不新建副本，
         # 避免"旧 queued 行 + 新 queued 行"双可领取副本）。UPDATE 带 status='queued' 守卫，
         # 窗口期被领取（rowcount=0）则落到下方快照重建分支按新状态处理，不留半状态。
         if (old.get("status") or "") == "queued":
@@ -2746,10 +3022,10 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             _cwd = old.get("cwd") or ""
         _is_local_direct = (_cid == 0)
         # 重派丢 env 修复（2026-10-10 事故）：复用正常入队的 env 组装，不再传空 env_extra
-        # Issue #427：PR 订阅事件的 scene_id 列即订阅场景，作为 override 传入防止
+        # PR 订阅事件的 scene_id 列即订阅场景，作为 override 传入防止
         # 重派 env 被重新解析回 Issue 场景；普通事件 scene_id 与 issue_id 解析同值
         from src.domains.runtime.pipeline.event_pipeline import build_task_env as _bte
-        # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
+        # 旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
         _rebuild_env = _bte(repo_key=old.get("repo_key") or "",
                             agent_type=old.get("agent_type") or "",
                             issue_id=old.get("issue_id") or "",
@@ -2758,13 +3034,13 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             issue_number=old.get("issue_id") or "",
                             scene_id_override=_redispatch_scene_override(evt),
                             event_type=_evt_type, evt=evt)
-        # [Issue #1208 补漏 2026-11-18] 本分支是 local_only「本机重试」，语义就是钉住原引擎、
+        # [ 补漏 2026-11-18] 本分支是 local_only「本机重试」，语义就是钉住原引擎、
         # 不换机器，因此池列仍取旧任务快照（按场景改写圈池会与钉住的 runtime_id 打架：
         # 场景切 selector 后原引擎不在标签命中集，bound claim 会被 selector 守卫 fail-closed）。
         # 双池互斥由 enqueue_task 单点收口兜底（见 service.enqueue_task）。
         _pool_ids_l = old.get("pool_engine_ids") or ""
         _pool_sel_l = old.get("pool_selector") or ""
-        # Issue #2547：失败不吞——同机重试入队三段式收口（异常/未入队显式 409/500，
+        # 失败不吞——同机重试入队三段式收口（异常/未入队显式 409/500，
         # 成功回执真实 task_id；字段组装收敛 _build_enqueue_kwargs 单一来源）
         _new_task_id = _enqueue_task_verified(
             seq, **_build_enqueue_kwargs(
@@ -2825,31 +3101,82 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
 
         if _is_plugin:
             _new_rid = 0
-            # Issue #5294：开关开启时不识别本机直连引擎——本分支不做本机回退、不触发直跑。
+            # 开关开启时不识别本机直连引擎——本分支不做本机回退、不触发直跑。
             _hide_local_engine = _local_engine_switch_on()
+            # 短锁只读任务快照；隐私判定/专属池解析是网络与重查询，统一放在 db_lock 外。
+            with db_lock:
+                c0 = db.cursor()
+                c0.execute("SELECT pool_tag, pool_engine_ids, pool_selector, repo_key, user_id FROM agent_tasks WHERE id=?", (task_id,))
+                _ptag_row = c0.fetchone()
+            import json as _json_pe
+            _ptag = ""
+            _pool_eids = []
+            _psel = ""
+            _task_repo = ""
+            _task_uid = 0
+            if _ptag_row:
+                _ptag = _ptag_row[0] or ""
+                try:
+                    _raw_eids = _ptag_row[1] or ""
+                    if _raw_eids:
+                        _pool_eids = [int(x) for x in _json_pe.loads(_raw_eids) if x]
+                except Exception:
+                    pass
+                _psel = _ptag_row[2] or ""
+                _task_repo = _ptag_row[3] or ""
+                _task_uid = _ptag_row[4] or 0
+            _task_private = False
+            _priv_pool_empty = False
+            _guard_reason = ""
+            if _task_repo:
+                try:
+                    from src.domains.runtime.engine.repo_dispatch_policy import repo_is_private as _rip
+                    _task_private = bool(_rip(_task_repo))
+                except Exception as _e_priv:
+                    log.warning(f"redispatch: repo_is_private failed for {_task_repo}, fail-closed: {_e_priv}")
+                    _task_private = True
+            if _task_private and not _psel:
+                _guarded_eids = []
+                _pool_was_empty = not _pool_eids
+                if _pool_eids:
+                    _guarded_eids, _guard_reason = _redispatch_private_repo_loop_guard_pool(
+                        _pool_eids, _task_repo,
+                        issue_id=evt.get("issue_id") or "",
+                        agent_type=evt.get("agent_type") or "",
+                        user_id=_task_uid, seq=seq,
+                        context=f"[redispatch] seq={seq} plugin")
+                else:
+                    from src.domains.runtime.engine.repo_dispatch_policy import private_repo_loop_scene
+                    from src.domains.runtime.engine.engine_select import private_repo_scene_pool_ids
+                    _lscene, _lscene_uid, _lscene_err = private_repo_loop_scene(
+                        _task_repo, issue_id=evt.get("issue_id") or "")
+                    if _lscene_err:
+                        _guard_reason = _lscene_err
+                    else:
+                        _guarded_eids, _guard_reason, _ = private_repo_scene_pool_ids(
+                            _lscene, evt.get("agent_type") or "", _task_repo,
+                            user_id=_task_uid or _lscene_uid,
+                            issue_creator=evt.get("actor") or "")
+                if not _guarded_eids:
+                    _guard_reason = _guard_reason or "private_repo_unbound_engine"
+                    if _pool_was_empty:
+                        raise HTTPException(status_code=409, detail={
+                            "code": 409,
+                            "message": (f"私有仓库 {_task_repo} 重派需 Loop 指定专属 workagent："
+                                        f"未解析到可用专属池（reason_code={_guard_reason}）"),
+                            "error_code": _guard_reason,
+                            "reason_code": _guard_reason,
+                        })
+                    _priv_pool_empty = True
+                    log.warning(
+                        f"[redispatch] seq={seq} plugin: private repo {_task_repo} "
+                        f"no authorized Loop pool, skip public reassignment "
+                        f"(reason_code={_guard_reason})")
+                _pool_eids = _guarded_eids
             with db_lock:
                 c2 = db.cursor()
-                c2.execute("SELECT pool_tag, pool_engine_ids, pool_selector, repo_key, user_id FROM agent_tasks WHERE id=?", (task_id,))
-                _ptag_row = c2.fetchone()
-                _ptag = ""
-                _pool_eids = []
-                _psel = ""
-                _task_repo = ""
-                _task_uid = 0
-                if _ptag_row:
-                    _ptag = _ptag_row[0] or ""
-                    import json as _json_pe
-                    try:
-                        _raw_eids = _ptag_row[1] or ""
-                        if _raw_eids:
-                            _pool_eids = [int(x) for x in _json_pe.loads(_raw_eids) if x]
-                    except Exception:
-                        pass
-                    _psel = _ptag_row[2] or ""
-                    _task_repo = _ptag_row[3] or ""
-                    _task_uid = _ptag_row[4] or 0
                 # Requeue
-                # Issue #3635：手工重派回队同样刷新 900s 硬窗口计时基线（与回收/回炉
+                # 手工重派回队同样刷新 900s 硬窗口计时基线（与回收/回炉
                 # 各路径一致，防旧 created_at 在下一轮 sweep 立即误判死）。
                 from src.domains.runtime.engine.service import _queued_baseline_set_fragment
                 _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
@@ -2871,7 +3198,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     # Prefer remote (credential_id > 0) so workers can claim; fall back to local direct
                     # pool_engine_ids 非空 → 限定场景绑定的引擎列表（与首次派发一致）
                     # pool_engine_ids 为空 → 加 scope 过滤（与 claim_by_tag 对齐）
-                    # [#1208 selector 重派修复 2026-11-11 ②贴证旁路] selector 任务跳过
+                    # [ selector 重派修复 2026-11-11 ②贴证旁路] selector 任务跳过
                     # tag+scope 贴证（该 SQL 无 selector 圈池，会旁路 claim 侧 selector 守卫）；
                     # 置 runtime_id=0 → claim_by_tag 的 _selector_guard_blocks 圈池认领。
                     if _psel:
@@ -2879,53 +3206,42 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         log.info(f"[redispatch] seq={seq} plugin: selector task {task_id} "
                                  f"kept queued for claim guard (pool_selector present)")
                     elif _ptag:
-                        if _pool_eids:
+                        if _priv_pool_empty:
+                            c2.execute("UPDATE agent_tasks SET runtime_id=0 WHERE id=?", (task_id,))
+                            log.info(f"[redispatch] seq={seq} plugin: private repo task {task_id} kept queued runtime_id=0 (no authorized Loop pool)")
+                        elif _pool_eids:
                             _ph = ",".join("?" * len(_pool_eids))
                             _scope_extra = f" AND ar.id IN ({_ph})"
                             _scope_params = list(_pool_eids)
+                            _select_engine = True
                         else:
                             _repo_bare = _task_repo.split(":", 1)[1] if ":" in _task_repo else _task_repo
                             _scope_extra, _scope_params = _engine_scope_extra(_repo_bare, _task_uid)
-                        c2.execute(
-                            "SELECT ar.id, ar.credential_id FROM agent_runtimes ar "
-                            "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
-                            "AND (ec.tag=? OR ec.tag='all') "
-                            "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
-                            "WHERE ar.status='online' AND ar.healthy=1 AND ar.credential_id > 0"
-                            + _scope_extra +
-                            " ORDER BY ar.busy_slots ASC LIMIT 1",
-                            (_ptag, *_scope_params)
-                        )
-                        _new_rid_row = c2.fetchone()
-                        if not _new_rid_row and not _hide_local_engine:
-                            # No remote engine with this tag, try local direct
-                            # （Issue #5294：开关开启时不回退本机直连——见下方 else）
-                            c2.execute(
-                                "SELECT ar.id, ar.credential_id FROM agent_runtimes ar "
-                                "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
-                                "AND (ec.tag=? OR ec.tag='all') "
-                                "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
-                                "WHERE ar.status='online' AND ar.healthy=1"
-                                + _scope_extra +
-                                " ORDER BY ar.busy_slots ASC LIMIT 1",
-                                (_ptag, *_scope_params)
-                            )
-                            _new_rid_row = c2.fetchone()
-                        if _new_rid_row:
-                            _new_rid = _new_rid_row[0]
-                            c2.execute("UPDATE agent_tasks SET runtime_id=? WHERE id=?", (_new_rid, task_id))
-                            log.info(f"[redispatch] seq={seq} plugin: reassigned task {task_id} to rid={_new_rid} (tag={_ptag})")
-                        else:
-                            c2.execute("UPDATE agent_tasks SET runtime_id=0 WHERE id=?", (task_id,))
-                            if _hide_local_engine:
-                                # Issue #5294：本机引擎识别已关闭 → 无远端候选即 engine_unavailable，
-                                # 显式点明开关，不再回退本机直跑（runtime_id=0 等远端认领/前端可见）。
-                                log.warning(
-                                    f"[redispatch] seq={seq} plugin: no remote engine with tag={_ptag} "
-                                    f"(engine_unavailable); local engine recognition disabled by "
-                                    f"disable_recognize_local_engine, runtime_id=0")
+                            _select_engine = True
+                        if not _priv_pool_empty:
+                            from src.domains.runtime.pipeline.redispatch_flow import (
+                                _redispatch_select_engine_row as _select_row,
+                                _redispatch_record_selection as _record_sel)
+                            _sel_state = type('S', (), {
+                                '_binding_info': _binding_info})()
+                            _new_rid_row, _sel_info = _select_row(
+                                c2, _ptag, _scope_extra, _scope_params,
+                                require_remote=True,
+                                allow_local_fallback=not _hide_local_engine and not _task_private)
+                            _record_sel(_sel_state, _sel_info)
+                            if _new_rid_row:
+                                _new_rid = _new_rid_row[0]
+                                c2.execute("UPDATE agent_tasks SET runtime_id=? WHERE id=?", (_new_rid, task_id))
+                                log.info(f"[redispatch] seq={seq} plugin: reassigned task {task_id} to rid={_new_rid} (tag={_ptag})")
                             else:
-                                log.warning(f"[redispatch] seq={seq} plugin: no engine with tag={_ptag}, cleared runtime_id")
+                                c2.execute("UPDATE agent_tasks SET runtime_id=0 WHERE id=?", (task_id,))
+                                if _hide_local_engine:
+                                    log.warning(
+                                        f"[redispatch] seq={seq} plugin: no remote engine with tag={_ptag} "
+                                        f"(engine_unavailable); local engine recognition disabled by "
+                                        f"disable_recognize_local_engine, runtime_id=0")
+                                else:
+                                    log.warning(f"[redispatch] seq={seq} plugin: no engine with tag={_ptag}, cleared runtime_id")
                 db.commit()
                 _effective_engine_id = _new_rid or _effective_engine_id
 
@@ -2992,7 +3308,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         f"issue_id={evt.get('issue_id') or '-'} "
                         f"agent_type={evt.get('agent_type') or '-'}")
     elif task_id and task_status == "queued":
-        # Issue #521：queued 任务重派 → 同一事务内原子复用原任务行（更新 runtime_id 等派发目标字段）。
+        # queued 任务重派 → 同一事务内原子复用原任务行（更新 runtime_id 等派发目标字段）。
         # 旧实现把 queued 落入"终态/缺失"分支：enqueue 新任务 + 保留旧 queued 行 → 同一事件两个
         # 可领取副本，且回执仍返回旧 task_id。复用原行天然无双副本、无 ID 漂移；env/prompt/skill/
         # pool 快照保持首次派发原值不动（queued 行尚未执行，无漂移风险）。
@@ -3000,7 +3316,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         if not old:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "关联任务不存在，无法重派"})
         old, _binding_info = _refresh_task_binding(old, evt, refresh_binding)
-        # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
+        # 旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
         _evt_type = _evt_row_type or old.get("event_type") or ""
         try:
             from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
@@ -3008,14 +3324,14 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         except Exception:
             _q_is_plugin = False
         _q_rid = old.get("runtime_id") or 0
-        # Issue #5294：开关开启时不识别本机直连引擎——旧的本机绑定不再有效（置 0 重新贴证 /
+        # 开关开启时不识别本机直连引擎——旧的本机绑定不再有效（置 0 重新贴证 /
         # 显式失败），池内选台不回退本机，也不触发本地直跑。
         _q_hide_local = _local_engine_switch_on()
         if _q_hide_local and _runtime_is_local_direct(_q_rid):
             _q_rid = 0
         if _q_is_plugin and (old.get("pool_tag") or ""):
             # 池任务：按 tag+scope 重新选定在线引擎（与 dispatched/running 重派分支口径一致）；
-            # 选不到 → runtime_id=0 贴证广播，等池内引擎 claim_by_tag 认领（#253 语义，绑定字段不动）
+            # 选不到 → runtime_id=0 贴证广播，等池内引擎 claim_by_tag 认领（语义，绑定字段不动）
             _q_pool_eids = []
             try:
                 import json as _json_q
@@ -3026,6 +3342,45 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 pass
             _q_repo = old.get("repo_key") or ""
             _q_uid = old.get("user_id") or 0
+            _q_task_private = False
+            try:
+                from src.domains.runtime.engine.repo_dispatch_policy import repo_is_private as _qrip
+                _q_task_private = bool(_q_repo and _qrip(_q_repo))
+            except Exception as _e_qpriv:
+                log.warning(f"redispatch: repo_is_private failed for {_q_repo}, fail-closed: {_e_qpriv}")
+                _q_task_private = bool(_q_repo)
+            if _q_task_private:
+                _q_guard_reason = ""
+                _q_guarded_eids = []
+                if _q_pool_eids:
+                    _q_guarded_eids, _q_guard_reason = _redispatch_private_repo_loop_guard_pool(
+                        _q_pool_eids, _q_repo,
+                        issue_id=old.get("issue_id") or "",
+                        agent_type=old.get("agent_type") or "",
+                        user_id=_q_uid, seq=seq,
+                        context=f"[redispatch] seq={seq} queued plugin")
+                else:
+                    from src.domains.runtime.engine.repo_dispatch_policy import private_repo_loop_scene
+                    from src.domains.runtime.engine.engine_select import private_repo_scene_pool_ids
+                    _q_lscene, _q_lscene_uid, _q_lscene_err = private_repo_loop_scene(
+                        _q_repo, issue_id=old.get("issue_id") or "")
+                    if _q_lscene_err:
+                        _q_guard_reason = _q_lscene_err
+                    else:
+                        _q_guarded_eids, _q_guard_reason, _ = private_repo_scene_pool_ids(
+                            _q_lscene, old.get("agent_type") or "", _q_repo,
+                            user_id=_q_uid or _q_lscene_uid,
+                            issue_creator=old.get("issue_creator") or old.get("actor") or "")
+                if not _q_guarded_eids:
+                    _q_guard_reason = _q_guard_reason or "private_repo_unbound_engine"
+                    raise HTTPException(status_code=409, detail={
+                        "code": 409,
+                        "message": (f"私有仓库 {_q_repo} 重派需 Loop 指定专属 workagent："
+                                    f"未解析到可用专属池（reason_code={_q_guard_reason}）"),
+                        "error_code": _q_guard_reason,
+                        "reason_code": _q_guard_reason,
+                    })
+                _q_pool_eids = _q_guarded_eids
             if _q_pool_eids:
                 _q_ph = ",".join("?" * len(_q_pool_eids))
                 _q_scope_extra = f" AND ar.id IN ({_q_ph})"
@@ -3036,30 +3391,14 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             try:
                 with db_lock:
                     cq = db.cursor()
-                    cq.execute(
-                        "SELECT ar.id FROM agent_runtimes ar "
-                        "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
-                        "AND (ec.tag=? OR ec.tag='all') "
-                        "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
-                        "WHERE ar.status='online' AND ar.healthy=1 AND ar.credential_id > 0"
-                        + _q_scope_extra +
-                        " ORDER BY ar.busy_slots ASC LIMIT 1",
-                        (old.get("pool_tag"), *_q_scope_params)
-                    )
-                    _q_row = cq.fetchone()
-                    if not _q_row and not _q_hide_local:
-                        # Issue #5294：开关开启时不回退本机直连（远端无候选即 engine_unavailable）
-                        cq.execute(
-                            "SELECT ar.id FROM agent_runtimes ar "
-                            "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
-                            "AND (ec.tag=? OR ec.tag='all') "
-                            "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
-                            "WHERE ar.status='online' AND ar.healthy=1"
-                            + _q_scope_extra +
-                            " ORDER BY ar.busy_slots ASC LIMIT 1",
-                            (old.get("pool_tag"), *_q_scope_params)
-                        )
-                        _q_row = cq.fetchone()
+                    from src.domains.runtime.pipeline.redispatch_flow import (
+                        _redispatch_select_engine_row as _q_select_row)
+                    _q_row, _q_sel_info = _q_select_row(
+                        cq, old.get("pool_tag"), _q_scope_extra, _q_scope_params,
+                        require_remote=True,
+                        allow_local_fallback=not _q_hide_local and not _q_task_private)
+                    if _q_sel_info:
+                        _binding_info["engine_selection"] = _q_sel_info
                 if _q_row:
                     _q_rid = _q_row[0]
                 else:
@@ -3093,6 +3432,20 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     _q_rid = 0
             if not _q_rid and not _q_is_plugin:
                 raise HTTPException(status_code=409, detail={"code": 409, "message": "无可用引擎，无法重派"})
+        if _q_rid:
+            _q_guard_rid, _q_guard_reason = _redispatch_private_repo_loop_guard_runtime(
+                _q_rid, old.get("repo_key") or "",
+                issue_id=old.get("issue_id") or "",
+                agent_type=old.get("agent_type") or "",
+                user_id=old.get("user_id") or 0, seq=seq,
+                pool_engine_ids=old.get("pool_engine_ids") or "",
+                pool_selector=old.get("pool_selector") or "",
+                context=f"[redispatch] seq={seq} queued")
+            if _q_guard_reason:
+                _q_rid = 0
+                log.warning(
+                    f"[redispatch] seq={seq} queued: private repo guard rejected "
+                    f"runtime reason_code={_q_guard_reason}")
         # 原子收敛：单事务校验仍为 queued 并复用原任务行（防领取竞态；被领取 → 409，无半状态）
         with db_lock:
             cq = db.cursor()
@@ -3109,7 +3462,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 "message": "任务刚被引擎领取（状态已流转），请稍后重试重派"})
         log.info(f"[redispatch] seq={seq} queued reuse: task {task_id} reassigned rid={_q_rid}")
         # 本机 direct 引擎（cid=0 且 rid>0）→ 直接触发执行，复用行无需 worker 认领
-        # （Issue #5294：开关开启时不识别本机直连 → 不触发本地直跑）
+        # （：开关开启时不识别本机直连 → 不触发本地直跑）
         if _q_rid > 0 and not _q_hide_local:
             try:
                 from src.domains.runtime.engine.service import runtime_credential_id
@@ -3173,18 +3526,18 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                 f"(prior_task_id={_prior_task_id}, "
                                 f"reason={_fallback_missed_reason or 'unknown'})")
             if old:
-                # Issue #5207：终态重建前按 refresh_binding 刷新 skill/prompt 快照。
+                # 终态重建前按 refresh_binding 刷新 skill/prompt 快照。
                 old, _binding_info = _refresh_task_binding(old, evt, refresh_binding)
                 _sid = old.get("issue_session_id") or ""
                 _env = {}
-                # ===== Issue #253 改动1：重派贴证 — 绑定从 issue 场景重读（不抄旧任务快照）=====
+                # ===== 改动1：重派贴证 — 绑定从 issue 场景重读（不抄旧任务快照）=====
                 # 终态重建的新任务此前不带 pool_engine_ids：绑定引擎查询瞬时落空 → _rid=0
                 # 按「场景现行配置」成对解析——只重读 id 池 + 透传旧快照 selector 会让场景改模式后的
                 _pool_253 = ""
                 _pool_253_authoritative = False
-                _pool_ids_253, _rp_sel_253, _scene_253, _scene_uid_253, _auth_253 = \
+                _pool_ids_253, _pool_uids_253, _rp_sel_253, _scene_253, _scene_uid_253, _auth_253 = \
                     _redispatch_pool_columns(old)
-                # Issue #5294：开关开启时不识别本机直连引擎——旧绑定/贴证链不得再把任务
+                # 开关开启时不识别本机直连引擎——旧绑定/贴证链不得再把任务
                 # 落到 credential_id=0 行并直跑（本机 local_claimer 已停止认领）。
                 _hide_local_engine_253 = _local_engine_switch_on()
                 if _pool_ids_253 is None:
@@ -3206,7 +3559,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 _pool_253 = _pool_ids_253 or ""
                 _pool_253_authoritative = _auth_253
                 if refresh_binding and _auth_253:
-                    # Issue #5207：场景权威重读成功 → engine 绑定来源标 refreshed。
+                    # 场景权威重读成功 → engine 绑定来源标 refreshed。
                     _binding_info["engine_source"] = "refreshed"
                 _pool_log_253 = _redispatch_pool_log_line(old, _rp_sel_253, _pool_253, _scene_253)
                 if _pool_log_253:
@@ -3216,7 +3569,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 if _rp_sel_253:
                     _sel_dead_253 = _redispatch_selector_zero_hit(
                         _rp_sel_253, old.get("agent_type") or "",
-                        repo_key=old.get("repo_key") or "", user_id=_scene_uid_253)
+                        repo_key=old.get("repo_key") or "", user_id=_scene_uid_253,
+                        scene_id=_scene_253 or "")
                     if _sel_dead_253:
                         from src.domains.runtime.pipeline.event_pipeline import _fail_event as _fail_evt_sel
                         _fail_evt_sel(seq, _sel_dead_253,
@@ -3227,18 +3581,19 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 # 重派时重新解析路由：旧 task 快照的 runtime_id 可能为 0（120s 超时回收产物）。
                 # fallback 链：task.runtime_id → session.runtime_id → 拒派。
                 _rid = old.get("runtime_id") or 0
-                # Issue #5294：开关开启时旧的本机直连绑定失效（置 0 → 重新贴证 / 显式失败，
+                # 开关开启时旧的本机直连绑定失效（置 0 → 重新贴证 / 显式失败，
                 # 绝不把任务交给已停止认领的本机并直跑）。
                 if _hide_local_engine_253 and _runtime_is_local_direct(_rid):
                     _rid = 0
-                # [#1208 selector 重派修复 2026-11-11 ②贴证旁路] selector 任务跳过贴证链
+                # [ selector 重派修复 2026-11-11 ②贴证旁路] selector 任务跳过贴证链
                 # （old.runtime_id→session→pick_engine 全程无视 selector 圈池，实测 selector
                 # 任务重派被贴证到本机 global 引擎并直跑，claim 侧 selector 守卫被完全旁路）。
-                # _rid=0 = 贴证广播合法结局（#521 守卫只入队不直跑），入队后由 claim_by_tag
+                # _rid=0 = 贴证广播合法结局（守卫只入队不直跑），入队后由 claim_by_tag
                 # 的 selector 守卫（service._selector_guard_blocks）圈池认领——与首次派发同尺。
-                # [Issue #1208 补漏第二轮] 贴证闸门一律按**生效池模式**判定（selector 生效 /
+                # [ 补漏第二轮] 贴证闸门一律按**生效池模式**判定（selector 生效 /
                 # 场景权威 id 池），不再看旧任务快照 old.get("pool_selector")：
                 #   D-1 selector 生效但快照 selector 空 → 旧键放行 session/pick_engine/tag 贴证，
+
                 #       任务被钉在池外引擎（selector 守卫 fail-closed）→ 卡死；
                 #   D-2 场景切 id 池且快照 selector 非空 → 旧键让三条闸门全部跳过，沿用旧
                 #       runtime_id，旧引擎不在新池内 → 名单守卫 fail-closed → 卡死。
@@ -3271,9 +3626,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 # Plugin mode: prefer an engine that has the matching tag + scope isolation
                 # pool_engine_ids 非空 → 限定场景绑定的引擎列表（与首次派发一致）
                 # pool_engine_ids 为空 → 加 scope 过滤（与 claim_by_tag 对齐）
-                # Issue #253 改动1：重读绑定 authoritative 时以场景为准（快照里的 pool 残值可能已被
+                # 改动1：重读绑定 authoritative 时以场景为准（快照里的 pool 残值可能已被
                 # 撕证/中间代任务写空，以旧快照过滤会回到"凭运气"）；无绑定时才看快照值（兼容空场景）。
-                # 场景权威 id 池轨仍走这里（#253 本机直跑路径）：下方在 _pool_253 名单内定向
+                # 场景权威 id 池轨仍走这里（本机直跑路径）：下方在 _pool_253 名单内定向
                 # 贴证，不会落到池外；selector 轨才整段跳过（保持 _rid=0 由 selector 守卫认领）。
                 if is_plugin_mode() and old.get("pool_tag") and not _sel_mode_253:
                     # [selector 修复补丁] tag-SQL 贴证同样无视圈池 → selector 任务跳过（保持 _rid=0 等认领）
@@ -3303,21 +3658,16 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             _scope_extra2, _scope_params2 = _engine_scope_extra(_repo_bare2, _old_uid)
                         with db_lock:
                             c3 = db.cursor()
-                            _cid_guard2 = (" AND ar.credential_id > 0"
-                                           if _hide_local_engine_253 else "")
-                            c3.execute(
-                                "SELECT ar.id FROM agent_runtimes ar "
-                                "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
-                                "AND (ec.tag=? OR ec.tag='all') "
-                                "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
-                                "WHERE ar.status='online' AND ar.healthy=1"
-                                + _cid_guard2 + _scope_extra2 +
-                                " ORDER BY ar.busy_slots ASC LIMIT 1",
-                                (old.get("pool_tag"), *_scope_params2)
-                            )
-                            _tagged_rid = c3.fetchone()
-                            if _tagged_rid:
-                                _rid = _tagged_rid[0]
+                            from src.domains.runtime.pipeline.redispatch_flow import (
+                                _redispatch_select_engine_row)
+                            _tagged_row, _tagged_sel_info = _redispatch_select_engine_row(
+                                c3, old.get("pool_tag"), _scope_extra2, _scope_params2,
+                                require_remote=_hide_local_engine_253,
+                                allow_local_fallback=not _hide_local_engine_253)
+                            if _tagged_row:
+                                _rid = _tagged_row[0]
+                            if _tagged_sel_info:
+                                _binding_info["engine_selection"] = _tagged_sel_info
                     except Exception:
                         pass
                 if not _rid and not is_plugin_mode():
@@ -3337,10 +3687,10 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
 
                 # Always enqueue (stores full prompt + env), then trigger direct if local
                 # 重派丢 env 修复（2026-10-10 事故）：复用正常入队的 env 组装，不再传空 env_extra
-                # Issue #427：PR 订阅事件的 scene_id 列即订阅场景，作为 override 传入防止
+                # PR 订阅事件的 scene_id 列即订阅场景，作为 override 传入防止
                 # 重派 env 被重新解析回 Issue 场景；普通事件 scene_id 与 issue_id 解析同值
                 from src.domains.runtime.pipeline.event_pipeline import build_task_env as _bte
-                # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
+                # 旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
                 _evt_type = _evt_row_type or old.get("event_type") or ""
                 _rebuild_env = _bte(repo_key=old.get("repo_key") or "",
                                     agent_type=old.get("agent_type") or "",
@@ -3350,7 +3700,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                     issue_number=old.get("issue_id") or "",
                                     scene_id_override=_redispatch_scene_override(evt),
                                     event_type=_evt_type, evt=evt)
-                # Issue #5934：把 prompt 来源/兜底失败原因随任务下发，依赖校验在
+                # 把 prompt 来源/兜底失败原因随任务下发，依赖校验在
                 # BLOCKED_CONFIG 时据此输出 prompt_source / fallback_missed_reason
                 # 诊断（env_extra 值必须是字符串，故用 JSON 文本）。
                 try:
@@ -3361,9 +3711,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         }, ensure_ascii=False)
                 except Exception as _pde:
                     log.warning(f"[redispatch] seq={seq} prompt diag inject failed: {_pde}")
-                # Issue #2547：失败不吞——终态重建入队三段式收口（异常/未入队显式
+                # 失败不吞——终态重建入队三段式收口（异常/未入队显式
                 # 409/500 + 后置校验；字段组装收敛 _build_enqueue_kwargs 单一来源）
-                # pool 三字段按 [#1208 补漏 2026-11-18] 成对解析口径透传
+                # pool 三字段按 [ 补漏 2026-11-18] 成对解析口径透传
                 # （selector 模式=id 池空；id/uid 模式=selector 空），快照 selector
                 # 原样透传会让场景改模式后的重派任务互斥死锁或退化成广播。
                 _new_task_id = _enqueue_task_verified(
@@ -3374,7 +3724,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         pool_selector=_rp_sel_253,
                         pool_explicit=(1 if (_pool_253_authoritative and _pool_ids_253) else None),
                         event_type=_evt_type))
-                # Issue #2547 QA Spec-2：出口防御守卫——收口被旁路/契约破坏（返回空）
+                # QA Spec-2：出口防御守卫——收口被旁路/契约破坏（返回空）
                 # 直落出口时，先于 reset_event_terminal 与幂等时间戳触发 500，事件保持
                 # 原终态语义，不再产生「悬挂 running + 500」。
                 if not _new_task_id:
@@ -3382,10 +3732,10 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         "message": f"重派出出口缺少有效任务 id（seq={seq}，入队收口被旁路）"})
                 _effective_task_id = _new_task_id
                 _effective_engine_id = _rid
-                # Issue #4412（QA 第二轮）：旧任务快照交给回执，retry_preview 基于
+                # （QA 第二轮）：旧任务快照交给回执，retry_preview 基于
                 # 旧任务生成（historical_attempts / 幂等键不随新任务归零）。
                 _prior_task = old
-                # Issue #4933：仅当被重派的旧任务**本身带 resume-from-cascade 标记**
+                # 仅当被重派的旧任务**本身带 resume-from-cascade 标记**
                 # （即系统 report_missing 级联取消，而非用户主动终止）时，才给新任务
                 # 补写同一溯源标记。用户取消的旧任务无标记 → 新任务照常执行但不复活。
                 if (task_status or "") == "cancelled":
@@ -3399,7 +3749,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     except Exception as _cme:  # noqa: BLE001 - 标记失败不阻断重派
                         log.warning(f"[redispatch] seq={seq} mark resume-from-cascade failed: {_cme}")
                 # If local direct engine, trigger direct execution (no worker will claim)
-                # Issue #253 改动1 守卫：_rid=0 时禁止触发直跑。runtime_credential_id(0) 返回 None，
+                # 改动1 守卫：_rid=0 时禁止触发直跑。runtime_credential_id(0) 返回 None，
                 # None or 0 → _cid=0 → _is_local_direct 误判 True → 空 engine_id=0 直跑。
                 # 现贴证广播下 _rid=0 是合法结局（等绑定引擎认领），必须只入队不直跑。
                 if _is_local_direct and _new_task_id and _rid > 0:
@@ -3463,7 +3813,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     raise HTTPException(status_code=500, detail={"code": 500, "message": f"重派异常: {str(e)[:100]}"})
 
             if _event_type == "a2a_event":
-                # Issue #4345：候选探测 + 错误逐档映射已收敛到 _redispatch_a2a_event。
+                # 候选探测 + 错误逐档映射已收敛到 _redispatch_a2a_event。
                 _a2a_res = _redispatch_a2a_event(seq, evt)
                 _a2a_res.update(_redispatch_binding_extra(_binding_info))
                 return _a2a_res
@@ -3516,7 +3866,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     from src.domains.runtime.event_store import reset_event_terminal
     reset_event_terminal(seq)
 
-    # Issue #2508：人工重派后重签任务级 tk_，不复用旧任务快照 token。
+    # 人工重派后重签任务级 tk_，不复用旧任务快照 token。
     from src.domains.runtime.engine.service import reissue_task_session_token
     _tok_reissue = reissue_task_session_token(_effective_task_id, clear_on_failure=False)
 
@@ -3535,7 +3885,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
              f"degraded={int(bool(_binding_info.get('binding_degraded')))}")
     log.info(f"[redispatch] seq={seq} repo={evt['repo_key']} agent={evt['agent_type']} task={_effective_task_id} by={user.get('username','')}")
     _mark_reissue_success(seq)
-    # Issue #2547：回执真实——只返回真实任务 id；空则 None（附 note），不再 "(new)" 占位
+    # 回执真实——只返回真实任务 id；空则 None（附 note），不再 "(new)" 占位
     if not _effective_task_id:
         return _redispatch_success(None, seq,
                                    note="重派未产生新 agent 任务（事件级/引导级重建路径）",
@@ -3891,7 +4241,50 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
     if _conv_row:
         _conv_agent_sid = _conv_row[0] or ""
         _conv_rid = _conv_row[1] or 0
-    _conv_kind = runtime_execution_kind(_conv_rid) if _conv_rid else EXEC_MODE_DIRECT
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        REASON_PRIVATE_REPO_UNAVAILABLE,
+        REASON_PRIVATE_REPO_UNBOUND,
+        repo_is_private,
+    )
+    _conv_private = bool(repo_key and repo_is_private(repo_key))
+    _conv_scene, _conv_scene_uid = "", 0
+    _conv_fail_reason = ""
+    if _conv_private:
+        from src.domains.runtime.engine.repo_dispatch_policy import (
+            private_repo_loop_scene,
+        )
+        _conv_scene, _conv_scene_uid, _conv_scene_err = private_repo_loop_scene(
+            repo_key, issue_id=issue_id)
+        if _conv_scene_err:
+            log.warning(f"[event-conv] private repo scene resolve failed repo={repo_key} "
+                        f"issue={issue_id} reason_code={_conv_scene_err}")
+            _conv_fail_reason = _conv_scene_err
+            _conv_kind = EXEC_MODE_DIRECT
+        else:
+            from src.domains.runtime.engine.engine_select import (
+                pick_engine, private_repo_failure_reason, private_repo_scene_pool_ids)
+            _conv_pool_ids, _conv_pool_reason, _ = private_repo_scene_pool_ids(
+                _conv_scene, agent_type, repo_key, user_id=_conv_scene_uid or 0)
+            if not _conv_pool_ids:
+                _conv_fail_reason = _conv_pool_reason or REASON_PRIVATE_REPO_UNBOUND
+                _conv_kind = EXEC_MODE_DIRECT
+            else:
+                _conv_pick = pick_engine(
+                    repo_key, agent_type, fallback_runtime_id=_conv_rid,
+                    scene_id=_conv_scene, user_id=_conv_scene_uid or 0) or 0
+                if _conv_pick:
+                    _conv_rid = _conv_pick
+                elif _conv_rid not in _conv_pool_ids:
+                    _conv_rid = _conv_pool_ids[0]
+                _conv_kind = runtime_execution_kind(_conv_rid)
+                if _conv_kind == EXEC_MODE_DIRECT:
+                    _conv_fail_reason = private_repo_failure_reason(
+                        _conv_scene, agent_type, repo_key=repo_key,
+                        user_id=_conv_scene_uid or 0) or REASON_PRIVATE_REPO_UNAVAILABLE
+                    if _conv_fail_reason == REASON_PRIVATE_REPO_UNBOUND:
+                        _conv_fail_reason = REASON_PRIVATE_REPO_UNAVAILABLE
+    else:
+        _conv_kind = runtime_execution_kind(_conv_rid) if _conv_rid else EXEC_MODE_DIRECT
 
     if _conv_kind != EXEC_MODE_DIRECT:
         yield ("thinking", "任务已入队，等待 worker 执行...")
@@ -3904,15 +4297,23 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
             from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
             ws = get_agent_workdir(repo_key, agent_type, issue_id)
             os.makedirs(ws, exist_ok=True)
-            try:
-                from src.domains.runtime.engine.engine_select import pick_engine
-                runtime_id = pick_engine(repo_key, agent_type, fallback_runtime_id=runtime_id or 0) or 0
-            except Exception:
-                runtime_id = 0
+            if not _conv_private:
+                try:
+                    from src.domains.runtime.engine.engine_select import pick_engine
+                    runtime_id = pick_engine(
+                        repo_key, agent_type, fallback_runtime_id=runtime_id or 0) or 0
+                except Exception as _conv_pick_e:
+                    log.warning(f"[event-conv] pick_engine failed repo={repo_key}: {_conv_pick_e}")
+                    runtime_id = 0
             if not runtime_id:
-                from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
-                if not is_plugin_mode():
-                    final_text = "（对话执行失败：无可用引擎/会话）"
+                if _conv_private:
+                    _conv_fail_reason = _conv_fail_reason or REASON_PRIVATE_REPO_UNAVAILABLE
+                    final_text = (f"（对话执行失败：私有仓库 {repo_key} 未绑定可用专属 workagent"
+                                  f"（reason_code={_conv_fail_reason}））")
+                else:
+                    from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
+                    if not is_plugin_mode():
+                        final_text = "（对话执行失败：无可用引擎/会话）"
             else:
                 from src.domains.runtime.pipeline.event_pipeline import build_task_env as _bte
                 _conv_env = _bte(repo_key=repo_key, agent_type=agent_type,
@@ -3959,34 +4360,40 @@ async def _run_conversation(evt: dict, user_message: str, username: str, conv_ta
         else:
             final_text = "（对话执行失败：无可用 runtime/会话）"
     else:
-        from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
-        ws = get_agent_workdir(repo_key, agent_type, issue_id)
-        os.makedirs(ws, exist_ok=True)
-        result = None
-        async for kind, data in _direct_attempt(prompt, ws, oc_session_id, repository,
-                                                bot_token, anchor_seq, repo_key, agent_type,
-                                                account=account):
-            if kind == "_stuck":
-                yield ("thinking", "对话执行异常，正在重置会话重试...")
-            elif kind == "_done":
-                result = data
-            else:
-                yield (kind, data)
-        if result is None and oc_session_id:
-            from src.api.session_store import update_issue_session
-            if issue_sess_id:
-                update_issue_session(issue_sess_id, runtime_session_id="")
-            oc_session_id = ""
-            async for kind, data in _direct_attempt(prompt, ws, "", repository,
+        if _conv_private:
+            _conv_fail_reason = _conv_fail_reason or REASON_PRIVATE_REPO_UNAVAILABLE
+            final_text = (f"（对话执行失败：私有仓库 {repo_key} 禁止本机直接执行对话，"
+                          f"仅允许 Loop 绑定的专属 workagent 执行"
+                          f"（reason_code={_conv_fail_reason}））")
+        else:
+            from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
+            ws = get_agent_workdir(repo_key, agent_type, issue_id)
+            os.makedirs(ws, exist_ok=True)
+            result = None
+            async for kind, data in _direct_attempt(prompt, ws, oc_session_id, repository,
                                                     bot_token, anchor_seq, repo_key, agent_type,
                                                     account=account):
-                if kind == "_done":
+                if kind == "_stuck":
+                    yield ("thinking", "对话执行异常，正在重置会话重试...")
+                elif kind == "_done":
                     result = data
-                elif kind != "_stuck":
+                else:
                     yield (kind, data)
-        if result:
-            final_text = result.get("final_text") or ""
-            new_oc = result.get("new_oc") or ""
+            if result is None and oc_session_id:
+                from src.api.session_store import update_issue_session
+                if issue_sess_id:
+                    update_issue_session(issue_sess_id, runtime_session_id="")
+                oc_session_id = ""
+                async for kind, data in _direct_attempt(prompt, ws, "", repository,
+                                                        bot_token, anchor_seq, repo_key, agent_type,
+                                                        account=account):
+                    if kind == "_done":
+                        result = data
+                    elif kind != "_stuck":
+                        yield (kind, data)
+            if result:
+                final_text = result.get("final_text") or ""
+                new_oc = result.get("new_oc") or ""
 
     if new_oc and new_oc != oc_session_id and issue_sess_id:
         from src.api.session_store import update_issue_session

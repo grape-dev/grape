@@ -1780,6 +1780,7 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
     _empty = {"status": "no_scene", "engine_ids": [], "engine_uids": [],
               "engine_priorities": {}, "broadcast_disabled_members": []}
     cfg = None
+    _query_error = ""
     _candidates = [repo_key or ""]
     try:
         from src.kernel.repo_key import from_repo_key as _from_repo_key
@@ -1793,6 +1794,7 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
             cfg = get_pipeline_config(scene_id, repo_key=_rk)
         except Exception as e:
             log.warning(f"get_scene_engine_binding: scene query failed: {e}")
+            _query_error = str(e)[:200]
             cfg = None
         if cfg and not cfg.get("fallback"):
             break
@@ -1812,6 +1814,8 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
                 break
     if node is None:
         if not _cfg_resolved:
+            if _query_error:
+                return {**_empty, "query_failed": True, "error": _query_error}
             return _empty
         return {"status": "no_node", "engine_ids": [], "engine_uids": [],
                 "engine_priorities": {}, "broadcast_disabled_members": []}

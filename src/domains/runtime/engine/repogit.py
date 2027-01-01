@@ -1041,7 +1041,7 @@ def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
     `expires_at` = 现在 + TTL（默认 GRAPE_WORKSPACE_LEASE_HOURS=24h）；巡检与僵尸
     回收读取该值，未过期即拒绝删除。长任务（>TTL）由后台心跳按 TTL/3 续期
     （GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS 可覆盖周期）；release 时停止心跳。
-    Issue #7705：租约按 session 维度隔离——有效租约由其它 session/任务持有时拒绝
+    Issue ：租约按 session 维度隔离——有效租约由其它 session/任务持有时拒绝
     覆盖（返回 False），由调用方 fail-closed，不把同一 worktree 交给两个会话。
     返回 True=已写入（或同会话续期）。
     """
@@ -1344,7 +1344,7 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
                                active_workdirs=_ACTIVE_UNSET) -> dict:
     """``workspace_in_flight`` 的单次探测详情：在飞原因与同工位 successor 任务。
 
-    Issue #6508：保留现场时需要同时记录「为何推迟、由谁终态后重置」，布尔谓词无法
+    Issue ：保留现场时需要同时记录「为何推迟、由谁终态后重置」，布尔谓词无法
     承载。返回 ``reasons``（命中的判据）、``successor_tasks``（带 ``exclude_task_id``
     时的同工位兄弟任务）、``db_unknown``（DB 探测失败，fail-closed）。
 
@@ -1426,7 +1426,7 @@ def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: st
     fail-closed 口径：租约探测异常 / DB 探测失败（active=None）→ 返回 True，
     保留工作区；只有「租约明确过期 + 活跃集合明确为空」才允许回收。
 
-    Issue #6118：建树复用路径需要判断「**别的**任务是否正在写此工位」，而当前
+    Issue ：建树复用路径需要判断「**别的**任务是否正在写此工位」，而当前
     任务在 ensure 阶段已是 running。传 ``exclude_task_id`` 时排除自身：
     - 租约 task_id 等于自身 → 不据此判忙（继续查 DB）；
     - DB 改用 `_active_issue_sibling_tasks` 返回**其他**活跃任务 id 集合，并按
@@ -2279,7 +2279,7 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                        repo_key=repo_key)
     tip_info = _baseline_tip_info(issue_dir, expected, token)
     if not tip_info[0]:
-        # Issue #7722：origin/<expected> 尚不存在时若远端为空仓，跳过
+        # ：origin/<expected> 尚不存在时若远端为空仓，跳过
         # HEAD...origin/<expected> 比较，避免 ambiguous argument 失败；首次 push
         # 后远端引用出现，下一次校验自然恢复默认分支基线口径。
         if repo_remote_is_empty(repo_key, token=token,
@@ -3059,7 +3059,7 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
     表示不写 stdin。
 
     鉴权来源沿用 arch-weekly-11 的派生链（clone_params / clone_identity），
-    注入机制承接 Issue #3580/R9：token 不落进程参数（`ps`/错误输出均不可见）；
+    注入机制承接 Issue /R9：token 不落进程参数（`ps`/错误输出均不可见）；
     R4：自建实例 CA 以 `http.sslCAInfo` 注入，`http.followRedirects=false`
     防止凭据随重定向外泄。
 
@@ -4304,7 +4304,7 @@ def _fetch_remote_branch_names(repo_key: str, token: str = ""):
         return None, ""
     branches = {r["name"] for r in records if r.get("name")}
     default = _fetch_remote_default_branch(repo_key, token=token)
-    # Issue #7722：成功的空分支列表是「远端确实无引用」的确定事实，不是
+    # ：成功的空分支列表是「远端确实无引用」的确定事实，不是
     # 「不可核实」；返回空集合让空仓识别与默认分支判定走确定性口径。
     return branches, default
 
@@ -4806,7 +4806,7 @@ def _remote_url_has_any_refs(url: str, token: str = "", repo_key: str = "",
         except Exception:  # noqa: BLE001 - probe failure is not empty
             return None
 
-    # Issue #7722: interface log for each probe — redact token/credentials from URL.
+    # interface log for each probe — redact token/credentials from URL.
     _log_target = worktree_dir or repo_key or "<remote>"
 
     r = _probe(["ls-remote", "--symref", remote, "HEAD"])
@@ -4852,7 +4852,7 @@ def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
     - 分支名为空 → ``target_branch_unresolved``；
     - 平台卡缺失/URL 派生失败 → ``repo_not_found``；
     - 网络/鉴权/进程失败 → ``vcs_unreachable``；
-    - 远端无任何引用（空仓）→ ``empty_repo``（Issue #7722：显式基线状态，不是
+    - 远端无任何引用（空仓）→ ``empty_repo``（Issue ：显式基线状态，不是
       ``target_branch_not_found``）；
     - 远端非空但无该分支 → ``target_branch_not_found``。
     失败不抛异常、不回落仓库默认分支，由调用方显式落错误码。
@@ -4930,7 +4930,9 @@ def resolve_issue_open_pr_base(repo_key: str, issue_number, token: str = "") -> 
         return out
     tok = token or _branch_lookup_token(repo_key)
     if not tok:
-        out["error"] = "no_repo_token"
+        log.warning(f"repogit: open PR precheck unavailable repo={repo_key} "
+                    f"issue=#{num}: no_repo_token")
+        out["error"] = "open_pr_precheck_unavailable: no_repo_token"
         return out
     try:
         from src.domains.runtime.vcs.api_client import create_client
@@ -4943,7 +4945,9 @@ def resolve_issue_open_pr_base(repo_key: str, issue_number, token: str = "") -> 
         out["error"] = f"pr_query_failed: {e}"
         return out
     if isinstance(prs, dict):
-        out["error"] = f"pr_query_failed: {prs.get('error') or prs}"
+        _prs_err = prs.get("error") or str(prs)
+        _prs_detail = prs.get("detail") or ""
+        out["error"] = f"open_pr_precheck_unavailable: {_prs_err} | {_prs_detail}"
         return out
     try:
         from src.domains.runtime.vcs.issue_ref_filter import extract_pr_issue_nums
@@ -8311,10 +8315,10 @@ def _align_author_worktree_to_sha(issue_dir: str, delivery_sha: str, base: str =
 
     与 inspector 的 ``align_worktree_to_delivery`` 不同：coding 需要在工位分支上
     继续提交/推送，因此用 ``reset --hard <sha>`` 同步**当前本地分支**（不 detach）；
-    本地分支名由物化层对齐到 PR head ref（Issue #6873），使推送直接写回 PR head。
+    本地分支名由物化层对齐到 PR head ref（Issue ），使推送直接写回 PR head。
     平台物化目录/askpass 等忽略项不视为脏，不阻断对齐。
 
-    Issue #2041 回归：干净工位但本地 HEAD 含 PR head 之外的未推送提交（非快进）时，
+    Issue  回归：干净工位但本地 HEAD 含 PR head 之外的未推送提交（非快进）时，
     ``reset --hard`` 会静默丢提交。重置前先走 ``archive_worktree_before_reset`` 保全
     （HEAD 链 bundle + manifest 归档记录），归档失败 fail-closed 拒绝重置。
 
@@ -9295,7 +9299,7 @@ def _handle_reuse_baseline_checkout_failure(
         session_id: str = "") -> dict:
     """复用基线 checkout 失败的三种处置：在飞竞态 / 真脏重建 / 只读降级。
 
-    Issue #6118：命中 ``would be overwritten by checkout`` 时先判断是否同工位
+    Issue ：命中 ``would be overwritten by checkout`` 时先判断是否同工位
     另有在飞任务（租约或同 Issue 同 PR 的 DB 兄弟任务）——是则竞态 fail-closed
     保留现场；否则按真脏树损坏存档 + 重建。非 checkout 冲突按只读/普通失败处置。
     """
@@ -9454,16 +9458,16 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                           session_id: str = "") -> str | None:
     """确保共享基线 + Issue 级 worktree；基线类失败自动重建后重试一次。
 
-    Issue #6096：``delivery_head_unrefreshable`` 不再直接终态——按
+    Issue ：``delivery_head_unrefreshable`` 不再直接终态——按
     ``WORKSPACE_RESET_ENDPOINT`` 同源动作（``cleanup_issue_worktree``，先归档再移除）
     自动重建工位后重试一次；仍失败才把原 ``WorkspaceBaselineError``（含
     ``recovery_endpoint``）上抛，保持 fail-closed 语义（不静默复用旧树）。
 
-    Issue #6500：其余可自愈的基线失败（HEAD 不可解析/锁占用/脏树/纯落后/ff 失败/
+    Issue ：其余可自愈的基线失败（HEAD 不可解析/锁占用/脏树/纯落后/ff 失败/
     stale_*）不再直接判死——决定与执行分离：``worktree_guard.decide_baseline_recovery_reconcile``
     只读产出决定，``apply_baseline_recovery_reconcile`` 存档（dirty.patch/untracked）
     → 重置基线 → 重放 dirty patch → 校验；成功后返回已对齐的工作区。重试上限一次，
-    仍失败才原样上抛（有未推送本地提交的分叉仍按 #4410/#4429 语义 fail-closed）。
+    仍失败才原样上抛（有未推送本地提交的分叉仍按 / 语义 fail-closed）。
 
     重试有界：``_delivery_reset_attempted`` / ``_baseline_recovery_attempted`` 保证
     同一次调用每类恢复最多一次，避免无限「失败 → reset → 失败」循环。
@@ -9656,8 +9660,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
 
     work_branch 由调用方从 env_extra["GRAPE_WORK_BRANCH"] 传入（API 服务器从 MySQL 读取后注入）。
 
-    Issue #2514 复用三道闸门（标记 → 分支 → 脏），任一命中拒绝复用并隔离重建：
-    - stale_marker：归属标记缺失/与本 Issue 不符（历史 Issue 残留，#2506/#1931 的形态）；
+    Issue  复用三道闸门（标记 → 分支 → 脏），任一命中拒绝复用并隔离重建：
+    - stale_marker：归属标记缺失/与本 Issue 不符（历史 Issue 残留，/ 的形态）；
     - wrong_branch：HEAD 不在 feat/issue-{N} 上（inspector 的 detached HEAD 放行）；
     - dirty：git status --porcelain 非空（平台轻文件/askpass 白名单除外）。
     拒绝处置 = 证据存档 patch → worktree remove --force → prune → 重建干净工作区
@@ -9666,16 +9670,16 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
     随后闸门三（基线校验）：`_resolve_base_branch` 锁定的 resolved 基线与 HEAD 比对，
     分叉/不可达抛 WorkspaceBaselineError（STRICT=0 降级 warn）。基线错误**不**在此吞掉。
 
-    Issue #2245：基线/gitdir 只读时不再直接失败——只读基线跳过 fetch 复用，worktree 建/复用时
+    Issue ：基线/gitdir 只读时不再直接失败——只读基线跳过 fetch 复用，worktree 建/复用时
     自检 git 写权限，不可写则迁移到会话可写 gitdir（或降级标注只读）。
-    Issue #2281：分支 ref 仍在时复用分支并标记「已找回」；ref 消失时从归档 bundle 恢复上一轮
+    Issue ：分支 ref 仍在时复用分支并标记「已找回」；ref 消失时从归档 bundle 恢复上一轮
     未推送 commit（仅在新建的基线 worktree 上执行，无归档/失败仅告警）。
-    Issue #3375：pr_number 有值时 worktree 落 issues/<n>/pr-<pr>/<agent_type>，
+    Issue ：pr_number 有值时 worktree 落 issues/<n>/pr-<pr>/<agent_type>，
     与 get_agent_workdir 的 PR 维度隔离键保持同构（同 Issue 多 PR 不共用工位）。
-    Issue #4842：inspector（qa）工位以被审 PR head sha 为检出锚点（delivery_sha /
+    Issue ：inspector（qa）工位以被审 PR head sha 为检出锚点（delivery_sha /
     pulls get），物化后校验 HEAD == head.sha，非只读不一致显式抛
     WorkspaceBaselineError，只读 gitdir 显式降级并给按 sha 取文件的替代。
-    Issue #6038：PR 触发的 author（coding，带 pr_number 且 strict_delivery）工位
+    Issue ：PR 触发的 author（coding，带 pr_number 且 strict_delivery）工位
     同样按被审 PR head sha 同步本地 PR 维度分支并校验 HEAD == head.sha，避免在
     仅含基线的分支上静默开工；不破坏无 PR 的单仓 Issue 工位既有行为。
     """
@@ -9744,7 +9748,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     f"missing_branch={_delivery_branch} baseline={base_branch}")
     elif _branch_delivered is not None and isinstance(delivery_info, dict):
         delivery_info["branch_delivered"] = True
-    # Issue #5241：PR 优化场景（场景 B）承接到作者类（coding）时，worktree 预置的检出
+    # ：PR 优化场景（场景 B）承接到作者类（coding）时，worktree 预置的检出
     # 内容必须对齐 PR head——本地分支基于 PR head tip 创建并 tracking
     # `origin/<PR head ref>`。PR head 无法解析/拉取时**显式告警降级**到基线，
     # 不静默回退 origin/main（避免再次「读旧内容」）。非 PR（issue）工作流 pr_number
@@ -9797,7 +9801,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             _author_pr = _unbound["author_pr"]
             issue_dir = _unbound["issue_dir"]
             branch = _unbound["branch"]
-    # Issue #5241：PR head 提交对象拉取（远端 fetch + 本地对象/ref 写）是锁外重活，
+    # ：PR head 提交对象拉取（远端 fetch + 本地对象/ref 写）是锁外重活，
     # 移出 `_repo_lock` 临界区；进锁后再用本地 `cat-file` 复核对象仍可用，不可用则按
     # 既有降级路径处理，不静默用 origin/main 冒充 PR head。
     if _pr_head_available and _pr_head_sha:
@@ -9847,9 +9851,9 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                              f"issue={issue_num} pr=#{pr_number} "
                              f"branch={_pr_head_ref} previous={branch}")
                     branch = _pr_head_ref
-            # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
+            # ：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
             # 避免陈旧登记把分支/路径判定成「已占用」而升级为 refuse degrade；
-            # prune 只清失效元数据，不影响活的工作树（Issue #4353 统一辅助函数）。
+            # prune 只清失效元数据，不影响活的工作树（ 统一辅助函数）。
             _prune_worktree_registrations(base, token=token)
             _prep = prepare_worktree_target(repo_key, base, issue_dir, token=token,
                                             issue_num=issue_num, agent_type=agent_type,
@@ -11286,7 +11290,7 @@ def cleanup_pr_worktree(repo_key: str, agent_type: str, pr_number,
                      f"path={issue_dir} reason={reason or 'unspecified'}")
         return removed
     finally:
-        # 「worktree 未清空」/「归档已落」的取证对所有出口统一回填（Issue #7091）。
+        # 「worktree 未清空」/「归档已落」的取证对所有出口统一回填（）。
         try:
             from src.kernel.pr_scope import normalize_pr_number
             _archive_num = f"pr-{normalize_pr_number(pr_number)}"
@@ -11361,7 +11365,7 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
         if (not force and not task_id and active_workdirs is not _ACTIVE_UNSET
                 and _dir_under(issue_dir, active_workdirs)):
             return False
-        # Issue #6472：任务派生的后台子进程未退出 → 即便任务已终态（租约已释放）也保留
+        # ：任务派生的后台子进程未退出 → 即便任务已终态（租约已释放）也保留
         # 工作区，避免长门禁在目录被删后 `cd` 失败、无法重跑失败用例。force=True 仅用于
         # 操作者显式重置/重建（人工处置优先于存活引用）。
         if not force and workspace_children_live(issue_dir):
@@ -11369,7 +11373,7 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                      f"issue={issue_num} agent={agent_type} path={issue_dir} "
                      f"reason={reason or 'unspecified'}")
             return False
-        # Issue #6508：带 task_id 的清理（终态/交付恢复）同样以同工位在飞 successor
+        # ：带 task_id 的清理（终态/交付恢复）同样以同工位在飞 successor
         # 会话为前置，覆盖「守卫检查 → 删除」之间新派发任务的竞态。巡检/人工路径无
         # task_id（活跃判定在上游 issue 级集合），force=人工显式重置，二者不在此拦截。
         if not force and task_id and defer_workspace_reset_if_in_flight(
@@ -11400,7 +11404,7 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                 log.warning(f"repogit: reset guard failed, refuse cleanup "
                             f"{repo_key} issue={issue_num}: {_ge}")
                 return False
-        # Issue #5044（Low）：守卫通过后才释放租约——守卫拒绝保留现场时，租约仍在，
+        # （Low）：守卫通过后才释放租约——守卫拒绝保留现场时，租约仍在，
         # 后续巡检/僵尸不会在无快照情况下再次删除该目录。
         release_workspace_lease(issue_dir, task_id=task_id)
         clear_workspace_children(issue_dir)
@@ -11424,7 +11428,7 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
             log.warning(f"workspace.cleanup dir kept (remove failed, #1891 read-only gitdir?): "
                         f"issue={issue_num} agent={agent_type} path={issue_dir}")
         else:
-            # Issue #6508：重置已真正执行，清掉此前因活跃会话留下的推迟记录。
+            # ：重置已真正执行，清掉此前因活跃会话留下的推迟记录。
             try:
                 from src.domains.runtime.engine.worktree_guard import (
                     clear_deferred_reset_record)
@@ -11544,7 +11548,7 @@ def defer_workspace_reset_if_in_flight(repo_key: str, agent_type: str, issue_num
                                        base_branch: str = "") -> bool:
     """终态重置前置守卫：同工位仍有活跃 successor 会话 → 登记推迟并拒绝删除。
 
-    Issue #6508：task_terminal 重置若直接删除 worktree，同 Issue 同 PR 工位上运行中
+    Issue ：task_terminal 重置若直接删除 worktree，同 Issue 同 PR 工位上运行中
     的 successor 会话（dispatched/running）正在此目录编辑/跑测试，目录整体删除会让
     未提交改动只剩 dirty.patch 手工恢复一条路。复用统一在飞谓词（排除当前任务
     自身），命中即保留现场，并把推迟事实写入归档记录。
@@ -11645,7 +11649,7 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
 
         archive_label = _archive_workspace_label(issue_num, agent_type, task_id)
         dirty, _cur_branch, _cur_head = _worktree_state(issue_dir, token=token)
-        # Issue #6873：PR 优化工位的本地分支名等于 PR head ref（不再是派生名），
+        # ：PR 优化工位的本地分支名等于 PR head ref（不再是派生名），
         # 推送判定必须按工位真实分支核对，否则会把已推送提交误判为未推送。
         # detached HEAD 时 marker 记录的 pr_head_ref 才是实际交付分支，优先于派生名。
         branch = (_cur_branch or "").strip()
@@ -11702,7 +11706,7 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
         return False
     finally:
         # 所有保留出口（脏树存档失败/远端不可核对/未推送存档失败/异常）与删除出口
-        # 统一回填取证，避免「worktree 未清空」在 failure_info 中无标注（Issue #7091）。
+        # 统一回填取证，避免「worktree 未清空」在 failure_info 中无标注（）。
         _persist_worktree_archive_evidence(
             repo_key, agent_type, issue_num, task_id=task_id,
             pr_number=pr_number, worktree=issue_dir)
@@ -12110,7 +12114,7 @@ def _pr_cli_error_payload(text: str) -> dict:
             "error_code": _status_to_error_code(_status)}
 
 
-# Timeout basis (#5380 QA F1 / numeric-source rule B2):
+# Timeout basis ( QA F1 / numeric-source rule B2):
 # - Local measurement 2026-12-30 20:55 CST on a local dev host (aarch64,
 #   8 vCPU): `grape git-repo pulls get --owner
 #   grape-dev --repo grape --number 5380 --json-out` took 2.718s / 3.769s /
@@ -12118,6 +12122,7 @@ def _pr_cli_error_payload(text: str) -> dict:
 #   2.62s-2.87s runs; the per-attempt 8.0s default leaves >= 2x headroom.
 # - Total budget algorithm: two full attempts (2 x 8.0s) + two retry backoff
 #   sleeps (2 x 0.1s) + one worst measured CLI latency (3.769s) = 19.969s,
+
 #   rounded up to 20.0s. This caps pre-push hook blocking (was 3 x 30s =
 #   90s) to two full attempts plus backoff and one partial/final attempt.
 # - Floor basis: 30 cold starts of `python3 -c pass` on the same host:

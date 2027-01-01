@@ -150,10 +150,13 @@ def _install_redispatch_harness(monkeypatch, *, binding=("vod-cli", 2753, "sc-vo
     monkeypatch.setattr(svc, "runtime_credential_id", lambda rid: 63)
     monkeypatch.setattr(esel, "pick_engine", lambda *a, **k: 7)
     monkeypatch.setattr(epl, "is_plugin_mode", lambda: False)
+    from src.domains.runtime.engine import repo_dispatch_policy as rdp
+    monkeypatch.setattr(rdp, "repo_is_private", lambda rk: False)
     monkeypatch.setattr(epl, "build_task_env", lambda **k: {})
     monkeypatch.setattr(epl, "get_agent_workdir", lambda *a, **k: "/tmp/w")
     monkeypatch.setattr(est, "reset_event_terminal", MagicMock())
     monkeypatch.setattr(deps, "check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr(deps, "check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(udb, "get_meta_value", lambda k: "")
     monkeypatch.setattr(udb, "set_meta_value", lambda k, v: None)
     return captured

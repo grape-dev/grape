@@ -58,11 +58,9 @@ EXPECTED_PUBLIC = {
     "issues_awaiting-input": ("post", "/api/issues/{issue_id}/awaiting-input"),
     "issues_reactivate": ("post", "/api/issues/{issue_id}/reactivate"),
     "issues_pending-review": ("post", "/api/issues/{issue_id}/pending-review"),
-    "issues_review-points": ("post", "/api/issues/{issue_id}/review-points"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
     "issues_qa-conclusion": ("post", "/api/issues/{issue_id}/qa-conclusion"),
-    "issues_recover_failed": ("post", "/api/issues/{issue_id}/recover-failed"),
     "runtime_takeover_context": ("get", "/api/runtime/issues/takeover-context"),
     "runtime_task_detail": ("get", "/api/runtime/tasks/{task_id}/detail"),
     # Issue #6859：逐 (repo, PR) 审查锚点读写
@@ -314,6 +312,7 @@ EXPECTED_PUBLIC = {
     "issues_handoff": ("post", "/api/issues/{issue_id}/handoff"),
     "issues_handoff_targets": ("get", "/api/issues/{issue_id}/handoff/targets"),
     "issues_list": ("get", "/api/issues/{owner}/{repo}"),
+    "issues_loop_stats": ("get", "/api/issues/{owner}/{repo}/loop-stats"),
     "issues_list_attachments": ("get", "/api/issues/{issue_id}/attachments"),
     "issues_scene_options": ("get", "/api/issues/{owner}/{repo}/scene-options"),
     "issues_mine": ("get", "/api/issues/mine"),
@@ -324,8 +323,10 @@ EXPECTED_PUBLIC = {
     "issues_production_release_list": ("get", "/api/issues/{issue_id}/production-release"),
     "issues_pr_diagnosis": ("get", "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis"),
     "issues_pr_disposition": ("post", "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition"),
+    "issues_recover_failed": ("post", "/api/issues/{issue_id}/recover-failed"),
     "issues_reopen": ("post", "/api/issues/{issue_id}/reopen"),
     "issues_resume": ("post", "/api/issues/{issue_id}/resume"),
+    "issues_review-points": ("post", "/api/issues/{issue_id}/review-points"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
     "issues_workspace_rebuild": ("post", "/api/issues/{issue_id}/workspace/rebuild"),
@@ -736,6 +737,9 @@ EXPECTED_PUBLIC = {
     "context_verify": ("get", "/api/context/verify"),
     "latency_report": ("post", "/api/latency/report"),
     "obs_alert_serial_pr_release": ("post", "/api/obs/alerts/serial-pr/release"),
+    "chat_analyze_image": ("get", "/api/chat/analyze-image"),
+    "chat_image_get": ("get", "/api/chat/image/{conv_id}/{filename}"),
+    "obs_repo_pipeline": ("get", "/api/obs/repo-pipeline"),
 }
 
 NOT_IN_CONTRACT = [

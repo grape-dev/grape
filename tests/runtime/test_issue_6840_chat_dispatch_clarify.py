@@ -160,7 +160,7 @@ class TestNotDispatchable:
         assert body["error_code"] == "chat_config_unbound"
         assert body["engine_guide"] is True
 
-    def test_developer_command_fallback_rejects_before_user_write(self, _client):
+    def test_developer_command_fallback_rejects_before_user_write(self, _client, public_repo_privacy):
         _seed_issue("awaiting_input")
         cid = _new_conv(_client, repo_key=RK)
         _task_conv(cid)
@@ -300,7 +300,7 @@ class TestEnqueueFailure:
 
 
 class TestTaskConversationClarify:
-    def test_awaiting_input_reply_uses_chat_flow(self, _client):
+    def test_awaiting_input_reply_uses_chat_flow(self, _client, public_repo_privacy):
         rid = _seed_local_engine()
         _seed_issue("awaiting_input")
         cid = _new_conv(_client, repo_key=RK)
@@ -317,7 +317,7 @@ class TestTaskConversationClarify:
         assert r.json()["reply"] == "联通成功"
         core.assert_not_awaited()
 
-    def test_processing_issue_keeps_chat_flow(self, _client):
+    def test_processing_issue_keeps_chat_flow(self, _client, public_repo_privacy):
         rid = _seed_local_engine()
         _seed_issue("processing")
         cid = _new_conv(_client, repo_key=RK)

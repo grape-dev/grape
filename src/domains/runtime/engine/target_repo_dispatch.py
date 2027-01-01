@@ -43,12 +43,13 @@ from src.kernel.repo_key import (
     to_repo_key,
 )
 from src.kernel.ttl_cache import TTLCache
+from src.api import session_store as _api_session_store
 
 _TARGET_ROLE_VALUES = ("target", "implementation", "impl", "实现")
 _SOURCE_SCENE = "scene_target_repo"
 _SOURCE_LINKED = "linked_repos"
 _SOURCE_HOST = "host"
-# Issue 上下文（正文 / A2A carried_context）声明的目标内容仓（Issue #6853）。
+# Issue 上下文（正文 / A2A carried_context）声明的目标内容仓。
 _SOURCE_ISSUE_BODY = "issue_body"
 _SOURCE_CARRIED = "carried_context"
 
@@ -151,7 +152,7 @@ def _normalize_repo(value: str) -> str:
     return to_repo_key(repo.strip())
 
 
-# Issue #6853：Issue 正文的目标内容仓显式字段。只认「字段名 + 分隔符 + 值」，
+# Issue 正文的目标内容仓显式字段。只认「字段名 + 分隔符 + 值」，
 # 不认散文里的仓库提及——正文常在背景/参考里引用无关仓库，按散文识别会把
 # 平台级修复单误判成内容任务（把被引用仓当成实现落点）。
 _ISSUE_TARGET_FIELD_KEYS = (
@@ -573,6 +574,13 @@ def _target_from_opts(host: str, opts: dict) -> dict:
     return {"repo_key": host, "branch": "", "source": _SOURCE_HOST}
 
 
+def resolve_issue_scene_binding(repo_key: str, issue_id: str = "") -> tuple[str, int]:
+    if issue_id:
+        scene, uid = _api_session_store.get_issue_scene(repo_key, issue_id)
+        return str(scene or ""), int(uid or 0)
+    return str(_api_session_store.resolve_scene_id(repo_key, "") or ""), 0
+
+
 def resolve_dispatch_context(repo_key: str, issue_number="", scene_id: str = "",
                              issue_body: str = "", carried: dict | None = None,
                              issue_fetch_timeout: float = _ISSUE_FETCH_TIMEOUT) -> dict:
@@ -591,16 +599,14 @@ def resolve_dispatch_context(repo_key: str, issue_number="", scene_id: str = "",
     opts: dict = {}
     if not _sid:
         try:
-            from src.api.session_store import resolve_scene_id
-            _sid = str(resolve_scene_id(host, issue_number) or "")
+            _sid = str(_api_session_store.resolve_scene_id(host, issue_number) or "")
         except Exception as exc:
             log.warning(f"target_repo: resolve scene failed repo={host} "
                         f"issue=#{issue_number}: {exc}")
             _sid = ""
     if _sid:
         try:
-            from src.api.session_store import get_scene_advanced_options
-            opts = get_scene_advanced_options(host, _sid) or {}
+            opts = _api_session_store.get_scene_advanced_options(host, _sid) or {}
         except Exception as exc:
             log.warning(f"target_repo: read scene advanced_options failed "
                         f"repo={host} scene={_sid}: {exc}")

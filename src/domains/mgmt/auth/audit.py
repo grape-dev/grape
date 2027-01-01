@@ -126,7 +126,6 @@ EVENT_TYPES = frozenset({
     "repos_issue_closed_autoclose_set",  
     "repos_sre_merge_exempt_set",  
     "scene_skill_scope_repair",   
-    "skill_copied_to_repo",       
     "a2a_qa_verdict_force_bypass",  
     
     "table_copy_cleanup",           
@@ -296,7 +295,6 @@ EVENT_TYPES = frozenset({
     "repos_webhook_backfill",
     "notify_pref_repo_delete",
     "runtime_credentials_merged",
-    "issue_reactivated",
     "obs_incident_issue_register",
     "repos_local_demo_ensure",
     "devbox_reissue_rate_limited",

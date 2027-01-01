@@ -4316,29 +4316,15 @@ function loadScenePipelines(owner, name) {
       scenePipelines.value = {}
     })
 }
-// 取全量列表而非分页 total：分页 total 计入 PR 订阅伪卡片，只有全量返回的是真实需求；闭环口径为 status=completed。
 function loadLoopStats(owner, name) {
   const req = ++loopStatsReq
   loopStats.value = {}
   if (!owner || !name) return
   API()
-    .get('/issues/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name) + '?per_page=0')
+    .get('/issues/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name) + '/loop-stats')
     .then(function (d) {
       if (req !== loopStatsReq) return
-      const acc = {}
-      ;(d.issues || []).forEach(function (it) {
-        const sid = it.scene_id
-        if (!sid) return
-        const row = acc[sid] || (acc[sid] = { total: 0, closed: 0 })
-        row.total += 1
-        if (it.status === 'completed') row.closed += 1
-      })
-      const out = {}
-      Object.keys(acc).forEach(function (sid) {
-        const row = acc[sid]
-        out[sid] = { total: row.total, rate: Math.round((row.closed / row.total) * 100) }
-      })
-      loopStats.value = out
+      loopStats.value = (d && typeof d === 'object') ? d : {}
     })
     .catch(function () {
       if (req === loopStatsReq) loopStats.value = {}

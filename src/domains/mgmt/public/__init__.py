@@ -7126,6 +7126,20 @@ def repo_scene(repo_key: str) -> str:
     return _impl(repo_key)
 
 
+def repo_scene_strict(repo_key: str) -> str:
+    """取仓库所属 dev scene；读取失败抛出，不吞成无默认场景。"""
+    from src.domains.mgmt.user.db import get_repo_scene_strict as _impl
+
+    return _impl(repo_key)
+
+
+def default_fallback_scene(repo_key: str) -> str:
+    """取「默认场景」开关可直接落地的兜底场景（不可用返回空串）。"""
+    from src.domains.mgmt.user.db import get_default_fallback_scene as _impl
+
+    return _impl(repo_key)
+
+
 def resolve_repo_default_scene(repo_key: str) -> dict:
     """统一仓库默认场景解析（复用 pipeline_config 单一 resolver）。"""
     from src.domains.mgmt.pipeline_config import resolve_repo_default_scene as _impl
@@ -7163,10 +7177,6 @@ get_meta_value = meta_value
 get_repo_token_with_refresh = repo_token_with_refresh
 get_github_token = github_token
 get_skill_by_id = skill_by_id
-def default_fallback_scene(repo_key: str) -> str:
-    from src.domains.mgmt.user.db import get_default_fallback_scene as _impl
-
-    return _impl(repo_key)
 
 
 def scene_recommend_config(repo_key: str) -> dict:
@@ -7177,6 +7187,7 @@ def scene_recommend_config(repo_key: str) -> dict:
 
 
 get_repo_scene = repo_scene
+get_repo_scene_strict = repo_scene_strict
 get_default_fallback_scene = default_fallback_scene
 get_scene_recommend_config = scene_recommend_config
 get_all_bot_usernames = all_bot_usernames

@@ -89,7 +89,7 @@ def _fake_consume_done(final="LOCAL_OK", exit_code=0, with_segments=True):
 
 
 class TestStep1TaskId:
-    def test_direct_writes_user_and_agent_task_id(self, monkeypatch):
+    def test_direct_writes_user_and_agent_task_id(self, monkeypatch, public_repo_privacy):
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
              patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"), \
@@ -106,7 +106,7 @@ class TestStep1TaskId:
         assert a["generate_status"] == 2, "成功 reply generate_status=2"
         assert "LOCAL_OK" in a["content"]
 
-    def test_direct_failed_sets_generate_status_3(self, monkeypatch):
+    def test_direct_failed_sets_generate_status_3(self, monkeypatch, public_repo_privacy):
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
              patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"), \
@@ -117,7 +117,7 @@ class TestStep1TaskId:
         assert a and "SOME_OUTPUT" in a["content"]
         assert a["generate_status"] == 3, "失败 reply 有文本时应 generate_status=3"
 
-    def test_remote_writes_agent_task_id(self, monkeypatch):
+    def test_remote_writes_agent_task_id(self, monkeypatch, public_repo_privacy):
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "queue_remote")
         with patch("src.domains.runtime.engine.service.enqueue_task", return_value="t_x") as m_enq, \
              patch("src.domains.runtime.engine.service.wait_task_terminal",
@@ -137,7 +137,7 @@ class TestStep1TaskId:
 
 
 class TestStep2ChatTaskBuffer:
-    def test_direct_events_land_in_chattask(self, monkeypatch):
+    def test_direct_events_land_in_chattask(self, monkeypatch, public_repo_privacy):
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         from src.api.chat_task_manager import ChatTaskManager
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
@@ -154,7 +154,7 @@ class TestStep2ChatTaskBuffer:
         assert task.final_text == "LOCAL_OK", "done 应写入 final_text"
         assert task.status == "done", "外部驱动结束应为 done"
 
-    def test_direct_no_duplicate_reply(self, monkeypatch):
+    def test_direct_no_duplicate_reply(self, monkeypatch, public_repo_privacy):
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
              patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"), \
@@ -173,7 +173,7 @@ def _enable_dynamic(monkeypatch):
 
 
 class TestStep3FeishuDynamicCardDisabledByDefault:
-    def test_default_off_no_placeholder_no_update(self, monkeypatch):
+    def test_default_off_no_placeholder_no_update(self, monkeypatch, public_repo_privacy):
         monkeypatch.delenv("FEISHU_CHAT_DYNAMIC_CARD", raising=False)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
@@ -197,7 +197,7 @@ class TestStep3FeishuDynamicCardDisabledByDefault:
 
 
 class TestStep3FeishuDynamicCardEnabled:
-    def test_placeholder_then_update_then_terminal(self, monkeypatch):
+    def test_placeholder_then_update_then_terminal(self, monkeypatch, public_repo_privacy):
         _enable_dynamic(monkeypatch)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
@@ -211,7 +211,7 @@ class TestStep3FeishuDynamicCardEnabled:
         args = api.send_card_to_chat.call_args[0]
         assert "LOCAL_OK" in args[2]
 
-    def test_update_message_failure_degrades(self, monkeypatch):
+    def test_update_message_failure_degrades(self, monkeypatch, public_repo_privacy):
         _enable_dynamic(monkeypatch)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         api = AsyncMock()
@@ -224,7 +224,7 @@ class TestStep3FeishuDynamicCardEnabled:
         args = api.send_card_to_chat.call_args[0]
         assert "LOCAL_OK" in args[2]
 
-    def test_long_inline_caps_and_terminal(self, monkeypatch):
+    def test_long_inline_caps_and_terminal(self, monkeypatch, public_repo_privacy):
         _enable_dynamic(monkeypatch)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         big = "x" * 2000

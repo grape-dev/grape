@@ -11,6 +11,8 @@ from src.domains.runtime.engine import service as svc
 @pytest.fixture(autouse=True)
 def _clean_tables(monkeypatch):
     monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
+    from src.domains.runtime.engine import repo_dispatch_policy as _policy
+    _policy.clear_privacy_cache()
     with db_lock:
         c = db.cursor()
         for t in ("agent_tasks", "events", "devops_agent_session", "agent_runtimes",
@@ -24,6 +26,7 @@ def _clean_tables(monkeypatch):
                 pass
         db.commit()
     yield
+    _policy.clear_privacy_cache()
     with db_lock:
         c = db.cursor()
         for t in ("agent_tasks", "events", "devops_agent_session", "agent_runtimes",
@@ -36,6 +39,8 @@ def _clean_tables(monkeypatch):
             except Exception:
                 pass
         db.commit()
+
+
 
 
 def _now():
@@ -104,7 +109,7 @@ def _strict_off(monkeypatch):
 
 class TestSceneEngineBinding:
 
-    def test_bound(self):
+    def test_bound(self, public_repo_privacy):
         eng = _mk_engine("opencode-653a", credential_id=_mk_cred("c-653a"))
         _mk_scene("s653-bound", "vod", [eng])
         from src.domains.mgmt.pipeline_config import get_scene_engine_binding
@@ -112,20 +117,20 @@ class TestSceneEngineBinding:
         assert b["status"] == "bound"
         assert b["engine_ids"] == [eng]
 
-    def test_unbound(self):
+    def test_unbound(self, public_repo_privacy):
         _mk_scene("s653-unbound", "vod", [])
         from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-unbound", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "unbound"
         assert b["engine_ids"] == []
 
-    def test_unbound_key_missing(self):
+    def test_unbound_key_missing(self, public_repo_privacy):
         _mk_scene("s653-nok", "vod", [], omit_engine_key=True)
         from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-nok", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "unbound"
 
-    def test_no_node(self):
+    def test_no_node(self, public_repo_privacy):
         eng = _mk_engine("opencode-653b", credential_id=_mk_cred("c-653b"))
         _mk_scene("s653-nonode", "vod", [eng])
         from src.domains.mgmt.pipeline_config import get_scene_engine_binding
@@ -133,13 +138,13 @@ class TestSceneEngineBinding:
         assert b["status"] == "no_node"
         assert b["engine_ids"] == []
 
-    def test_no_scene(self):
+    def test_no_scene(self, public_repo_privacy):
         from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-nonexistent", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "no_scene"
         assert b["engine_ids"] == []
 
-    def test_get_scene_engine_ids_wrapper_compat(self):
+    def test_get_scene_engine_ids_wrapper_compat(self, public_repo_privacy):
         eng = _mk_engine("opencode-653c", credential_id=_mk_cred("c-653c"))
         _mk_scene("s653-wrap", "vod", [eng])
         from src.domains.mgmt.pipeline_config import get_scene_engine_ids
@@ -149,7 +154,7 @@ class TestSceneEngineBinding:
 
 class TestPoolStrictSemantics:
 
-    def test_bound_healthy_pool(self):
+    def test_bound_healthy_pool(self, public_repo_privacy):
         eng = _mk_engine("opencode-653h", credential_id=_mk_cred("c-653h"))
         _mk_scene("s653-pool", "vod", [eng])
         result = es.get_scene_pool_engine_ids("s653-pool", "vod", repo_key="owner/repo", user_id=1)
@@ -159,21 +164,21 @@ class TestPoolStrictSemantics:
         _mk_scene("s653-missing", "vod", [987654])
         assert es.get_scene_pool_engine_ids("s653-missing", "vod", repo_key="owner/repo", user_id=1) is None
 
-    def test_bound_all_offline_returns_none(self):
+    def test_bound_all_offline_returns_none(self, public_repo_privacy):
         dead = _mk_engine("opencode-653d", credential_id=_mk_cred("c-653d"), status="offline")
         _mk_scene("s653-offline", "vod", [dead])
         assert es.get_scene_pool_engine_ids("s653-offline", "vod", repo_key="owner/repo", user_id=1) is None
 
-    def test_unbound_broadcast_unchanged(self):
+    def test_unbound_broadcast_unchanged(self, public_repo_privacy):
         _mk_scene("s653-unbound2", "vod", [])
         assert es.get_scene_pool_engine_ids("s653-unbound2", "vod", repo_key="owner/repo", user_id=1) == ""
 
-    def test_no_node_broadcast_unchanged(self):
+    def test_no_node_broadcast_unchanged(self, public_repo_privacy):
         eng = _mk_engine("opencode-653e", credential_id=_mk_cred("c-653e"))
         _mk_scene("s653-nonode2", "vod", [eng])
         assert es.get_scene_pool_engine_ids("s653-nonode2", "qa", repo_key="owner/repo", user_id=1) == ""
 
-    def test_no_scene_broadcast_unchanged(self):
+    def test_no_scene_broadcast_unchanged(self, public_repo_privacy):
         assert es.get_scene_pool_engine_ids("s653-nonexistent", "vod", repo_key="owner/repo", user_id=1) == ""
 
     def test_query_exception_strict_returns_none(self, monkeypatch):
@@ -183,7 +188,7 @@ class TestPoolStrictSemantics:
                             lambda *a, **k: (_ for _ in ()).throw(_boom))
         assert es.get_scene_pool_engine_ids("s653-err", "vod", repo_key="owner/repo", user_id=1) is None
 
-    def test_query_exception_non_strict_broadcast(self, monkeypatch):
+    def test_query_exception_non_strict_broadcast(self, monkeypatch, public_repo_privacy):
         import src.domains.mgmt.pipeline_config as pc
         _strict_off(monkeypatch)
         _boom = RuntimeError("db exploded")
@@ -194,7 +199,7 @@ class TestPoolStrictSemantics:
 
 class TestStrictModeSwitch:
 
-    def test_bound_missing_non_strict_broadcast_with_warning(self, monkeypatch, caplog):
+    def test_bound_missing_non_strict_broadcast_with_warning(self, monkeypatch, caplog, public_repo_privacy):
         _strict_off(monkeypatch)
         _mk_scene("s653-relax", "vod", [987655])
         with caplog.at_level("WARNING"):
@@ -215,12 +220,12 @@ class TestStrictModeSwitch:
 
 class TestEnqueueEmptyPoolGuard:
 
-    def test_scene_source_empty_pool_rejected(self):
+    def test_scene_source_empty_pool_rejected(self, public_repo_privacy):
         with pytest.raises(ValueError, match="empty engine list"):
             svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
                              prompt="p", pool_engine_ids="[]", pool_engine_source="scene")
 
-    def test_unknown_source_empty_pool_rejected(self):
+    def test_unknown_source_empty_pool_rejected(self, public_repo_privacy):
         with pytest.raises(ValueError, match="empty engine list"):
             svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
                              prompt="p", pool_engine_ids="[]")
@@ -241,20 +246,20 @@ class TestEnqueueEmptyPoolGuard:
 
 class TestDispatchFailureReason:
 
-    def test_bound_engines_missing_reason(self):
+    def test_bound_engines_missing_reason(self, public_repo_privacy):
         _mk_scene("s653-r1", "vod", [987656])
         reason = es.scene_dispatch_failure_reason("s653-r1", "vod", repo_key="owner/repo", user_id=1)
         assert "已注销或不存在" in reason
         assert "987656" in reason
 
-    def test_all_offline_reason_contains_engine_list(self):
+    def test_all_offline_reason_contains_engine_list(self, public_repo_privacy):
         dead = _mk_engine("opencode-653g", credential_id=_mk_cred("c-653g"), status="offline")
         _mk_scene("s653-r2", "vod", [dead])
         reason = es.scene_dispatch_failure_reason("s653-r2", "vod", repo_key="owner/repo", user_id=1)
         assert "全部离线" in reason
         assert str(dead) in reason
 
-    def test_query_failure_reason(self, monkeypatch):
+    def test_query_failure_reason(self, monkeypatch, public_repo_privacy):
         import src.domains.mgmt.pipeline_config as pc
         _mk_scene("s653-r3", "vod", [987657])
         _boom = RuntimeError("db exploded")
@@ -263,7 +268,7 @@ class TestDispatchFailureReason:
         reason = es.scene_dispatch_failure_reason("s653-r3", "vod", repo_key="owner/repo", user_id=1)
         assert "查询失败" in reason
 
-    def test_unbound_reason(self):
+    def test_unbound_reason(self, public_repo_privacy):
         _mk_scene("s653-r4", "vod", [])
         reason = es.scene_dispatch_failure_reason("s653-r4", "vod", repo_key="owner/repo", user_id=1)
         assert "未绑定引擎" in reason

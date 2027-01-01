@@ -2972,9 +2972,9 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
             agent_type=agent_type, repo_key=repo_key, issue_id=issue_id,
             user_id=user_id, pool_engine_ids=pool_engine_ids,
             pool_engine_source=pool_engine_source, env=env_extra))
-    # Issue #653 / #2791 回归复核：入队前置空候选校验——pool_engine_ids 为 JSON 空数组 "[]" 时：
+    # / 回归复核：入队前置空候选校验——pool_engine_ids 为 JSON 空数组 "[]" 时：
     # '[]' 是 truthy 字符串但没有任何引擎能通过 claim 守卫，任务会卡死无人认领。
-    # 任何来源（含 auto）空名单一律拒绝入队（宁失败不跑飞，#253 硬约束）：
+    # 任何来源（含 auto）空名单一律拒绝入队（宁失败不跑飞， 硬约束）：
     # 绑定全空说明绑定本身失效，不降级为 "" 全量广播，交由人工改绑/扩池。
     _pei_653 = None
     if pool_engine_ids:
@@ -2988,8 +2988,8 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 f"{pool_engine_source or 'scene'}, agent={pool_agent_type}); refusing enqueue "
                 "to avoid silent global-pool fallback (Issue #653/#6990)",
                 error_code=ENQUEUE_PARAM_INVALID)
-    # Issue #5978：显式引擎集合标记——仅记录 pool_engine_ids 的来源（用户显式圈定 vs
-    # 无约束广播/自动选择）；认领侧不据此放行，集合非空即为判据（见 #6719）。调用方未
+    # 显式引擎集合标记——仅记录 pool_engine_ids 的来源（用户显式圈定 vs
+    # 无约束广播/自动选择）；认领侧不据此放行，集合非空即为判据（见 ）。调用方未
     # 显式传时按来源推导（scene/directed → 1；auto/空池 → 0），推导单点在
     # engine_select.resolve_pool_explicit，避免各入队入口各写一套。
     try:
@@ -3983,6 +3983,116 @@ def _claim_uid_pool_allows(raw: str, engine_uid: str) -> bool:
     return bool(uid) and uid in [str(u or "").strip().lower() for u in allowed_uids]
 
 
+def _claim_read_private_task_rows(runtime_id: int, ids: list[str]):
+    try:
+        placeholders = ",".join("?" * len(ids))
+        with _rt_read_ctx() as c:
+            rows = c.execute(
+                "SELECT id, COALESCE(repo_key,''), user_id, COALESCE(agent_type,''), "
+                "event_seq, COALESCE(pool_engine_ids,''), COALESCE(pool_selector,''), "
+                f"COALESCE(issue_id,'') FROM agent_tasks WHERE id IN ({placeholders})",
+                tuple(ids)).fetchall()
+            event_seqs = [row[4] for row in rows if row[4]]
+            scene_by_seq: dict = {}
+            if event_seqs:
+                seq_ph = ",".join("?" * len(event_seqs))
+                for seq, scene_id in c.execute(
+                        f"SELECT seq, COALESCE(scene_id,'') FROM events "
+                        f"WHERE seq IN ({seq_ph})", tuple(event_seqs)).fetchall():
+                    scene_by_seq[seq] = str(scene_id or "")
+        return rows, scene_by_seq
+    except Exception as e:
+        log.warning(f"claim: private repo preflight read failed runtime={runtime_id}: {e}")
+        return None
+
+
+def _claim_private_repo_auth_results(runtime_id: int, private_rows,
+                                     scene_by_seq: dict) -> dict[str, str]:
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        REASON_PRIVATE_REPO_UNAVAILABLE,
+        REASON_PRIVATE_REPO_UNBOUND,
+        _member_private_repo_auth_reason,
+        private_repo_loop_scene,
+        private_repo_runtime_member,
+    )
+    member = private_repo_runtime_member(runtime_id)
+    repo_set_cache: dict = {}
+    scene_cache: dict = {}
+    auth_cache: dict = {}
+    results: dict[str, str] = {}
+    for row in private_rows:
+        task_id = str(row[0])
+        repo_key = str(row[1] or "")
+        task_user_id = row[2] or 0
+        agent_type = str(row[3] or "")
+        event_seq = row[4] or 0
+        pool_eids = str(row[5] or "")
+        pool_sel = str(row[6] or "")
+        task_issue_id = str(row[7] or "")
+        scene_id = scene_by_seq.get(event_seq, "") if event_seq else ""
+        if not scene_id:
+            scene_key = (repo_key, task_issue_id)
+            if scene_key not in scene_cache:
+                scene_cache[scene_key] = private_repo_loop_scene(
+                    repo_key, issue_id=task_issue_id)
+            scene_id, scene_uid, scene_err = scene_cache[scene_key]
+            if scene_err:
+                results[task_id] = scene_err
+                continue
+            if not scene_id:
+                results[task_id] = REASON_PRIVATE_REPO_UNBOUND
+                continue
+            if not task_user_id and scene_uid:
+                task_user_id = scene_uid
+        if not member:
+            results[task_id] = REASON_PRIVATE_REPO_UNAVAILABLE
+            continue
+        auth_key = (repo_key, scene_id, agent_type, task_user_id or 0,
+                    pool_eids, pool_sel)
+        if auth_key not in auth_cache:
+            auth_cache[auth_key] = _member_private_repo_auth_reason(
+                member, repo_key, user_id=task_user_id or 0,
+                repo_sets=repo_set_cache, enforce_loop=True, scene_id=scene_id,
+                agent_type=agent_type, pool_engine_ids=pool_eids,
+                pool_selector=pool_sel)
+        results[task_id] = auth_cache[auth_key]
+    return results
+
+
+def _claim_private_repo_preflight(runtime_id: int, task_ids) -> dict[str, str]:
+    from src.domains.runtime.engine.repo_dispatch_policy import (
+        REASON_PRIVATE_REPO_UNAVAILABLE,
+        repo_is_private,
+    )
+    ids = [str(t) for t in (task_ids or []) if t]
+    result = {tid: "" for tid in ids}
+    if not ids:
+        return result
+    read = _claim_read_private_task_rows(runtime_id, ids)
+    if read is None:
+        return {tid: REASON_PRIVATE_REPO_UNAVAILABLE for tid in ids}
+    rows, scene_by_seq = read
+    private_repos: dict = {}
+    for row in rows:
+        repo_key = str(row[1] or "")
+        if repo_key and repo_key not in private_repos:
+            private_repos[repo_key] = repo_is_private(repo_key)
+    private_rows = [row for row in rows if private_repos.get(str(row[1] or ""))]
+    if not private_rows:
+        return result
+    try:
+        result.update(_claim_private_repo_auth_results(
+            runtime_id, private_rows, scene_by_seq))
+    except Exception as e:
+        log.warning(f"claim: private repo preflight guard failed runtime={runtime_id}: {e}")
+        return {tid: REASON_PRIVATE_REPO_UNAVAILABLE for tid in ids}
+    return result
+
+
+def _private_repo_claim_allows(task_id: str, preflight: dict[str, str]) -> bool:
+    return (preflight or {}).get(str(task_id)) == ""
+
+
 def _claim_row_skip_reason(row, runtime_id, allow_broadcast: bool, snapshot: dict) -> str:
     from src.domains.runtime.engine.claim_gate import task_block_reason
     _decision = snapshot.get("disk")
@@ -4088,6 +4198,9 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
         _claim_candidates = _claim_runtime_candidates(runtime_id, deterministic_only)
         _claim_candidates, _, _claim_snapshot = _claim_prepare_candidates(
             runtime_id, _claim_candidates)
+    _claim_priv_preflight = _claim_private_repo_preflight(
+        runtime_id,
+        [expected_task_id] if expected_task_id is not None else _claim_candidates)
     with lock_owner("claim"), db_lock:
         c = _rt_db.cursor()
         try:
@@ -4123,7 +4236,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             else:
                 _pool_match_sql = "runtime_id=?"
 
-            # Issue #4814：provider 容量闸（云沙箱引擎）——容量满则本轮不认领：不写
+            # provider 容量闸（云沙箱引擎）——容量满则本轮不认领：不写
             # runtime_id、不增 attempts，任务保持 queued 由池内有容量的引擎认领。
             # 未配置 provider / 计数异常 → fail-open 放行（由执行层流控兜底）。
             # 放在兜底回收之后：容量满不应减少陈旧 dispatched 任务的回收机会。
@@ -4131,7 +4244,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 # 本段之前可能已有兜底回收写入 → 显式提交（与既有「无候选」分支同口径）
                 _rt_db.commit()
                 return None
-            # Issue #6734：worker（凭据）级总并发闸。同凭据下全部引擎合计到上限即
+            # worker（凭据）级总并发闸。同凭据下全部引擎合计到上限即
             # 本轮不认领，任务留队列；credential_id=0/未配置上限 → 不生效。
             try:
                 c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?",
@@ -4139,7 +4252,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 _wcred = c.fetchone()
                 _wcid = int(_wcred[0] or 0) if _wcred else 0
             except Exception as _wce:
-                # Issue #6734: fail-closed — credential read failure must not
+                # fail-closed — credential read failure must not
                 # bypass worker concurrency gate; task stays queued.
                 log.warning(f"claim: credential_id read failed for "
                             f"runtime={runtime_id}, fail-closed: {_wce}")
@@ -4148,7 +4261,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             if _wcid and _worker_saturated(c, _wcid):
                 _rt_db.commit()
                 return None
-            # Issue #5400：容量预检停放未到期的任务不参与 FIFO 认领（退避不占认领线程）。
+            # 容量预检停放未到期的任务不参与 FIFO 认领（退避不占认领线程）。
             # bound claim（expected_task_id）是许可链对号入座，不走该过滤。
             _pk_sql, _pk_param = _claim_park_fragment(c)
             if expected_task_id is not None:
@@ -4195,6 +4308,11 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             claimed = False
             _evt_seq = None
             for task_id in _cand:
+                if not _private_repo_claim_allows(task_id, _claim_priv_preflight):
+                    if _is_bound:
+                        db.commit()
+                        return None
+                    continue
                 if _is_bound:
                     from src.domains.runtime.engine.claim_gate import task_claim_block
                     _tblock = task_claim_block(c, runtime_id, task_id,
@@ -5039,6 +5157,9 @@ def _claim_by_tag_impl(tag: str, runtime_id: int, expected_task_id=None, expecte
 
     if expected_task_id is None and not _candidate_ids:
         return None
+    _claim_priv_preflight = _claim_private_repo_preflight(
+        runtime_id,
+        [expected_task_id] if expected_task_id is not None else _candidate_ids)
 
     if not _claim_engine_healthy(runtime_id) and not _plan.get("half_open_probe"):
         try:
@@ -5105,12 +5226,12 @@ def _claim_by_tag_impl(tag: str, runtime_id: int, expected_task_id=None, expecte
             _active_before = _real_active_count(c, runtime_id)
             if _max_concurrent and _active_before >= int(_max_concurrent):
                 return None  # 引擎已满载（真实 active >= max_concurrent）
-            # Issue #6734：worker（凭据）级总并发闸。引擎还有空槽，但同凭据下全部
+            # worker（凭据）级总并发闸。引擎还有空槽，但同凭据下全部
             # 引擎合计已到 worker 上限 → 本轮不认领（worker_saturated），任务留队列。
             if _worker_saturated(c, _cred_id):
                 return None
 
-            # Issue #4814：provider 容量闸（云沙箱引擎，与 claim() 同口径）。容量满 →
+            # provider 容量闸（云沙箱引擎，与 claim 同口径）。容量满 →
             # 本轮不认领，任务停留 queued 且 runtime_id 保持 0，由池内其它引擎认领；
             # 拒绝原因并进 claim_metrics（reason=sandbox_capacity）+ 每窗口 1 条 WARNING。
             if _claim_capacity_gate(c, runtime_id):
@@ -5128,6 +5249,8 @@ def _claim_by_tag_impl(tag: str, runtime_id: int, expected_task_id=None, expecte
                 if not task_row:
                     return None
                 task_id = task_row[0]
+                if not _private_repo_claim_allows(task_id, _claim_priv_preflight):
+                    return None
                 c.execute("SELECT pool_engine_ids FROM agent_tasks WHERE id=?", (task_id,))
                 _pe_row = c.fetchone()
                 if _pe_row and _pe_row[0]:
@@ -5150,6 +5273,10 @@ def _claim_by_tag_impl(tag: str, runtime_id: int, expected_task_id=None, expecte
             _evt_seq = None
             for task_id in _candidate_ids[:_CLAIM_CANDIDATE_LIMIT]:
                 _skip = False
+                if not _private_repo_claim_allows(task_id, _claim_priv_preflight):
+                    if _is_bound:
+                        return None
+                    _skip = True
                 if _is_bound:
                     _bt_row = c.execute("SELECT pool_tag FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
                     _bt_tag = (_bt_row[0] or "").strip().lower() if _bt_row else ""
@@ -9255,13 +9382,25 @@ def _complete_task_result_validity_and_health(state):
 
 def _complete_task_transient_retry(state):
     from src.domains.runtime.engine.delivery_verify import is_delivery_unverified
+    from src.domains.runtime.engine.result_validity import OUTCOME_EMPTY
     _dv_transient = {}
     if state.blocking_verdict:
         return
-    if state.exit_code != 0 and not state.dv_failed and not state.wd_failed and not state.rv_failed:
+    _empty_delivery = (
+        state.rv_failed and state.rv_outcome == OUTCOME_EMPTY
+        and not state.dv_failed and not state.wd_failed and not state.asb_reason)
+    _empty_exit0 = (
+        state.exit_code == 0 and not state.dv_failed and not state.wd_failed
+        and not state.asb_reason and not (state.result_text or "").strip())
+    _retry_exit_code = 0 if (_empty_delivery or _empty_exit0) else state.exit_code
+    _should_retry = (
+        (state.exit_code != 0 and not state.dv_failed and not state.wd_failed
+         and not state.rv_failed)
+        or _empty_delivery or _empty_exit0)
+    if _should_retry:
         try:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
-            if retry_transient_task(state.task_id, state.exit_code, "",
+            if retry_transient_task(state.task_id, _retry_exit_code, "",
                                     result_text=state.result_text or "",
                                     delivery_out=_dv_transient,
                                     error_frames=state.task_errors):
@@ -9704,13 +9843,16 @@ def _complete_task_post_hooks(state):
             if _issue_num and _result_text:
                 try:
                     from src.kernel.session_manager import db as _db, db_lock as _dl, add_message as _am
+                    from src.domains.runtime.engine.result_display import normalize_chat_result
                     with _dl:
                         _c = _rt_db.cursor()
                         _c.execute("SELECT conversation_id FROM issue WHERE repo_key=? AND issue_number=? AND conversation_id!='' LIMIT 1",
                                    (_repo_key, _issue_num))
                         _row = _c.fetchone()
                     if _row and _row[0]:
-                        _am(_row[0], "agent", f"[{_agent_type.upper()} Agent] {_result_text[:3000]}")
+                        _display, _structured = normalize_chat_result(_result_text)
+                        _am(_row[0], "agent", f"[{_agent_type.upper()} Agent] {_display[:3000]}",
+                            structured_result=_structured)
                 except Exception as _se:
                     log.warning(f"complete_task sync to conversation failed: {_se}")
             if _issue_num and _repo and _token and not state.asb_reason:
@@ -10185,7 +10327,7 @@ def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code
         else:
             _rep = _hg.check_task_handoff(task)
         if _rep.get("status") == _hg.STATUS_MISSING:
-            # Issue #7760：先识别「等待后台命令」等中间态流结束——不按已完成缺交接
+            # 先识别「等待后台命令」等中间态流结束——不按已完成缺交接
             # 启动新一轮，而是续接原任务（保留 prompt/会话/工作区）；仅真正完成且缺
             # 交接时才进入下方交接校验回队。
             _stream_text, _stream_structured = _stream_output_context(
@@ -11613,8 +11755,8 @@ def _fail_task_archive_and_summary(state):
         _arch_reason = (str(_structured_archive.get("reason") or "")
                         or _archive_reason(404, _arch_text))
         if _arch_reason == REASON_PROJECT_NOT_FOUND and not _structured_archive:
-            # Issue #7713：403 Project not found 属 upstream_repo_unavailable，
-            # 不得被 #6045 的 404 归档兜底吞掉；仍保留真实 404 Project not found 的归档语义。
+            # 403 Project not found 属 upstream_repo_unavailable，
+            # 不得被 的 404 归档兜底吞掉；仍保留真实 404 Project not found 的归档语义。
             try:
                 from src.kernel.upstream_repo import classify as _up_cls_7713
                 if _up_cls_7713(0, _arch_text) == "project_not_found":
@@ -11644,7 +11786,7 @@ def _fail_task_archive_and_summary(state):
                 log.warning(f"fail_task: repo_archive observe failed {state.task_id}: {_oae}")
     except Exception as _ae:  # noqa: BLE001 - 识别失败保持既有失败语义
         log.warning(f"fail_task: repo_archive detect failed {state.task_id}: {_ae}")
-    # Issue #7713：上游仓库不可用（403 Project not found / VCS_ISSUE_MISSING）归一化，
+    # 上游仓库不可用（403 Project not found / VCS_ISSUE_MISSING）归一化，
     # 终态写入结构化诊断（repo_key / HTTP 状态 / VCS 错误码 / 台账不一致标志）与补丁降级通道。
     state.upstream_hint = {}
     try:
@@ -11722,7 +11864,7 @@ def _fail_task_archive_and_summary(state):
                 log.warning(f"fail_task: upstream_repo observe failed {state.task_id}: {_ooe}")
     except Exception as _upe:  # noqa: BLE001 - 识别失败保持既有失败语义
         log.warning(f"fail_task: upstream_repo detect failed {state.task_id}: {_upe}")
-    # Issue #4449：建箱容量类失败耗尽 → `retry_exhausted` 明确结论（带 reason/provider/次数）
+    # 建箱容量类失败耗尽 → `retry_exhausted` 明确结论（带 reason/provider/次数）
     try:
         from src.domains.runtime.engine import sandbox_setup_retry as _ssr2
         _ssx = _ssr2.exhausted_summary(state.task_id)
@@ -11737,7 +11879,7 @@ def _fail_task_archive_and_summary(state):
             f"{state.archived_hint.get('recovery') or ''} "
             f"request-id={state.archived_hint.get('request_id') or '-'}")
     if state.upstream_hint and not state.result_show:
-        # Issue #7713：上游仓库不可用是不可恢复错误，明确终态并给出补丁降级通道。
+        # 上游仓库不可用是不可恢复错误，明确终态并给出补丁降级通道。
         state.result_show = (
             "上游仓库不可用（upstream_repo_unavailable）："
             f"{state.upstream_hint.get('recovery') or ''} "
@@ -11806,7 +11948,7 @@ def _fail_task_archive_and_summary(state):
                     "message": str(state.error or "")[:800],
                 })
             if state.upstream_hint:
-                # Issue #7713：上游不可用证据随失败上报进入归因链（结构化诊断完整保留）。
+                # 上游不可用证据随失败上报进入归因链（结构化诊断完整保留）。
                 _fail_evidence.append({
                     **{k: state.upstream_hint.get(k) for k in (
                         "error_type", "error_code", "reason", "http_status",
@@ -11817,7 +11959,7 @@ def _fail_task_archive_and_summary(state):
                         "patch_delivery") if state.upstream_hint.get(k) is not None},
                     "message": str(state.error or "")[:800],
                 })
-            # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
+            # worker 显式上报的 error_code 写入 failure_info，
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
             _frame_errors = list(state.task_errors or [])
             try:
@@ -11845,7 +11987,7 @@ def _fail_task_archive_and_summary(state):
                 _fail_info.update(archive_failure_fields(state.archived_hint))
                 _fail_info.update({"phase": "execution", "phase_label": "执行阶段"})
             if state.upstream_hint:
-                # Issue #7713：上游仓库不可用优先，保留结构化诊断与补丁通道字段。
+                # 上游仓库不可用优先，保留结构化诊断与补丁通道字段。
                 _fail_info.update({
                     k: state.upstream_hint.get(k) for k in (
                         "error_type", "error_code", "reason", "http_status",
@@ -11856,7 +11998,7 @@ def _fail_task_archive_and_summary(state):
                         "patch_delivery") if state.upstream_hint.get(k) is not None
                 })
                 _fail_info.update({"phase": "execution", "phase_label": "执行阶段"})
-            # Issue #6511：失败终态也要带上最后已知事件（状态/seq）与原始 task/event
+            # 失败终态也要带上最后已知事件（状态/seq）与原始 task/event
             # 关联，与补偿路径同口径，详情可直接定位原始回报与关联记录。
             try:
                 from src.domains.runtime.agents.failure_info import attach_failure_context
@@ -11952,7 +12094,7 @@ def _fail_task_errors_and_status_update(state):
         if state.error_code:
             _new_err["worker_error_code"] = str(state.error_code)
     elif state.upstream_hint:
-        # Issue #7713：上游仓库不可用入库为结构化 errors 条目，保留诊断与补丁通道。
+        # 上游仓库不可用入库为结构化 errors 条目，保留诊断与补丁通道。
         _new_err = {
             **{k: state.upstream_hint.get(k) for k in (
                 "error_type", "error_code", "reason", "http_status",
@@ -11967,7 +12109,7 @@ def _fail_task_errors_and_status_update(state):
         if state.error_code:
             _new_err["worker_error_code"] = str(state.error_code)
     elif state.error_code:
-        # Issue #4767：无结构化异常对象时，worker 显式上报的 error_code 升级为
+        # 无结构化异常对象时，worker 显式上报的 error_code 升级为
         # 结构化 errors 条目（与 TRANSIENT_RETRY_* 同构，可按 error_code 检索）。
         _new_err = {"error_code": str(state.error_code), "message": state.err_log}
     from src.domains.runtime.agents.failure_info import (
@@ -11982,7 +12124,7 @@ def _fail_task_errors_and_status_update(state):
             _new_err.get("message") or state.err_log)
         if _started_at:
             _new_err.setdefault("started_at", _started_at)
-    # Issue #6696：信号终止归因与重派判定落 agent_tasks.errors（只新增结构化条目）。
+    # 信号终止归因与重派判定落 agent_tasks.errors（只新增结构化条目）。
     _term_extra = []
     try:
         from src.domains.runtime.agents.termination_attribution import (
@@ -12895,7 +13037,7 @@ _UNCLAIMED_REQUEUE_BACKOFF_SECONDS = _unclaimed_env_int(
 _UNCLAIMED_REQUEUE_BACKOFF_CAP_SECONDS = _unclaimed_env_int(
     "HEALTH_STALE_QUEUED_UNCLAIMED_REQUEUE_BACKOFF_CAP_SECONDS", 300)
 
-# ===== Issue #5470：all_busy 硬窗口判死前的容量宽限 =====
+# ===== all_busy 硬窗口判死前的容量宽限 =====
 # all_busy（可用引擎全部满载）判死前区分「满载但即将释放」与「容量真不足」：
 # 近 N 秒内池内引擎有终态任务释放 → 授予一次宽限继续等待认领；否则维持判死，
 # 并在真容量不足时输出 WARNING 容量告警/扩池建议。容量事实源仍为 _real_active_count，
@@ -14735,5 +14877,4 @@ def _drop_locked_connection():
             conn.close()
         except Exception as _e:
             log.debug(f"service: locked connection close failed on discard: {_e}")
-
 

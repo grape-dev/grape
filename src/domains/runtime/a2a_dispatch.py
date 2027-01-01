@@ -22,7 +22,7 @@ from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.domains.runtime.engine.qa_review_dispatch_guard import ancestor_memo_scope
 
 
-# Issue #5434：dispatch timeout 纯 env 驱动，无硬编默认值。
+# dispatch timeout 纯 env 驱动，无硬编默认值。
 # GRAPE_A2A_DISPATCH_TIMEOUT 显式设置才生效；未设/None=禁用（不超时，wait_for 等到完成）。
 # 数值口径：需 bus.emit(handoff) 端到端 p99 实测后收敛，登记于
 # docs/issue-5418/pending-values.md 代登记节。
@@ -372,8 +372,19 @@ def _engine_unreachable_reason(repo_key: str, agent_name: str, evt: dict,
         from src.domains.runtime.engine.engine_select import resolve_directive_engine
         _payload = evt.get("payload") if isinstance(evt, dict) else {}
         _payload = _payload if isinstance(_payload, dict) else {}
+        _scene_id = target_scene_id
+        _scene_uid = 0
+        if not _scene_id and issue_number:
+            try:
+                from src.api.session_store import get_issue_scene
+                _sid, _scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
+                _scene_id = _sid or ""
+            except Exception:
+                _scene_id = ""
+        _scene_id = _scene_id or "default"
         _directive = resolve_directive_engine(
-            _payload.get("engine_config"), repo_key, agent_name)
+            _payload.get("engine_config"), repo_key, agent_name,
+            user_id=_scene_uid, scene_id=_scene_id)
         if _directive and _directive.get("hit"):
             _rid = int(_directive.get("runtime_id") or 0)
             if _rid:
@@ -385,16 +396,6 @@ def _engine_unreachable_reason(repo_key: str, agent_name: str, evt: dict,
                 except Exception as _he:
                     log.warning(f"A2A #5418: directed engine heartbeat check failed: {_he}")
             return ""
-        _scene_id = target_scene_id
-        _scene_uid = 0
-        if not _scene_id and issue_number:
-            try:
-                from src.api.session_store import get_issue_scene
-                _sid, _scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
-                _scene_id = _sid or ""
-            except Exception:
-                _scene_id = ""
-        _scene_id = _scene_id or "default"
         from src.domains.runtime.pipeline.event_pipeline import _scene_pool_gate
         _mode, _gate_payload, _gate_fail = _scene_pool_gate(
             _scene_id, agent_name, repo_key=repo_key, user_id=_scene_uid)
@@ -904,6 +905,12 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         _evt_iid = str((evt or {}).get("issue_id") or "").strip()
         if _evt_iid and not _evt_iid.startswith("#pr_"):
             _issue_anchor = _evt_iid.lstrip("#")
+    if not _existing_base_sha and _issue_anchor:
+        from src.domains.runtime.event_store import reuse_issue_base_snapshot
+        _existing_base_sha, _existing_base_ref = reuse_issue_base_snapshot(
+            repo_key, _issue_anchor,
+            existing_sha=_existing_base_sha, existing_ref=_existing_base_ref,
+            exclude_seq=int(seq or 0), target_ref=_target_branch)
     try:
         from src.domains.runtime.engine.repogit import (
             resolve_issue_open_pr_base as _open_pr_base,
@@ -1002,7 +1009,7 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             inject_article_target_branch_env(ext, base_ref=fields["target_base_ref"])
         if fields.get("target_base_sha") or fields.get("target_base_ref"):
             evt["_env_extra"] = ext
-        # Issue #7722: always propagate empty_repo state to _env_extra so
+        # always propagate empty_repo state to _env_extra so
         # downstream gates and env injection can read it even when there is
         # no delivery_sha or target_base_sha (empty-repo first dispatch).
         ext = evt.get("_env_extra")
@@ -1691,7 +1698,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     try:
         from src.domains.runtime.engine.engine_select import resolve_directive_engine
         _directive = resolve_directive_engine(
-            (evt.get("payload") or {}).get("engine_config"), repo_key, agent_name)
+            (evt.get("payload") or {}).get("engine_config"), repo_key, agent_name,
+            user_id=_a2a_scene_uid, scene_id=_a2a_scene)
     except Exception as _dir_e:
         log.warning(f"A2A: resolve engine_config directive failed: {_dir_e}")
         _directive = None
@@ -1792,6 +1800,17 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         _fail_reason = (f"A2A 派发失败：无可用引擎（pick_engine=None，agent={agent_name}，"
                         f"repo={repository}）")
         try:
+            from src.domains.runtime.engine.repo_dispatch_policy import repo_is_private
+            if repo_key and repo_is_private(repo_key):
+                from src.domains.runtime.engine.engine_select import private_repo_failure_reason
+                _priv_reason = private_repo_failure_reason(
+                    _a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
+                _fail_reason = (
+                    f"A2A 派发失败：私有仓库 {repo_key} 未绑定可用的 Loop 专属 workagent，"
+                    f"禁止降级公共 worker（reason_code={_priv_reason}, agent={agent_name}）")
+        except Exception as _priv_fail_e:
+            log.warning(f"A2A: private repo failure reason resolve failed: {_priv_fail_e}")
+        try:
             from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
             if _a2a_pool_src == POOL_SOURCE_SCENE_MISSING:
                 from src.domains.runtime.pipeline.event_pipeline import _scene_missing_failure_reason
@@ -1812,8 +1831,11 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _is_plugin
     from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
     if engine_id and engine_id != 0:
-        from src.domains.runtime.pipeline.event_pipeline import _engine_capacity_ok as _a2a_cap_ok
-        if not _a2a_cap_ok(int(engine_id)):
+        try:
+            from src.domains.runtime.pipeline.event_pipeline import _engine_capacity_ok as _a2a_cap_ok
+        except ImportError:
+            _a2a_cap_ok = None
+        if _a2a_cap_ok is not None and not _a2a_cap_ok(int(engine_id)):
             _busy_reason = (f"引擎容量超阈值（满载/低内存，engine={engine_id}, "
                             f"agent={agent_name}），跳过本轮派发等待下一周期")
             log.info(f"A2A #4516: {_busy_reason}, seq={seq}")
@@ -1929,6 +1951,39 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         return {"status": "ok", "seq": seq, "agent": agent_name, "mode": "broadcast"}
     _be = engine_name(engine_id) or backend
     if not engine_id:
+        from src.domains.runtime.engine.repo_dispatch_policy import (
+            private_repo_direct_block_reason,
+            repo_is_private,
+        )
+        if repo_key and repo_is_private(repo_key):
+            _priv_block = private_repo_direct_block_reason(
+                repo_key, scene_id=_a2a_scene, agent_type=agent_name,
+                user_id=_a2a_scene_uid, engine_id=0)
+            _priv_msg = (
+                f"A2A 派发失败：私有仓库 {repo_key} 禁止自动回落到本机引擎，"
+                f"仅允许 Loop 绑定的专属 workagent 执行"
+                f"（reason_code={_priv_block}, agent={agent_name}）")
+            log.warning(f"A2A: {_priv_msg} seq={seq}")
+            if _requeue_on_engine_unreachable(queue_requested, queue_explicit, from_queue_drain):
+                _q_resp = requeue_a2a_on_engine_unreachable(
+                    repo_key, seq, agent_name, evt, issue_number, _priv_msg,
+                    runtime_id=runtime_id, backend=backend,
+                    skill_name=skill_name, skill_id=skill_id,
+                    skill_path=skill_path)
+                if _q_resp:
+                    return _q_resp
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import _fail_event
+                _fail_event(seq, _priv_msg, diag=_dispatch_fail_diag(
+                    "a2a_private_repo_no_dedicated_engine", agent_name=agent_name,
+                    phase="dispatch", ref_seq=ref_seq, retryable=True,
+                    suggested_action=(
+                        "为私有仓库 Loop 绑定可用的专属 workagent 后使用同一 payload 重试")))
+            except Exception as _swallow_e:
+                log.warning(f"run_a2a_dispatch: swallowed exception: {_swallow_e}")
+                _record_swallowed("a2a_dispatch.run_a2a_dispatch")
+            return {"status": "failed", "seq": int(seq or 0), "agent": agent_name,
+                    "error": _priv_msg, "error_code": _priv_block}
         try:
             from src.domains.runtime import public as _rt_eng
             _erow = _rt_eng.first_online_runtime()
@@ -2001,6 +2056,33 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     kind = runtime_execution_kind(engine_id)
     _refresh_dispatch_context()
     if kind == EXEC_MODE_DIRECT:
+        from src.domains.runtime.engine.repo_dispatch_policy import (
+            private_repo_direct_block_reason,
+            repo_is_private,
+        )
+        if repo_key and repo_is_private(repo_key):
+            _priv_block = private_repo_direct_block_reason(
+                repo_key, scene_id=_a2a_scene, agent_type=agent_name,
+                user_id=_a2a_scene_uid, engine_id=engine_id,
+                pool_engine_ids=_a2a_pool_eids or "",
+                pool_selector=_a2a_pool_sel or "")
+            _priv_msg = (
+                f"A2A 派发失败：私有仓库 {repo_key} 禁止本机直跑，"
+                f"仅允许 Loop 绑定的专属 workagent 执行"
+                f"（reason_code={_priv_block}, agent={agent_name}）")
+            log.warning(f"A2A: {_priv_msg} seq={seq} engine={engine_id}")
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import _fail_event
+                _fail_event(seq, _priv_msg, diag=_dispatch_fail_diag(
+                    "a2a_private_repo_direct_forbidden", agent_name=agent_name,
+                    phase="dispatch", ref_seq=ref_seq, retryable=True,
+                    suggested_action=(
+                        "确认私有仓库 Loop 绑定的专属 workagent 在线可达后使用同一 payload 重试")))
+            except Exception as _swallow_e:
+                log.warning(f"run_a2a_dispatch: swallowed exception: {_swallow_e}")
+                _record_swallowed("a2a_dispatch.run_a2a_dispatch")
+            return {"status": "failed", "seq": int(seq or 0), "agent": agent_name,
+                    "error": _priv_msg, "error_code": _priv_block}
         from src.domains.runtime.pipeline.event_pipeline import _create_direct_task
         from src.domains.runtime.engine.direct_executor import start_direct_agent, _execute_agent
         _issue_id = _issue_ref
@@ -2642,7 +2724,7 @@ def _a2a_session_route(_runtime_db, repo_key, agent_name, runtime_id, _skill_ori
     return runtime_id, backend, skill_name, skill_id, skill_path
 
 
-# Issue #7521：调用方随交办提供的 head 锚点字段（worktree/交付 sha）。取第一个
+# 调用方随交办提供的 head 锚点字段（worktree/交付 sha）。取第一个
 # 形似 sha 的值；仅用于与远端 PR head 比对留痕，不作为放行门。
 _A2A_HEAD_ANCHOR_FIELDS = ("head_sha", "worktree_head_sha", "delivery_sha",
                            "_review_head_sha", "review_head_sha")
@@ -2947,12 +3029,12 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
         compute_dispatch_fingerprint, find_fingerprint_duplicate, A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
     _dispatch_fp = compute_dispatch_fingerprint(
         repository, issue_number_early, agent_name, payload)
-    # Issue #7007：生命周期交棒幂等锚（与评论载体解耦）。仅当 payload 显式声明
+    # 生命周期交棒幂等锚（与评论载体解耦）。仅当 payload 显式声明
     # issue-sync 交办时生效；跨流水线与场内派发共用同一键。
     from src.api.a2a_handoff_anchor import resolve_issue_sync_anchor
     _issue_sync_anchor = resolve_issue_sync_anchor(
         payload, repo_key, pr_number, issue_number)
-    # Issue #3865：A2A 门禁（去重/取消）的降级标记袋。门禁读取失败不再等价于
+    # A2A 门禁（去重/取消）的降级标记袋。门禁读取失败不再等价于
     # 「无重复 / 未取消」，标记统一并入响应 detail，调用方与运维都能看到。
     _a2a_degraded: dict = {}
     _qa_dispatch_gate: dict = {}
@@ -3059,14 +3141,14 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
 
         _lifecycle_drift_force_recoverable = False
         _allow_cancelled_handoff = False
-        # Issue #7655：同一幂等键重放（原事件已被补偿置 cancelled）自动解除终态。
+        # 同一幂等键重放（原事件已被补偿置 cancelled）自动解除终态。
         _cancelled_idem_replay = False
-        # Issue #5260：closed Issue 显式后续语义放行标记（空=未放行）。
+        # closed Issue 显式后续语义放行标记（空=未放行）。
         _closed_followup = ""
         _allow_closed_followup = False
         _allow_pr_review = False
         _pr_review_state = ""
-        # Issue #7521：提前关闭 Issue + 关联 PR 仍 open 时放行返工类交办（落 bypass 审计）。
+        # 提前关闭 Issue + 关联 PR 仍 open 时放行返工类交办（落 bypass 审计）。
         _allow_pr_rework = False
         _pr_rework_bypass: dict = {}
         if issue_number:
@@ -3120,7 +3202,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                             f"issue=#{issue_number} repository={repository} "
                             f"agent={agent_name} issue_state={_issue_state} "
                             f"source={_state_source_detail or _state_source}")
-                    # Issue #7655：同一幂等键重跑（原事件已被补偿置 cancelled）视为
+                    # 同一幂等键重跑（原事件已被补偿置 cancelled）视为
                     # 合法重放——自动解除 cancelled 终态并重新派发，无需调用方先
                     # force。只在命中可重派终态事件时放行，取消后的新信号仍拒绝。
                     if _idem_key:
@@ -3152,7 +3234,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                             log.warning(
                                 f"A2A #7655: replay probe failed "
                                 f"issue=#{issue_number}: {_ir_e}")
-                # Issue #5260：Issue 已关闭但携带显式后续语义（context 标记或
+                # Issue 已关闭但携带显式后续语义（context 标记或
                 # force=true）时按口径 A 放行；否则保留拒绝并附结构化替代。
                 if _block_code in ("issue_closed", "issue_closed_prematurely"):
                     if _task_status in ("cancelled", "canceled"):
@@ -3165,10 +3247,10 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     else:
                         _allow_closed_followup, _closed_followup = (
                             should_allow_closed_dispatch(True, context, force=_force))
-                        # Issue #6521：复核类交办的对象是 PR 而非 Issue。Issue 已关闭
+                        # 复核类交办的对象是 PR 而非 Issue。Issue 已关闭
                         # 但关联 PR 仍处于 open 时，放行复核角色派发，无需调用方另加
                         # 后续语义标记；PR 已合并/关闭或无法确认时保持原有拒绝。
-                        # Issue #7521：返工交办（qa 发现 Required 后回推 coding）的
+                        # 返工交办（qa 发现 Required 后回推 coding）的
                         # 对象同样是 PR。提前关闭 Issue 但关联 PR 仍 open 时，按 PR
                         # 生命周期放行并落 bypass 审计；PR 已终结/无法确认仍拒绝，
                         # 由下方结构化错误体回填 PR 归因。
@@ -3473,7 +3555,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     _skip_code, ("", []))
                 if _skip_code in ("target_scene_not_found", "target_scene_missing_node"):
                     _skip_detail = {"target_node": target_node or _DEFAULT_TARGET_NODE}
-                # #7498(45748)：重复交办把既有记录 seq 放进 detail 与顶层同名键，
+                # (45748)：重复交办把既有记录 seq 放进 detail 与顶层同名键，
                 # 调用方无需拆 original_event 即可核对是否已送达。
                 _skip_extra = {}
                 if _skip_code == "duplicate_handoff":
@@ -3551,7 +3633,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     detail=_skip_detail,
                     status_code=409 if _skip_code == "target_scene_not_in_repo" else 200,
                     original_event=_redirect.get("original_event"),
-                    # Issue #4922：跨流水线跳过同样透出结构化错误码/缺失字段/样例，
+                    # 跨流水线跳过同样透出结构化错误码/缺失字段/样例，
                     # 调用方可直接修正 target_scene_id / target_node 后重试。
                     error_code=_skip_error_code,
                     error_message=_err_msg,
@@ -3563,7 +3645,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     idempotency_key=(
                         str(_redirect.get("idempotency_key") or _idem_key or "")
                         if _skip_code == "duplicate_handoff" else _idem_key),
-                    # Issue #6986：跨流水线条带与 mgmt 代理失败同一份端点提示
+                    # 跨流水线条带与 mgmt 代理失败同一份端点提示
                     # （reason 已由顶层 skip 原因占用，这里只补端点与改道样例）。
                     extra=_skip_extra,
                 ), _a2a_degraded)
@@ -3603,7 +3685,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             if (_a2a_issue_cancelled(repo_key, issue_number, degraded=_a2a_degraded)
                     and not _lifecycle_drift_force_recoverable
                     and not _cancelled_idem_replay):
-                # Issue #4933：Issue 虽被级联取消，但上游真实交付已落盘（report_missing
+                # Issue 虽被级联取消，但上游真实交付已落盘（report_missing
                 # 已回填 / 结构化完成事件）时，允许下游 a2a 继续（自动恢复），不再一刀切
                 # 返回 task_cancelled；用户主动取消且无交付证据则维持原拒绝语义。
                 _recoverable = False
@@ -3703,16 +3785,16 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                              f"'{repository}' (repo_key={repo_key}): "
                              f"跨仓转交请先在目标仓完成建单，再用真实落地单号发起 A2A"))
 
-        # Issue #4909：同 payload fingerprint 幂等预检（鉴权后，避免未认证探测）。
-        # 与 #1770 时间窗/活跃门禁互补：时间窗只看 issue+scene+agent，本检把
+        # 同 payload fingerprint 幂等预检（鉴权后，避免未认证探测）。
+        # 与 时间窗/活跃门禁互补：时间窗只看 issue+scene+agent，本检把
         # payload 纳入键，同一 payload 重复事件直接幂等返回已有事件，不建第二个 task。
         _fp_dup = None
         if issue_number and not _force and not _idem_key:
-            # 仅对「已完成」命中提前幂等返回；活跃态仍交给 #1667/#1770 既有
+            # 仅对「已完成」命中提前幂等返回；活跃态仍交给 / 既有
             # duplicate_a2a / active_dispatch / 排队三态处理（保持对外 reason 契约）。
-            # Issue #7007：锚交办命中时由长期锚台账先裁决 issue_sync_already_handed_off；
+            # 锚交办命中时由长期锚台账先裁决 issue_sync_already_handed_off；
             # 锚台账降级则回到 payload 指纹门禁兜底。force 时跳过指纹判重。
-            # Issue #2741：显式 idempotency_key 优先——走下方幂等命中分支返回
+            # 显式 idempotency_key 优先——走下方幂等命中分支返回
             # `idempotent:true` 原事件，不被 payload 指纹去重抢先判成 duplicate_key。
             _fp_dup = find_fingerprint_duplicate(
                 repo_key, issue_number, agent_name, _dispatch_fp,
@@ -3819,7 +3901,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                         log.info(f"A2A #2741: default replay terminal hit "
                                  f"key={_req_idem_key} seq={_existing_seq} "
                                  f"status={_existing_status} → replay key={_idem_key}")
-                    # Issue #7655：已放行的同键重放（旧事件 failed/cancelled/
+                    # 已放行的同键重放（旧事件 failed/cancelled/
                     # superseded 均可能）若 Issue 仍处 cancelled，统一重新激活，
                     # 使重派后的 awaiting-input 等后续动作不再被终态 409 拒绝。
                     if _cancelled_idem_replay:
@@ -4350,11 +4432,11 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                             f"repo={repo_key} issue=#{issue_number}: {_fold_e}")
 
 
-        # Issue #1770：A2A 派发门禁——下游 running 时不再派发上游 + 时间窗去重
+        # A2A 派发门禁——下游 running 时不再派发上游 + 时间窗去重
         # + 短窗活跃重复拦截 + 短窗告警。
         # 必须早于 issue_state 阶段推进：被跳过的派发不应改写 Issue 阶段归属。
         # force=true 保持原有语义：人工强制派发可越过门禁。
-        # Issue #7007：锚交办的判重唯一由长期锚台账给出（issue_sync_already_handed_off），
+        # 锚交办的判重唯一由长期锚台账给出（issue_sync_already_handed_off），
         # 不先被短窗 duplicate_key/active_dispatch 抢先判成「窗口内重复」。
         # 仍保留终态守卫与场景解析（_terminal/_guard_scene 供后续派发复用）。
         if issue_number and not _force:
@@ -4490,7 +4572,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                              "re-review is queued and will be dispatched automatically "
                              "after all blocking coding events are terminal")),
                     _a2a_degraded)
-            # Issue #7007：生命周期锚去重（场内派发，与跨流水线共用同一键）。锚已
+            # 生命周期锚去重（场内派发，与跨流水线共用同一键）。锚已
             # 绑定 running/completed 事件 → issue_sync_already_handed_off，不建新事件。
             # 必须早于 find_window_duplicate 判重与 _advance_a2a_issue_stage，确保重复交棒零状态写入。
             # 台账异常按 degraded 放行，此时不持有锚占位，由 find_window_duplicate 等既有判重门禁兜底。
@@ -4536,7 +4618,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                         repo_key, issue_number, agent_name, "",
                         "duplicate_key", _fp_dup, idempotency_key=_idem_key),
                         _a2a_degraded)
-            # Issue #7007：锚抢占成功才跳过短窗下游/活跃判重，由长期锚台账统一裁决；
+            # 锚抢占成功才跳过短窗下游/活跃判重，由长期锚台账统一裁决；
             # 锚降级时保留既有判重门禁兜底。
             _down = (None if _issue_sync_claimed else find_running_downstream(
                 repo_key, issue_number, agent_name, _guard_scene, _guard_nodes,
@@ -4616,7 +4698,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                         "downstream_running", _down,
                         idempotency_key=_idem_key), _compensation_info),
                     _a2a_degraded)
-            # Issue #1962：手动补发（a2a-redo）显式排除源事件自身，避免同 Issue
+            # 手动补发（a2a-redo）显式排除源事件自身，避免同 Issue
             # 同 agent 的 completed 源事件在 120s 窗内把补发再次拦成 duplicate_key。
             # 仅作用于时间窗/活跃去重，find_running_downstream 下游保护不受影响。
             try:
@@ -4633,9 +4715,9 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                         "duplicate_key", _dup,
                         idempotency_key=_idem_key), _compensation_info),
                     _a2a_degraded)
-            # Issue #1770（审查 P3）：同 issue+scene+agent 短窗活跃事件即使 context
+            # （审查 P3）：同 issue+scene+agent 短窗活跃事件即使 context
             # 不同也拦截，避免 coding 已 running 时再次派发空跑（force 仍可越过；
-            # queue=true 走 #1667 排队语义，不在此拦截）。
+            # queue=true 走 排队语义，不在此拦截）。
             if not _queue and not _issue_sync_claimed:
                 _active = find_active_duplicate(
                     repo_key, issue_number, agent_name, _guard_scene,
@@ -4852,7 +4934,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     _compensation_info), _a2a_degraded)
             elif _existing_seq:
                 log.info(f"A2A: duplicate skip — issue=#{issue_number} agent={agent_name} already has running event seq={_existing_seq}")
-                # Issue #729：拦截响应携带原任务产物引用（task_ref/result_ref），
+                # 拦截响应携带原任务产物引用（task_ref/result_ref），
                 # 下游凭引用可续接原任务产物，无需重新定位
                 _release_sync_claim()
                 _audit_duplicate_a2a_skip(agent_name, repo_key, _existing_seq)
@@ -4955,11 +5037,11 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 exclude_seq=_exclude_seq, fingerprint=_dispatch_fp,
                 entity_type=("pull_request" if _pr_anchor else ""),
                 skill=skill_name)
-            # Issue #6892：Issue 级在途互斥命中时，queue=true 不得入队——入队会再落
+            # Issue 级在途互斥命中时，queue=true 不得入队——入队会再落
             # 一个 queued issue 节点，同单在途数变 2（原双节点缺陷在排队下重现）。
             # 直接走下方拒绝分支，待旧节点终态后由调用方重派。
-            # Issue #7120：编码在途互斥同为硬互斥（入队会再落一条在途编码事件）。
-            # Issue #6892 回归：append_guarded_a2a_event 的返回契约是 (kind, value)
+            # 编码在途互斥同为硬互斥（入队会再落一条在途编码事件）。
+            # 回归：append_guarded_a2a_event 的返回契约是 (kind, value)
             # —— kind=ok 时 value 是事件 seq（int），只有拒绝类 kind 才是 dict。
             # 此处一律按 dict 取 mutex_reason 会在正常落库路径抛 AttributeError，
             # 使每个走门禁落库的 /api/a2a 请求必崩，且事件停在 running 僵尸。
@@ -4973,7 +5055,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
             if (_guard_kind == "cross_channel_active" and _queue
                     and _guard_mutex_reason not in (ISSUE_NODE_INFLIGHT_REASON,
                                                     CODING_NODE_INFLIGHT_REASON)):
-                # Issue #5119 P2：显式 queue=true 时不硬拒跨通道冲突，落 queued 行，
+                # P2：显式 queue=true 时不硬拒跨通道冲突，落 queued 行，
                 # 等持守卫的前序终态后由 drain 补派（避免合法 handoff 断链）。
                 _holder_seq = int(_guard_dict.get("seq") or 0)
                 if _holder_seq > 0:
@@ -5074,7 +5156,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     release_event_guard(
                         repo_key, f"#{issue_number}", agent_name, 0)
         if seq < 0:
-            # Issue #544 L2：并发窗口内撞唯一索引 → 返回已有事件（与前置查询同语义）
+            # L2：并发窗口内撞唯一索引 → 返回已有事件（与前置查询同语义）
             _bind_sync_claim(-seq)
             _dup = find_event_by_idempotency_key(repo_key, _idem_key) or {
                 "seq": -seq,

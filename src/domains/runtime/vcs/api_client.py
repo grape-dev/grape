@@ -1206,10 +1206,12 @@ class VcsApiClient:
             return self._request("GET", path, timeout=timeout)
 
         if self._dialect_is_gitlab():
+            _gl_state = "opened" if str(state or "").strip().lower() == "open" else state
+
             def _fetch(_page):
                 path = (f"/projects/{self._project_path}/merge_requests"
-                        f"?state={state}&per_page={_size}&page={_page}")
-                return _get(path)
+                        f"?state={_gl_state}&per_page={_size}&page={_page}")
+                return self._request("GET", path)
         else:
             _head_val = (f"{self.owner}:{head}"
                          if getattr(_card, "pr_head_filter", "owner_ref") == "owner_ref"

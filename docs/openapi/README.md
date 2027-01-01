@@ -46,8 +46,8 @@
 | | 其余 | user_only |
 | [07 Knowledge](07-knowledge.md) | `list/stats/detail/content/context` | dual |
 | | 写操作（entry/refs/delete/update） | user_only |
-| [08 Events](08-events.md) | `GET /api/events/detail/{seq}` | dual |
-| | 操作类（terminate/redispatch/thread/chat/knowledge） | user_only |
+| [08 Events](08-events.md) | `GET /api/events/detail/{seq}`、`POST /api/events/{seq}/redispatch` | dual |
+| | 操作类（terminate/thread/chat/knowledge） | user_only |
 | [09 TaskLogs](09-task-logs.md) | 全部 | user_only |
 | [10 Git 仓库](10-git-repos.md) | **全部** | session_only |
 | [11 Issues](11-issues.md) | 仓库列表 + 详情/事件/pipeline + `GET status`（读） | dual |

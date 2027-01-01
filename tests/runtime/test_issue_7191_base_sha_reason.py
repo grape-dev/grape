@@ -1,3 +1,14 @@
+"""Issue #7191：派发卡片目标基线 sha 的来源 PR 号与失败原因码。
+
+覆盖：
+1. 关联 PR 的 base.sha 命中：卡片带 target_base_sha / ref / 来源 PR 号；
+2. 分支 tip / 既有快照命中：不写来源 PR 号（其 sha 可能不同于 PR base.sha）；
+3. 失败原因码：未声明目标分支 → target_branch_unresolved；PR 缺 base → pr_base_missing；
+   VCS 异常 → vcs_error；open PR 预检失败（含旧前缀 pr_query_failed / no_repo_token /
+   issue_ref_filter_unavailable）仅表示辅助来源不可用，不覆盖为 vcs_error；
+4. 快照复用与失配重派仍走既有语义（不因原因码改造回落实时 tip）；
+5. 只读解析出口与事件回显同步来源 PR 号。
+"""
 from __future__ import annotations
 
 RK = "gitcode:owner/repo"
@@ -84,7 +95,7 @@ def test_build_payload_branch_tip_fallback_omits_source_pr_number():
 
 
 
-def test_no_associated_pr_reason():
+def test_target_branch_unresolved_reason():
     from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
 
     out = resolve_target_base_sha(
@@ -94,7 +105,7 @@ def test_no_associated_pr_reason():
         default_branch_resolver=lambda repo_key: "main")
     assert out["target_base_sha"] == ""
     assert out["target_base_sha_unresolved"] is True
-    assert out["target_base_sha_error"] == "no_associated_pr"
+    assert out["target_base_sha_error"] == "target_branch_unresolved"
 
 
 def test_pr_base_missing_reason():
@@ -122,7 +133,7 @@ def test_vcs_error_reason_when_branch_unreachable():
     assert out["target_base_sha_error"] == "vcs_error"
 
 
-def test_vcs_error_reason_when_open_pr_precheck_failed():
+def test_open_pr_precheck_query_error_is_not_vcs_error():
     from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
 
     out = resolve_target_base_sha(
@@ -133,7 +144,7 @@ def test_vcs_error_reason_when_open_pr_precheck_failed():
         branch_resolver=_tip(sha="", ref="", error="target_branch_not_found"),
         default_branch_resolver=lambda repo_key: "")
     assert out["target_base_sha"] == ""
-    assert out["target_base_sha_error"] == "vcs_error"
+    assert out["target_base_sha_error"] == "target_branch_unresolved"
 
 
 def test_vcs_error_reason_when_pr_query_failed():
@@ -161,7 +172,7 @@ def test_classification_uses_code_prefix_not_free_text():
     assert classify_base_sha_error("vcs_unreachable", has_associated_pr=False) == "vcs_error"
 
 
-def test_open_pr_precheck_without_token_is_vcs_error():
+def test_open_pr_precheck_without_token_is_not_vcs_error():
     from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
 
     out = resolve_target_base_sha(
@@ -172,10 +183,10 @@ def test_open_pr_precheck_without_token_is_vcs_error():
         branch_resolver=_tip(sha="", ref="", error="target_branch_not_found"),
         default_branch_resolver=lambda repo_key: "main")
     assert out["target_base_sha"] == ""
-    assert out["target_base_sha_error"] == "vcs_error"
+    assert out["target_base_sha_error"] == "target_branch_unresolved"
 
 
-def test_open_pr_issue_ref_filter_unavailable_is_vcs_error():
+def test_open_pr_issue_ref_filter_unavailable_is_not_vcs_error():
     from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
 
     out = resolve_target_base_sha(
@@ -185,7 +196,7 @@ def test_open_pr_issue_ref_filter_unavailable_is_vcs_error():
             "error": "issue_ref_filter_unavailable"},
         branch_resolver=_tip(sha="", ref="", error="target_branch_not_found"),
         default_branch_resolver=lambda repo_key: "")
-    assert out["target_base_sha_error"] == "vcs_error"
+    assert out["target_base_sha_error"] == "target_branch_unresolved"
 
 
 def test_explicit_pr_missing_base_labels_borrowing_open_pr():
@@ -291,7 +302,7 @@ def _patch_endpoint(monkeypatch):
     return webhook, merged
 
 
-def test_endpoint_surfaces_vcs_error_from_open_pr_precheck(monkeypatch):
+def test_endpoint_open_pr_precheck_unavailable_is_not_vcs_error(monkeypatch):
     webhook, merged = _patch_endpoint(monkeypatch)
     from src.domains.runtime.engine import repogit
 
@@ -313,7 +324,8 @@ def test_endpoint_surfaces_vcs_error_from_open_pr_precheck(monkeypatch):
 
     assert out["ok"] is False
     assert out["target_base_sha"] == ""
-    assert out["target_base_sha_error"] == "vcs_error"
+    assert out["target_base_sha_error"] == "target_branch_unresolved"
+    # 解析失败不回写，旧事件快照保持不变。
     assert merged == {}
 
 

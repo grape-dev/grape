@@ -54,7 +54,8 @@ ok(DL.parseAppPath('/en/app/acme/demo/').full === 'acme/demo', '英文站深链�
 ok(DL.buildAppPath('acme', 'demo', '/en') === '/en/app/acme/demo/', '/en 前缀回拼');
 ok(DL.parseAppPath('/ent/app/acme/demo/') === null, '/ent 不是语言前缀');
 ok(DL.buildAppPath('演示用户', 'demo') === '/app/%E6%BC%94%E7%A4%BA%E7%94%A8%E6%88%B7/demo/', 'buildAppPath 编码');
-ok(DL.buildAppPath('', 'demo') === '/', '缺 owner 回根路径');
+ok(DL.buildAppPath('', 'demo') === '/app/', '缺 owner 回应用根路径');
+ok(DL.buildAppPath('', 'demo', '/en') === '/en/app/', '缺 owner 回英文站应用根路径');
 ok(DL.sameRepo('Acme/Demo', 'acme/demo') === true, 'sameRepo 大小写不敏感');
 ok(DL.sameRepo('acme/demo', 'acme/demo2') === false, 'sameRepo 不同仓库');
 
@@ -184,6 +185,7 @@ function buildSandbox(opts) {
     'function _cacheOrgs() {}\n' +
     'function _updateTbOrgName() {}\n' +
     'function initSidebarRepos() {}\n' +
+    'function _tSafe(k, vars, fallback) { return fallback || k; }\n' +
     'function _resumeScenePollAfterLogin() { window.__resumed = (window.__resumed || 0) + 1; }\n' +
     'function _restoreNavAfterLogin() { window.__routed = (window.__routed || 0) + 1; }\n' +
     'function nav(v, p) { window.__nav = (v || "") + "/" + (p === undefined || p === null ? "" : p); }\n' +
@@ -227,6 +229,7 @@ function buildRestoreSandbox(opts) {
     'function loadRepos() { window.__loadedRepos = (window.__loadedRepos || 0) + 1; }\n' +
     'function goToRepos() { window.__wentRepos = (window.__wentRepos || 0) + 1; }\n' +
     'function _appPathCtx() { return window.__appPathCtx || null; }\n' +
+    'function _parseHashIssue() { return ""; }\n' +
     'function _resumeScenePollAfterLogin() {}';
   const runner = new Function('window', 'document', 'sessionStorage', 'localStorage',
     prelude + '\n' + body + '\nreturn {restore: _restoreNavAfterLogin};');
@@ -268,10 +271,22 @@ function flush() { return new Promise(r => setImmediate(r)); }
     await flush();
     ok(env.sandbox.sessionStorage.getItem('currentRepo') === null, '7b 未命中不写 currentRepo');
     ok(env.calls.toast.length === 1, '7b 弹一次「无权/未托管」提示');
+    ok(env.calls.replaceState[0] === '/app/', '7b 失败分支路径还原为应用根 /app/');
     // app.js 未命中深链会先 400ms 重试一次（token 落地/接口抖动宽限），
     // _restoreNavAfterLogin 在重试后才被调用。
     await new Promise(r => setTimeout(r, 450));
     ok(env.win.__routed === 1, '7b 提示后仍继续路由（走引导页/仓库选择）');
+  }
+
+  // 7b-en. 英文站深链仓库未命中 → 保留 /en 前缀并还原到 /en/app/
+  {
+    const env = buildSandbox({
+      pathname: '/en/app/secret/nope/', hash: '#tasks/3',
+      repos: []
+    });
+    env.api.boot();
+    await flush();
+    ok(env.calls.replaceState[0] === '/en/app/', '7b-en 英文站失败分支路径还原为 /en/app/');
   }
 
   // 7c. 缓存命中但服务端已解绑 → 清上下文（不拿旧仓库打开别人的单）
@@ -318,17 +333,17 @@ function flush() { return new Promise(r => setImmediate(r)); }
        '7g 用 fullName 的 URL 段拼路径（不是显示名）');
   }
 
-  // 7f. 回仓库大堂：深链路径还原成根路径（保留 hash），非深链路径不动
+  // 7f. 回仓库大堂：深链路径还原成应用根 /app/（保留 hash），应用根路径不动
   {
     const env = buildSandbox({ pathname: '/app/acme/demo/', hash: '#repos', repos: [] });
     env.api.syncRoot();
-    ok(env.calls.replaceState[0] === '/#repos', '7f 深链前缀还原为 /');
-    const env2 = buildSandbox({ pathname: '/', hash: '#repos', repos: [] });
+    ok(env.calls.replaceState[0] === '/app/#repos', '7f 深链前缀还原为 /app/');
+    const env2 = buildSandbox({ pathname: '/app/', hash: '#repos', repos: [] });
     env2.api.syncRoot();
-    ok(env2.calls.replaceState.length === 0, '7f 非深链路径不动');
+    ok(env2.calls.replaceState.length === 0, '7f 应用根路径不动');
   }
 
-  // 7i. 只有仓库没有 hash（/app/o/r/）→ 进默认视图（需求中心 #6765），不是仓库大堂
+  // 7i. 只有仓库没有 hash（/app/o/r/）→ 进默认视图 chat，不是仓库大堂
   {
     const env = buildSandbox({
       pathname: '/app/acme/demo/', hash: '',
@@ -336,7 +351,7 @@ function flush() { return new Promise(r => setImmediate(r)); }
     });
     env.api.boot();
     await flush();
-    ok(env.win.__nav === 'tasks/', '7i 无 hash 时进入默认需求中心 tasks（#6765）');
+    ok(env.win.__nav === 'chat/', '7i 无 hash 时进入默认视图 chat');
     ok(env.win.__routed === undefined, '7i 不再走仓库大堂/引导页分支');
   }
 
@@ -351,11 +366,11 @@ function flush() { return new Promise(r => setImmediate(r)); }
     ok(env.calls.toast.length === 1, '7j 有提示');
   }
 
-  // 7h. 英文站：/en/app/<owner>/<repo>/ → 回大堂还原成 /en/
+  // 7h. 英文站：/en/app/<owner>/<repo>/ → 回大堂还原成 /en/app/
   {
     const env = buildSandbox({ pathname: '/en/app/acme/demo/', hash: '#repos', repos: [] });
     env.api.syncRoot();
-    ok(env.calls.replaceState[0] === '/en/#repos', '7h 英文站路径还原保留 /en 前缀');
+    ok(env.calls.replaceState[0] === '/en/app/#repos', '7h 英文站路径还原保留 /en 前缀');
   }
 
   // 7k（D109 引导门，2026-11-14）：关系为空 → 不恢复任何残留仓库，落引导页
@@ -402,4 +417,3 @@ function flush() { return new Promise(r => setImmediate(r)); }
   console.log('结果: ' + pass + ' 通过, 0 失败');
   console.log('✓ 需求详情深链（/app/<owner>/<repo>/#tasks/N）全部断言通过');
 })();
-

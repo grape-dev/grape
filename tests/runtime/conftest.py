@@ -96,3 +96,13 @@ def _ample_session_tmpdir_space(monkeypatch):
         session_tmpdir, "_disk_usage",
         lambda path: SimpleNamespace(total=4 * 1024 ** 3, used=1024 ** 3,
                                      free=3 * 1024 ** 3))
+
+
+@pytest.fixture
+def public_repo_privacy(monkeypatch):
+    """显式声明本用例仓库按公共仓处理（局部声明，不改变其它用例可见性语义）。"""
+    from src.domains.runtime.engine import repo_dispatch_policy as _policy
+    _policy.clear_privacy_cache()
+    monkeypatch.setattr(_policy, "_probe_repo_privacy", lambda repo_key: False)
+    yield
+    _policy.clear_privacy_cache()

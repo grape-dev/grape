@@ -12,6 +12,54 @@
   "tpl_dep_audit_d": "依赖安全漏洞审计",
   "tpl_doc_check_t": "文档检查",
   "tpl_doc_check_d": "检查文档覆盖完整性",
+  "payload_guard": {
+    "kinds": {
+      "sensitive_path_exfil": {
+        "title": "读取或引用敏感路径",
+        "fix": "移除 .env、/etc/grape、凭据目录等敏感路径，改用业务数据文件或“环境变量文件”这类描述"
+      },
+      "echo_intent": {
+        "title": "要求回显敏感内容",
+        "fix": "删除“原样/完整输出/回显”等要求，只让任务基于内容做判断或输出结论"
+      },
+      "inline_credential": {
+        "title": "内联口令或 Token",
+        "fix": "移除明文口令/Token，改用自定义配置项或环境变量引用"
+      },
+      "presigned_url": {
+        "title": "预签名 URL 外传链接",
+        "fix": "去掉预签名上传/下载链接，改用受控存储或项目内已有文件"
+      },
+      "remote_fetch_exec": {
+        "title": "远程取脚本后直接执行",
+        "fix": "不要在线下载并执行脚本；先人工审阅脚本或改用仓库内固定命令"
+      },
+      "public_ssh_no_hostkey": {
+        "title": "公网 SSH 且跳过 host key 校验",
+        "fix": "移除 StrictHostKeyChecking=no、UserKnownHostsFile=/dev/null，改用受管主机与默认 host key 校验"
+      },
+      "pack_and_upload": {
+        "title": "打包敏感文件后上传",
+        "fix": "移除打包并上传指令，不要打包或外传敏感目录与凭据文件"
+      },
+      "private_key": {
+        "title": "内联私钥",
+        "fix": "删除指令中的私钥内容，改用受管密钥引用"
+      },
+      "deep_url_encoding": {
+        "title": "多层 URL 编码隐藏指令",
+        "fix": "改为可读的明文指令，不要用多层 URL 编码隐藏内容"
+      }
+    },
+    "generic_title": "指令命中安全载荷审查",
+    "generic_fix": "移除敏感路径读取、内容回显、明文凭据、预签名外链或远程脚本执行后重新保存",
+    "form_blocked_title": "指令未保存：命中安全载荷审查",
+    "form_fix_label": "建议改法",
+    "form_trigger_label": "触发位置",
+    "form_trigger_range": "第 {{start}}–{{end}} 字",
+    "form_toast": "指令命中安全载荷审查：{{kinds}}，请修改后重新保存",
+    "detail_recover_hint": "改完保存即可恢复按 cron 派发"
+  },
   "list": {
     "workbench_description": "由定时、仓库事件或 API 接口事件触发的自动化流程",
     "layout_cards": "卡片",

@@ -322,12 +322,15 @@ class TestAdminActionAudit:
         assert p["time"], "审计须含 time"
         assert status == "completed", "审计事件不参与业务流转"
 
-    def test_redispatch_writes_audit_trail(self):
+    def test_redispatch_writes_audit_trail(self, monkeypatch):
+        monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+        monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.run_pipeline",
+                            lambda *a, **k: {"ok": True, "seq": 5842})
         from src.domains.runtime.routes.events import redispatch_event
         _insert_event(5841, status="failed", event_type="issue_comment")
         rows_before = len(self._audit_events(5841))
         try:
-            redispatch_event(5841, user={"id": 1, "username": "ops-auditor", "auth_type": "session_token"})
+            redispatch_event(5841, user={"id": 1, "username": "ops-auditor", "auth_type": "jwt"})
         except Exception:
             pass
         rows = self._audit_events(5841)

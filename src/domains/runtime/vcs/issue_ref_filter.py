@@ -223,6 +223,37 @@ def unique_linked_issue(pr_detail: dict, comments=None) -> int | None:
     return numbers[0] if len(numbers) == 1 else None
 
 
+def _fallback_linked_issue(pr_detail: dict, comments=None,
+                           source_issue=None) -> int | None:
+    """405 回退专用：分级优先级解析唯一关联 Issue。
+
+    优先级：显式合法 source_issue > 结构化硬证据 > 标题/正文/评论引用。
+    source_issue 仅在正整数、不等于 PR 自身号、且属于结构化硬证据时才采信；
+    否则忽略并按硬证据→文本回退，同级多候选判歧义（None）。
+    仅供 _resolve_pull_linked_issue 使用，不改变 extract_pr_issue_nums /
+    unique_linked_issue 的公共语义。
+    """
+    if not isinstance(pr_detail, dict):
+        return None
+    try:
+        own = int(pr_detail.get("number") or 0)
+    except (TypeError, ValueError):
+        own = 0
+    structured = [n for n in extract_structured_pr_issue_nums(pr_detail) if n != own]
+    try:
+        explicit = int(str(source_issue).strip().lstrip("#"))
+    except (TypeError, ValueError):
+        explicit = 0
+    if explicit > 0 and explicit != own and explicit in structured:
+        return explicit
+    if len(structured) == 1:
+        return structured[0]
+    if len(structured) > 1:
+        return None
+    numbers = extract_pr_issue_nums(pr_detail, comments)
+    return numbers[0] if len(numbers) == 1 else None
+
+
 def extract_structured_pr_issue_refs(pr_detail: dict) -> list:
     from src.kernel.issue_ident import native_issue_number, normalize_issue_ident
 

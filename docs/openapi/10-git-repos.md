@@ -441,11 +441,12 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 |------|------|:---:|------|
 | `title` | string | ✅ | Issue 标题 |
 | `body` | string | ✅ | Issue 正文 |
+| `description` | string | 否 | 与 `body` 等价；同时提供时 `description` 优先 |
 | `assignee` | string | 否 | 负责人用户名 |
 | `priority` | int | 否 | 企业空间优先级 ID（正整数）；仅 GitCode 企业空间支持（转发为 `issue_severity`），其它平台显式传值 422 |
 | `issue_type` | string | 否 | 企业空间 Issue 类型名（非空字符串）；仅 GitCode 企业空间支持，其它平台显式传值 422 |
 
-**返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。请求带 `priority`/`issue_type` 时写后回读核验，上游 200 未落地返回 422（附已建 Issue 号）。
+**返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。请求带 `priority`/`issue_type` 时写后回读核验，上游 200 未落地返回 422（附已建 Issue 号）。正文写后回读为空或不一致时先尝试补偿写入，仍不一致返回 422（`error_code=issue_body_not_applied`，附已建 Issue 号）；回读通道不可用按 #7088 口径仅告警并保留成功结果。
 
 > **幂等合并（Issue #7714）**：当入站来单匹配到既有开放 Issue（同题/同源），返回 **201** + 既有 Issue 对象，并增补以下增量字段：
 > - `created`（bool，false）— 未实际新建

@@ -20,6 +20,7 @@ class ChatTask:
         self.created_at = time.time()
         self.finished_at = 0.0
         self.final_text = ""
+        self.structured_result = None
         self.error = ""
         self.error_code = ""
         self._lock = threading.Lock()
@@ -78,9 +79,12 @@ class ChatTask:
             text = data.get("text", str(data))
             payload = {"type": evt_type, "text": text}
             for _k in ("error_code", "category", "upstream_status", "elapsed_ms",
-                       "retryable", "can_resume", "cause"):
+                       "retryable", "can_resume", "cause", "structured_result"):
                 if _k in data:
                     payload[_k] = data[_k]
+            if evt_type == "done" and data.get("structured_result") is not None:
+                with self._lock:
+                    self.structured_result = data.get("structured_result")
         else:
             text = str(data)
             payload = {"type": evt_type, "text": text}
@@ -222,6 +226,8 @@ class ChatTaskManager:
                 if evt_type == "done":
                     if isinstance(data, dict):
                         task.final_text = data.get("text", "")
+                        if data.get("structured_result") is not None:
+                            task.structured_result = data.get("structured_result")
                     elif isinstance(data, str):
                         task.final_text = data
                     if task.final_text:
@@ -299,6 +305,7 @@ class ChatTaskManager:
         return {
             "status": task.status,
             "text": task.final_text,
+            "structured_result": task.structured_result,
             "error": task.error,
             "error_code": task.error_code,
         }

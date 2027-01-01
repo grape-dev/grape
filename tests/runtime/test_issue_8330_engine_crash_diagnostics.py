@@ -507,7 +507,7 @@ def _cleanup_runtime(cid):
         db.commit()
 
 
-def test_engine_crash_failover_requeues_to_other_runtime(monkeypatch):
+def test_engine_crash_failover_requeues_to_other_runtime(monkeypatch, public_repo_privacy):
     from src.domains.runtime.engine import backend_failover, backend_health, service
 
     monkeypatch.setenv("GRAPE_BACKEND_FAILOVER_MAX", "2")
@@ -534,7 +534,7 @@ def test_engine_crash_failover_requeues_to_other_runtime(monkeypatch):
         _cleanup_runtime(cid)
 
 
-def test_complete_path_engine_crash_triggers_failover(monkeypatch):
+def test_complete_path_engine_crash_triggers_failover(monkeypatch, public_repo_privacy):
     from src.domains.runtime.engine import backend_failover, service
 
     monkeypatch.setenv("GRAPE_BACKEND_FAILOVER_MAX", "2")
@@ -633,7 +633,7 @@ def _service(monkeypatch):
     return svc
 
 
-def test_fail_task_engine_crash_requeues_to_other_runtime(monkeypatch):
+def test_fail_task_engine_crash_requeues_to_other_runtime(monkeypatch, public_repo_privacy):
     from src.domains.runtime.engine import service
 
     monkeypatch.setenv("GRAPE_BACKEND_FAILOVER_MAX", "2")

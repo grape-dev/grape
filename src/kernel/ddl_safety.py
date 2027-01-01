@@ -219,7 +219,6 @@ def table_info_rows(c, table: str) -> list:
             "AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION",
             (table,),
         ).fetchall() or []
-        return list(rows)
     except Exception:
         return []
 

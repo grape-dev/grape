@@ -2000,7 +2000,7 @@ def _get_managed_webhook(repo_key: str) -> int | None:
                       (repo_key,))
             row = c.fetchone()
             return row[0] if row and row[0] else None
-    except:
+    except Exception:
         return None
 
 def remove_webhook(api_token: str, owner: str, repo: str, webhook_id: int,

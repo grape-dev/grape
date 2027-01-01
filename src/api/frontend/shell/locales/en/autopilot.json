@@ -12,6 +12,54 @@
   "tpl_dep_audit_d": "Audit dependencies for security vulnerabilities",
   "tpl_doc_check_t": "Doc Coverage Check",
   "tpl_doc_check_d": "Check documentation coverage completeness",
+  "payload_guard": {
+    "kinds": {
+      "sensitive_path_exfil": {
+        "title": "Reads or references sensitive paths",
+        "fix": "Remove .env, /etc/grape and credential directories; use business data files or describe them as environment variable files"
+      },
+      "echo_intent": {
+        "title": "Asks to echo sensitive content",
+        "fix": "Drop verbatim/full-output/echo requests; let the task judge the content or report a conclusion instead"
+      },
+      "inline_credential": {
+        "title": "Inline password or token",
+        "fix": "Remove the plaintext password/token and reference a custom config field or environment variable instead"
+      },
+      "presigned_url": {
+        "title": "Presigned upload or download URL",
+        "fix": "Remove the presigned link and use controlled storage or an existing repository file"
+      },
+      "remote_fetch_exec": {
+        "title": "Downloads and executes a remote script",
+        "fix": "Do not fetch and execute scripts online; review the script first or use a fixed repository command"
+      },
+      "public_ssh_no_hostkey": {
+        "title": "Public SSH with host key checking disabled",
+        "fix": "Remove StrictHostKeyChecking=no and UserKnownHostsFile=/dev/null; use a managed host with default host key checks"
+      },
+      "pack_and_upload": {
+        "title": "Packs sensitive files and uploads them",
+        "fix": "Remove packing and upload commands; do not archive or transfer sensitive directories or credential files"
+      },
+      "private_key": {
+        "title": "Inline private key",
+        "fix": "Delete the private key from the instruction and reference a managed key instead"
+      },
+      "deep_url_encoding": {
+        "title": "Multi-layer URL encoding hides instructions",
+        "fix": "Write plain readable instructions instead of hiding content behind URL encoding layers"
+      }
+    },
+    "generic_title": "Instruction flagged by security payload review",
+    "generic_fix": "Remove sensitive path reads, content echo requests, plaintext credentials, presigned links or remote script execution, then save again",
+    "form_blocked_title": "Instruction not saved: flagged by security payload review",
+    "form_fix_label": "Suggested fix",
+    "form_trigger_label": "Matched text",
+    "form_trigger_range": "chars {{start}}–{{end}}",
+    "form_toast": "Instruction flagged by security payload review: {{kinds}}. Edit and save again.",
+    "detail_recover_hint": "Edit and save to resume cron dispatch."
+  },
   "list": {
     "workbench_description": "Automations triggered by schedules, repository events or API events",
     "layout_cards": "Cards",

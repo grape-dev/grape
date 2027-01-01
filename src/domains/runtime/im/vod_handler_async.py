@@ -294,7 +294,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     _error_detail = ""
     start_time = time.time()
     _contract_env = {}
-    # Issue #6851：VOD 真实事件来源随快照下发（空 type 键不再吞掉真值，回退 vod_signal）。
+    # VOD 真实事件来源随快照下发（空 type 键不再吞掉真值，回退 vod_signal）。
     _vod_event_type = str(evt.get("type") or evt.get("event_type") or "vod_signal").strip()
     _contract_env["DEVOPS_EVENT_TYPE"] = _vod_event_type
     _vod_actor = str(evt.get("actor") or "").strip()
@@ -303,13 +303,50 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     _vod_issue_num = str(evt.get("issue_id") or "").lstrip("#").strip()
     if _vod_issue_num:
         _contract_env["ISSUE_NUMBER"] = _vod_issue_num
-    from src.domains.runtime.engine.engine_select import pick_engine, engine_name
-    engine_id = pick_engine(repo_key, "vod", fallback_runtime_id=agent_session.get("runtime_id") or 0) or 0
+    from src.domains.runtime.engine.engine_select import (
+        pick_engine, engine_name, single_engine_pool_fields)
+    from src.domains.runtime.engine.repo_dispatch_policy import repo_is_private
+    _vod_private = bool(repo_key and repo_is_private(repo_key))
+    _vod_scene, _vod_scene_uid = "", 0
+    if _vod_private:
+        from src.domains.runtime.engine.repo_dispatch_policy import (
+            private_repo_loop_scene,
+        )
+        _vod_scene, _vod_scene_uid, _vod_scene_err = private_repo_loop_scene(
+            repo_key, issue_id=evt.get("issue_id") or "")
+        if _vod_scene_err:
+            log.warning(f"[VOD agent|repo:{repo_key}] scene resolve failed "
+                        f"reason_code={_vod_scene_err}")
+            return (f"⚠️ 私有仓库 {repo_key} Loop 场景解析失败"
+                    f"（reason_code={_vod_scene_err}），禁止降级公共 worker")
+        engine_id = pick_engine(repo_key, "vod",
+                                fallback_runtime_id=agent_session.get("runtime_id") or 0,
+                                scene_id=_vod_scene, user_id=_vod_scene_uid) or 0
+    else:
+        engine_id = pick_engine(repo_key, "vod",
+                                fallback_runtime_id=agent_session.get("runtime_id") or 0) or 0
     if not engine_id:
         log.warning(f"[VOD agent|repo:{repo_key}] no available engine, skip")
         return f"⚠️ 无可用引擎（该仓库 {agent_display_name('vod')} 未配置本机直连或远端引擎），请先在 Agent 配置中设置引擎。"
     _be = engine_name(engine_id) or backend
     kind = runtime_execution_kind(engine_id)
+    if _vod_private and kind == EXEC_MODE_DIRECT:
+        from src.domains.runtime.engine.repo_dispatch_policy import (
+            private_repo_direct_block_reason,
+        )
+        from src.domains.runtime.engine.engine_select import (
+            private_repo_failure_reason, scene_dispatch_failure_reason)
+        _v_block = private_repo_direct_block_reason(
+            repo_key, scene_id=_vod_scene, agent_type="vod",
+            user_id=_vod_scene_uid, engine_id=engine_id)
+        _v_reason_code = _v_block or private_repo_failure_reason(
+            _vod_scene, "vod", repo_key=repo_key, user_id=_vod_scene_uid)
+        _v_reason = scene_dispatch_failure_reason(
+            _vod_scene, "vod", repo_key=repo_key, user_id=_vod_scene_uid)
+        log.warning(f"[VOD agent|repo:{repo_key}] private repo direct forbidden "
+                    f"engine={engine_id} reason_code={_v_reason_code}")
+        return (f"⚠️ 私有仓库禁止降级本机直跑（reason_code={_v_reason_code}）："
+                f"{_v_reason}")
     _mu = None
     if kind != EXEC_MODE_DIRECT:
         from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
@@ -333,6 +370,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
                 skill_id=agent_session.get("skill_id", 0) or 0,
                 env_extra={**resolve_task_server_env(runtime_id),
                            **chat_repo_env(repo_key), **_contract_env},
+                **single_engine_pool_fields(runtime_id),
             )
             log.info(f"[VOD agent|repo:{repo_key}] enqueued task={tid} mode={kind}")
             task = await wait_task_terminal(tid)
@@ -622,5 +660,5 @@ async def process_vod_async(ctx: "BotContext", egress: "FeishuAsync", parsed: di
         try:
             if msg_id:
                 await egress.reply_text(ctx, msg_id, "❌ 处理消息时出错")
-        except:
+        except Exception:
             pass

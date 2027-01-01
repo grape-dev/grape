@@ -528,7 +528,7 @@ def _find_duplicate_handoff_event(repo_key: str, issue_id: str, target_agent: st
     身份维度是 issue + 目标 agent；source_event_seq / 显式 idempotency_key 把
     匹配扩展到已终态（completed）事件。payload.target_scene_id / target_node
     是路由输入，不单独构成重复证据；仅在「同源事件扇往不同目标场景」时保留
-    #7406 的扇出放行语义（候选事件场景非空且不同于目标场景）。
+     的扇出放行语义（候选事件场景非空且不同于目标场景）。
     返回 ``{"seq", "agent", "status", "checked_dimensions"}``；无命中返回 ``{}``。
     查询失败 fail-open 并写 degraded，不因 DB 抖动误报重复。
     """
@@ -574,11 +574,11 @@ def _find_duplicate_handoff_event(repo_key: str, issue_id: str, target_agent: st
         _idem_match = bool(str(idempotency_key or "").strip()
                            and _row_idem == str(idempotency_key).strip())
         if _row_status == "completed" and not (_src_match or _idem_match):
-            # 终态事件只在同一幂等维度下才构成重复，否则属合法新一轮交接（#587）。
+            # 终态事件只在同一幂等维度下才构成重复，否则属合法新一轮交接（）。
             continue
         _scene = str(_row_scene or "").strip()
         if (_src_match and _target_scene and _scene and _scene != _target_scene):
-            # Issue #7406：同一 source_seq 扇往不同目标场景各自成派，不互相判重。
+            # ：同一 source_seq 扇往不同目标场景各自成派，不互相判重。
             continue
         return {"seq": _seq_i,
                 "agent": str(_row_agent or _agent),
@@ -1043,11 +1043,11 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                     "behind the active event (returns skipped=queued). "
                     + _a2a_force_resend_hint())
     elif kind == "cross_channel_active":
-        # Issue #5119：同 Issue 同阶段已有 issue_updated/a2a 在跑（共用
+        # ：同 Issue 同阶段已有 issue_updated/a2a 在跑（共用
         # event_active_guard 抢占），本路跳过并复用已有执行，不新建 runtime。
-        # Issue #7613：Issue 级在途互斥（issue_node_inflight_mutex）下 queue=true
+        # ：Issue 级在途互斥（issue_node_inflight_mutex）下 queue=true
         # 也无法入队，响应按 mutex_reason 分型给出 queue_allowed=false。
-        # Issue #7776：结构化回传持有者通道/agent/状态与建议动作，调用方可直接
+        # ：结构化回传持有者通道/agent/状态与建议动作，调用方可直接
         # 判断等待或跳过，无需解析文案。
         _reason = f"cross_channel_active:{_seq}"
         _existing_state = str(info.get("status") or "")
@@ -1087,7 +1087,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
             existing_state=info.get("status", ""),
             queue_allowed=_queue_allowed,
             mutex_reason=_mutex_reason)
-        # Issue #6892 / #7120：issue 与 coding 节点在途互斥不可排队（入队会再落
+        # / ：issue 与 coding 节点在途互斥不可排队（入队会再落
         # 一条在途事件）；清除排队提示，避免与 suggested_action 自相矛盾。
         if _mutex_reason in ("coding_node_inflight_mutex",
                              "issue_node_inflight_mutex"):
@@ -1157,7 +1157,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                     "idempotency time window; duplicate dispatch dropped. "
                     + _a2a_force_resend_hint(),
             original_event=_duplicate_a2a_original_refs(repo_key, _seq))
-    # Issue #7640：409 冲突响应附既有执行的 head，调用方可判断是否覆盖最新提交。
+    # ：409 冲突响应附既有执行的 head，调用方可判断是否覆盖最新提交。
     _observed_head = _a2a_event_observed_head(repo_key, _seq)
     if _observed_head:
         _resp_detail["observed_head_sha"] = _observed_head
@@ -1645,11 +1645,11 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
     - ``qa_review_downstream_coding_active``：下游 coding 仍 running/queued，
       本次复审合并/延迟，待其终态或 head/轮次变更后再触发。
 
-    Issue #5202：响应显式给出 ``duplicate / skip / downstream_running`` 标识与
+    Issue ：响应显式给出 ``duplicate / skip / downstream_running`` 标识与
     可执行指引（复用结论 / 新轮次键 / queue=true / retry_after），调用方无需
     靠字符串猜「是重复还是丢单」。
 
-    Issue #6540：``qa_review_same_head_duplicate`` 响应附结构化 ``force`` 指引
+    Issue ：``qa_review_same_head_duplicate`` 响应附结构化 ``force`` 指引
     （字段名 / 放置位置 / 可复制示例 / 判重原因 / 合规边界），并在 hint 指明
     「仅评论/登记类整改、未改代码」的自动放行写法，调用方无需失败重试反推。
     """
@@ -1899,7 +1899,7 @@ _A2A_QUEUEABLE_SKIPS = {"downstream_running", "active_dispatch", "duplicate_a2a"
                         "cross_channel_active"}
 """可排队场景：响应 `queue=true` 仅作提示，绝不隐式调度（显式 queue=true 才入队）。
 
-Issue #5119 P2：`cross_channel_active` 也支持显式 queue=true 排队（落 queued 行，
+Issue  P2：`cross_channel_active` 也支持显式 queue=true 排队（落 queued 行，
 等持守卫的前序终态后由 drain 补派），避免跨流水线同 agent 的合法 handoff 被 409
 硬拒断链。
 """
@@ -1917,7 +1917,7 @@ _A2A_IDEMPOTENT_DISPATCH_KINDS = {
 不在此列的两类仍按失败/冲突处理：
 - `downstream_running`：目标 handoff 尚未派发（被下游挡住），可排队等待；
 - `cross_channel_active`：另一触发通道持有阶段守卫、复用其执行，本 handoff 并未派发，
-  静默当作成功会丢掉合法交办，保留 #5119 的 409 + queue 语义。
+  静默当作成功会丢掉合法交办，保留  的 409 + queue 语义。
 """
 
 _A2A_CONFLICT_SKIPS = {
@@ -2022,7 +2022,7 @@ def _cross_pipeline_missing_fields_detail(missing: list[str]) -> dict:
         "hint": ("请在 payload 同时提供 target_scene_id 与 target_node；"
                  "target_scene_id 为目标流水线 ID，target_node 为目标场景内起始节点"),
         "example": _CROSS_PIPELINE_HANDOFF_EXAMPLE,
-        # Issue #6986：可用端点提示由内核单点构造，mgmt 代理失败信封同字段。
+        # ：可用端点提示由内核单点构造，mgmt 代理失败信封同字段。
         # reason 由 _a2a_http_error 的 reason_code（missing_target_scene）占用，
         # 这里剔除，否则 setdefault 前已存在的 reason 会覆盖顶层原因而漂移。
         **{k: v for k, v in _build_handoff_endpoint_hint(
@@ -3841,10 +3841,10 @@ def _handoff_source_scene(state):
 def _handoff_duplicate_guard(state):
     from src.kernel.config import log
     # 2. Duplicate handoff check: match real a2a_event history by issue + target agent
-    #    (Issue #7727). payload target_scene_id/target_node are routing inputs and are
+    # (). payload target_scene_id/target_node are routing inputs and are
     #    never duplicate evidence on their own; source_seq / idempotency_key extend the
-    #    match to completed events. Issue #587: terminal events do not block a new round.
-    #    Issue #7007: force explicitly redistributes even when an active event exists.
+    # match to completed events. : terminal events do not block a new round.
+    # force explicitly redistributes even when an active event exists.
     _dup_handoff = {}
     if not state.force:
         _dup_handoff = _find_duplicate_handoff_event(
@@ -3862,7 +3862,7 @@ def _handoff_duplicate_guard(state):
                  f"target={state.target_node} existing_seq={_existing_seq} "
                  f"existing_agent={_existing_agent} dims={_checked_dims}")
         _handoff_release_claim(state)
-        # Issue #729：拦截时携带原事件的任务产物引用（task_ref/result_ref），
+        # ：拦截时携带原事件的任务产物引用（task_ref/result_ref），
         # 跨流水线下游凭引用可定位并续接原任务产物
         return {
             "ok": False, "error": "duplicate_handoff",
@@ -4113,7 +4113,7 @@ def _handoff_append_event(state):
                         f"{_close_err_6892}")
             raise
 
-    # Issue #7727: idempotency_key handling — force re-dispatch derives a new round key
+    # idempotency_key handling — force re-dispatch derives a new round key
     _append_idem_key = str(state.idempotency_key or "").strip()
     if _append_idem_key and state.force:
         try:
@@ -4163,7 +4163,7 @@ def _handoff_append_event(state):
     )
     log.info(f"A2A #329: cross-pipeline a2a_event created seq={seq}")
     if seq < 0:
-        # Issue #7727: concurrent window hit idempotency unique index → return existing event diagnostics
+        # concurrent window hit idempotency unique index → return existing event diagnostics
         _dup_seq = -int(seq)
         try:
             from src.domains.runtime.event_store import find_event_by_seq
@@ -4559,7 +4559,7 @@ def a2a_status_endpoint(request: Request,
                     " AND event_type='a2a_event' ORDER BY seq DESC",
                     (repo_key, _issue_key))
                 _rows = c.fetchall()
-            # Issue #7640：a2a 事件与 dispatch 在途记录共用同一序列化，字段不再两路各写。
+            # ：a2a 事件与 dispatch 在途记录共用同一序列化，字段不再两路各写。
             import json as _json
             from src.domains.runtime.a2a_event_entry import build_event_entry
             for row in _rows:
@@ -4593,7 +4593,7 @@ def a2a_status_endpoint(request: Request,
             _kept[_gkey] = _e
         events = list(_kept.values())
 
-    # Issue #7640：并入 dispatch 层在途记录——handoff 409 的 existing_seq 指向
+    # ：并入 dispatch 层在途记录——handoff 409 的 existing_seq 指向
     # 阶段守卫/在途事件（可能是 issue_updated 等非 a2a 事件），只查 a2a 事件会让
     # 两处视图漂移。按 seq 去重合并后，409 的 seq 能在同一结果里按同一 seq 命中。
     from src.domains.runtime.a2a_aggregate import (
@@ -4613,7 +4613,7 @@ def a2a_status_endpoint(request: Request,
                 _seen_seqs.add(_rec_seq)
     events.sort(key=lambda e: int(e.get("seq") or 0), reverse=True)
 
-    # Issue #2741：对最新一次尝试给出可否重派结论与建议键，减少 Agent 试错轮次。
+    # ：对最新一次尝试给出可否重派结论与建议键，减少 Agent 试错轮次。
     # 若最新行已 superseded，沿 superseded_by_seq 回溯到真正的最新尝试。
     _latest = events[0] if events else None
     if _latest:
@@ -4822,7 +4822,7 @@ def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
                                pr_query: str = "", event_seq: int = 0) -> dict:
     """Issue #6609：定位需要回写 base 快照的最近 a2a 事件。
 
-    Issue #7649：PR 锚点找不到派发事件时回退同 Issue 历史派发事件。无初始 PR 的
+    Issue ：PR 锚点找不到派发事件时回退同 Issue 历史派发事件。无初始 PR 的
     编码派发事件挂在 ``#<issue>`` 上，直到 PR 建成才有 ``#pr_<n>`` 锚点；只按 PR
     锚点查会让已建 PR 的旧事件永远解析不到快照。
     """
@@ -4868,7 +4868,7 @@ def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
                      for _seq, _payload, _iid in c.fetchall()
                      if _pr_number_from_pr_sub_issue_id(_iid) == str(pr_query)),
                     None)
-                # Issue #7649：PR 锚点无事件 → 回退同 Issue 历史派发事件，使已建 PR
+                # ：PR 锚点无事件 → 回退同 Issue 历史派发事件，使已建 PR
                 # 的旧编码派发事件也能回填快照。
                 if row is None and issue_query:
                     row = _latest_issue_row(c)
@@ -4997,10 +4997,6 @@ def a2a_base_sha_resolve_endpoint(request: Request,
             _event_seq = int(_task_anchor.get("event_seq") or 0)
 
     _target = _a2a_base_sha_latest_event(repo_key, _issue_query, _pr_query, _event_seq)
-    _target_payload = (_target or {}).get("payload") or {}
-    _existing_sha = target_base_sha_from_payload(_target_payload)
-    _existing_ref = target_base_ref_from_payload(_target_payload)
-
     _pr_base_sha = ""
     _pr_base_ref = ""
     _pr_error = ""
@@ -5026,6 +5022,15 @@ def a2a_base_sha_resolve_endpoint(request: Request,
         except Exception as e:  
             log.debug(f"A2A base-sha resolve: scene work branch lookup failed "
                       f"repo={repo_key}: {e}")
+
+    _target_payload = (_target or {}).get("payload") or {}
+    from src.domains.runtime.event_store import reuse_issue_base_snapshot
+    _existing_sha, _existing_ref = reuse_issue_base_snapshot(
+        repo_key, _issue_query,
+        existing_sha=target_base_sha_from_payload(_target_payload),
+        existing_ref=target_base_ref_from_payload(_target_payload),
+        exclude_seq=int((_target or {}).get("seq") or 0),
+        target_ref=_target_branch)
 
     try:
         from src.domains.runtime.engine.repogit import (
@@ -5067,7 +5072,7 @@ def a2a_base_sha_resolve_endpoint(request: Request,
     _sha = str(resolved.get(SNAPSHOT_FIELD) or "").strip()
     _error = str(resolved.get(SNAPSHOT_ERROR_FIELD) or "").strip()
     _spec_ready = bool(_sha) or bool(_empty_repo)
-    # Issue #6771：base sha 解析成功只代表「规范/基线 ready」，不等于「运行环境
+    # ：base sha 解析成功只代表「规范/基线 ready」，不等于「运行环境
     # ready」。携 task_id 时回读 commit binding，单独给出环境就绪判定。
     _runtime = {}
     if _task_id:

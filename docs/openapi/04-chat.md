@@ -49,7 +49,7 @@
 
 | Path | `{conv_id}` |
 | Query | `limit`（可选）、`before_ts`（可选） |
-| 出参 | `[{role, content, created_at, ...}]` |
+| 出参 | `[{role, content, created_at, structured_result?, ...}]` |
 | 返回 | 200 |
 
 ---

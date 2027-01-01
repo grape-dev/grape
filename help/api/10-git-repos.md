@@ -280,11 +280,12 @@ git log origin/<branch> --oneline -30
 |------|------|:---:|------|
 | `title` | string | ✅ | Issue 标题 |
 | `body` | string | ✅ | Issue 正文 |
+| `description` | string | 否 | 与 `body` 等价；同时提供时 `description` 优先 |
 | `assignee` | string | 否 | 负责人**平台登录用户名**（login，如 `Jason7602`；非昵称/数字 id），服务端适配到各平台 |
 | `priority` | int | 否 | 企业空间优先级 ID（正整数）。仅 GitCode 企业空间支持（转发为 `issue_severity`）；其它平台显式传值 422。省略=平台默认 |
 | `issue_type` | string | 否 | 企业空间 Issue 类型名（非空字符串，需与空间高级 Issue 设置一致）。仅 GitCode 企业空间支持；其它平台显式传值 422。省略=平台默认 |
 
-服务端按 provider 归一（`vcs/providers`）：gitcode 收 `{title,body,assignee,issue_severity/issue_type}`；github 收 `{title,body,assignees}`。`priority`/`issue_type` 写入后回读核验：上游 200 但未落地返回 422（附已建 Issue 号）。
+服务端按 provider 归一（`vcs/providers`）：gitcode 收 `{title,body,assignee,issue_severity/issue_type}`；github 收 `{title,body,assignees}`。`priority`/`issue_type` 写入后回读核验：上游 200 但未落地返回 422（附已建 Issue 号）。正文写后回读为空或不一致时先尝试补偿写入，仍不一致返回 422（`error_code=issue_body_not_applied`，附已建 Issue 号）；回读通道不可用按 #7088 口径仅告警并保留成功结果。
 
 > **发布前一致性断言（Issue #2225 P2）**：新建 Issue 无目标号可比，比对**正文首个
 > `Issue #N` 主语锚点**与当前会话任务 Issue；不一致返回 **409**（`error_code=ISSUE_ASSERT_MISMATCH`）

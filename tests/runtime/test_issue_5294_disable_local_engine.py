@@ -22,6 +22,20 @@ def _clean(monkeypatch):
         c.execute("DELETE FROM runtime_credentials")
         db.commit()
     es._resolve_local_cache.clear()
+    # Synthetic fixture repo has no VCS token; mark it public so the new
+    # private-repo fail-closed dispatch guard does not mask these engine
+    # selection tests (production privacy policy is unchanged).
+    from src.domains.runtime.engine import repo_dispatch_policy as _rdp
+    _real_repo_is_private = _rdp.repo_is_private
+    _real_es_repo_is_private = es.repo_is_private
+    monkeypatch.setattr(
+        _rdp, "repo_is_private",
+        lambda rk: False if str(rk) in ("grape-dev/grape", "gitcode:grape-dev/grape")
+        else _real_repo_is_private(rk))
+    monkeypatch.setattr(
+        es, "repo_is_private",
+        lambda rk: False if str(rk) in ("grape-dev/grape", "gitcode:grape-dev/grape")
+        else _real_es_repo_is_private(rk))
     yield
     with db_lock:
         c = db.cursor()
@@ -429,7 +443,8 @@ class TestPipelineAutoPickGuard:
         from src.domains.runtime.pipeline import event_pipeline as ep
 
         src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
-        assert src.count("{_excl_local_5294}") == 4
+        # target base and this branch both contain 3 placeholder sites
+        assert src.count("{_excl_local_5294}") == 3
 
 
 class TestScenePrecheckSameCriterion:
@@ -525,7 +540,7 @@ class TestFailureWordingMentionsSwitch:
         from src.domains.runtime.pipeline import event_pipeline as ep
 
         src = (inspect.getsource(ep.run_pipeline) + "".join(inspect.getsource(f) for f in ep.PIPELINE_STAGE_FUNCS))
-        assert "_fail_event(seq, _engine_unavailable_reason_5294())" in src
+        assert "_fail_event(seq, _private_fail_reason or _engine_unavailable_reason_5294())" in src
 
     def test_scene_all_offline_reason_appends_switch(self):
         import inspect

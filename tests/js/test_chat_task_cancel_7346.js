@@ -70,7 +70,7 @@ check('cancelled SSE 定格气泡 + 已停止标记', function () {
 check('已停止气泡以服务端落库文本为准，本地为空也不丢正文', function () {
   const src = fnBody('stoppedBubbleHtml');
   const make = new Function(
-    'renderMarkdown',
+    'renderResultText',
     'esc',
     't',
     src + '\nreturn stoppedBubbleHtml;'

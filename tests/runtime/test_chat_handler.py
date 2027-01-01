@@ -137,7 +137,7 @@ def _run_inner_execute():
 
 class TestChatHandlerQueueMode:
 
-    def test_queue_mode_enqueues_and_replies(self, monkeypatch):
+    def test_queue_mode_enqueues_and_replies(self, monkeypatch, public_repo_privacy):
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "queue_remote")
         with patch("src.domains.runtime.engine.service.enqueue_task", return_value="t_x") as m_enq, \
              patch("src.domains.runtime.engine.service.wait_task_terminal",
@@ -159,7 +159,7 @@ class TestChatHandlerQueueMode:
         args = api.send_card_to_chat.call_args[0]
         assert "HELLO_QUEUE" in args[2]
 
-    def test_direct_mode_streams_locally(self, monkeypatch):
+    def test_direct_mode_streams_locally(self, monkeypatch, public_repo_privacy):
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
 
         async def _fake_consume(*a, **k):

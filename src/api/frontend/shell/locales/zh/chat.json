@@ -29,6 +29,39 @@
     "earlier": "更早",
     "delete": "删除对话"
   },
+  "result": {
+    "details": "任务详情",
+    "actions": "操作",
+    "artifacts": "产出",
+    "next_step": "下一步",
+    "conclusion": "结论",
+    "issue_summary": "摘要",
+    "verdict": "裁断",
+    "test_evidence": "测试证据",
+    "list_separator": "、",
+    "action": {
+      "a2a_issue": "交办 Issue",
+      "reply_comment": "回复评论",
+      "a2a_clarify": "请求澄清",
+      "done": "已完成",
+      "a2a_qa": "交办 QA 审查",
+      "a2a_review": "交办复审",
+      "a2a_coding": "交办开发",
+      "a2a_handoff": "交办其他 Agent"
+    },
+    "verdict_value": {
+      "pass": "通过",
+      "fail": "未通过",
+      "skipped": "跳过"
+    },
+    "evidence": {
+      "commit": "提交",
+      "log": "执行日志",
+      "total": "测试方法数",
+      "added": "新增方法",
+      "categories": "类别"
+    }
+  },
   "scope_short": {
     "global": "全局",
     "repo": "项目",

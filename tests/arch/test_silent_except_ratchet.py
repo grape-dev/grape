@@ -111,14 +111,14 @@ EXEMPT_FILES: dict = {
     ('domains/runtime/agents/sandbox/alert.py', 'except (ValueError, TypeError):'): 1,
     ('domains/runtime/agents/sandbox/alert.py', 'except ValueError:'): 1,
 
-    ('domains/runtime/agents/sandbox/audit.py', 'except Exception:'): 3,
+    ('domains/runtime/agents/sandbox/audit.py', 'except Exception:'): 2,
     ('domains/runtime/agents/sandbox/audit.py', 'except json.JSONDecodeError:'): 1,
 
-    ('domains/runtime/agents/sandbox/backends/bwrap.py', 'except Exception:'): 5,
+    ('domains/runtime/agents/sandbox/backends/bwrap.py', 'except Exception:'): 4,
 
     ('domains/runtime/agents/sandbox/backends/cloud_base.py', 'except Exception:'): 1,
 
-    ('domains/runtime/agents/sandbox/backends/cubesandbox.py', 'except Exception:'): 9,
+    ('domains/runtime/agents/sandbox/backends/cubesandbox.py', 'except Exception:'): 8,
     ('domains/runtime/agents/sandbox/backends/cubesandbox.py', 'except FileNotFoundError:'): 1,
     ('domains/runtime/agents/sandbox/backends/cubesandbox.py', 'except ValueError:'): 1,
 
@@ -128,13 +128,13 @@ EXEMPT_FILES: dict = {
 
     ('domains/runtime/agents/sandbox/detect.py', 'except Exception:'): 1,
 
-    ('domains/runtime/agents/sandbox/isolation/network.py', 'except Exception:'): 7,
+    ('domains/runtime/agents/sandbox/isolation/network.py', 'except Exception:'): 6,
     ('domains/runtime/agents/sandbox/isolation/network.py', 'except ValueError:'): 5,
 
     ('domains/runtime/agents/sandbox/isolation/policy.py', 'except Exception:'): 3,
     ('domains/runtime/agents/sandbox/isolation/policy.py', 'except ValueError:'): 1,
 
-    ('domains/runtime/agents/sandbox/isolation/resource.py', 'except Exception:'): 4,
+    ('domains/runtime/agents/sandbox/isolation/resource.py', 'except Exception:'): 1,
 
     ('domains/runtime/agents/sandbox/isolation/seccomp.py', 'except Exception:'): 2,
     ('domains/runtime/agents/sandbox/isolation/seccomp.py', 'except OSError:'): 1,
@@ -151,13 +151,12 @@ EXEMPT_FILES: dict = {
     ('domains/runtime/agents/sandbox/stage2.py', 'except OSError: pass'): 7,
 
     ('domains/runtime/agents/sandbox/wrappers/_ndjson_common.py', 'except Exception:'): 2,
-    ('domains/runtime/agents/sandbox/wrappers/_ndjson_common.py', 'except json.JSONDecodeError:'): 1,
 
     ('domains/runtime/agents/sandbox/wrappers/acp_wrapper.py', 'except (BlockingIOError, OSError):'): 1,
     ('domains/runtime/agents/sandbox/wrappers/acp_wrapper.py', 'except Exception:'): 3,
 
     ('domains/runtime/agents/sandbox/wrappers/bridge.py', 'except (OSError, BlockingIOError):'): 1,
-    ('domains/runtime/agents/sandbox/wrappers/bridge.py', 'except:'): 1,
+    ('domains/runtime/agents/sandbox/wrappers/bridge.py', 'except OSError:'): 1,
 
     ('domains/runtime/engine/agent_tags.py', 'except Exception:'): 1,
 

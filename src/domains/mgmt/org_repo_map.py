@@ -56,8 +56,8 @@ _STOPWORDS = {
     "features", "feature", "endpoints", "endpoint", "external", "integrations",
     "integration", "skills", "agents", "data", "model", "configuration", "config",
     "last", "updated", "n/a", "暂无", "能力基线", "待补充职责说明", "降级",
-    "api", "http", "https", "json", "yaml", "yml",
-    "仓库上下文", "项目能力摘要", "架构概览摘要", "workflows", "workflow", "n/a",
+    "api", "json", "yaml", "yml",
+    "仓库上下文", "项目能力摘要", "架构概览摘要", "workflows", "workflow",
 }
 
 _QUERY_NOISE = {

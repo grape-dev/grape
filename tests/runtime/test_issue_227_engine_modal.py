@@ -104,6 +104,9 @@ def teardown_module():
 
 @pytest.fixture(autouse=True)
 def _clean_engines():
+    from src.domains.insight.routes import dashboard as _dashboard_module
+    with _dashboard_module._META_CACHE_LOCK:
+        _dashboard_module._META_CACHE.clear()
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE name LIKE 'test_%' OR name LIKE 'udb_%' OR name LIKE 'ag_%' OR name LIKE 'a2a-%' OR name LIKE 'rl-%' OR name LIKE 'chat_%' OR name LIKE 'redis-%' OR name LIKE 'lr-%' OR name LIKE 'wt_%' OR credential_id IN (SELECT id FROM runtime_credentials WHERE name LIKE 'test_%' OR name LIKE 'udb_%' OR name LIKE 'ag_%' OR name LIKE 'a2a-%' OR name LIKE 'rl-%' OR name LIKE 'chat_%' OR name LIKE 'redis-%' OR name LIKE 'lr-%' OR name LIKE 'wt_%') OR id IN (900001, 900002, 999)")
@@ -178,6 +181,34 @@ class TestAgentEnginesDedup:
         ids = [e["id"] for e in coding_engines]
         assert len(ids) == len(set(ids)), f"duplicate runtime_ids found: {ids}"
         assert eng in ids
+
+
+class TestLocalEngineDisplayNameFallback:
+    def test_local_engine_uses_host_name_when_no_device_name(self):
+        rid = None
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO agent_runtimes (name, display_name, credential_id, status, healthy, installed, "
+                "last_seen_at, scope, host_name) VALUES (?,?,0,'online',1,1,?, 'local', ?)",
+                ("opencode", "opencode", _now_iso(), "host7967"))
+            rid = c.lastrowid
+            c.execute(
+                "INSERT OR IGNORE INTO engine_capabilities (runtime_id, tag, enabled) VALUES (?, 'coding', 1)",
+                (rid,))
+            db.commit()
+        try:
+            r = client.get("/api/dashboard/org/test227", headers=_headers)
+            assert r.status_code == 200
+            engines = [e for e in r.json()["agent_engines"]["coding"] if e["id"] == rid]
+            assert engines and engines[0]["name"].endswith("-host7967"), engines
+        finally:
+            if rid is not None:
+                with db_lock:
+                    c = db.cursor()
+                    c.execute("DELETE FROM engine_capabilities WHERE runtime_id=?", (rid,))
+                    c.execute("DELETE FROM agent_runtimes WHERE id=?", (rid,))
+                    db.commit()
 
 
 class TestSearchHayFields:

@@ -29,6 +29,39 @@
     "earlier": "Earlier",
     "delete": "Delete conversation"
   },
+  "result": {
+    "details": "Task details",
+    "actions": "Actions",
+    "artifacts": "Artifacts",
+    "next_step": "Next step",
+    "conclusion": "Conclusion",
+    "issue_summary": "Summary",
+    "verdict": "Verdict",
+    "test_evidence": "Test evidence",
+    "list_separator": "; ",
+    "action": {
+      "a2a_issue": "Hand off to Issue",
+      "reply_comment": "Reply to comment",
+      "a2a_clarify": "Request clarification",
+      "done": "Done",
+      "a2a_qa": "Hand off to QA review",
+      "a2a_review": "Hand off to re-review",
+      "a2a_coding": "Hand off to Coding",
+      "a2a_handoff": "Hand off to another Agent"
+    },
+    "verdict_value": {
+      "pass": "Passed",
+      "fail": "Failed",
+      "skipped": "Skipped"
+    },
+    "evidence": {
+      "commit": "Commit",
+      "log": "Execution log",
+      "total": "Test methods",
+      "added": "Added methods",
+      "categories": "Categories"
+    }
+  },
   "scope_short": {
     "global": "Global",
     "repo": "Project",

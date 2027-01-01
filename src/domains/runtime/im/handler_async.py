@@ -13,7 +13,9 @@ from src.domains.runtime.im.channel.card import Card
 from src.domains.runtime.im.reply_limits import MAX_REPLY_CHARS
 from src.domains.runtime.im.engine.replier import bind_failure_text, binding_hint_text
 
-from src.kernel.session_manager import get_or_create_session, update_session, update_conversation
+from src.kernel.session_manager import (
+    get_or_create_session, update_session, update_conversation, conversation_issue_id,
+)
 
 from src.kernel.prompt_builder import build_chat_prompt, resolve_task_server_env
 
@@ -1616,7 +1618,7 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
         try:
             if msg_id:
                 await egress.reply_text(ctx, msg_id, "❌ 处理消息时出错，请稍后重试")
-        except:
+        except Exception:
             pass
 
 def _resolve_oc_sid(conv: dict | None, repo_oc_sid: str) -> str:
@@ -1731,10 +1733,22 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
         except Exception:
             chat_runtime_id = 0
 
-        from src.domains.runtime.engine.engine_select import resolve_local_engine, engine_name
+        from src.domains.runtime.engine.engine_select import (
+            resolve_local_engine, engine_name, single_engine_pool_fields)
         from src.domains.runtime.engine.descriptor import get_registry
         _rid = chat_runtime_id or (resolve_local_engine(_uid or 0, agent_type="chat") or 0)
         _engine_name = engine_name(_rid) if _rid else ""
+        _priv_chat_reason = ""
+        _chat_issue_id = conversation_issue_id(conv)
+        if repo_key:
+            from src.domains.runtime.engine.repo_dispatch_policy import (
+                private_repo_chat_dispatch_reason,
+            )
+            _priv_chat_reason = private_repo_chat_dispatch_reason(
+                repo_key, agent_type="chat", user_id=int(user_id or 0),
+                engine_id=int(_rid or 0),
+                kind=runtime_execution_kind(_rid) if _rid else "",
+                issue_id=_chat_issue_id)
         _conv_sid = (conv or {}).get("runtime_session_id", "").strip()
         has_valid_session = bool(_conv_sid) and _engine_name in get_registry().im_session_valid_names()
 
@@ -1804,7 +1818,24 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                             log.info(f"[Chat:{ctx.name}] engine fallback (scan): {_orig_rid}->{_rid} (remote {backend})")
                         else:
                             log.warning(f"[Chat:{ctx.name}] engine fallback failed: no online remote engine for backend={backend}")
-            if kind != EXEC_MODE_DIRECT:
+                    if repo_key and _rid:
+                        from src.domains.runtime.engine.repo_dispatch_policy import (
+                            private_repo_chat_dispatch_reason,
+                        )
+                        _priv_chat_reason = private_repo_chat_dispatch_reason(
+                            repo_key, agent_type="chat", user_id=int(user_id or 0),
+                            engine_id=int(_rid or 0),
+                            kind=runtime_execution_kind(_rid),
+                            issue_id=_chat_issue_id)
+            if _priv_chat_reason:
+                log.warning(f"[Chat:{ctx.name}] private repo {repo_key} rejects fallback "
+                            f"chat dispatch reason_code={_priv_chat_reason}")
+                final_text = (f"⚠️ 私有仓库 {repo_key} 禁止本机直跑/未授权派发，"
+                              f"仅允许 Loop 绑定的专属 workagent 执行"
+                              f"（reason_code={_priv_chat_reason}）")
+                exit_code = -1
+                backend = _engine_name
+            elif kind != EXEC_MODE_DIRECT:
                 import json as _json
                 from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
                 runtime_id = _rid
@@ -1817,7 +1848,7 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                     tid = enqueue_task(
                         agent_session_id=sess,
                         runtime_id=runtime_id,
-                        event_seq=None, issue_id="",
+                        event_seq=None, issue_id=_chat_issue_id,
                         repo_key=repo_key, agent_type="chat", skill="chat",
                         prompt=prompt, cwd=wsd,
                         runtime_session_id=oc_sid,
@@ -1829,6 +1860,7 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                                    "IM_CHAT_ID": chat_id,
                                    **resolve_task_server_env(runtime_id)},
                         pool_agent_type="chat",
+                        **single_engine_pool_fields(runtime_id),
                     )
                     log.info(f"[Chat:{ctx.name}] enqueued task={tid} mode={kind}")
                     task = await wait_task_terminal(tid)
@@ -1995,7 +2027,7 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
         try:
             if msg_id:
                 await egress.reply_text(ctx, msg_id, "❌ 处理消息时出错，请稍后重试")
-        except:
+        except Exception:
             pass
 
 from src.domains.runtime.vcs.api_client import _native_issue_number as _nin_iss

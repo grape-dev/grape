@@ -73,6 +73,15 @@ def setup_db(monkeypatch):
     monkeypatch.setattr(_es, "db_lock", _lock, raising=False)
     monkeypatch.setattr(svc, "db", test_db, raising=False)
     monkeypatch.setattr(svc, "db_lock", _lock, raising=False)
+    # These tests exercise local/remote fallback semantics on a synthetic
+    # fixture repo; treat it as public so the private-repo fail-closed guard
+    # (which deliberately probes VCS privacy) does not intercept the fixture.
+    from src.domains.runtime.engine import repo_dispatch_policy as _rdp
+    _real_repo_is_private = _rdp.repo_is_private
+    monkeypatch.setattr(
+        _rdp, "repo_is_private",
+        lambda rk: False if str(rk) in ("gitcode:test/i5294r", "test/i5294r")
+        else _real_repo_is_private(rk))
     yield test_db
     test_db.close()
 

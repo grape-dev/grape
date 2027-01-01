@@ -3628,7 +3628,21 @@ def set_meta_value(key: str, value: str) -> None:
 
 
 _CONV_COLS_SQL = ", ".join(_CONV_COLS)
-_MSG_COLS = "id, conversation_id, role, content, created_at, task_id, generate_status, deleted, plugins"
+CHAT_MESSAGE_COLUMNS = (
+    "id", "conversation_id", "role", "content", "created_at",
+    "task_id", "generate_status", "deleted", "plugins", "structured_result",
+)
+_MSG_COLS = ", ".join(CHAT_MESSAGE_COLUMNS)
+_MSG_BASE_INSERT_COLUMNS = ("conversation_id", "role", "content", "plugins", "structured_result")
+_MSG_TASK_INSERT_COLUMNS = (
+    "conversation_id", "role", "content", "task_id", "generate_status",
+    "plugins", "structured_result")
+
+
+def _insert_sql(table: str, columns: tuple) -> str:
+    cols = ", ".join(columns)
+    marks = ",".join("?" * len(columns))
+    return f"INSERT INTO {table} ({cols}) VALUES ({marks})"
 
 _A2A_FAILED_DISPATCH_LIKE_PRED = (
     "result LIKE '%[dispatch_failed]%' OR result LIKE '%[a2a_dispatch_failed]%' "
@@ -3752,11 +3766,8 @@ _ANY_QUERIES: dict[str, str] = {
         "conv_type=CASE WHEN conv_type='task' THEN 'deleted' ELSE conv_type END, "
         "updated_at=datetime('now') "
         "WHERE id=? AND deleted_at IS NULL"),
-    'message_insert_with_task': (
-        "INSERT INTO chat_messages (conversation_id, role, content, task_id, generate_status, plugins) "
-        "VALUES (?,?,?,?,?,?)"),
-    'message_insert': (
-        "INSERT INTO chat_messages (conversation_id, role, content, plugins) VALUES (?,?,?,?)"),
+    'message_insert_with_task': _insert_sql("chat_messages", _MSG_TASK_INSERT_COLUMNS),
+    'message_insert': _insert_sql("chat_messages", _MSG_BASE_INSERT_COLUMNS),
     'message_by_id': f"SELECT {_MSG_COLS} FROM chat_messages WHERE id=?",
     'message_recall': 'UPDATE chat_messages SET deleted=1 WHERE id=? AND deleted=0',
     'runtime_credential_type_by_id': "SELECT cred_type FROM runtime_credentials WHERE id=?",
@@ -3825,7 +3836,10 @@ _ANY_QUERIES: dict[str, str] = {
         "FROM skill WHERE is_active=1 AND agent_type='chat' ORDER BY scope, skill_name"),
     'chat_skill_scope_by_id': 'SELECT scope FROM skill WHERE id=? AND is_active=1',
     'messages_by_task': (
-        "SELECT id, role, generate_status, content, conversation_id, created_at "
+        # 列序固定（tests/arch/test_chat_domain_reads.py 守）：前 5 列
+        # 0=id 1=role 2=generate_status 3=content 4=conversation_id 不变，
+        # 5=created_at 6=structured_result 仅追加。
+        "SELECT id, role, generate_status, content, conversation_id, created_at, structured_result "
         "FROM chat_messages WHERE task_id=? ORDER BY id"),
     'message_recall_by_task': (
         "UPDATE chat_messages SET deleted=1 WHERE task_id=? "
@@ -4560,12 +4574,6 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, vcs_legacy_auth_failures_401,"
         " vcs_legacy_auth_failures_403, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
-    "runtime_node_policy_metrics_rows": (
-        "SELECT m.credential_id, rc.device_name, rc.name, m.metric_key,"
-        " m.metric_value, rc.last_seen_at"
-        " FROM grape_t_node_metrics m"
-        " JOIN runtime_credentials rc ON rc.id = m.credential_id"
-        " WHERE rc.status != 'revoked' AND m.metric_key LIKE 'policy_%'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),
@@ -6611,15 +6619,23 @@ def update_conversation_fields(conv_id: str, fields: dict) -> int:
 
 
 def append_chat_message(conversation_id: str, role: str, content: str, task_id: str = "",
-                        generate_status=None, plugins=None) -> int:
+                        generate_status=None, plugins=None, structured_result=None) -> int:
+    """追加一条会话消息，返回自增主键（task_id 为空走三列插入，与原实现分支一致）。"""
     _plugins_json = json.dumps(list(plugins or []), ensure_ascii=False)
+    if structured_result is None:
+        _structured_json = ""
+    elif isinstance(structured_result, str):
+        _structured_json = structured_result
+    else:
+        _structured_json = json.dumps(structured_result, ensure_ascii=False)
     with _any_cursor(write=True) as c:
         if task_id:
             cur = c.execute(_any_sql("message_insert_with_task"),
-                            (conversation_id, role, content, task_id, generate_status, _plugins_json))
+                            (conversation_id, role, content, task_id, generate_status,
+                             _plugins_json, _structured_json))
         else:
             cur = c.execute(_any_sql("message_insert"),
-                            (conversation_id, role, content, _plugins_json))
+                            (conversation_id, role, content, _plugins_json, _structured_json))
         return int(getattr(cur, "lastrowid", 0) or 0)
 
 

@@ -9,6 +9,8 @@ from src.domains.runtime.engine import engine_select as es
 @pytest.fixture(autouse=True)
 def _clean_tables(monkeypatch):
     monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
+    from src.domains.runtime.engine import repo_dispatch_policy as _policy
+    _policy.clear_privacy_cache()
     _repo_like = ("%5938%",)
     with db_lock:
         c = db.cursor()
@@ -21,6 +23,7 @@ def _clean_tables(monkeypatch):
                 pass
         db.commit()
     yield
+    _policy.clear_privacy_cache()
     with db_lock:
         c = db.cursor()
         for t in ("agent_tasks", "events", "devops_agent_session", "agent_runtimes",
@@ -34,6 +37,8 @@ def _clean_tables(monkeypatch):
 
 
 _REPO = "owner/5938-repo"
+
+
 
 
 def _now():
@@ -83,7 +88,7 @@ def _mk_scene(scene_id, agent_type, *, ids=None, uids=None, repo_key=_REPO):
 
 
 class TestUidBindingDispatch:
-    def test_explain_uid_binding_not_empty(self):
+    def test_explain_uid_binding_not_empty(self, public_repo_privacy):
         uid = "uid-5938-online"
         rid = _mk_engine("opencode-5938a", credential_id=_mk_cred("c-5938a"), uid=uid)
         _mk_scene("s5938-explain", "vod", ids=[], uids=[uid])
@@ -94,13 +99,13 @@ class TestUidBindingDispatch:
         assert out["selected"] == rid
         assert any(c["runtime_id"] == rid for c in out["candidates"])
 
-    def test_pick_engine_uid_binding(self):
+    def test_pick_engine_uid_binding(self, public_repo_privacy):
         uid = "uid-5938-pick"
         rid = _mk_engine("opencode-5938b", credential_id=_mk_cred("c-5938b"), uid=uid)
         _mk_scene("s5938-pick", "vod", ids=[], uids=[uid])
         assert es.pick_engine(_REPO, "vod", scene_id="s5938-pick", user_id=1) == rid
 
-    def test_pool_uid_binding(self):
+    def test_pool_uid_binding(self, public_repo_privacy):
         import json
         uid = "uid-5938-pool"
         rid = _mk_engine("opencode-5938c", credential_id=_mk_cred("c-5938c"), uid=uid)
@@ -110,14 +115,14 @@ class TestUidBindingDispatch:
 
 
 class TestStagedFailureReason:
-    def test_deregistered_uid(self):
+    def test_deregistered_uid(self, public_repo_privacy):
         _mk_scene("s5938-dereg", "vod", ids=[], uids=["uid-5938-missing"])
         diag = es.scene_binding_stage("s5938-dereg", "vod", repo_key=_REPO, user_id=1)
         assert diag["stage"] == "deregistered"
         reason = es.scene_dispatch_failure_reason("s5938-dereg", "vod", repo_key=_REPO, user_id=1)
         assert "已注销或不存在" in reason and "stage=deregistered" in reason
 
-    def test_tag_filtered_uid(self):
+    def test_tag_filtered_uid(self, public_repo_privacy):
         uid = "uid-5938-tag"
         _mk_engine("opencode-5938d", credential_id=_mk_cred("c-5938d"), uid=uid, role_tag="coding")
         _mk_scene("s5938-tag", "vod", ids=[], uids=[uid])
@@ -126,14 +131,14 @@ class TestStagedFailureReason:
         reason = es.scene_dispatch_failure_reason("s5938-tag", "vod", repo_key=_REPO, user_id=1)
         assert "stage=tag_filtered" in reason and "能力标签" in reason
 
-    def test_offline_uid_all_offline(self):
+    def test_offline_uid_all_offline(self, public_repo_privacy):
         uid = "uid-5938-off"
         _mk_engine("opencode-5938e", credential_id=_mk_cred("c-5938e"), uid=uid, status="offline")
         _mk_scene("s5938-off", "vod", ids=[], uids=[uid])
         reason = es.scene_dispatch_failure_reason("s5938-off", "vod", repo_key=_REPO, user_id=1)
         assert "全部离线" in reason and "stage=all_offline" in reason
 
-    def test_heartbeat_uid(self):
+    def test_heartbeat_uid(self, public_repo_privacy):
         uid = "uid-5938-hb"
         old = (datetime.datetime.now(datetime.timezone.utc)
                - datetime.timedelta(seconds=1000)).isoformat()
@@ -155,7 +160,7 @@ class TestStagedFailureReason:
 
 
 class TestUserSceneScope:
-    def test_personal_scene_binding_resolved(self):
+    def test_personal_scene_binding_resolved(self, public_repo_privacy):
         import json
         uid = "uid-5938-user"
         rid = _mk_engine("opencode-5938u", credential_id=_mk_cred("c-5938u"), uid=uid)
@@ -174,7 +179,7 @@ class TestUserSceneScope:
 
 
 class TestRepoKeyScope:
-    def test_binding_prefixed_repo_key(self):
+    def test_binding_prefixed_repo_key(self, public_repo_privacy):
         uid = "uid-5938-prefix"
         rid = _mk_engine("opencode-5938g", credential_id=_mk_cred("c-5938g"), uid=uid)
         _mk_scene("s5938-prefix", "vod", ids=[], uids=[uid])
@@ -201,7 +206,7 @@ class TestPersonalSceneFailureStage:
                       (scene_id, scene_id, json.dumps([node]), "user", 1))
             db.commit()
 
-    def test_personal_scene_offline_reaches_staged_reason(self):
+    def test_personal_scene_offline_reaches_staged_reason(self, public_repo_privacy):
         from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
         uid = "uid-5938-user-off"
         _mk_engine("opencode-5938uj", credential_id=_mk_cred("c-5938uj"),
@@ -219,11 +224,11 @@ class TestPersonalSceneFailureStage:
 
 
 class TestStageDiagnosisFourStates:
-    def test_no_scene(self):
+    def test_no_scene(self, public_repo_privacy):
         diag = es.scene_binding_stage("s5938-absent", "vod", repo_key=_REPO, user_id=1)
         assert diag["stage"] == "no_scene"
 
-    def test_no_node(self):
+    def test_no_node(self, public_repo_privacy):
         _mk_scene("s5938-nonode", "coding", ids=[], uids=[])
         diag = es.scene_binding_stage("s5938-nonode", "vod", repo_key=_REPO, user_id=1)
         assert diag["stage"] == "no_node"
@@ -231,7 +236,7 @@ class TestStageDiagnosisFourStates:
                                                   repo_key=_REPO, user_id=1)
         assert "stage=no_node" in reason
 
-    def test_unbound(self):
+    def test_unbound(self, public_repo_privacy):
         _mk_scene("s5938-unbound", "vod", ids=[], uids=[])
         diag = es.scene_binding_stage("s5938-unbound", "vod", repo_key=_REPO, user_id=1)
         assert diag["stage"] == "unbound"
@@ -239,7 +244,7 @@ class TestStageDiagnosisFourStates:
                                                   repo_key=_REPO, user_id=1)
         assert "stage=unbound" in reason
 
-    def test_query_failed(self, monkeypatch):
+    def test_query_failed(self, monkeypatch, public_repo_privacy):
         _mk_scene("s5938-queryfail", "vod", ids=[], uids=[])
 
         def _boom(*_a, **_kw):

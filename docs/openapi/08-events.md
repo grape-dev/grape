@@ -3,8 +3,8 @@
 > This doc contains no real IP, domain, password, account or token.
 
 > 对外公开，认证：`get_current_user_or_api_key`。worker agent 结果获取核心。
-> scope（x-token-scope）：`GET /api/events/detail/{seq}` = **dual**；操作类
-> （terminate/redispatch/thread/chat/knowledge/stream） = **user_only**（`grape_` API Key / JWT；`tk_` → 403）。
+> scope（x-token-scope）：`GET /api/events/detail/{seq}` = **dual**；`POST /api/events/{seq}/redispatch` = **dual**（`tk_` 仅可重派自身会话相关事件）；其余操作类
+> （terminate/thread/chat/knowledge/stream） = **user_only**（`grape_` API Key / JWT；`tk_` → 403）。
 > **CLI 说明**：grape CLI 命令与 API 的 **`operation_id` 精确关联**——`operation_id` 按
 > `{根组}_{动词}` 拆分：`_` 前为 CLI 根命令组（`events`/`issues`/`tasks`/`scenes`...），`_` 后为组内子命令。
 > 例：`events_list`→`grape events list`、`events_detail`→`grape events detail`、`events_chat_task_status`→`grape events chat task status`。
@@ -111,7 +111,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 ## POST /api/events/{seq}/redispatch — 重派事件（operation_id=events_redispatch）
 
 > 适用终态：failed / cancelled（Issue #566：用户取消与失败同权支持重新派发）；卡死 running>10min 同样适用。
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token）；`tk_` 仅可重派自身会话相关事件（同仓且属于本会话任务或由其派生），不能清除自循环标记。
 
 | Path | `{seq}` int |
 | 出参 | `{"status": "redispatched", "event_seq": n, ...}` |

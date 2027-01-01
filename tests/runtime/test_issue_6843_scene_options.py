@@ -85,7 +85,9 @@ def test_scene_options_endpoint_returns_full_set(monkeypatch):
     import src.domains.runtime.routes.issues as ri
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO_KEY, ALIAS_KEY])
-    out = ri.list_repo_scene_options("org", "issue6843full", q="", user={"id": 1, "org_id": 0})
+    out = ri.list_repo_scene_options("org", "issue6843full", q="",
+                                     user={"id": 1, "org_id": 0, "auth_type": "takeover",
+                                           "repo_key": REPO_KEY})
     assert out["total"] == 23
     assert len(out["scene_options"]) == 23
     assert {o["id"] for o in out["scene_options"]} >= {"opt-00", "opt-22"}

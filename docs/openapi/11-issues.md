@@ -153,8 +153,7 @@ Issue 对象字段：
 }
 ```
 
-> `issue_id`（= `task_id` 兼容别名）为**需求卡片 id（issue.id）**，非执行实例 id。返回：200 成功；400 仓库/标题/描述缺失；400 编码完整性校验失败（见下）；409 同标题 Issue 已存在；502 建 GitCode Issue 失败。
-
+> `issue_id`（= `task_id` 兼容别名）为**需求卡片 id（issue.id）**，非执行实例 id。返回：200 成功；400 仓库/标题/描述缺失或编码完整性校验失败（见下）；409 同标题 Issue 已存在；422 建单后 priority/issue_type/正文回读未落地（附已建 Issue 号；回读通道不可用仅告警并保留成功结果）；502 建 GitCode Issue 失败。
 > **编码完整性校验（Issue #7537）**：`title`/`description` 中去空白后长度 ≥8、`?` 占比 ≥0.5、最长连续 `?` ≥4 且不含 CJK 字符（`[\u4e00-\u9fff]`）时，视为非 ASCII 内容被静默替换为 `?` 的疑似编码丢失 payload，入口返回 **400** `{"detail":{"code":"issue_text_encoding_lost","message":"...","hint":"..."}}`（含 `reason` 同码与修复提示），**不建单、不写事件、不触发流水线**。请将请求体写入 UTF-8 文件后用 `grape issues create --json-file <path>` 提交，或在 Windows 控制台先切换 UTF-8 输出编码（`chcp 65001` / `PYTHONIOENCODING=utf-8`）再重试；正常中文、英文偶发 `?` 与 URL query 不受影响。
 
 ---
@@ -195,6 +194,8 @@ Issue 对象字段：
 > 本地 seq 混淆）；live 与 archive 并存时默认跨域合并（`pipeline.seq_source=merged`），不再
 > archive 短路。可用 query `seq_domain=auto|live|archive|merged` 显式选择读数域；读数域未包含
 > 最新 live 事件时 `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`。
+
+> **轻量视图（Issue #7840）**：可选 query `summary=true`（默认 false）投影 events 与 pipeline segments——events 保留 `seq`/`event_type`/`status`/`conclusion`/`failure_info.error_code`，省略与结论重复的 `result` 正文；segments 仅保留摘要与 `task_ref`/`result_ref` 等引用，并裁剪 progress 长串。可选 `fields` 为逗号分隔的 `events.<field>`/`segments.<field>` 白名单（如 `fields=events.seq,events.status,segments.output.conclusion`），非法字段返回 400 `INVALID_FIELDS`。不传新参数时响应与原有行为完全一致。
 
 > **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
 > `owner/repo + number` 调 VCS API 核实 Issue 存在性：存在 → 自动补建内部需求卡行并正常返回
@@ -322,6 +323,8 @@ Issue 对象字段：
 > 可用 query `seq_domain=auto|live|archive|merged` 显式选择。读数域未包含最新 live 事件时
 > `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`（与 #4902 completion
 > `mismatch` 分字段，语义不混用）。
+
+> **轻量视图（Issue #7840）**：可选 query `summary=true`（默认 false）将 segments 投影为摘要与 `task_ref`/`result_ref` 等引用，省略大段正文并裁剪 progress 长串；可选 `fields` 为 `events.<field>`/`segments.<field>` 逗号分隔白名单，非法字段返回 400 `INVALID_FIELDS`。
 
 `segments[].output`：
 
@@ -494,6 +497,8 @@ Issue 对象字段：
 
 > 节点状态由 `compute_node_statuses` 统一计算（与流水线菜单页一致）；`node_status`：0=pending 1=running 2=completed 3=failed 4=cancelled 5=skipped。
 > Issue #539：`review_status` 为需求级业务状态（`pending_review`=待人工确认，节点全 ✓ 仅表示事件执行结束）；`sre_result` = `{task_ref, result_ref}`（SRE 最新任务的引用与脱敏结论摘要，`result_ref.status` 枚举 available/pending/unavailable），供详情页区分「阶段执行完成」与「待人工确认」。
+
+> **轻量视图（Issue #7840）**：可选 query `summary=true`（默认 false）投影 events、nodes 的 `latest_event` 并裁剪 progress 长串（events 保留 `seq`/`event_type`/`status`/`conclusion`/`failure_info.error_code`）；可选 `fields` 为 `events.<field>`/`segments.<field>` 逗号分隔白名单，非法字段返回 400 `INVALID_FIELDS`。
 
 ### GET /api/issues/{issue_id}/clarifications — 澄清历史
 
@@ -930,8 +935,7 @@ Issue 对象字段：
 }
 ```
 
-> `issue_id`（= `task_id` 兼容别名）为**需求卡片 id（issue.id）**，非执行实例 id。返回：200 成功；400 仓库/标题/描述缺失；400 编码完整性校验失败（见下）；409 同标题 Issue 已存在；502 建 GitCode Issue 失败。
-
+> `issue_id`（= `task_id` 兼容别名）为**需求卡片 id（issue.id）**，非执行实例 id。返回：200 成功；400 仓库/标题/描述缺失或编码完整性校验失败（见下）；409 同标题 Issue 已存在；422 建单后 priority/issue_type/正文回读未落地（附已建 Issue 号；回读通道不可用仅告警并保留成功结果）；502 建 GitCode Issue 失败。
 > **编码完整性校验（Issue #7537）**：`title`/`description` 中去空白后长度 ≥8、`?` 占比 ≥0.5、最长连续 `?` ≥4 且不含 CJK 字符（`[\u4e00-\u9fff]`）时，视为非 ASCII 内容被静默替换为 `?` 的疑似编码丢失 payload，入口返回 **400** `{"detail":{"code":"issue_text_encoding_lost","message":"...","hint":"..."}}`（含 `reason` 同码与修复提示），**不建单、不写事件、不触发流水线**。请将请求体写入 UTF-8 文件后用 `grape issues create --json-file <path>` 提交，或在 Windows 控制台先切换 UTF-8 输出编码（`chcp 65001` / `PYTHONIOENCODING=utf-8`）再重试；正常中文、英文偶发 `?` 与 URL query 不受影响。
 
 ---
@@ -971,6 +975,8 @@ Issue 对象字段：
 > 本地 seq 混淆）；live 与 archive 并存时默认跨域合并（`pipeline.seq_source=merged`），不再
 > archive 短路。可用 query `seq_domain=auto|live|archive|merged` 显式选择读数域；读数域未包含
 > 最新 live 事件时 `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`。
+
+> **轻量视图（Issue #7840）**：可选 query `summary=true`（默认 false）投影 events 与 pipeline segments——events 保留 `seq`/`event_type`/`status`/`conclusion`/`failure_info.error_code`，省略与结论重复的 `result` 正文；segments 仅保留摘要与 `task_ref`/`result_ref` 等引用，并裁剪 progress 长串。可选 `fields` 为逗号分隔的 `events.<field>`/`segments.<field>` 白名单（如 `fields=events.seq,events.status,segments.output.conclusion`），非法字段返回 400 `INVALID_FIELDS`。不传新参数时响应与原有行为完全一致。
 
 > **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
 > `owner/repo + number` 调 VCS API 核实 Issue 存在性：存在 → 自动补建内部需求卡行并正常返回
@@ -1092,6 +1098,8 @@ Issue 对象字段：
 > 可用 query `seq_domain=auto|live|archive|merged` 显式选择。读数域未包含最新 live 事件时
 > `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`（与 #4902 completion
 > `mismatch` 分字段，语义不混用）。
+
+> **轻量视图（Issue #7840）**：可选 query `summary=true`（默认 false）将 segments 投影为摘要与 `task_ref`/`result_ref` 等引用，省略大段正文并裁剪 progress 长串；可选 `fields` 为 `events.<field>`/`segments.<field>` 逗号分隔白名单，非法字段返回 400 `INVALID_FIELDS`。
 
 `segments[].output`：
 
@@ -1299,6 +1307,8 @@ Issue 对象字段：
 
 > 节点状态由 `compute_node_statuses` 统一计算（与流水线菜单页一致）；`node_status`：0=pending 1=running 2=completed 3=failed 4=cancelled 5=skipped。
 > Issue #539：`review_status` 为需求级业务状态（`pending_review`=待人工确认，节点全 ✓ 仅表示事件执行结束）；`sre_result` = `{task_ref, result_ref}`（SRE 最新任务的引用与脱敏结论摘要，`result_ref.status` 枚举 available/pending/unavailable），供详情页区分「阶段执行完成」与「待人工确认」。
+
+> **轻量视图（Issue #7840）**：可选 query `summary=true`（默认 false）投影 events、nodes 的 `latest_event` 并裁剪 progress 长串（events 保留 `seq`/`event_type`/`status`/`conclusion`/`failure_info.error_code`）；可选 `fields` 为 `events.<field>`/`segments.<field>` 逗号分隔白名单，非法字段返回 400 `INVALID_FIELDS`。
 
 ### GET /api/issues/{issue_id}/clarifications — 澄清历史
 
@@ -1613,3 +1623,30 @@ PR 状态不可核实时不默认下派补验/排查；仅当 PR 仍开放且失
 该事件已有自动关联的介入单时保留原单号、不覆盖追溯。当该 PR 无其他未处置失败时，
 卡片以独立的「已处置」态移出「失败待处置」，计数同步；原任务仍为 failed，不补记 QA 通过。
 历史仍可查原失败记录。无仓库权限的用户返回 403；写入失败返回 500 且保留待办。
+
+---
+
+## GET /api/issues/{owner}/{repo}/loop-stats — 仓库场景 Loop 统计（只读聚合）
+
+> scope（x-token-scope）：**read**（JWT / `tk_` 会话 token / API Key，受仓库读权限与会话仓库作用域约束）。
+> operation_id：`issues_loop_stats`（Issue #7924）。
+
+一次只读聚合返回仓库内真实 Issue 按场景汇总的统计，替代 `per_page=0` 全量拉取：
+
+```json
+{
+  "scene-id-a": {"total": 120, "closed": 84, "rate": 70},
+  "scene-id-b": {"total": 8, "closed": 1, "rate": 13}
+}
+```
+
+| 项 | 值 |
+|----|-----|
+| Path | `{owner}` / `{repo}` |
+| 出参 | `{<scene_id>: {"total", "closed", "rate"}}`；`rate` 为四舍五入（half-up）的完成百分比整数 |
+| 统计口径 | 仅真实 Issue；排除 PR 订阅载体行、合成卡与已确认删除卡；无场景行回落到仓库默认场景；`closed` 指 `status=completed` |
+| 返回 | 200；401；403（无仓库读权限/跨会话仓库）；503 `LOOP_STATS_UNAVAILABLE`（聚合暂不可用，可重试） |
+
+示例：`curl -H "Authorization: Bearer $TOKEN" https://<host>/api/issues/{owner}/{repo}/loop-stats`
+
+HTTP 契约与 `GET /api/issues/{owner}/{repo}?per_page=100&page=1`、`status/statuses` 过滤共用同一仓库读守卫。

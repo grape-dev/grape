@@ -98,26 +98,26 @@ class TestThreadGate:
     def teardown_method(self):
         _clean()
 
-    def test_gate_open_when_pipeline_running(self):
+    def test_gate_open_when_pipeline_running(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         r = client.get(f"/api/events/{seq}/thread", headers=_headers)
         assert r.status_code == 200
         assert r.json()["gate"]["open"] is True
 
-    def test_gate_closed_when_done(self):
+    def test_gate_closed_when_done(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("done")
         r = client.get(f"/api/events/{seq}/thread", headers=_headers)
         assert r.json()["gate"]["open"] is False
 
-    def test_chat_rejected_when_done(self):
+    def test_chat_rejected_when_done(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("done")
         r = client.post(f"/api/events/{seq}/chat", json={"message": "hi"}, headers=_headers)
         assert r.status_code == 409
 
-    def test_thread_404(self):
+    def test_thread_404(self, public_repo_privacy):
         r = client.get("/api/events/999999/thread", headers=_headers)
         assert r.status_code == 404
 
@@ -131,7 +131,22 @@ class TestConversation:
         _clean()
         os.environ.pop("DEVOPS_EXECUTION_MODE", None)
 
-    def test_chat_writes_thread_and_reuses_issue_session(self):
+    def test_private_repo_direct_fails_closed(self, monkeypatch, public_repo_privacy):
+        from src.domains.runtime.engine import repo_dispatch_policy as _policy
+        _policy.clear_privacy_cache()
+        monkeypatch.setattr(_policy, "_probe_repo_privacy", lambda repo_key: True)
+        seq = _seed_event()
+        _seed_issue_state("coding")
+        with patch("src.domains.runtime.agents.executor.consume_stream_async",
+                   side_effect=_fake_stream) as _run:
+            r = client.post(f"/api/events/{seq}/chat", json={"message": "hi"},
+                            headers=_headers)
+        assert r.status_code == 200, r.text
+        reply = r.json()["reply"]
+        assert "私有仓库" in reply and "private_repo_" in reply
+        _run.assert_not_called()
+
+    def test_chat_writes_thread_and_reuses_issue_session(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         with patch("src.domains.runtime.agents.executor.consume_stream_async", side_effect=_fake_stream):
@@ -148,7 +163,7 @@ class TestConversation:
                 (_REPO_KEY, "vod", "#5")).fetchone()
         assert row and row[0] == "ses_conv_1"
 
-    def test_thread_get_returns_messages(self):
+    def test_thread_get_returns_messages(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         with patch("src.domains.runtime.agents.executor.consume_stream_async", side_effect=_fake_stream):
@@ -156,7 +171,7 @@ class TestConversation:
         r = client.get(f"/api/events/{seq}/thread", headers=_headers)
         assert len(r.json()["messages"]) == 2
 
-    def test_direct_uses_issue_agent_workdir(self):
+    def test_direct_uses_issue_agent_workdir(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         captured = {}
@@ -171,7 +186,7 @@ class TestConversation:
         from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
         assert captured["cwd"] == get_agent_workdir(_REPO_KEY, "vod", "#5")
 
-    def test_direct_stuck_resets_session_and_retries(self):
+    def test_direct_stuck_resets_session_and_retries(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         with db_lock:
@@ -208,7 +223,7 @@ class TestKnowledge:
     def teardown_method(self):
         _clean()
 
-    def test_knowledge_write_issue_scope(self):
+    def test_knowledge_write_issue_scope(self, public_repo_privacy):
         seq = _seed_event(issue_id="#5")
         r = client.post(f"/api/events/{seq}/knowledge", json={"scope": "issue", "content": "该 issue 验收标准 = 接口可跑通"}, headers=_bot_headers())
         assert r.status_code == 200, r.text
@@ -220,7 +235,7 @@ class TestKnowledge:
         from src.kernel.config import WORKSPACE_DIR
         assert _os.path.isfile(_os.path.join(WORKSPACE_DIR, row[3]))
 
-    def test_knowledge_scope_file_locations(self):
+    def test_knowledge_scope_file_locations(self, public_repo_privacy):
         seq = _seed_event(issue_id="#5")
         from src.domains.mgmt.knowledge import knowledge_path
         for scope, agent in (("project", ""), ("issue", ""), ("issue_agent", "vod")):
@@ -230,12 +245,12 @@ class TestKnowledge:
             import os as _os
             assert _os.path.isfile(fp), fp
 
-    def test_knowledge_requires_bot_token(self):
+    def test_knowledge_requires_bot_token(self, public_repo_privacy):
         seq = _seed_event()
         r = client.post(f"/api/events/{seq}/knowledge", json={"scope": "issue", "content": "x"}, headers=_headers)
         assert r.status_code == 403
 
-    def test_knowledge_injected_into_prompt(self):
+    def test_knowledge_injected_into_prompt(self, public_repo_privacy):
         seq = _seed_event(issue_id="#5")
         client.post(f"/api/events/{seq}/knowledge", json={"scope": "project", "content": "此仓库 PR 走内部评审"}, headers=_bot_headers())
         from src.kernel.prompt_builder import build_conversation_prompt
@@ -252,7 +267,7 @@ class TestFlowReset:
     def teardown_method(self):
         _clean()
 
-    def test_flow_reset_cancels_and_rewinds(self):
+    def test_flow_reset_cancels_and_rewinds(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         tid = service.enqueue_task(agent_session_id="sess-1", runtime_id=1, prompt="p",
@@ -266,13 +281,13 @@ class TestFlowReset:
         task = service.get_task(tid)
         assert task and task["status"] == "cancelled"
 
-    def test_flow_reset_requires_bot_token(self):
+    def test_flow_reset_requires_bot_token(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         r = client.post(f"/api/events/{seq}/flow/reset", json={"to_stage": "vod"}, headers=_headers)
         assert r.status_code == 403
 
-    def test_flow_reset_rejects_forward(self):
+    def test_flow_reset_rejects_forward(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         r = client.post(f"/api/events/{seq}/flow/reset", json={"to_stage": "coding"}, headers=_bot_headers())
@@ -287,7 +302,7 @@ class TestOutcomeRecords:
     def teardown_method(self):
         _clean()
 
-    def test_knowledge_and_flow_write_system_messages(self):
+    def test_knowledge_and_flow_write_system_messages(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         client.post(f"/api/events/{seq}/knowledge", json={"scope": "issue", "content": "验收标准 = 接口可跑通"}, headers=_bot_headers())
@@ -309,7 +324,7 @@ class TestSseStream:
         _clean()
         os.environ.pop("DEVOPS_EXECUTION_MODE", None)
 
-    def test_stream_returns_sse_events(self):
+    def test_stream_returns_sse_events(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("coding")
         with patch("src.domains.runtime.agents.executor.consume_stream_async", side_effect=_fake_stream):
@@ -328,7 +343,7 @@ class TestSseStream:
         t = client.get(f"/api/events/{seq}/thread", headers=_headers).json()
         assert len(t["messages"]) == 2
 
-    def test_stream_rejected_when_done(self):
+    def test_stream_rejected_when_done(self, public_repo_privacy):
         seq = _seed_event()
         _seed_issue_state("done")
         r = client.post(f"/api/events/{seq}/chat/stream", json={"message": "hi"}, headers=_headers)
@@ -343,7 +358,7 @@ class TestKnowledgeFilesDelivery:
     def teardown_method(self):
         _clean()
 
-    def test_enqueue_packs_knowledge_files(self):
+    def test_enqueue_packs_knowledge_files(self, public_repo_privacy):
         seq = _seed_event(issue_id="#5")
         client.post(f"/api/events/{seq}/knowledge", json={"scope": "issue", "content": "验收标准 = 接口可跑通"}, headers=_bot_headers())
         from src.domains.runtime.engine.service import enqueue_task
@@ -358,7 +373,7 @@ class TestKnowledgeFilesDelivery:
 
 class TestPromptSkillPlaceholder:
 
-    def test_conversation_prompt_uses_placeholder(self):
+    def test_conversation_prompt_uses_placeholder(self, public_repo_privacy):
         from src.kernel.prompt_builder import build_conversation_prompt
         evt = {"seq": 1, "repo_key": _REPO_KEY, "issue_id": "#5", "agent_type": "vod",
                "event_type": "issue_opened", "title": "t", "status": "completed", "result": "r"}
@@ -387,7 +402,7 @@ class TestConversationQueueMode:
     async def _fake_done(self, *a, **k):
         return {"result_text": "模拟回复", "usage_json": "{}", "status": "completed"}
 
-    def test_queue_task_packs_event_dialogue_skill(self):
+    def test_queue_task_packs_event_dialogue_skill(self, public_repo_privacy):
         os.environ["DEVOPS_EXECUTION_MODE"] = "queue_remote"
         seq = _seed_event()
         _seed_issue_state("coding")
@@ -404,7 +419,7 @@ class TestConversationQueueMode:
         sf = json.loads(row[0])
         assert "event-dialogue" in sf and "SKILL.md" in sf["event-dialogue"]
 
-    def test_queue_timeout_writes_failure_and_cancels(self):
+    def test_queue_timeout_writes_failure_and_cancels(self, public_repo_privacy):
         os.environ["DEVOPS_EXECUTION_MODE"] = "queue_remote"
         seq = _seed_event()
         _seed_issue_state("coding")
@@ -427,7 +442,7 @@ class TestConversationQueueMode:
 
 class TestRedispatchRuntimeZero:
 
-    def test_redispatch_resolves_runtime_and_new_cwd(self):
+    def test_redispatch_resolves_runtime_and_new_cwd(self, public_repo_privacy):
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM agent_tasks WHERE id LIKE 't_redispatch%'")
@@ -551,7 +566,7 @@ class TestRedispatchRuntimeZero:
 
 class TestRedispatchOnboarding:
 
-    def test_redispatch_onboarding_carries_repo(self):
+    def test_redispatch_onboarding_carries_repo(self, public_repo_privacy):
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM agent_tasks WHERE id LIKE 't_redisp_onb%'")
@@ -619,7 +634,7 @@ class TestLocalRetry:
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'lr-cred%'")
             db.commit()
 
-    def test_local_retry_uses_original_runtime_id(self):
+    def test_local_retry_uses_original_runtime_id(self, public_repo_privacy):
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM events WHERE repo_key=?", (_REPO_KEY,))

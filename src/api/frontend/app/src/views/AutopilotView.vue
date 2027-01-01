@@ -172,6 +172,11 @@
                 </svg>
                 <span class="br">{{ t.work_branch }}</span>
               </span>
+              <span
+                v-if="t.dispatchable === false && hasPayloadKinds(t.payload_kinds)"
+                class="apv-payload-tag"
+                >{{ payloadKindsLabels(t.payload_kinds) }}</span
+              >
             </div>
             <div class="apv-c-wb">
               <span v-if="t.work_branch" class="apv-wb-chip" :title="t.work_branch">
@@ -202,7 +207,7 @@
               <span
                 v-if="t.enabled && t.dispatchable === false"
                 class="apv-warn"
-                :title="dispatchReasonText(t.dispatch_state_reason, 'list')"
+                :title="dispatchReasonText(t.dispatch_state_reason, 'list') + payloadKindsTitleSuffix(t.payload_kinds)"
                 >⚠</span
               >
               <!-- Issue #3909：解绑记录查询失败 → 列表显式降级（不与「无解绑」同形） -->
@@ -344,6 +349,16 @@
           <button class="bt bt-p bt-s" @click="editTask(detail.id)">
             {{ tt('detail.not_dispatchable_fix') }}
           </button>
+        </div>
+        <div
+          v-if="detail.dispatchable === false && detailPayloadBlocked"
+          class="apv-payload-info"
+        >
+          <div v-for="(it, i) in detailPayloadItems" :key="i" class="apv-payload-item">
+            <b>{{ it.title }}</b>
+            <span>{{ it.fix }}</span>
+          </div>
+          <div class="apv-payload-recover">{{ tt('payload_guard.detail_recover_hint') }}</div>
         </div>
         <!-- 任务信息卡 -->
         <div class="cd apv-card">
@@ -617,6 +632,31 @@
                 :placeholder="tt('form.instruction_placeholder')"
                 class="apv-input area"
               ></textarea>
+              <div v-if="formPayloadError" class="apv-payload-err" role="alert">
+                <div class="apv-payload-err-hd">
+                  ⚠ {{ tt('payload_guard.form_blocked_title') }}
+                </div>
+                <div
+                  v-for="(it, i) in formPayloadError.items"
+                  :key="i"
+                  class="apv-payload-err-it"
+                >
+                  <div class="apv-payload-err-title">{{ it.title }}</div>
+                  <div class="apv-payload-err-fix">
+                    {{ tt('payload_guard.form_fix_label') }}: {{ it.fix }}
+                  </div>
+                  <div v-if="it.trigger && it.trigger.word" class="apv-payload-err-trig">
+                    {{ tt('payload_guard.form_trigger_label') }}:
+                    <code>{{ it.trigger.word }}</code>
+                    <span v-if="it.range" class="apv-payload-err-pos"
+                      >({{ tt('payload_guard.form_trigger_range', {
+                        start: it.range.start,
+                        end: it.range.end,
+                      }) }})</span
+                    >
+                  </div>
+                </div>
+              </div>
               <div class="apv-hint">{{ tt('form.instruction_hint') }}</div>
             </div>
           </div>
@@ -1175,6 +1215,12 @@
 import { providerFromRepoKey, repoKeyOf } from '../lib/repo-provider.js'
 import { uiConfig } from '../lib/features.js'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+import {
+  payloadErrorFrom as buildPayloadErrorFrom,
+  buildDetailPayloadItems,
+  payloadKindsLabels as buildPayloadKindsLabels,
+  payloadKindsTitleSuffix as buildPayloadKindsTitleSuffix,
+} from '../lib/payloadFeedback.js'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import AGSearchSelect from '@/components/AGSearchSelect.vue'
@@ -1322,6 +1368,13 @@ const dlg = reactive({
   submitting: false,
   repoKey: '', // Issue #486：编辑态原任务仓库（新建时空 = 取当前仓库）
 })
+const formPayloadError = ref(null)
+watch(
+  () => dlg.instruction,
+  () => {
+    formPayloadError.value = null
+  }
+)
 const dlgCustomFields = ref([])
 const dlgBranches = ref([])
 const dlgBranchState = reactive({ loading: false, error: '' })
@@ -1371,7 +1424,8 @@ const _DISPATCH_REASON_I18N = {
 function _normalizeDispatchReason(code) {
   if (typeof code !== 'string' || !code) return ''
   if (code === 'payload_rejected' || code.indexOf('payload_rejected:') === 0) return 'blocked_payload'
-  if (code === 'payload_repeat_rejection') return 'blocked_payload_repeat'
+  if (code === 'payload_repeat_rejection' ||
+      code.indexOf('payload_repeat_rejection:') === 0) return 'blocked_payload_repeat'
   return code
 }
 
@@ -1381,6 +1435,42 @@ function dispatchReasonText(code, where) {
   return tt(mapped || (where === 'list' ? 'list.not_dispatchable'
                                         : 'detail.not_dispatchable_desc'))
 }
+
+function pgTr(key, fallback) {
+  const full = 'autopilot.' + key
+  const val = G.I18N.t(full)
+  if (val && val !== full) return val
+  if (!fallback) return ''
+  const fbFull = 'autopilot.' + fallback
+  const fbVal = G.I18N.t(fbFull)
+  return fbVal && fbVal !== fbFull ? fbVal : ''
+}
+
+function hasPayloadKinds(kinds) {
+  return Array.isArray(kinds) && kinds.length > 0
+}
+
+function payloadKindsLabels(kinds) {
+  return buildPayloadKindsLabels(kinds, pgTr)
+}
+
+function payloadKindsTitleSuffix(kinds) {
+  return buildPayloadKindsTitleSuffix(kinds, pgTr)
+}
+
+function payloadErrorFrom(e) {
+  return buildPayloadErrorFrom(e, pgTr)
+}
+
+const detailPayloadItems = computed(() => {
+  const d = detail.value
+  if (!d) return []
+  const state = d.dispatch_state
+  if (state !== 'blocked_payload' && state !== 'blocked_payload_repeat') return []
+  const kinds = Array.isArray(d.payload_kinds) ? d.payload_kinds : []
+  return buildDetailPayloadItems(kinds, pgTr)
+})
+const detailPayloadBlocked = computed(() => detailPayloadItems.value.length > 0)
 
 function tt(key, vars) {
   return G.I18N.t('autopilot.' + key, vars)
@@ -2786,6 +2876,7 @@ function clearFilters() {
 }
 function showCreate(templateId) {
   const tpl = templateId ? TEMPLATES.find((t) => t.id === templateId) : null
+  formPayloadError.value = null
   dlg.open = true
   dlg.editingId = null
   dlg.repoKey = ''
@@ -2810,6 +2901,7 @@ function editTask(id) {
   API()
     .get('/autopilot/tasks/' + id)
     .then(function (t) {
+      formPayloadError.value = null
       dlg.open = true
       dlg.repoKey = t.repo_key || '' // Issue #486：引擎列表按该仓库过滤
       dlg.name = t.name || ''
@@ -2937,6 +3029,7 @@ function submitForm() {
   req
     .then(function () {
       app().showToast(dlg.editingId ? tt('form.saved') : tt('form.created'))
+      formPayloadError.value = null
       dlg.open = false
       loadTasks()
       // 详情页编辑后刷新
@@ -2950,6 +3043,13 @@ function submitForm() {
     })
     .catch(function (e) {
       dlg.submitting = false
+      const pe = payloadErrorFrom(e)
+      if (pe) {
+        formPayloadError.value = pe
+        app().showToast(tt('payload_guard.form_toast', { kinds: pe.summary }))
+        return
+      }
+      formPayloadError.value = null
       app().showToast(
         tt(dlg.editingId ? 'form.save_failed' : 'form.create_failed', { msg: e.message || e })
       )
@@ -3407,6 +3507,76 @@ onBeforeUnmount(function () {
 .apv-blocked-txt b {
   color: var(--a-text);
   font-weight: 600;
+}
+.apv-payload-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
+  color: var(--c-warning);
+  font-size: 10px;
+  font-weight: 500;
+}
+.apv-payload-info {
+  margin: -8px 0 16px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--c-warning) 35%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--c-warning) 5%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--t2);
+}
+.apv-payload-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.apv-payload-item b {
+  color: var(--a-text);
+  font-weight: 600;
+}
+.apv-payload-recover {
+  color: var(--t3);
+  font-size: 11px;
+}
+.apv-payload-err {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--c-warning) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--c-warning) 8%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--t2);
+}
+.apv-payload-err-hd {
+  font-weight: 600;
+  color: var(--c-warning);
+}
+.apv-payload-err-it {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.apv-payload-err-title {
+  font-weight: 600;
+  color: var(--a-text);
+}
+.apv-payload-err-trig code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg);
+  font-size: 11px;
+}
+.apv-payload-err-pos {
+  color: var(--t3);
+  margin-left: 4px;
 }
 .apv-c-act {
   padding: 0 4px;

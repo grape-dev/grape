@@ -266,7 +266,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     task_id TEXT,
     generate_status INTEGER DEFAULT NULL,
     deleted INTEGER DEFAULT 0,
-    plugins TEXT DEFAULT ''
+    plugins TEXT DEFAULT '',
+    structured_result TEXT DEFAULT ''
 )
 """
 

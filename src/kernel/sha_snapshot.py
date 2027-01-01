@@ -48,6 +48,11 @@ ERROR_NO_ASSOCIATED_PR = "no_associated_pr"
 ERROR_PR_BASE_MISSING = "pr_base_missing"
 ERROR_VCS = "vcs_error"
 
+# 低层解析器把 VCS 失败表达为不可达 / 仓库不存在 / 查询异常 / 预检不可用；这些
+# 都要归到 vcs_error，而不是「没有关联 PR」。分类只认错误码（``code`` 或
+# ``code: detail`` 的前段），不扫自由文本，避免措辞里的 timeout/unreachable 误分。
+# open_pr_precheck_failed / no_repo_token / issue_ref_filter_unavailable 是旧前缀，
+# 保留用于兼容历史快照与旧载荷。
 _VCS_ERROR_CODES = frozenset({
     "vcs_unreachable", "repo_not_found", "vcs_error",
     "pr_query_failed", "open_pr_precheck_failed",
@@ -56,9 +61,19 @@ _VCS_ERROR_CODES = frozenset({
 
 
 def classify_base_sha_error(low_error: str, *, has_associated_pr: bool) -> str:
+    """把低层解析错误归并为卡片上的原因码（Issue #7191）。
+
+    ``target_branch_unresolved`` 原样保留（有关联 PR 时归 ``pr_base_missing``）；
+    VCS 不可达/查询异常优先归 ``vcs_error``；关联 PR 存在但取不到 base 归
+    ``pr_base_missing``；其余（没有可用的关联 PR）归 ``no_associated_pr``。
+    """
     code = str(low_error or "").strip().split(":", 1)[0].strip().lower()
     if code == ERROR_TARGET_BRANCH_UNRESOLVED and not has_associated_pr:
         return ERROR_TARGET_BRANCH_UNRESOLVED
+    if code == ERROR_TARGET_BRANCH_UNRESOLVED:
+        return ERROR_PR_BASE_MISSING if has_associated_pr else ERROR_TARGET_BRANCH_UNRESOLVED
+    if code == ERROR_TARGET_BRANCH_NOT_FOUND:
+        return ERROR_PR_BASE_MISSING if has_associated_pr else ERROR_TARGET_BRANCH_UNRESOLVED
     if code in _VCS_ERROR_CODES:
         return ERROR_VCS
     if has_associated_pr:
@@ -75,6 +90,14 @@ def same_commit(left: str, right: str) -> bool:
     if len(a) <= len(b):
         return b.startswith(a)
     return a.startswith(b)
+
+
+def branch_refs_match(left: str, right: str) -> bool:
+    """两个分支引用是否指向同一分支（剥离 refs/heads、origin 等前缀后精确比对）。"""
+    from src.kernel.baseline_naming import strip_branch_ref
+    a = strip_branch_ref(left)
+    b = strip_branch_ref(right)
+    return bool(a) and bool(b) and a == b
 
 
 def snapshot_fields(base_sha: str, base_ref: str = "",

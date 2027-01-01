@@ -17,103 +17,135 @@ _ANSI_C_ESCAPE = {
 }
 
 
-def decode_ansi_c(text: str) -> str:
-    out: list[str] = []
-    i, n = 0, len(text)
+def _entries_from_text(text: str) -> list[tuple[str, int, int]]:
+    return [(ch, idx, idx + 1) for idx, ch in enumerate(text or "")]
+
+
+def _text_from_entries(entries: list[tuple[str, int, int]]) -> str:
+    return "".join(ch for ch, _start, _end in entries)
+
+
+def find_closing_quote_entries(entries: list[tuple[str, int, int]],
+                                start: int, quote: str, ansi: bool) -> int:
+    i, n = start, len(entries)
     while i < n:
-        ch = text[i]
-        if ch != "\\" or i + 1 >= n:
-            out.append(ch)
-            i += 1
-            continue
-        nx = text[i + 1]
-        if nx in _ANSI_C_ESCAPE:
-            out.append(_ANSI_C_ESCAPE[nx])
+        ch = entries[i][0]
+        if (ansi or quote == '"') and ch == "\\":
             i += 2
             continue
-        m = re.match(r"[0-9A-Fa-f]{1,2}", text[i + 2:]) if nx == "x" else None
-        if nx == "u":
-            m = re.match(r"[0-9A-Fa-f]{1,4}", text[i + 2:])
-        elif nx == "U":
-            m = re.match(r"[0-9A-Fa-f]{1,8}", text[i + 2:])
-        elif nx in "01234567":
-            m = re.match(r"[0-7]{1,3}", text[i + 1:])
-        if m:
-            base = 8 if nx in "01234567" else 16
-            offset = 1 if base == 8 else 2
-            try:
-                out.append(chr(int(m.group(0), base)))
-            except ValueError:
-                pass
-            i += offset + len(m.group(0))
-            continue
-        out.append(nx)
-        i += 2
-    return "".join(out)
-
-
-def _decode_double_quotes(text: str) -> str:
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n and text[i + 1] in '$`"\\\n':
-            if text[i + 1] != "\n":
-                out.append(text[i + 1])
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _find_closing_quote(text: str, start: int, quote: str, ansi: bool) -> int:
-    i, n = start, len(text)
-    while i < n:
-        if (ansi or quote == '"') and text[i] == "\\":
-            i += 2
-            continue
-        if text[i] == quote:
+        if ch == quote:
             return i
         i += 1
     return -1
 
 
-def undouble_quotes(text: str) -> str:
-    out: list[str] = []
+def decode_double_quotes_entries(
+        inner: list[tuple[str, int, int]]) -> list[tuple[str, int, int]]:
+    out: list[tuple[str, int, int]] = []
+    i, n = 0, len(inner)
+    while i < n:
+        ch = inner[i][0]
+        if ch == "\\" and i + 1 < n and inner[i + 1][0] in '$`"\\\n':
+            if inner[i + 1][0] != "\n":
+                out.append((inner[i + 1][0], inner[i][1], inner[i + 1][2]))
+            i += 2
+            continue
+        out.append(inner[i])
+        i += 1
+    return out
+
+
+def decode_ansi_c_entries(
+        inner: list[tuple[str, int, int]]) -> list[tuple[str, int, int]]:
+    text = _text_from_entries(inner)
+    out: list[tuple[str, int, int]] = []
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
-        ansi = False
-        if ch == "$" and i + 1 < n and text[i + 1] in ("'", '"'):
+        if ch != "\\" or i + 1 >= n:
+            out.append(inner[i])
             i += 1
-            ch = text[i]
+            continue
+        nx = text[i + 1]
+        if nx in _ANSI_C_ESCAPE:
+            out.append((_ANSI_C_ESCAPE[nx], inner[i][1], inner[i + 1][2]))
+            i += 2
+            continue
+        match = re.match(r"[0-9A-Fa-f]{1,2}", text[i + 2:]) if nx == "x" else None
+        if nx == "u":
+            match = re.match(r"[0-9A-Fa-f]{1,4}", text[i + 2:])
+        elif nx == "U":
+            match = re.match(r"[0-9A-Fa-f]{1,8}", text[i + 2:])
+        elif nx in "01234567":
+            match = re.match(r"[0-7]{1,3}", text[i + 1:])
+        if match:
+            base = 8 if nx in "01234567" else 16
+            offset = 1 if base == 8 else 2
+            consumed = offset + len(match.group(0))
+            try:
+                decoded_ch = chr(int(match.group(0), base))
+            except ValueError:
+                decoded_ch = None
+            if decoded_ch is not None:
+                out.append((decoded_ch, inner[i][1],
+                            inner[i + consumed - 1][2]))
+            i += consumed
+            continue
+        out.append((nx, inner[i][1], inner[i + 1][2]))
+        i += 2
+    return out
+
+
+def undouble_quotes_entries(
+        entries: list[tuple[str, int, int]]) -> list[tuple[str, int, int]]:
+    out: list[tuple[str, int, int]] = []
+    i, n = 0, len(entries)
+    while i < n:
+        ch = entries[i][0]
+        ansi = False
+        if ch == "$" and i + 1 < n and entries[i + 1][0] in ("'", '"'):
+            i += 1
+            ch = entries[i][0]
             ansi = ch == "'"
         if ch in ("'", '"'):
-            end = _find_closing_quote(text, i + 1, ch, ansi)
+            end = find_closing_quote_entries(entries, i + 1, ch, ansi)
             if end == -1:
-                out.append(ch)
+                out.append(entries[i])
                 i += 1
                 continue
-            inner = text[i + 1:end]
+            inner = entries[i + 1:end]
             if ansi:
-                out.append(decode_ansi_c(inner))
+                out.extend(decode_ansi_c_entries(inner))
             elif ch == '"':
-                out.append(_decode_double_quotes(inner))
+                out.extend(decode_double_quotes_entries(inner))
             else:
-                out.append(inner)
+                out.extend(inner)
             i = end + 1
             continue
         if ch == "\\" and i + 1 < n:
-            # 反斜杠加换行是续行：shell 把两行直接拼成一个词，不是插入空白。
-            # 若保留换行，后续空白折叠会在词中间插入空格，等价路径就拼不回来。
-            if text[i + 1] != "\n":
-                out.append(text[i + 1])
+            if entries[i + 1][0] != "\n":
+                out.append((entries[i + 1][0], entries[i][1], entries[i + 1][2]))
             i += 2
             continue
-        out.append(ch)
+        out.append(entries[i])
         i += 1
-    return "".join(out)
+    return out
+
+
+def decode_ansi_c(text: str) -> str:
+    return _text_from_entries(decode_ansi_c_entries(_entries_from_text(text)))
+
+
+def _decode_double_quotes(text: str) -> str:
+    return _text_from_entries(decode_double_quotes_entries(_entries_from_text(text)))
+
+
+def _find_closing_quote(text: str, start: int, quote: str, ansi: bool) -> int:
+    return find_closing_quote_entries(_entries_from_text(text), start, quote, ansi)
+
+
+def undouble_quotes(text: str) -> str:
+    return _text_from_entries(undouble_quotes_entries(_entries_from_text(text)))
 
 
 def strip_quotes(token: str) -> str:

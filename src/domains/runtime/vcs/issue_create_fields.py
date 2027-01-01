@@ -7,12 +7,26 @@ before the write, so an unsupported field never lands as a silently ignored key.
 
 from __future__ import annotations
 
+import os
+from dataclasses import dataclass
+
 from .providers import native_field_for, translate_inbound
 
 PRIORITY = "priority"
 ISSUE_TYPE = "issue_type"
+ISSUE_BODY = "body"
 
-ISSUE_TYPE_MAX_LEN = 128
+# B2 env-required placeholder: vendor limit pending confirmation (see
+# docs/issue-7926/pending-values.md); unset/invalid skips the client-side limit.
+def _issue_type_max_len() -> int | None:
+    raw = os.environ.get("GRAPE_ISSUE_TYPE_MAX_LEN")
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        value = int(raw)
+        return value if value > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 class IssueFieldError(ValueError):
@@ -57,8 +71,9 @@ def normalize_issue_type(value):
     text = value.strip()
     if not text:
         raise IssueFieldError(ISSUE_TYPE, "issue_type 不能为空（企业空间已配置的 Issue 类型名称）")
-    if len(text) > ISSUE_TYPE_MAX_LEN:
-        raise IssueFieldError(ISSUE_TYPE, f"issue_type 不能超过 {ISSUE_TYPE_MAX_LEN} 个字符")
+    _max_len = _issue_type_max_len()
+    if _max_len is not None and len(text) > _max_len:
+        raise IssueFieldError(ISSUE_TYPE, f"issue_type 不能超过 {_max_len} 个字符")
     return text
 
 
@@ -157,3 +172,126 @@ def classify_issue_create_readback(readback, priority=None, issue_type=None) -> 
     if problems and problems.get("readback") == "unavailable":
         return None, True
     return problems or None, False
+
+
+def extract_issue_body(readback) -> tuple:
+    if not isinstance(readback, dict) or readback.get("error"):
+        return None, False
+    for key in (ISSUE_BODY, "description"):
+        if key in readback:
+            return str(readback.get(key) or ""), True
+    return None, False
+
+
+def normalize_issue_body(text) -> str:
+    value = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    value = value.replace("<!-- grape-auto-comment -->", "")
+    return "\n".join(line.rstrip() for line in value.split("\n")).strip()
+
+
+def classify_issue_body_readback(readback, sent_body) -> tuple:
+    actual, present = extract_issue_body(readback)
+    if not present:
+        return None, True
+    expected = normalize_issue_body(sent_body)
+    got = normalize_issue_body(actual)
+    if not expected:
+        return None, False
+    if not got:
+        return {
+            "field": ISSUE_BODY,
+            "reason": "empty",
+            "requested_chars": len(expected),
+            "actual_chars": 0,
+        }, False
+    if got != expected:
+        return {
+            "field": ISSUE_BODY,
+            "reason": "mismatch",
+            "requested_chars": len(expected),
+            "actual_chars": len(got),
+        }, False
+    return None, False
+
+
+@dataclass
+class IssueCreateVerification:
+    field_problem: dict | None = None
+    body_problem: dict | None = None
+    body_compensated: bool = False
+    readback_unavailable: bool = False
+
+
+def verify_issue_create_result(
+    issue_number,
+    *,
+    sent_body,
+    priority=None,
+    issue_type=None,
+    read_issue,
+    update_body,
+    warn,
+) -> IssueCreateVerification:
+    """Read back a created issue, verify requested fields/body, compensate body once.
+
+    ``read_issue`` and ``update_body`` are provider-side callbacks supplied by the
+    caller; ``warn`` records non-fatal readback degradation. An unavailable
+    readback follows the Issue #7088 contract: log a warning and keep the create
+    result rather than claiming the field/body failed to persist.
+    """
+    report = IssueCreateVerification()
+    try:
+        readback = read_issue()
+    except Exception as exc:
+        report.readback_unavailable = True
+        warn(f"readback unavailable #{issue_number}: {exc}")
+        return report
+    if priority is not None or issue_type:
+        field_problem, field_unavailable = classify_issue_create_readback(
+            readback, priority, issue_type)
+        if field_unavailable:
+            warn(f"field readback unavailable #{issue_number}")
+        report.field_problem = field_problem
+    if normalize_issue_body(sent_body):
+        body_problem, body_unavailable = classify_issue_body_readback(readback, sent_body)
+        if body_unavailable:
+            warn(f"body readback unavailable #{issue_number}")
+            return report
+        if body_problem:
+            try:
+                update_body()
+            except Exception as exc:
+                warn(f"body compensation failed #{issue_number}: {exc}")
+                report.body_problem = body_problem
+                return report
+            report.body_compensated = True
+            try:
+                after = read_issue()
+            except Exception as exc:
+                warn(f"body compensation readback unavailable #{issue_number}: {exc}")
+                report.body_problem = body_problem
+                return report
+            compensated_problem, compensated_unavailable = classify_issue_body_readback(
+                after, sent_body)
+            if compensated_unavailable:
+                warn(f"body compensation readback unavailable #{issue_number}")
+                compensated_problem = body_problem
+            report.body_problem = compensated_problem
+    return report
+
+
+def issue_body_not_applied_detail(issue_number, problem, *, compensated: bool = False) -> dict:
+    reason = (problem or {}).get("reason") or "empty"
+    attempted = "已尝试补偿写入但仍" if compensated else ""
+    return {
+        "code": 422,
+        "error_code": "issue_body_not_applied",
+        "message": (f"Issue #{issue_number} 已创建，但正文未按任务描述落库"
+                    f"（{attempted}不一致，reason={reason}）；"
+                    "请使用 issues update 写入正文，或人工核对平台建单字段映射。"),
+        "created": True,
+        "issue_number": issue_number,
+        "field": ISSUE_BODY,
+        "problem": problem or {},
+        "compensated": bool(compensated),
+    }
