@@ -1,0 +1,66 @@
+name: migration-guards
+
+# 迁移面门禁：把「迁移台账 / legacy bootstrap / cleanup gate / 销毁型 DDL」这一组
+# 结构约束拉进 CI。
+#
+# 背景：这类门禁（棘轮、冻结清单、反向体检）此前只在本地 `pytest tests/arch/`
+# 里跑。`lint.yml` 是按 issue 逐个 step 登记具体文件的，于是新加的守卫默认没有
+# 任何 CI 入口 —— 合进去以后谁把它改坏了都不会变红，等于写在纸上。真实案例：
+# `tests/arch/test_migration_post_check_ratchet.py`（149 条迁移缺 post_check 的
+# 上限）合入后没有任何 workflow 引用它。
+#
+# 这里改成按目录跑 `tests/arch/`，而不是逐个登记文件名：
+# 新加的守卫只要放进 tests/arch/ 就自动生效，不需要再改本文件；反过来，
+# 如果有人把门禁文件删了、或者把它改成永远 skip，本 job 的用例数会掉，
+# 配合下面那条「用例数下限」自证就能一眼看出来。
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  migration-guards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GITCODE_API_TOKEN: test_token
+    steps:
+      # fetch-depth: 0 —— 部分守卫要读 git 历史（如已发布迁移版本冻结、
+      # 前端 cache 版本棘轮）；浅克隆下它们会 skip，门禁名义存在实际空转。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+
+      - name: Arch guards on the migration surface (tests/arch)
+        # --deselect 的 7 条是**落在基线 HEAD 上就已存在的红灯**，与本 job 无关；
+        # 每条都记了追踪 issue，修完请把这行删掉，别让 deselect 长期驻留。
+        run: |
+          python -m pytest -q tests/arch/ \
+            --deselect tests/arch/test_foreign_table_refs.py::test_no_new_cross_domain_table_refs \
+            --deselect tests/arch/test_foreign_table_refs.py::test_baseline_kept_tight \
+            --deselect tests/arch/test_job_table_convergence_guard.py::test_old_migration_modules_are_gone_and_five_new_are_registered \
+            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed \
+            --deselect tests/arch/test_migration_version_integrity.py::test_released_migration_versions_are_stable \
+            --deselect tests/arch/test_silent_except_ratchet.py::test_silent_except_ratchet \
+            --deselect tests/arch/test_silent_except_ratchet.py::test_ratchet_baseline_self_check
+
+      - name: Guard suite is not silently shrinking
+        # 自证：`tests/arch/` 的用例数不能悄悄变少。删守卫、把守卫改成 skip、
+        # 或者文件被挪走，都会让这里变红 —— 否则「门禁还在」这件事本身没人管。
+        # 下限取当前实测值（63 collected = 55 passed + 1 skipped + 7 deselected），
+        # 只许升不许降；真的需要删守卫时请显式调低这个数字，让减项在 diff 里可见。
+        run: |
+          n=$(python -m pytest -q tests/arch/ --collect-only 2>/dev/null \
+              | grep -oE '[0-9]+ tests? collected' | grep -oE '^[0-9]+' | tail -1)
+          echo "collected=${n:-0}"
+          if [ -z "$n" ] || [ "$n" -lt 63 ]; then
+            echo "::error::tests/arch/ 只收集到 ${n:-0} 条用例，低于下限 63 —— 守卫被删或改成 skip 了。"
+            exit 1
+          fi
