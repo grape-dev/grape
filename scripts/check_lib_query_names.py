@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib
+import inspect
 import json
 import sys
 from dataclasses import dataclass, field
@@ -49,9 +50,21 @@ class LibUsage:
 
 @dataclass
 class DomainRegistry:
+    """目标域 `public` 模块的登记面。
+
+    `functions` 只收公共**可调用**对象，但跨域读不只用函数：`insight_public.USAGE_DETAIL_COLS`
+    这类「列名元组」同样是 public 模块对外承诺的一部分（它还在 `__all__` 里）。若登记面只认
+    callable，调用方一读常量就被判成「未登记函数」——门禁从此在 main 上恒红。故登记面拆成
+    `functions`（可调用）+ `constants`（公共数据常量），判决看两者并集 `names`。
+    """
 
     functions: set[str] = field(default_factory=set)
     queries: set[str] = field(default_factory=set)
+    constants: set[str] = field(default_factory=set)
+
+    @property
+    def names(self) -> set[str]:
+        return self.functions | self.constants
 
 
 @dataclass
@@ -67,7 +80,7 @@ class DomainReport:
     def unregistered_names(self) -> set[str]:
         if self.registry is None:
             return set(self.names)
-        return self.names - self.registry.functions
+        return self.names - self.registry.names
 
     @property
     def unregistered_queries(self) -> set[str]:
@@ -304,11 +317,14 @@ def collect_registry(domain: str) -> DomainRegistry | None:
         module = importlib.import_module(f"src.domains.{domain}.public")
     except ModuleNotFoundError:
         return None
-    functions = {
-        name
-        for name, value in vars(module).items()
-        if not name.startswith("_") and callable(value)
-    } - PROBE_NAMES
+    public = {
+        name: value for name, value in vars(module).items()
+        if not name.startswith("_") and not inspect.ismodule(value)
+    }
+    functions = {name for name, value in public.items() if callable(value)} - PROBE_NAMES
+    # 公共数据常量（列名元组、能力表字典等）也是登记面的一部分：调用方按属性读它
+    # 和调函数没有区别，登记面若不收就会把合法用法判成漂移。
+    constants = {name for name, value in public.items() if not callable(value)} - PROBE_NAMES
     _lazy_attrs = getattr(module, "_LAZY_CLASS_ATTRS", None)
     if isinstance(_lazy_attrs, dict):
         functions |= {str(name) for name in _lazy_attrs if not str(name).startswith("_")}
@@ -316,6 +332,7 @@ def collect_registry(domain: str) -> DomainRegistry | None:
     return DomainRegistry(
         functions=functions,
         queries=set(queries) if isinstance(queries, dict) else set(),
+        constants=constants,
     )
 
 
@@ -376,7 +393,8 @@ def _render(reports: list[DomainReport], files_scanned: int) -> str:
             verdict = "OK" if report.ok else "FAIL"
             lines.append(
                 f"    {report.domain}: {len(report.names)} funcs + {len(report.queries)} named queries used / "
-                f"{len(report.registry.functions)} funcs + {len(report.registry.queries)} queries registered → {verdict}"
+                f"{len(report.registry.functions)} funcs + {len(report.registry.constants)} consts "
+                f"+ {len(report.registry.queries)} queries registered → {verdict}"
             )
         for name in sorted(report.unregistered_names):
             lines.append(f"      - unregistered function/attr: {name}")

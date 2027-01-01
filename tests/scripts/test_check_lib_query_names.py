@@ -54,6 +54,14 @@ def build():
     return _rt.list_credential_rows()
 '''
 
+_CONST_SNIPPET = '''
+from src.domains.insight import public as insight_public
+
+
+def detail_cols():
+    return insight_public.USAGE_DETAIL_COLS
+'''
+
 
 class TestCollectUsage:
     def test_handle_variable_named_query_detected(self):
@@ -189,6 +197,29 @@ class TestRegistry:
     def test_missing_domain_module_yields_none(self):
         assert clqn.collect_registry("no_such_domain_xyz") is None
 
+    def test_registry_includes_public_data_constants(self):
+        """公共数据常量也在登记面上（`insight_public.USAGE_DETAIL_COLS` 就是这样被读的）。
+
+        登记面此前只收 callable，于是 `tokens.py` 里 `insight_public.USAGE_DETAIL_COLS`
+        被算成「未登记函数」——门禁在 main 上恒红、`check-all.sh` 到这一步就 exit 1，
+        后半段十几个检查组一个都跑不到。
+        """
+        registry = clqn.collect_registry("insight")
+        assert registry is not None
+        assert "USAGE_DETAIL_COLS" in registry.constants
+        assert "USAGE_DETAIL_COLS" not in registry.functions
+        assert "USAGE_DETAIL_COLS" in registry.names
+
+    def test_registry_does_not_treat_imported_modules_as_public_names(self):
+        """`vars(module)` 里有 `json` 这类被 import 的模块，它们不是对外承诺的属性。"""
+        registry = clqn.collect_registry("insight")
+        assert registry is not None
+        assert not ({"json", "os", "sys", "re"} & registry.names)
+
+    def test_registry_names_is_union_of_functions_and_constants(self):
+        registry = clqn.DomainRegistry(functions={"f"}, constants={"C"}, queries=set())
+        assert registry.names == {"f", "C"}
+
 
 class TestCheckVerdict:
     def _write(self, tmp_path, snippet):
@@ -239,6 +270,21 @@ def f(name):
             "runtime": clqn.DomainRegistry(functions={"read_one"}, queries={"skill_x"})})
         assert not reports[0].ok
         assert len(reports[0].dynamic) == 1
+
+    def test_registered_public_constant_passes(self, tmp_path):
+        """读 public 模块的常量（不是调用）也是跨域读，登记了就放行。"""
+        self._write(tmp_path, _CONST_SNIPPET)
+        reports = clqn.check([tmp_path], registry={
+            "insight": clqn.DomainRegistry(functions=set(), constants={"USAGE_DETAIL_COLS"})})
+        assert reports[0].ok
+
+    def test_unregistered_public_constant_still_fails(self, tmp_path):
+        """放宽登记面不等于放弃判决：常量没登记照样判红。"""
+        self._write(tmp_path, _CONST_SNIPPET)
+        reports = clqn.check([tmp_path], registry={
+            "insight": clqn.DomainRegistry(functions=set(), queries=set())})
+        assert not reports[0].ok
+        assert reports[0].unregistered_names == {"USAGE_DETAIL_COLS"}
 
 
 class TestCli:
