@@ -89,52 +89,51 @@ class TestStatus4TokenAccess:
             assert result == ""
 
 class TestAddManagedRepoHostUserIdPreserved:
+    """``add_managed_repo`` 的「存量行不被覆盖」语义。
+
+    ⚠️ patch 目标必须是 ``src.domains.mgmt.user.db._mg_db``（``_MgmtDbProxy``），
+    不是模块级的 ``db``。``add_managed_repo`` 早已改走 mgmt 域连接代理
+    （三库拓扑下要路由到 ``GRAPE_DSN_MGMT``），patch ``db`` 拦不到任何 SQL ——
+    断言会拿一个永远空的 MagicMock 去比对，同时把真实测试库写脏。
+    SELECT 返回 8 列，顺序见 ``add_managed_repo`` 里那条 SELECT：
+    host_user_id, webhook_secret, bot_gitcode_token, bot_github_token,
+    org_id, webhook_id, dev_scene, bot_username
+    """
+
+    _EXISTING_ROW = (42, "", "", "", "", 123, "", "")
+
+    def _run(self, *, fetchone, **kwargs):
+        from src.domains.mgmt.user.db import add_managed_repo
+        with patch("src.domains.mgmt.user.db._mg_db") as mock_db, \
+             patch("src.domains.mgmt.user.db.db_lock"), \
+             patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
+             patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
+            cursor = MagicMock()
+            cursor.fetchone.return_value = fetchone
+            cursor.rowcount = 1
+            mock_db.cursor.return_value = cursor
+            result = add_managed_repo("gitcode:owner/repo", "owner", "repo", **kwargs)
+            executed_sql = [str(call[0][0]) for call in cursor.execute.call_args_list]
+            return result, executed_sql
 
     def test_update_preserves_existing_host_user_id(self):
-        from src.domains.mgmt.user.db import add_managed_repo
-        with patch("src.domains.mgmt.user.db.db") as mock_db, \
-             patch("src.domains.mgmt.user.db.db_lock"), \
-             patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
-             patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
-            cursor = MagicMock()
-            cursor.fetchone.return_value = (42, "", "", "")
-            mock_db.cursor.return_value = cursor
-            result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
-                                      webhook_id=123, host_user_id=0)
-            assert result is True
-            executed_sql = [call[0][0] for call in cursor.execute.call_args_list]
-            assert any("UPDATE" in sql for sql in executed_sql)
-            assert not any("INSERT" in sql for sql in executed_sql)
+        result, executed_sql = self._run(fetchone=self._EXISTING_ROW,
+                                        webhook_id=123, host_user_id=0)
+        assert result is True
+        assert any("UPDATE" in sql for sql in executed_sql)
+        assert not any("INSERT INTO managed_repos" in sql for sql in executed_sql)
 
     def test_update_overwrites_when_caller_passes_nonzero(self):
-        from src.domains.mgmt.user.db import add_managed_repo
-        with patch("src.domains.mgmt.user.db.db") as mock_db, \
-             patch("src.domains.mgmt.user.db.db_lock"), \
-             patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
-             patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
-            cursor = MagicMock()
-            cursor.fetchone.return_value = (42, "", "", "")
-            mock_db.cursor.return_value = cursor
-            result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
-                                      webhook_id=123, host_user_id=99)
-            assert result is True
-            update_calls = [c for c in cursor.execute.call_args_list if "UPDATE" in str(c)]
-            assert len(update_calls) > 0
+        result, executed_sql = self._run(fetchone=self._EXISTING_ROW,
+                                        webhook_id=123, host_user_id=99)
+        assert result is True
+        assert any("UPDATE" in sql for sql in executed_sql)
 
     def test_insert_when_no_existing_record(self):
-        from src.domains.mgmt.user.db import add_managed_repo
-        with patch("src.domains.mgmt.user.db.db") as mock_db, \
-             patch("src.domains.mgmt.user.db.db_lock"), \
-             patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
-             patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
-            cursor = MagicMock()
-            cursor.fetchone.return_value = None
-            mock_db.cursor.return_value = cursor
-            result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
-                                      webhook_id=123, host_user_id=42)
-            assert result is True
-            executed_sql = [call[0][0] for call in cursor.execute.call_args_list]
-            assert any("INSERT" in sql for sql in executed_sql)
+        result, executed_sql = self._run(fetchone=None,
+                                        webhook_id=123, host_user_id=42)
+        assert result is True
+        assert any("INSERT INTO managed_repos" in sql for sql in executed_sql)
 
 class TestGrapeAPICommentMarker:
 
