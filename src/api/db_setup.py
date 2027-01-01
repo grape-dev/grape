@@ -1867,6 +1867,9 @@ MIGRATION_KINDS = ("safe", "backfill", "cleanup", "legacy-stamp")
 _LEGACY_STAMP_VERSION = "202610300001"
 _LEGACY_STAMP_NAME = "legacy-run-all-migrations"
 
+# 迁移台账表名：读它与「表不存在=首次启动」的判定都用到，抽成常量避免字面量漂移。
+_LEDGER_TABLE = "grape_t_schema_migrations"
+
 
 @dataclass
 class Migration:
@@ -3683,16 +3686,44 @@ def _run_migrations_with_conn(conn, registry: Optional[List[Migration]] = None,
     if mdl_holders is None:
         mdl_holders = _query_mdl_holders
 
-    def _applied_versions() -> dict:
+    def _applied_versions() -> Optional[dict]:
+        """台账现值。读失败返回 None，与「空台账」严格区分。
+
+        以前这里 except 里直接 `return {}`，于是三种完全不同的状态被折叠成同一个
+        「空台账」：表不存在（真的首次启动）、表在但没有行、以及**表在且有几百行、
+        只是这次读不到**（连接被 wait_timeout 掐掉 / 锁等待超时 / 权限变更）。
+        前两种走 legacy 首跑是对的；第三种会把这个存量库当成新库，把
+        `_run_all_migrations()` 里 27 步手工迁移在线上重放一遍，并 UPSERT 一个
+        `legacy-run-all-migrations` 章（`_LEGACY_STAMP_VERSION`），而启动日志里
+        只有一行 warning。返回 None 让调用方拒绝在这种状态下做任何重放。
+        """
         try:
             c = conn.cursor()
             c.execute(mgmt_mig.SELECT_GRAPE_T_SCHEMA_MIGRATIONS)
             return {r[0]: ((r[1] or ""), (r[2] or "")) for r in c.fetchall()}
         except Exception as _read_err:
-            log.warning(f"读取 grape_t_schema_migrations 失败，按空表处理: {_read_err}")
-            return {}
+            if not _ledger_table_maybe_exists():
+                log.warning(f"grape_t_schema_migrations 尚不存在（首次启动），"
+                            f"按空台账走 legacy 首跑: {_read_err}")
+                return {}
+            log.error(f"读取 grape_t_schema_migrations 失败（表存在，本次迁移段跳过、"
+                      f"下次启动自动重试；不按空台账重放 legacy 全量）: {_read_err}")
+            return None
+
+    def _ledger_table_maybe_exists() -> bool:
+        """台账表是否可能存在。探测本身失败时按「可能存在」保守处理。"""
+        try:
+            c = conn.cursor()
+            return bool(_table_present(c, _LEDGER_TABLE))
+        except Exception as _probe_err:
+            log.warning(f"台账表存在性探测失败，按「可能存在」保守处理: {_probe_err}")
+            return True
 
     applied = _applied_versions()
+    if applied is None:
+        log.error("迁移段跳过：台账可读性未知（表存在但读不到），拒绝在此状态下重跑 "
+                  "legacy 全量；schema 保持现状，下次启动重试。")
+        return
 
     if not applied and not allow_legacy:
         log.info(f"域库台账为空：只跑本域登记迁移（{len(registry)} 条），不跑 legacy 全量")
