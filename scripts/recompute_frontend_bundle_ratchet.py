@@ -75,17 +75,28 @@ def _fmt_src_list(srcs: list) -> str:
     return "[" + ", ".join(f'"{str(s).replace(chr(92), "/")}"' for s in srcs) + "]"
 
 
+def _quoted(value) -> str:
+    """冻结表里的可空字符串一律写成双引号字面量，缺失写 None。
+
+    这里原本用 ``repr()``，而 ``repr("962cca21")`` 给的是单引号 ``'962cca21'``。
+    于是任何一次重算都会把表里所有「有注入键」的行改一遍——只为换引号：32 行 diff
+    里 30 行是噪音，真正的键变化被埋掉，「这次重算到底改了业务值没有」也没法靠 diff
+    判断。契约表是评审对象，生成器必须稳定收敛到同一种写法。
+    """
+    return f'"{value}"' if value else "None"
+
+
 def _rewrite_tables(actual: dict) -> None:
     frozen_lines = ["FROZEN = {"]
     shipped_lines = ["SHIPPED = {"]
     for bundle in sorted(actual):
         ver, css_ver, sha, srcs, css_sha = actual[bundle]
         frozen_lines.append(
-            f'    "{bundle}": ("{ver}", {repr(css_ver) if css_ver else "None"}, "{sha}", '
+            f'    "{bundle}": ("{ver}", {_quoted(css_ver)}, "{sha}", '
             f"{_fmt_src_list(srcs)}),")
         shipped_lines.append(
-            f'    "{bundle}": ("{ver}", {repr(css_ver) if css_ver else "None"}, "{sha}", '
-            f"{repr(css_sha) if css_sha else 'None'}),")
+            f'    "{bundle}": ("{ver}", {_quoted(css_ver)}, "{sha}", '
+            f"{_quoted(css_sha)}),")
     frozen_lines.append("}")
     shipped_lines.append("}")
 

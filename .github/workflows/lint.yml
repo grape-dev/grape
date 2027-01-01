@@ -1690,6 +1690,12 @@ jobs:
         run: |
           python3 scripts/verify_frontend_release.py
           python -m pytest -q tests/api/test_verify_frontend_release.py
+      - name: "Ratchet generator contract (frozen tables converge, no repr churn)"
+        # 生成器是冻结表 / 壳页键的唯一权威，它的**写法**也是契约：原先用 repr() 拼
+        # 可空字符串，repr("962cca21") 给的是单引号，于是每次重算都把表里所有带注入
+        # 键的行重写一遍——32 行 diff 里 30 行只为换引号，真正的键变化被埋掉。
+        # 这里在有真实构建产物的 job 里锁住「数据未变 → 文件字节不变」。
+        run: python -m pytest -q tests/scripts/test_recompute_frontend_bundle_ratchet.py
       - name: "Baseline regression tests (issue #4338)"
         # 名称里的裸 `#` 前有空格，YAML 会把其后当注释 → CI 面板显示名截断成
         # 「…(issue」、单号丢失；整串加引号（与 base 的 #3878 step 同口径）。
