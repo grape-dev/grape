@@ -295,10 +295,10 @@ def verify_table(conn: Any = None) -> None:
     c = target.cursor()
     try:
         if not ds._table_present(c, TABLE):
-            raise RuntimeError(f"202612170003 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
+            raise RuntimeError(f"202701010001 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
     finally:
         _close_tombstone_cursor(c)
-    log.info(f"202612170003 post_check 通过：{TABLE} 在位")
+    log.info(f"202701010001 post_check 通过：{TABLE} 在位")
 
 
 def ensure_scope_columns(conn: Any = None) -> None:
@@ -309,7 +309,7 @@ def ensure_scope_columns(conn: Any = None) -> None:
     c = target.cursor()
     try:
         if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
-            log.info(f"202612180001: {TABLE} 在本库非基表，快照列由 insight owner 库补齐")
+            log.info(f"202701010002: {TABLE} 在本库非基表，快照列由 insight owner 库补齐")
             return
         for _col, _ddl in _SCOPE_COLUMNS:
             ds._ensure_column(c, TABLE, _col, _ddl, strict=True, force=True)
@@ -329,11 +329,11 @@ def verify_scope_columns(conn: Any = None) -> None:
             return
         _missing = [_col for _col, _ddl in _SCOPE_COLUMNS if not ds._uc_has_column(c, TABLE, _col)]
         if _missing:
-            raise RuntimeError(f"202612180001 post_check 未收敛：{TABLE} 缺列 {_missing}"
+            raise RuntimeError(f"202701010002 post_check 未收敛：{TABLE} 缺列 {_missing}"
                                f"（不盖章，下次启动重试）")
     finally:
         _close_tombstone_cursor(c)
-    log.info(f"202612180001 post_check 通过：{TABLE} 快照列在位")
+    log.info(f"202701010002 post_check 通过：{TABLE} 快照列在位")
 
 
 def _migration_conn():
