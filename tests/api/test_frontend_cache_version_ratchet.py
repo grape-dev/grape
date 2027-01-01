@@ -48,7 +48,7 @@ FROZEN = {
         'worker-name.js': '2',
     },
     'admin.html': {
-        'admin-view.css': '15',
+        'admin-view.css': '16',
         'ag-ui.css': '1',
         'pwd-blocklist.js': '3',
         'tokens.css': '14',
