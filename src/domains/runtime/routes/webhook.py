@@ -5592,7 +5592,7 @@ def _a2a_dispatch_deps():
 @audited
 async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None = Depends(get_user_or_none)):
     from src.domains.runtime.a2a_dispatch import a2a_endpoint as _a2a_business_endpoint
-    return await _a2a_business_endpoint(request, body, user, **_a2a_dispatch_deps().as_dict())
+    return await _a2a_business_endpoint(request, body, user, deps=_a2a_dispatch_deps())
 
 
 @router.post(
