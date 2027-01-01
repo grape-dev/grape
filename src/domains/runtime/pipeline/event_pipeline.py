@@ -5838,6 +5838,19 @@ def _stage_normalize(_ac_e=None, _ac_payload=None, _ac_pr_num=None, _ac_pr_text=
             evt["repository"] = from_repo_key(repo_key)
     except Exception as e:
         log.warning(f"run_pipeline canonicalize repo_key failed (repo_key={repo_key!r}): {e}")
+    # 重派/内部触发会拿已存事件重建一份最小 payload 再喂回本管道（redispatch_flow 的
+    # 「无任务重建」路径）。这种合成体没有 repository 字段，而下一阶段以
+    # ``evt["repository"]`` 为空判「无法识别的事件」直接丢弃，重派于是只能拿到一个
+    # 空原因的 409（消息里是「run_pipeline 未成功（）」）。repo_key_override 是调用方
+    # 给出的权威仓库坐标，据此回填，让重建重放能继续走完分派。
+    if repo_key_override and not evt.get("repository"):
+        try:
+            _ov_repo = from_repo_key(repo_key)
+            if "/" in _ov_repo:
+                evt["repository"] = _ov_repo
+        except Exception as e:
+            log.warning(f"run_pipeline backfill repository from override failed "
+                        f"(repo_key={repo_key!r}): {e}")
     # Issue #1819：$ACCOUNT 必须是个人账号。入参为空或非法（含 '/'，如仓库全名）时
     # 统一走 resolve_actor_account（actor → Issue creator → 留空并告警），
     # 禁止回退为仓库 owner/全名。
