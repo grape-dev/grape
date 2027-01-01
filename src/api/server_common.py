@@ -22,6 +22,7 @@ from src.api.middleware import (
     _trace_ids_from_traceparent,
 )
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
+from src.api.branding import apply_branding
 from src.api.frontend_rum import app_version, apply_rum_env
 from src.api.contract_versioning import CONTRACT_VERSION
 from src.kernel.config import log
@@ -781,6 +782,7 @@ document.documentElement.classList.remove('i18n-loading');})();
             html = apply_feature_flags(html)
             html = apply_faro_toggle(html)
             html = apply_rum_env(html, request_host)
+            html = apply_branding(html)
             return html
 
         def _serve_auth_page(filename: str, request_host: str = "") -> HTMLResponse:
