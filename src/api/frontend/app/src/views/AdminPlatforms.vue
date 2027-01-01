@@ -579,52 +579,59 @@ onMounted(load)
 </script>
 
 <style scoped>
-/* Apple 设置式分组列表：灰底页面 + 白色内嵌组 + 细分割线 + 右侧 chevron */
+/* Apple 设置式分组列表：灰底页面 + 白色内嵌组 + 细分割线 + 右侧 chevron。
+   颜色一律走 src/styles/global/tokens.css 的语义令牌：管理台 admin.html 加载的就是这份，
+   它的暗色档挂在 [data-theme-mode="dark"]（auto 档由 prefers-color-scheme 镜像）。
+   这里原本全是裸 hex（#fff / #1d1d1f / #3a3a3c / #d2d2d7…），暗色模式下整页仍是白底黑字、
+   弹窗和输入框直接闪白——与 Issue #80 同源。 */
 .ap-page { max-width: 880px; }
-.ap-detail-hd { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 600; color: #1d1d1f; margin: 2px 0 6px; }
-.ap-h1 { display: flex; align-items: center; gap: 8px; font-size: 24px; font-weight: 700; letter-spacing: -0.02em; color: #1d1d1f; margin: 4px 0 6px; }
-.ap-sub { font-size: 13px; color: #6e6e73; margin: 0 0 18px; line-height: 1.5; }
-.ap-sect { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #86868b; margin: 24px 4px 8px; }
-.ap-group { background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05); margin-bottom: 6px; }
-.ap-row { display: flex; align-items: center; gap: 10px; padding: 13px 16px; border-bottom: 1px solid #f0f0f2; min-height: 44px; }
+.ap-detail-hd { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 600; color: var(--t); margin: 2px 0 6px; }
+.ap-h1 { display: flex; align-items: center; gap: 8px; font-size: 24px; font-weight: 700; letter-spacing: -0.02em; color: var(--t); margin: 4px 0 6px; }
+.ap-sub { font-size: 13px; color: var(--t2); margin: 0 0 18px; line-height: 1.5; }
+.ap-sect { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--t3); margin: 24px 4px 8px; }
+.ap-group { background: var(--c); border-radius: 12px; overflow: hidden; box-shadow: var(--sh); margin-bottom: 6px; }
+.ap-row { display: flex; align-items: center; gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--hairline); min-height: 44px; }
 .ap-row:last-child { border-bottom: 0; }
 .ap-row.clickable { cursor: pointer; transition: background 0.15s; }
-.ap-row.clickable:hover { background: #fafafa; }
+.ap-row.clickable:hover { background: var(--hover-row); }
 .ap-main { flex: 1; min-width: 0; }
-.ap-title { font-size: 15px; font-weight: 600; color: #1d1d1f; }
+.ap-title { font-size: 15px; font-weight: 600; color: var(--t); }
 .ap-logo { width: 20px; height: 20px; flex: 0 0 20px; object-fit: contain; border-radius: 4px; }
 .ap-logo-lg { width: 28px; height: 28px; flex: 0 0 28px; margin-right: 2px; }
-.ap-desc { font-size: 12.5px; color: #6e6e73; margin-top: 2px; }
-.ap-label { font-size: 13px; color: #3a3a3c; min-width: 168px; display: inline-flex; align-items: center; }
-.ap-val { font-size: 13px; color: #1d1d1f; word-break: break-all; flex: 1; text-align: right; }
+.ap-desc { font-size: 12.5px; color: var(--t2); margin-top: 2px; }
+.ap-label { font-size: 13px; color: var(--t2); min-width: 168px; display: inline-flex; align-items: center; }
+.ap-val { font-size: 13px; color: var(--t); word-break: break-all; flex: 1; text-align: right; }
 .ap-val.mono, .ap-title.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
-.ap-val.danger { color: #b3261e; }
-.ap-val.muted { color: #8e8e93; text-align: left; }
-.ap-key { background: #f2f2f7; border-radius: 6px; padding: 2px 8px; font-size: 12px; color: #3a3a3c; font-weight: 400; }
+.ap-val.danger { color: var(--r); }
+.ap-val.muted { color: var(--t3); text-align: left; }
+.ap-key { background: var(--chip-bg); border-radius: 6px; padding: 2px 8px; font-size: 12px; color: var(--t2); font-weight: 400; }
 .ap-right { display: inline-flex; align-items: center; gap: 10px; }
-.ap-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #3a3a3c; }
-.ap-chev { color: #c7c7cc; font-size: 20px; line-height: 1; }
+.ap-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--t2); }
+.ap-chev { color: var(--t3); font-size: 20px; line-height: 1; }
 .ap-chev-l { font-size: 18px; margin-right: 2px; }
-.ap-back { display: inline-flex; align-items: center; gap: 2px; font-size: 14px; color: #0071e3; cursor: pointer; margin-bottom: 10px; }
+.ap-back { display: inline-flex; align-items: center; gap: 2px; font-size: 14px; color: var(--a-text); cursor: pointer; margin-bottom: 10px; }
 .ap-back:hover { text-decoration: underline; }
-.ap-add { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-top: 1px solid #f0f0f2; flex-wrap: wrap; background: #fcfcfd; }
-.ap-input { flex: 1; min-width: 150px; padding: 8px 10px; border: 1px solid #d2d2d7; border-radius: 8px; font-size: 13px; color: #1d1d1f; background: #fff; }
-.ap-input:focus { outline: none; border-color: #0071e3; box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.14); }
-.ap-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: #3a3a3c; }
-.ap-btn { padding: 8px 16px; border: 1px solid transparent; border-radius: 10px; background: #1d1d1f; color: #fff; cursor: pointer; font-size: 13px; font-weight: 600; }
-.ap-btn:hover { background: color-mix(in srgb, #1d1d1f 82%, #fff); }
-.ap-btn-ghost { background: #fff; color: #1d1d1f; border-color: #d2d2d7; }
-.ap-btn-ghost:hover { background: #f5f5f7; border-color: #b8b8bf; }
-.ap-btn-danger { background: #fff; color: #b3261e; border-color: #b3261e; }
-.ap-btn-danger:hover { background: #b3261e; border-color: #b3261e; color: #fff; }
-.ap-confirm-mask { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); display: flex; align-items: center; justify-content: center; z-index: 2000; }
-.ap-confirm-dialog { width: min(92vw, 520px); background: #fff; border-radius: 14px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18); padding: 20px 22px; color: #1d1d1f; }
+.ap-add { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--hairline); flex-wrap: wrap; background: var(--bg); }
+.ap-input { flex: 1; min-width: 150px; padding: 8px 10px; border: 1px solid var(--b-strong); border-radius: 8px; font-size: 13px; color: var(--t); background: var(--c); }
+.ap-input:focus { outline: none; border-color: var(--a); box-shadow: 0 0 0 3px color-mix(in srgb, var(--a) 14%, transparent); }
+.ap-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--t2); }
+/* 主按钮=「反色」：light 深底白字，dark 自动翻成浅底深字（不写暗色分支） */
+.ap-btn { padding: 8px 16px; border: 1px solid transparent; border-radius: 10px; background: var(--t); color: var(--c); cursor: pointer; font-size: 13px; font-weight: 600; }
+.ap-btn:hover { background: color-mix(in srgb, var(--t) 82%, var(--c)); }
+.ap-btn-ghost { background: var(--c); color: var(--t); border-color: var(--b-strong); }
+.ap-btn-ghost:hover { background: var(--hover-row); border-color: var(--t3); }
+.ap-btn-danger { background: var(--c); color: var(--r); border-color: var(--r); }
+.ap-btn-danger:hover { background: var(--r); border-color: var(--r); color: var(--on-accent); }
+.ap-confirm-mask { position: fixed; inset: 0; background: var(--scrim); display: flex; align-items: center; justify-content: center; z-index: 2000; }
+.ap-confirm-dialog { width: min(92vw, 520px); background: var(--c); border-radius: 14px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18); padding: 20px 22px; color: var(--t); }
 .ap-confirm-title { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
 .ap-confirm-btns { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
-.ap-confirm-text { line-height: 1.7; color: #1d1d1f; margin: 0; }
-.ap-icon { padding: 4px 10px; border: 1px solid #d2d2d7; border-radius: 980px; background: #fff; font-size: 12px; color: #0071e3; cursor: pointer; }
-.ap-icon.danger { color: #b3261e; border-color: #f0c9c5; }
-.ap-hint { color: #6e6e73; font-size: 13px; padding: 8px 4px; }
-.ap-err { color: #b3261e; font-size: 13px; padding: 8px 4px; }
-.ap-warn { color: var(--c-warning); font-size: 13px; padding: 8px 4px; white-space: pre-line; }
+.ap-confirm-text { line-height: 1.7; color: var(--t); margin: 0; }
+.ap-icon { padding: 4px 10px; border: 1px solid var(--b-strong); border-radius: 980px; background: var(--c); font-size: 12px; color: var(--a-text); cursor: pointer; }
+.ap-icon.danger { color: var(--r); border-color: color-mix(in srgb, var(--r) 40%, transparent); }
+.ap-hint { color: var(--t2); font-size: 13px; padding: 8px 4px; }
+.ap-err { color: var(--r); font-size: 13px; padding: 8px 4px; }
+/* --c-warning 是 @apple-ui 那套令牌（styles/tokens.css），管理台加载的是 global/tokens.css，
+   里面只有 --y，所以这条一直是失效的（继承正文色，不是橙的） */
+.ap-warn { color: var(--y); font-size: 13px; padding: 8px 4px; white-space: pre-line; }
 </style>

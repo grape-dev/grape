@@ -2780,19 +2780,20 @@ if (getToken()) {
   margin-top: 8px;
   padding: 14px 18px;
 }
-/* 空表 fail-closed 警示（S6 语义）：红边浅底，视觉上必须比普通卡更"响" */
+/* 空表 fail-closed 警示（S6 语义）：红边浅底，视觉上必须比普通卡更"响"。
+   底色用 color-mix 从 --r 派生而非写死 #fff5f4：暗色档下那层浅粉会整块发白。 */
 .card.card-warn {
-  border-color: #f0b4ae;
-  background: #fff5f4;
+  border-color: color-mix(in srgb, var(--r) 35%, transparent);
+  background: color-mix(in srgb, var(--r) 10%, var(--c));
   padding: 12px 18px;
 }
 .hint.warn {
   margin: 0;
-  color: #b3261e;
+  color: var(--r);
 }
 .inline-hint {
   font-size: 12px;
-  color: #b3261e;
+  color: var(--r);
 }
 .card-h {
   display: flex;
@@ -3149,14 +3150,15 @@ if (getToken()) {
   opacity: 0.4;
   cursor: default;
 }
+/* 状态标签三档：底与字都从语义色派生（暗色档下写死的浅底会发荧光） */
 .tag-s {
   display: inline-block;
   padding: 2px 8px;
   border-radius: 6px;
   font-size: 11px;
   font-weight: 500;
-  background: #e3f7ec;
-  color: #1a8a3e;
+  background: color-mix(in srgb, var(--g) 15%, transparent);
+  color: var(--g);
 }
 .tag-d {
   display: inline-block;
@@ -3165,7 +3167,7 @@ if (getToken()) {
   font-size: 11px;
   font-weight: 500;
   background: color-mix(in srgb, var(--r) 12%, transparent);
-  color: #c93030;
+  color: var(--r);
 }
 .tag-w {
   display: inline-block;
@@ -3173,8 +3175,8 @@ if (getToken()) {
   border-radius: 6px;
   font-size: 11px;
   font-weight: 500;
-  background: #fff3e0;
-  color: #b0651a;
+  background: color-mix(in srgb, var(--y) 15%, transparent);
+  color: var(--y);
 }
 
 /* Modal */
