@@ -46,11 +46,28 @@ def plugins_enabled() -> bool:
     return str(raw).strip().lower() not in _OFF_VALUES
 
 
+def beta_apply_enabled() -> bool:
+    """内测申请入口是否开启。
+
+    该入口只在配了外部审核控制台时才有意义：``/api/settings/beta-apply/submit``
+    会把账号、邮箱、手机号、申请理由与问卷内容 POST 到 ``ADMIN_CONSOLE_URL`` 的
+    ``/api/admin/beta-apply/submit``。私有化/内网部署不配置该地址，入口点进去
+    必然 503，且申请内容本就不应离开内网——因此默认按"控制台是否配置"判据关闭，
+    而不是永久摆放一个必然失败的入口。``GRAPE_FEATURE_BETA_APPLY=0`` 可显式关闭。
+    """
+    raw = str(os.environ.get("GRAPE_FEATURE_BETA_APPLY", "1")).strip().lower()
+    if raw in _OFF_VALUES:
+        return False
+    return bool(str(os.environ.get("ADMIN_CONSOLE_URL", "")).strip()
+                and str(os.environ.get("ADMIN_BETA_APPLY_API_KEY", "")).strip())
+
+
 def feature_flags() -> dict:
     """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
     flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config(),
              "ui": ui_config(), "scene_ai": scene_ai_config(),
-             "repo_pipeline": repo_pipeline_config()}
+             "repo_pipeline": repo_pipeline_config(),
+             "beta_apply": beta_apply_enabled()}
     # [DevBox 第四卡 12-02] admin 配置了 devbox_relay_url 才开第四卡（门控判据：
     # meta 有值；见 routes/devbox.py devbox_auto_provision_enabled）。fail-open False
     # 不合适（会把未配置实例的用户引到 404），这里 meta 读失败=视为未配置。
