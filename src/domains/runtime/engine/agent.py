@@ -7218,7 +7218,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             _metrics["max_concurrent"] = _effective_engine_cap()
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results,
-                                        upgrading=_worker_upgrading())
+                                        upgrading=_worker_upgrading(), upgrade_status=_get_upgrade_status())
             _absorb_wake_claims(ok)
             if ok is not None and ok.get("status") == "ok":
                 if _recent_logs and _heartbeat_logs_accepted(ok):
@@ -7395,24 +7395,34 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.info(f"Starting auto-upgrade to {upgrade_target_version} "
                              f"(attempt {upgrade_fail_count + 1})")
+                _upgrade_status["state"] = "pending"
+                _upgrade_status["attempt"] = upgrade_fail_count + 1
+                _upgrade_status["target_version"] = upgrade_target_version or ""
                 _upgrade_ok = await _perform_upgrade(
                     os.environ.get("RUNTIME_SERVER_URL", ""),
                     os.environ.get("RUNTIME_TOKEN", ""),
-                    os.environ.get("RUNTIME_DEVICE_NAME", "")
+                    os.environ.get("RUNTIME_DEVICE_NAME", ""),
+                    current_version=_read_local_worker_version(),
+                    target_version=upgrade_target_version or "",
+                    attempt=upgrade_fail_count + 1,
+                    upgrade_state=_upgrade_status,
                 )
                 if not _upgrade_ok:
                     upgrade_fail_count += 1
                     if upgrade_fail_count >= UPGRADE_MAX_RETRIES:
                         pending_upgrade = False
+                        _upgrade_status["state"] = "failed"
                         log.warning(f"Auto-upgrade gave up after {upgrade_fail_count} failures, "
                                     f"will retry on next version check ({VERSION_CHECK_INTERVAL:.0f}s)")
                     else:
                         _next = min(UPGRADE_BACKOFF_BASE * (2 ** upgrade_fail_count), UPGRADE_BACKOFF_MAX)
+                        _upgrade_status["state"] = "backoff"
                         log.warning(f"Auto-upgrade failed (count={upgrade_fail_count}/{UPGRADE_MAX_RETRIES}), "
                                     f"will retry in {_next:.0f}s")
                 else:
                     pending_upgrade = False
                     upgrade_fail_count = 0
+                    _upgrade_status["state"] = "succeeded"
                     log.info("Auto-upgrade: install succeeded, clearing pending_upgrade")
 
         _watchdog_interval = _env_float("RUNTIME_SID_WATCHDOG_INTERVAL", 60)
@@ -7538,13 +7548,67 @@ def _upgrade_install_timeout() -> float:
     return val
 
 
-async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bool:
+_upgrade_status: dict = {
+    "state": "idle",
+    "attempt": 0,
+    "http_status": None,
+    "target_version": "",
+    "error_class": "",
+    "last_error": "",
+}
+
+
+def _get_upgrade_status() -> dict:
+    return dict(_upgrade_status)
+
+
+def _sanitize_upgrade_url(url: str) -> str:
+    """Strip query string, fragment, and userinfo from upgrade URLs before logging."""
+    if not url:
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(url)
+        netloc = parts.hostname or ""
+        if parts.port:
+            netloc = f"{netloc}:{parts.port}"
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except Exception:
+        return str(url).split("?", 1)[0].split("#", 1)[0]
+
+
+def _classify_upgrade_http_error(http_code: int | None, returncode: int) -> str:
+    if http_code is not None and 400 <= http_code < 500 and http_code not in (408, 429):
+        return "permanent_4xx"
+    if returncode != 0 or http_code is None or http_code >= 500 or http_code in (408, 429):
+        return "transient"
+    return ""
+
+
+async def _perform_upgrade(
+    server: str,
+    token: str,
+    device_name: str = "",
+    *,
+    current_version: str = "",
+    target_version: str = "",
+    attempt: int = 1,
+    upgrade_state: dict | None = None,
+) -> bool:
+    import platform as _platform
     import subprocess, tempfile, sys as _sys
+    state_out = upgrade_state if upgrade_state is not None else _upgrade_status
     if not server or not token:
         log.error("Auto-upgrade: missing server or token, skipping upgrade")
+        state_out.update({"state": "failed", "error_class": "missing_config", "last_error": "missing server or token"})
         return False
 
     _install_timeout = _upgrade_install_timeout()
+    _install_dir = _own_install_dir()
+    _os_name = _platform.system() or _sys.platform
+    _arch = _platform.machine() or "unknown"
+    _cur_ver = current_version or _read_local_worker_version() or "unknown"
+    _tgt_ver = target_version or "unknown"
 
     is_win = _sys.platform == "win32"
     if is_win:
@@ -7553,6 +7617,15 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
     else:
         install_script_url = f"{server.rstrip('/')}/api/runtime/install"
         suffix = ".sh"
+    safe_url = _sanitize_upgrade_url(install_script_url)
+    state_out.update({
+        "state": "downloading",
+        "attempt": attempt,
+        "http_status": None,
+        "target_version": _tgt_ver,
+        "error_class": "",
+        "last_error": "",
+    })
 
     from src.domains.runtime.agents.termination_attribution import (
         begin_upgrade_window, end_upgrade_window)
@@ -7569,6 +7642,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
     try:
         os.close(fd)
 
+        http_code: int | None = None
         if is_win:
             r = await asyncio.to_thread(
                 subprocess.run,
@@ -7584,28 +7658,58 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
                         f.write(b"\xef\xbb\xbf" + raw)
             except Exception:
                 pass
+            download_ok = (r.returncode == 0)
         else:
+            # Issue #6647: avoid -f so curl reports the exact HTTP status code on 404/5xx.
             r = await asyncio.to_thread(
                 subprocess.run,
-                ["curl", "-fsSL", "--connect-timeout", "15"] + _curl_tls +
-                [install_script_url, "-o", tmp_script],
+                ["curl", "-sS", "-L", "--connect-timeout", "15",
+                 "-o", tmp_script, "-w", "%{http_code}"] + _curl_tls + [install_script_url],
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30
             )
-        if r.returncode != 0:
-            log.error(f"Auto-upgrade: download install script failed: {r.stderr[-300:]}")
+            raw_code = (r.stdout or "").strip()
+            if raw_code.isdigit():
+                http_code = int(raw_code)
+            download_ok = (r.returncode == 0 and http_code is not None and 200 <= http_code < 300)
+
+        if not download_ok:
+            failure_class = _classify_upgrade_http_error(http_code, r.returncode)
+            err_tail = (r.stderr or "").strip()[-300:]
+            log.error(
+                f"Auto-upgrade: download install script failed: "
+                f"url={safe_url} http={http_code if http_code is not None else '000'} "
+                f"class={failure_class} current={_cur_ver} target={_tgt_ver} "
+                f"os={_os_name} arch={_arch} install_dir={_install_dir} "
+                f"attempt={attempt} err={err_tail}; keeping current version"
+            )
+            state_out.update({
+                "state": "failed",
+                "http_status": http_code,
+                "error_class": failure_class,
+                "last_error": f"http={http_code} {err_tail}".strip(),
+            })
             return False
 
         _expect = _trust_sha256("CLOUD_WORKER_UPGRADE_INSTALL_SHA256")
         if _expect:
             _matched, _actual = verify_sha256_file(tmp_script, _expect)
             if not _matched:
-                log.error(f"Auto-upgrade: install script sha256 mismatch "
-                          f"expected={_expect} actual={_actual}; refusing to run")
+                log.error(
+                    f"Auto-upgrade: install script sha256 mismatch: "
+                    f"url={safe_url} current={_cur_ver} target={_tgt_ver} "
+                    f"os={_os_name} arch={_arch} install_dir={_install_dir} "
+                    f"expected={_expect} actual={_actual}; keeping current version"
+                )
+                state_out.update({
+                    "state": "failed",
+                    "http_status": http_code,
+                    "error_class": "checksum_mismatch",
+                    "last_error": f"sha256 mismatch expected={_expect} actual={_actual}",
+                })
                 return False
             log.info("Auto-upgrade: install script sha256 verified")
 
-        _install_dir = _own_install_dir()
-
+        state_out.update({"state": "installing", "http_status": http_code})
         _install_has_version = os.path.isfile(os.path.join(_install_dir, "VERSION"))
 
         _upgrade_env = strip_keyring_local_admin_env()
