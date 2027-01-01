@@ -1,21 +1,11 @@
-"""Unit tests for Issue #6640 macOS task root resolution and workspace preflight."""
+"""Tests for Issue #6640 macOS task root resolution and workspace preflight."""
 from __future__ import annotations
 
+import asyncio
 import os
-import sys
-from types import ModuleType
+from types import SimpleNamespace
 
 import pytest
-
-try:
-    import aiohttp  # noqa: F401
-except ImportError:
-    _aiohttp = ModuleType("aiohttp")
-    _aiohttp.ClientTimeout = lambda *a, **k: None
-    _aiohttp.TCPConnector = lambda *a, **k: None
-    _aiohttp.ClientSession = object
-    _aiohttp.ClientError = Exception
-    sys.modules["aiohttp"] = _aiohttp
 
 
 def test_resolve_task_root_and_remap_cwd_respect_devops_workspace_dir(tmp_path, monkeypatch):
@@ -47,7 +37,6 @@ def test_preflight_task_workspace_writable_and_error_cases(tmp_path):
     preflight_task_workspace(str(good_dir))
     assert good_dir.is_dir()
 
-    # Path under a regular file -> workspace_path error (not silent pass)
     file_blocker = tmp_path / "not-a-dir"
     file_blocker.write_text("x", encoding="utf-8")
     with pytest.raises(WorkspacePreflightError) as exc_info:
@@ -55,7 +44,6 @@ def test_preflight_task_workspace_writable_and_error_cases(tmp_path):
     assert exc_info.value.error_type in ("workspace_path", "workspace_permission")
     assert exc_info.value.to_dict()["workspace"] == str(file_blocker / "sub")
 
-    # Unwritable directory -> workspace_permission error
     if os.geteuid() != 0:
         ro_dir = tmp_path / "ro-ws"
         ro_dir.mkdir()
@@ -66,3 +54,33 @@ def test_preflight_task_workspace_writable_and_error_cases(tmp_path):
             assert exc_ro.value.error_type == "workspace_permission"
         finally:
             ro_dir.chmod(0o755)
+
+
+def test_execute_task_impl_fails_with_workspace_permission_before_engine(tmp_path, monkeypatch):
+    """Real _execute_task_impl call with /root/grape-workspaces remapped to unwritable dir."""
+    from src.domains.runtime.engine import agent as ra
+
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 0555")
+
+    ro_root = tmp_path / "ro-root"
+    ro_root.mkdir()
+    ro_root.chmod(0o555)
+    monkeypatch.setenv("DEVOPS_WORKSPACE_DIR", str(ro_root))
+    monkeypatch.delenv("RUNTIME_CWD_PREFIX_MAP", raising=False)
+
+    fake_client = SimpleNamespace()
+    task = {
+        "id": "t-6640",
+        "cwd": "/root/grape-workspaces/gitcode/org/repo/issues/1/issue",
+        "agent_type": "codex",
+    }
+    try:
+        res = asyncio.run(ra._execute_task_impl(fake_client, task, engine_name="codex"))
+    finally:
+        ro_root.chmod(0o755)
+
+    assert res["_started"] is False
+    assert res["error_type"] == "workspace_permission"
+    assert res["workspace_error"]["workspace"].startswith(str(ro_root))
+    assert "/root/grape-workspaces" not in task["cwd"]
