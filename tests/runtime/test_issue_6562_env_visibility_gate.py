@@ -33,7 +33,7 @@ def test_empty_verdict_allows():
     assert _allow(("", "2026-12-12T00:00:00+00:00")) is True
 
 
-def test_unknown_verdict_allows():
+def test_unknown_verdict_without_meta_allows():
     assert _allow(("unknown", "2026-12-12T00:00:00+00:00")) is True
 
 
