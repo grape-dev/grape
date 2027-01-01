@@ -257,6 +257,26 @@ def _redispatch_prepare_replay_task(state):
     state._effective_engine_id = state._orig_rid if tr else 0
     state._prior_task = None
 
+    if state.task_id:
+        try:
+            from src.domains.runtime.engine import engine_session as _es_rd
+            if _es_rd.has_active_session(state.task_id):
+                _active_rows = _es_rd.list_active_sessions(state.task_id)
+                _active_id = (_active_rows[0].get("id") if _active_rows else "") or ""
+                ev.log.info(f"[redispatch] seq={state.seq} blocked: task {state.task_id} has active "
+                            f"engine session {_active_id or '-'}")
+                raise ev.HTTPException(status_code=409, detail={
+                    "code": 409,
+                    "error_code": "previous_engine_session_active",
+                    "message": "上一轮引擎会话尚未进入终态，已拒绝重派；请先终止或等待该会话结束后再重试",
+                    "active_session_id": _active_id,
+                })
+        except ev.HTTPException:
+            raise
+        except Exception as _es_rd_e:
+            ev.log.warning(f"[redispatch] seq={state.seq} engine session guard check failed "
+                           f"(allow): {_es_rd_e}")
+
     return False, None
 
 

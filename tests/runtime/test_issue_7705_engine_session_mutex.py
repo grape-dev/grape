@@ -340,7 +340,7 @@ class TestRedispatchPreviousSessionGuard:
                "scene_id": ""}
         monkeypatch.setattr(ev, "_load_event", lambda s: dict(evt))
         monkeypatch.setattr(ev, "_audit_admin_action", MagicMock())
-        monkeypatch.setattr(_deps, "check_repo_access", lambda *a, **k: None)
+        monkeypatch.setattr(_deps, "check_repo_write_access", lambda *a, **k: None)
         monkeypatch.setattr(udb, "get_meta_value", lambda k: "")
         monkeypatch.setattr(udb, "set_meta_value", lambda k, v: None)
         monkeypatch.setattr(epl, "is_plugin_mode", lambda: False)

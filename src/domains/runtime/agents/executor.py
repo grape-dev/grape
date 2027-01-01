@@ -444,7 +444,8 @@ def classify_engine_failure(*, exit_code, stderr="", errors="",
     return {"category": "", "action": "", "reason": ""}
 
 
-def _engine_diag_fields(source, **overrides) -> dict:
+def _engine_diag_fields(source, *, engine_failure_category=None,
+                        engine_failure_action=None) -> dict:
     out = {}
     if isinstance(source, dict):
         for key in ("stdout_tail", "stderr_tail", "signal", "state_db_probe",
@@ -452,7 +453,10 @@ def _engine_diag_fields(source, **overrides) -> dict:
                     "engine_failure_action"):
             if key in source:
                 out[key] = source.get(key)
-    out.update(overrides)
+    if engine_failure_category is not None:
+        out["engine_failure_category"] = engine_failure_category
+    if engine_failure_action is not None:
+        out["engine_failure_action"] = engine_failure_action
     return out
 
 

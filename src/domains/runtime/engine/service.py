@@ -2814,6 +2814,9 @@ class TaskEnvInjectBlocked(RuntimeError):
 ENQUEUE_PARAM_INVALID = "ENQUEUE_PARAM_INVALID"
 DISPATCH_ROUTE_MISSING = "DISPATCH_ROUTE_MISSING"
 
+_ENQUEUE_ERROR_DETAIL_FIELDS = frozenset({
+    "runtime_id", "pool_agent_type", "agent_type", "repo_key", "scene_id"})
+
 
 class EnqueueParamError(ValueError):
     """入队参数校验的结构化错误（Issue #7747）。
@@ -2825,11 +2828,16 @@ class EnqueueParamError(ValueError):
     error_code = ENQUEUE_PARAM_INVALID
     retryable = False
 
-    def __init__(self, message, *, error_code=None, retryable=False, **detail):
+    def __init__(self, message, *, error_code=None, retryable=False, **fields):
+        unknown = sorted(set(fields) - _ENQUEUE_ERROR_DETAIL_FIELDS)
+        if unknown:
+            raise TypeError(
+                "EnqueueParamError got unexpected detail field(s): "
+                + ", ".join(unknown))
         if error_code:
             self.error_code = error_code
         self.retryable = bool(retryable)
-        self.detail = dict(detail)
+        self.detail = dict(fields)
         for key, value in self.detail.items():
             setattr(self, key, value)
         super().__init__(message)
@@ -11581,7 +11589,7 @@ def _fail_task_blocked_status_and_span(state):
         pass
 
 
-def _fail_task_archive_and_summary(state):
+def _fail_task_archive_hint(state):
     state.result_show = None
     state.archived_hint: dict = {}
     try:
@@ -11644,6 +11652,9 @@ def _fail_task_archive_and_summary(state):
                 log.warning(f"fail_task: repo_archive observe failed {state.task_id}: {_oae}")
     except Exception as _ae:  # noqa: BLE001 - 识别失败保持既有失败语义
         log.warning(f"fail_task: repo_archive detect failed {state.task_id}: {_ae}")
+
+
+def _fail_task_upstream_hint(state):
     # Issue #7713：上游仓库不可用（403 Project not found / VCS_ISSUE_MISSING）归一化，
     # 终态写入结构化诊断（repo_key / HTTP 状态 / VCS 错误码 / 台账不一致标志）与补丁降级通道。
     state.upstream_hint = {}
@@ -11722,6 +11733,9 @@ def _fail_task_archive_and_summary(state):
                 log.warning(f"fail_task: upstream_repo observe failed {state.task_id}: {_ooe}")
     except Exception as _upe:  # noqa: BLE001 - 识别失败保持既有失败语义
         log.warning(f"fail_task: upstream_repo detect failed {state.task_id}: {_upe}")
+
+
+def _fail_task_summary_hint(state):
     # Issue #4449：建箱容量类失败耗尽 → `retry_exhausted` 明确结论（带 reason/provider/次数）
     try:
         from src.domains.runtime.engine import sandbox_setup_retry as _ssr2
@@ -11745,6 +11759,9 @@ def _fail_task_archive_and_summary(state):
             f"http_status={state.upstream_hint.get('http_status') or '-'} "
             f"vcs_error_code={state.upstream_hint.get('vcs_error_code') or '-'} "
             f"ledger_vcs_mismatch={bool(state.upstream_hint.get('ledger_vcs_mismatch'))}")
+
+
+def _fail_task_event_finalize(state):
     if state.task and state.task.get("event_seq"):
         try:
             from src.domains.runtime.event_store import update_event_complete
@@ -12460,7 +12477,10 @@ FAIL_TASK_STAGE_FUNCS = (
     _fail_task_backend_session_sandbox_retry,
     _fail_task_resource_and_transient_retry,
     _fail_task_blocked_status_and_span,
-    _fail_task_archive_and_summary,
+    _fail_task_archive_hint,
+    _fail_task_upstream_hint,
+    _fail_task_summary_hint,
+    _fail_task_event_finalize,
     _fail_task_skill_mismatch_converge,
     _fail_task_errors_and_status_update,
     _fail_task_token_expiry_check,
