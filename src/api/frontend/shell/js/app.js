@@ -6461,7 +6461,9 @@ function submitBetaApply() {
 
   // ── 帮助抽屉 ──
   // Issue #6239：帮助入口统一跳转到当前维护的文档站（跨域站点不能用 iframe 内嵌）
-  const HELP_DOC_URL = 'https://www.grapedev.cn/docs/01-get-started/intro.html';
+  // 私有化部署提示：文档站是外网地址，隔离部署点开只有空白页。缺省走站内 /help
+  // （前端 bundle 里已内置全套使用文档），需要外跳时由服务端注入 __HELP_DOC_URL__。
+  const HELP_DOC_URL = (window.__HELP_DOC_URL__ || '/help');
   function openHelp() {
     window.open(HELP_DOC_URL, '_blank', 'noopener');
   }

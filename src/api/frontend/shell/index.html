@@ -248,7 +248,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 <div class="sb-ov" id="sbOverlay" onclick="app.toggleSidebar(true)"></div>
 <div class="sb" id="sidebar">
 <div class="sb-h">
-<div class="logo-s" style="cursor:pointer" onclick="window.open('/','_blank')" data-i18n-title="app.back_to_website" title="返回官网"><img class="sq" src="/static/img/grape-logo.jpg?v=1" alt="A"><h1>Grape</h1></div>
+<div class="logo-s" id="loginBrand" data-i18n-title="app.back_to_website" title="返回官网"><img class="sq" src="/static/img/grape-logo.jpg?v=1" alt="A"><h1>Grape</h1></div>
 <div class="tagline">AI Native DevOps</div>
 </div>
 <div class="wb-repo">
@@ -310,7 +310,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 <div class="mn" id="mainView">
 <header class="tb" id="tb">
 <div class="wb-toolbar-left">
-  <a class="wb-brand" href="https://www.grapedev.cn/" aria-label="Grape">
+  <a class="wb-brand" id="wbBrand" href="/" aria-label="Grape">
     <img class="wb-brand-logo" src="/static/img/workbench-chat-logo.jpg" alt=""><b>Grape</b><span>AI NATIVE DEVOPS</span>
   </a>
   <button class="sb-toggle" id="sbToggle" type="button" onclick="app.toggleSidebar()" aria-controls="sidebar" aria-expanded="true" data-i18n-title="app.sidebar.toggle" title="收起/展开侧边栏">
@@ -337,6 +337,58 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </a>
 <div id="tbUserMenu" style="display:none;position:fixed;top:52px;right:0;min-width:240px;max-height:480px;overflow-y:auto;background:var(--c);border:0.5px solid var(--b);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:10001;padding:4px"></div>
 </header>
+<!-- 品牌外链解析：logo 去哪，由部署方说了算。
+     私有化部署连不上互联网，写死官网会让点击变成一次必然失败的跨域导航
+     （空白页 / DNS 超时 / 运营商劫持页）。服务端首帧注入
+     window.__BRAND_HOME__：空=站内首页，有值=按配置外跳。 -->
+<script>
+(function () {
+  var home = (window.__BRAND_HOME__ || '').trim();
+  function _inAppHome() {
+    if (window.app && typeof window.app.goToRepos === 'function') {
+      window.app.goToRepos();
+      return;
+    }
+    if (window.location.pathname !== '/') window.location.assign('/');
+  }
+  function _apply() {
+    var wb = document.getElementById('wbBrand');
+    if (wb) {
+      if (home) {
+        wb.setAttribute('href', home);
+        wb.setAttribute('target', '_blank');
+        wb.setAttribute('rel', 'noopener noreferrer');
+      } else {
+        wb.setAttribute('href', '/');
+        wb.addEventListener('click', function (e) {
+          e.preventDefault();
+          _inAppHome();
+        });
+      }
+    }
+    var lb = document.getElementById('loginBrand');
+    if (lb) {
+      if (home) {
+        lb.style.cursor = 'pointer';
+        lb.addEventListener('click', function () {
+          window.open(home, '_blank', 'noopener');
+        });
+      } else {
+        // 没有配置外链时，登录页 logo 不做「返回官网」的动作——
+        // 点了没反应好过把人送进空白页。title 也跟着去掉，免得好心误导。
+        lb.style.cursor = 'default';
+        lb.removeAttribute('data-i18n-title');
+        lb.removeAttribute('title');
+      }
+    }
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', _apply);
+  } else {
+    _apply();
+  }
+})();
+</script>
 <section id="wbProjectSettings" class="wb-project-settings" hidden>
   <h1><span class="wb-label"><span lang="zh">项目设置</span><span lang="en">Project settings</span></span></h1>
   <p><span class="wb-label"><span lang="zh">运行时、仓库托管与项目级配置</span><span lang="en">Runtimes, repository hosting and project configuration</span></span></p>

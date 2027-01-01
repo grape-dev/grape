@@ -31,6 +31,16 @@ def _grape_version_script() -> str:
     sha = _source_commit()
     return f"window.GRAPE_VERSION={sha!r};"
 
+
+def _brand_links_script() -> str:
+    """品牌外链首帧注入；取不到配置也不能拖垮页面渲染。"""
+    try:
+        from src.api.brand_links import brand_links_script
+        return brand_links_script()
+    except Exception as e:
+        log.warning(f"brand links injection skipped: {e}")
+        return ""
+
 __all__ = [
     "ensure_python_version",
     "build_app",
@@ -772,6 +782,7 @@ document.documentElement.classList.remove('i18n-loading');})();
                 f'window.__SIGNUP_MODE__={signup_mode_json};'
                 f'window.__I18N_BOOST__={boost_json};'
                 f'window.__FARO_ENABLED__={faro_flag};'
+                + _brand_links_script()
                 + _grape_version_script()
                 + '</script>'
             )
