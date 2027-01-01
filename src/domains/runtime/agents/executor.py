@@ -4592,6 +4592,11 @@ def _run_once_start(ctx):
                 f"{ctx.label}{ctx.backend.name} bwrap wrap failed, running unsandboxed: {_bw_e}")
 
     ctx._proc_env = env_policy.build_agent_env(ctx._serve_env)
+    # 提示词走 stdin 时，父进程按 UTF-8 写字节（见 _run_once_stream 里的
+    # ``ctx.prompt.encode("utf-8")``），必须同时把这个约定告诉子进程，否则 Windows
+    # 的 ANSI 代码页会把中文提示词解成乱码且不报错（issue #351 的多行 prompt 用例）。
+    env_policy.apply_stdin_utf8(
+        ctx._proc_env, prompt_via_stdin=bool(ctx.backend.prompt_via_stdin))
 
     if ctx._sbx_guard is not None:
         ctx.proc = ctx._sbx_guard.spawn(

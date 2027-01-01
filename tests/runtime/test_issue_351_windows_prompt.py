@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -150,6 +151,73 @@ class TestStdinMultilinePrompt:
         texts = [d for et, d in events if et == "text"]
         assert texts, f"no text events, events={events!r}"
         assert MULTILINE_PROMPT in "\n".join(texts)
+
+    def test_stdin_bytes_are_utf8_and_child_is_told_so(self):
+        """父进程写 UTF-8 字节 → 子进程必须被显式告知 stdin 是 UTF-8。
+
+        上面那条用例只在 Windows 上红：Windows 的管道 stdio 走 ANSI 代码页
+        （cp1252 / cp936），父进程按 UTF-8 写进去的中文会被子进程按 cp1252 逐字节
+        解码，得到「- 第䄀€行脂」这种坏文本——**不抛异常**，模型只是收到一段坏指令。
+
+        这里不再依赖 win32：把子进程的 ``PYTHONIOENCODING`` 钉成 cp1252 就等价复刻了
+        Windows 的管道编码，于是任何平台都能验证「不钉 UTF-8 就坏 / 钉了就原样」。
+        """
+        from src.domains.runtime.agents.sandbox.env_policy import (
+            STDIN_UTF8_ENV,
+            apply_stdin_utf8,
+        )
+
+        # 只保留 locale 派生的 cp1252，去掉宿主里可能已有的 UTF-8 强制项
+        base = {k: v for k, v in os.environ.items() if k not in STDIN_UTF8_ENV}
+        base["PYTHONIOENCODING"] = "cp1252"
+
+        child = (
+            "import sys\n"
+            "sys.stdout.buffer.write(sys.stdin.read().encode('utf-8'))\n"
+        )
+
+        def _roundtrip(env):
+            return subprocess.run(
+                [sys.executable, "-c", child],
+                input=MULTILINE_PROMPT.encode("utf-8"),
+                capture_output=True, env=env, timeout=120,
+            ).stdout
+
+        without = _roundtrip(dict(base))
+        with_fix = _roundtrip(apply_stdin_utf8(dict(base), prompt_via_stdin=True))
+
+        assert without != MULTILINE_PROMPT.encode("utf-8"), (
+            "基线没坏 —— 说明这个环境没有复刻出 ANSI 代码页，用例失去意义")
+        assert with_fix == MULTILINE_PROMPT.encode("utf-8"), (
+            "钉了 UTF-8 之后中文提示词仍被改写:\n"
+            f"期望={MULTILINE_PROMPT.encode('utf-8')!r}\n得到={with_fix!r}"
+        )
+
+    def test_apply_stdin_utf8_only_when_prompt_goes_to_stdin(self):
+        from src.domains.runtime.agents.sandbox.env_policy import apply_stdin_utf8
+
+        untouched = {"PATH": "/bin"}
+        assert apply_stdin_utf8(dict(untouched), prompt_via_stdin=False) == untouched
+        assert apply_stdin_utf8(dict(untouched), prompt_via_stdin=True) == {
+            "PATH": "/bin", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+
+    def test_apply_stdin_utf8_keeps_caller_utf8_variant(self):
+        from src.domains.runtime.agents.sandbox.env_policy import apply_stdin_utf8
+
+        env = {"PYTHONIOENCODING": "utf-8:surrogateescape"}
+        apply_stdin_utf8(env, prompt_via_stdin=True)
+        assert env["PYTHONIOENCODING"] == "utf-8:surrogateescape", (
+            "调用方选的 UTF-8 变体不该被覆盖")
+        assert env["PYTHONUTF8"] == "1"
+
+    def test_apply_stdin_utf8_overrides_non_utf8_encoding(self):
+        """显式（或被环境继承下来的）非 UTF-8 编码必须让位，否则提示词直接是乱码。"""
+        from src.domains.runtime.agents.sandbox.env_policy import apply_stdin_utf8
+
+        for bad in ("cp1252", "gbk", "latin-1", "utf-16"):
+            env = {"PYTHONIOENCODING": bad}
+            apply_stdin_utf8(env, prompt_via_stdin=True)
+            assert env["PYTHONIOENCODING"] == "utf-8", f"{bad} 没被换成 utf-8"
 
     def test_cmd_suffix_emits_warn(self, tmp_path, caplog):
         import logging
