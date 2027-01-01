@@ -37,6 +37,8 @@ def _client():
         c2 = db.cursor()
         c2.execute("DELETE FROM chat_conversations WHERE user_id=?", (UID,))
         c2.execute("DELETE FROM chat_agent_session WHERE user_id=?", (UID,))
+        c2.execute("DELETE FROM engine_capabilities WHERE runtime_id IN "
+                   "(SELECT id FROM agent_runtimes WHERE name LIKE 'chat_rt%' OR display_name='chat_test_local')")
         c2.execute("DELETE FROM agent_runtimes WHERE name LIKE 'chat_rt%'")
         c2.execute("DELETE FROM agent_runtimes WHERE display_name='chat_test_local'")
         c2.execute("DELETE FROM runtime_credentials WHERE name LIKE 'chat_cred%'")
@@ -304,6 +306,20 @@ class TestSend:
             r = _client.post("/api/chat/send", json={"message": "hi"})
         assert r.status_code == 200
         assert "无可用引擎" in r.json()["reply"]
+
+    def test_first_send_with_available_engine_dispatches(self, _client):
+        rid = _local_engine_id()
+        with db_lock:
+            c = db.cursor()
+            c.execute("INSERT OR IGNORE INTO engine_capabilities (runtime_id, tag, enabled) "
+                      "VALUES (?, 'all', 1)", (rid,))
+            c.execute("DELETE FROM chat_agent_session WHERE user_id=?", (UID,))
+            db.commit()
+        cid = _new_conv(_client)
+        with patch("src.domains.runtime.engine.executor.stream_chat_agent", side_effect=_fake_stream_agent):
+            r = _client.post("/api/chat/send", json={"message": "hi", "conversation_id": cid})
+        assert r.json().get("error_code") is None, r.text
+        assert r.json()["reply"] == "联通成功"
 
     def test_direct_mode_streams(self, _client):
         rid = _local_engine_id()
