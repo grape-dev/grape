@@ -33,14 +33,6 @@ def digest8(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
 
 
-def inject_digest(dist: Path, names) -> str:
-    h = hashlib.sha256()
-    for name in sorted(names):
-        h.update((dist / "assets" / name).read_bytes())
-        h.update(b"\0")
-    return h.hexdigest()[:8]
-
-
 def entries() -> dict:
     out = {}
     for quoted, bare, fname in ENTRY_DECL.findall(VITE_CONFIG.read_text(encoding="utf-8")):

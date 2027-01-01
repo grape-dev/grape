@@ -16,11 +16,9 @@ SCRIPT = ROOT / "scripts" / "verify_frontend_release.py"
 A_BODY = b"console.log('a-view');"
 B_BODY = b"console.log('b-view');"
 OLD_A_BODY = b"console.log('a-view old');"
-BRIDGE_CSS = b".bridge{color:red}"
 
 CHECKS = [
     "page_key_binding",
-    "inject_key_binding",
     "manifest_commit",
     "no_bak_residue",
 ]
@@ -42,7 +40,6 @@ def _build_tree(
     tmp_path: Path,
     *,
     stale_bundle: bool = False,
-    inject_bad: bool = False,
     bak: bool = False,
     old_build_commit: bool = False,
     drop_manifest: bool = False,
@@ -50,30 +47,18 @@ def _build_tree(
 ) -> tuple[Path, Path, Path]:
     dist = tmp_path / "dist"
     (dist / "viewjs").mkdir(parents=True)
-    (dist / "assets").mkdir()
     a_body = OLD_A_BODY if stale_bundle else A_BODY
     (dist / "viewjs" / "a-view.js").write_bytes(a_body)
     (dist / "viewjs" / "b-view.js").write_bytes(B_BODY)
-    (dist / "assets" / "bridge.css").write_bytes(BRIDGE_CSS)
     if bak:
         (dist / "viewjs" / "a-view.js.bak-20261216-1040").write_bytes(OLD_A_BODY)
-
-    inject_ok = _digest8(BRIDGE_CSS + b"\0")
-    inject_key = "0badf00d" if inject_bad else inject_ok
-    c_body = (
-        "(function(){[`bridge.css`].forEach(function(e){var t=document.createElement(`link`);"
-        f"t.rel=`stylesheet`,t.href=`/static-vue/assets/`+e+`?v={inject_key}`"
-        "})})()"
-    ).encode()
-    (dist / "viewjs" / "c-view.js").write_bytes(c_body)
 
     shell = tmp_path / "shell"
     shell.mkdir()
     key_a = "00000000" if numeric_key else _digest8(A_BODY)
     (shell / "index.html").write_text(
         f'<script type="module" src="/static-vue/viewjs/a-view.js?v={key_a}"></script>\n'
-        f'<script type="module" src="/static-vue/viewjs/b-view.js?v={_digest8(B_BODY)}"></script>\n'
-        f'<script type="module" src="/static-vue/viewjs/c-view.js?v={_digest8(c_body)}"></script>\n',
+        f'<script type="module" src="/static-vue/viewjs/b-view.js?v={_digest8(B_BODY)}"></script>\n',
         encoding="utf-8",
     )
 
@@ -139,13 +124,6 @@ def test_gate_fails_when_page_key_not_bound_to_bundle(tmp_path, reason):
     assert "处键未绑定产物内容" in r.stdout
 
 
-def test_gate_fails_on_stale_inject_key(tmp_path):
-    dist, shell, repo = _build_tree(tmp_path, inject_bad=True)
-    r = _run(dist, shell, repo)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL  inject_key_binding" in r.stdout
-
-
 def test_gate_fails_when_build_commit_is_older_than_head(tmp_path):
     dist, shell, repo = _build_tree(tmp_path, old_build_commit=True)
     r = _run(dist, shell, repo)
@@ -193,16 +171,6 @@ def test_page_key_check_fails_when_nothing_matches(tmp_path):
     c = gate.check_page_keys(dist, shell)
     assert c.ok is False, c.detail
     assert "匹配到任何 viewjs 键" in c.detail
-
-
-def test_inject_key_check_fails_when_nothing_checked(tmp_path):
-    dist, shell, repo = _build_tree(tmp_path)
-    for chunk in (dist / "viewjs").glob("*.js"):
-        chunk.write_text("console.log('no inject here');", encoding="utf-8")
-    gate = _load_gate()
-    c = gate.check_inject_keys(dist)
-    assert c.ok is False, c.detail
-    assert "校验到任何注入键" in c.detail
 
 
 def test_gate_exit2_when_git_unavailable(tmp_path):
