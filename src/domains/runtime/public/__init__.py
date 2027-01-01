@@ -3640,6 +3640,12 @@ _A2A_FAILED_DISPATCH_LIKE_PRED = (
     "OR result LIKE '%unclaimed%'")
 
 _ANY_QUERIES: dict[str, str] = {
+    # chat 路由用：提交反馈时按 seq 读事件（原先是 routes/chat.py 里的直查 SQL）。
+    "event_by_seq": "SELECT repo_key, event_type, title, payload FROM events WHERE seq=?",
+    # chat 路由用：把 issue 与已建会话挂钩（原先是 routes/chat.py 里的直写 SQL）。
+    "issue_set_conversation": (
+        "UPDATE issue SET conversation_id=? WHERE repo_key=? AND issue_number=?"),
+
     "runtime_node_policy_metrics_rows": (
         "SELECT m.credential_id, rc.device_name, rc.name, m.metric_key,"
         " m.metric_value, rc.last_seen_at"
