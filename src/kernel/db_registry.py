@@ -65,6 +65,9 @@ def current_domain() -> str | None:
         d = _domain_of(os.environ.get(key, ""))
         if d:
             return d
+    role = (os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower()
+    if role in ("server", "single"):
+        return "mgmt"
     return None
 
 
