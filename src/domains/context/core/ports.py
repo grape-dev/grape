@@ -17,6 +17,7 @@ from ..aci.models import (
     WriteResult,
     RedactionRecord,
     ScopeState,
+    SearchFilter,
     Visibility,
     WriteOp,
 )
@@ -26,6 +27,7 @@ from ..aci.models import (
 class CommitResult:
     outcome: WriteOutcome
     version: Optional[int] = None
+    detail: str = ""
 
 
 class SearchStatsCache:
@@ -63,17 +65,20 @@ class ContextStore(Protocol):
         self, scope: str, version: int, query: str, limit: int,
         *, visibilities: Optional[list[Visibility]] = None,
         exclude_hashes: Optional[list[str]] = None,
+        search_filter: Optional[SearchFilter] = None,
     ) -> list[Artifact]: ...
     def search_artifacts_by_terms(
         self, scope: str, version: int, terms: list[str], limit: int,
         *, stats: Optional[SearchStatsCache] = None,
         visibilities: Optional[list[Visibility]] = None,
         exclude_hashes: Optional[list[str]] = None,
+        search_filter: Optional[SearchFilter] = None,
     ) -> list[Artifact]: ...
     def search_artifacts_by_expanded_terms(
         self, scope: str, version: int, exclude_hashes: list[str], terms: list[str], limit: int,
         *, stats: Optional[SearchStatsCache] = None,
         visibilities: Optional[list[Visibility]] = None,
+        search_filter: Optional[SearchFilter] = None,
     ) -> list[Artifact]: ...
     def expand_terms(
         self, scope: str, version: int, content_hashes: list[str],

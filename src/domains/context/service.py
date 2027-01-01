@@ -22,6 +22,7 @@ from .aci import (
     NavigatedUnit,
     ProductionPlan,
     ProductionContribution,
+    SearchFilter,
     WriteOutcome,
     WriteResult,
     ScopeInfo,
@@ -117,8 +118,15 @@ class ContextService:
     ) -> Optional[tuple[Artifact, bytes]]:
         return self.engine.read_with_content(env, version, unit_key, view)
 
-    def search(self, env: Envelope, version: int, query: str, limit: int = 32) -> list[Artifact]:
-        return self.engine.search(env, version, query, limit)
+    def search(
+        self,
+        env: Envelope,
+        version: int,
+        query: str,
+        limit: int = 32,
+        filter: Optional[SearchFilter] = None,
+    ) -> list[Artifact]:
+        return self.engine.search(env, version, query, limit, filter=filter)
 
     def assemble(self, env: Envelope, version: int, budget: int) -> list[Artifact]:
         return self.engine.assemble(env, version, budget)

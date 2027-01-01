@@ -12947,18 +12947,6 @@ from src.domains.mgmt.migrations.context_scope_indexes import (
     MIGRATION as _M_CONTEXT_SCOPE_INDEXES,
 )
 register_migration(**_M_CONTEXT_SCOPE_INDEXES)
-from src.domains.mgmt.migrations.context_manifest_intervals import (
-    ensure_context_manifest_intervals as _fn_context_manifest_intervals,
-    verify_context_manifest_intervals as _post_context_manifest_intervals,
-)
-register_migration(
-    version="202612300003",
-    name="context-manifest-intervals",
-    kind="backfill",
-    domains=("mgmt",),
-    fn=_fn_context_manifest_intervals,
-    post_check=_post_context_manifest_intervals,
-)
 
 # ===== Issue #7793：关键字搜索 FTS/FULLTEXT 索引（202612230009）=====
 # issues_list / issues_mine 的 q 与 events_search* 的关键字过滤此前走 %kw% LIKE

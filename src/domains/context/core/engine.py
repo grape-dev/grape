@@ -32,6 +32,7 @@ from ..aci import (
     ReadOp,
     RedactionAction,
     RedactionRecord,
+    SearchFilter,
     ScopeInfo,
     ScopeState,
     StagedContent,
@@ -300,6 +301,7 @@ class ContextEngine:
         query: str,
         limit: int,
         ceiling: Visibility,
+        search_filter: SearchFilter | None = None,
     ) -> list[Artifact]:
         bounded = min(int(limit), self.max_search_limit)
         if bounded <= 0:
@@ -347,7 +349,8 @@ class ContextEngine:
         fetch_limit = bounded * len(View) * self.search_key_overfetch
         matched = self.store.search_artifacts(
             env.scope, version, query or "", fetch_limit,
-            visibilities=visibilities, exclude_hashes=excluded_hashes)
+            visibilities=visibilities, exclude_hashes=excluded_hashes,
+            search_filter=search_filter)
         q = str(query or "").strip()
         for artifact in matched:
             _collect(artifact)
@@ -365,7 +368,8 @@ class ContextEngine:
         candidates = self.store.search_artifacts_by_terms(
             env.scope, version, terms,
             bounded * len(View) * self.search_content_overfetch, stats=stats,
-            visibilities=visibilities, exclude_hashes=excluded_hashes)
+            visibilities=visibilities, exclude_hashes=excluded_hashes,
+            search_filter=search_filter)
         for artifact in candidates:
             _collect(artifact)
         if _complete():
@@ -383,7 +387,7 @@ class ContextEngine:
             expanded = self.store.search_artifacts_by_expanded_terms(
                 env.scope, version, sorted(seen_hashes | redactions), expand_terms,
                 bounded * len(View) * self.search_content_overfetch, stats=stats,
-                visibilities=visibilities)
+                visibilities=visibilities, search_filter=search_filter)
             before = len(by_unit)
             for artifact in expanded:
                 _collect(artifact)
@@ -401,7 +405,14 @@ class ContextEngine:
         return self.store.expand_terms(
             scope, version, hashes, exclude_terms, self.search_expand_terms, stats=stats)
 
-    def search(self, env: Envelope, version: int, query: str, limit: int = 32) -> list[Artifact]:
+    def search(
+        self,
+        env: Envelope,
+        version: int,
+        query: str,
+        limit: int = 32,
+        filter: SearchFilter | None = None,
+    ) -> list[Artifact]:
         if int(limit) < 0:
             raise Invalid("limit must be non-negative")
         if not self._can_read_scope(env, env.scope):
@@ -411,7 +422,8 @@ class ContextEngine:
         if ceiling is None:
             self._access(env, ReadOp.SEARCH, AccessOutcome.NOT_FOUND, version=version, query=query)
             return []
-        result = self._search_artifacts(env, version, query, limit, ceiling)
+        result = self._search_artifacts(
+            env, version, query, limit, ceiling, search_filter=filter)
         self._access(env, ReadOp.SEARCH,
                      AccessOutcome.FOUND if result else AccessOutcome.EMPTY,
                      version=version, query=query, result_count=len(result))
@@ -811,7 +823,7 @@ class ContextEngine:
             WriteOutcome.DENIED: AuditOutcome.REFUSED,
         }.get(result.outcome, AuditOutcome.CONFLICTED)
         self._audit(env, op, audit_outcome, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
-        return WriteResult(result.outcome, detail=result.outcome.value)
+        return WriteResult(result.outcome, detail=result.detail or result.outcome.value)
 
     def publish(
         self,

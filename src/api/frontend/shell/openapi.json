@@ -31278,7 +31278,7 @@
           "context"
         ],
         "summary": "Search readable context artifacts",
-        "description": "Returns readable active artifacts at the version, at most one representative view per matching unit (summary, overview, index, aggregate, evidence, then source) unless q is exactly a unit_key, which returns all views of that unit. Omit q to list every readable unit (bounded by limit and max_search_limit). q matches a unit_key prefix first, then ranked content terms.",
+        "description": "Returns readable active artifacts at the version, at most one representative view per matching unit (summary, overview, index, aggregate, evidence, then source) unless q is exactly a unit_key, which returns all views of that unit. Omit q to list every readable unit (bounded by limit and max_search_limit). q matches a unit_key prefix first, then ranked content terms. unit_key_prefix restricts results to unit keys with that prefix (for example `issue:` or `knowledge:`).",
         "operationId": "context_search",
         "parameters": [
           {
@@ -31314,6 +31314,16 @@
               "type": "string",
               "default": "",
               "title": "Q"
+            }
+          },
+          {
+            "name": "unit_key_prefix",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Unit Key Prefix"
             }
           },
           {

@@ -16,6 +16,7 @@ from .models import (
     NavigatedUnit,
     ProductionPlan,
     ProductionContribution,
+    SearchFilter,
     WriteResult,
     ScopeInfo,
     StagedContent,
@@ -33,7 +34,14 @@ class ContextConsumer(Protocol):
 
     def read(self, envelope: Envelope, version: int, unit_key: str, view: str) -> Artifact | None: ...
 
-    def search(self, envelope: Envelope, version: int, query: str, limit: int = 32) -> list[Artifact]: ...
+    def search(
+        self,
+        envelope: Envelope,
+        version: int,
+        query: str,
+        limit: int = 32,
+        filter: Optional[SearchFilter] = None,
+    ) -> list[Artifact]: ...
 
     def assemble(self, envelope: Envelope, version: int, budget: int) -> list[Artifact]: ...
 

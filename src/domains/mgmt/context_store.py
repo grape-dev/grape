@@ -32,6 +32,7 @@ from src.domains.context.aci import (
     RedactionAction,
     RedactionRecord,
     ScopeState,
+    SearchFilter,
     View,
     Visibility,
     WriteOp,
@@ -93,6 +94,10 @@ def _escape_like(value: str) -> str:
 def _is_unique_conflict(exc: BaseException) -> bool:
     text = str(exc).lower()
     return "unique" in text or "duplicate entry" in text or "1062" in text
+
+
+class _IntervalStateConflict(RuntimeError):
+    pass
 
 
 def _row_dict(cursor, row) -> dict:
@@ -550,9 +555,14 @@ class DbContextStore:
     @staticmethod
     def _search_filters(
         *, visibilities=None, exclude_hashes=None,
+        search_filter: Optional[SearchFilter] = None,
     ) -> tuple[str, list]:
         clauses: list = []
         values: list = []
+        prefix = str(search_filter.unit_key_prefix or "").strip() if search_filter is not None else ""
+        if prefix:
+            clauses.append("a.unit_key LIKE ? ESCAPE '!'")
+            values.append(_escape_like(prefix) + "%")
         if visibilities is not None:
             allowed = sorted({Visibility(v).value for v in visibilities},
                              key=lambda v: VISIBILITY_ORDER[Visibility(v)])
@@ -574,6 +584,7 @@ class DbContextStore:
     def search_artifacts(
         self, scope: str, version: int, query: str, limit: int,
         *, visibilities=None, exclude_hashes=None,
+        search_filter: Optional[SearchFilter] = None,
     ) -> list[Artifact]:
         limit = int(limit)
         if limit <= 0:
@@ -582,7 +593,8 @@ class DbContextStore:
         try:
             q = str(query or "").strip()
             filter_sql, filter_values = self._search_filters(
-                visibilities=visibilities, exclude_hashes=exclude_hashes)
+                visibilities=visibilities, exclude_hashes=exclude_hashes,
+                search_filter=search_filter)
             if q:
                 escaped = _escape_like(q)
                 prefix = f"{escaped}%"
@@ -700,7 +712,8 @@ class DbContextStore:
     def _hybrid_search(self, c, scope: str, version: int, terms: list[str],
                        *, exclude_hashes: list[str], limit: int,
                        stats: SearchStatsCache | None = None,
-                       visibilities=None) -> list[Artifact]:
+                       visibilities=None,
+                       search_filter: Optional[SearchFilter] = None) -> list[Artifact]:
         wanted = list(dict.fromkeys(str(t) for t in terms if t))
         if not wanted or limit <= 0:
             return []
@@ -709,7 +722,8 @@ class DbContextStore:
             return []
         df_map = self._search_term_df(c, scope, version, wanted, stats)
         filter_sql, filter_values = self._search_filters(
-            visibilities=visibilities, exclude_hashes=exclude_hashes)
+            visibilities=visibilities, exclude_hashes=exclude_hashes,
+            search_filter=search_filter)
         candidate_limit = max(
             limit * self.search_candidate_multiplier, self.search_candidate_floor)
         marks = ",".join("?" for _ in wanted)
@@ -778,12 +792,14 @@ class DbContextStore:
                                   limit: int, *,
                                   stats: SearchStatsCache | None = None,
                                   visibilities=None,
-                                  exclude_hashes: list[str] | None = None) -> list[Artifact]:
+                                  exclude_hashes: list[str] | None = None,
+                                  search_filter: Optional[SearchFilter] = None) -> list[Artifact]:
         c = self._cursor()
         try:
             return self._hybrid_search(
                 c, scope, version, terms, exclude_hashes=list(exclude_hashes or []),
-                limit=int(limit), stats=stats, visibilities=visibilities)
+                limit=int(limit), stats=stats, visibilities=visibilities,
+                search_filter=search_filter)
         finally:
             c.close()
 
@@ -791,12 +807,14 @@ class DbContextStore:
                                             exclude_hashes: list[str],
                                             terms: list[str], limit: int, *,
                                             stats: SearchStatsCache | None = None,
-                                            visibilities=None) -> list[Artifact]:
+                                            visibilities=None,
+                                            search_filter: Optional[SearchFilter] = None) -> list[Artifact]:
         c = self._cursor()
         try:
             return self._hybrid_search(
                 c, scope, version, terms, exclude_hashes=exclude_hashes,
-                limit=int(limit), stats=stats, visibilities=visibilities)
+                limit=int(limit), stats=stats, visibilities=visibilities,
+                search_filter=search_filter)
         finally:
             c.close()
 
@@ -1316,10 +1334,17 @@ class DbContextStore:
             values = tuple(item)
             incoming[values[:key_len]] = values
         close_to = prev if prev is not None else version - 1
-        for key, (values, _valid_from) in open_rows.items():
+        if close_to >= version:
+            raise _IntervalStateConflict(
+                f"context interval close target {close_to} is not before version {version} for {table}")
+        for key, (values, valid_from) in open_rows.items():
             new_values = incoming.get(key)
             if new_values == values:
                 continue
+            if valid_from > close_to:
+                raise _IntervalStateConflict(
+                    f"context interval row in {table} starts at {valid_from} "
+                    f"but would be closed at {close_to} (scope={scope})")
             c.execute(
                 f"UPDATE {table} SET valid_to_version=? "
                 "WHERE scope=? AND valid_to_version IS NULL AND "
@@ -1520,6 +1545,8 @@ class DbContextStore:
                 return CommitResult(WriteOutcome.OK, version=manifest.version)
             except Exception as exc:
                 self.db.rollback()
+                if isinstance(exc, _IntervalStateConflict):
+                    return CommitResult(WriteOutcome.CONFLICT, detail="interval state corrupt")
                 if _is_unique_conflict(exc):
                     existing = self.idem_lookup(scope, idem_key)
                     if existing is not None:

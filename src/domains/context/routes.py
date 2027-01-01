@@ -14,6 +14,7 @@ from src.domains.context.aci import (
     Envelope,
     Lifecycle,
     Manifest,
+    SearchFilter,
     WriteOutcome,
     WriteResult,
     View,
@@ -421,12 +422,15 @@ def read(
                        "view per matching unit (summary, overview, index, aggregate, evidence, then "
                        "source) unless q is exactly a unit_key, which returns all views of that unit. "
                        "Omit q to list every readable unit (bounded by limit and max_search_limit). "
-                       "q matches a unit_key prefix first, then ranked content terms.")
+                       "q matches a unit_key prefix first, then ranked content terms. "
+                       "unit_key_prefix restricts results to unit keys with that prefix (for example "
+                       "`issue:` or `knowledge:`).")
 def search(
     scope: str,
     request: Request,
     version: Optional[int] = Query(None),
     q: str = "",
+    unit_key_prefix: str = "",
     limit: int = Query(20, ge=0),
     purpose: str = "",
     clearance: str = "team",
@@ -440,7 +444,8 @@ def search(
             return {"version": None, "items": []}
         version = state.current_version
     try:
-        items = service.search(env, int(version), q, int(limit))
+        search_filter = SearchFilter(unit_key_prefix=unit_key_prefix) if unit_key_prefix else None
+        items = service.search(env, int(version), q, int(limit), filter=search_filter)
     except Exception as exc:
         raise _error(exc) from exc
     return {"version": int(version), "items": [_artifact_dict(a) for a in items]}

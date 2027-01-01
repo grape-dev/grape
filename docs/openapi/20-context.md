@@ -65,7 +65,7 @@
 
 > scope：dual
 
-| 入参 | 查询参数：`scope`、`version?`、`q`（省略时列出可读 unit，受 `limit` 与 `max_search_limit` 限制；按 `unit_key` 前缀与内容词匹配并优先返回摘要类 view；`q=<unit_key>` 返回该 unit 的所有 view）、`limit`（默认 20，须 ≥ 0；0 返回空）、`purpose?`、`clearance?` |
+| 入参 | 查询参数：`scope`、`version?`、`q`（省略时列出可读 unit，受 `limit` 与 `max_search_limit` 限制；按 `unit_key` 前缀与内容词匹配并优先返回摘要类 view；`q=<unit_key>` 返回该 unit 的所有 view）、`unit_key_prefix?`（限定 `unit_key` 前缀，如 `issue:`、`knowledge:`，可与 `q` 组合）、`limit`（默认 20，须 ≥ 0；0 返回空）、`purpose?`、`clearance?` |
 | 出参 | `{version, items: [artifact, ...]}`，item 含 `{unit_key, view, visibility, status, content_hash}`；每个命中的 unit 只返回一个代表 view（summary、overview、index、aggregate、evidence、source 依次优先），`q=<unit_key>` 时返回该 unit 的全部 view；无版本时 `{version: null, items: []}` |
 | 返回 | 200；422（`limit` 为负） |
 

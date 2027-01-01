@@ -105,6 +105,11 @@ class Envelope:
 
 
 @dataclass(frozen=True)
+class SearchFilter:
+    unit_key_prefix: str = ""
+
+
+@dataclass(frozen=True)
 class Artifact:
     unit_key: str
     view: View
