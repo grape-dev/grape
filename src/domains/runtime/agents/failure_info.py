@@ -1403,9 +1403,9 @@ def _workspace_evidence_fields(error_frames=None, errors=None) -> dict:
         for key in _WORKSPACE_EVIDENCE_KEYS:
             val = entry.get(key)
             if val not in (None, ""):
-                out[key] = val
+                out[key] = redact_failure_text(val)
         if entry.get("original_error") and not out.get("original_exception"):
-            out["original_exception"] = entry.get("original_error")
+            out["original_exception"] = redact_failure_text(entry.get("original_error"))
         if not out.get("workspace") and out.get("path"):
             out["workspace"] = out["path"]
         return out
@@ -1637,7 +1637,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         for key in ("error_type", "error_code", *_WORKSPACE_EVIDENCE_KEYS):
             val = _we.get(key)
             if val not in (None, ""):
-                _we_clean[key] = _clip(val, MAX_MESSAGE)
+                if key in ("error_type", "error_code"):
+                    _we_clean[key] = _clip(val, MAX_MESSAGE)
+                else:
+                    _we_clean[key] = redact_failure_text(val)
         if _we_clean:
             info["workspace_error"] = _we_clean
             for key in _WORKSPACE_EVIDENCE_KEYS:
@@ -1877,12 +1880,15 @@ def parse_failure_info(raw) -> dict:
         for _k in ("error_type", "error_code", *_WORKSPACE_EVIDENCE_KEYS):
             _val = _we.get(_k)
             if _val not in (None, ""):
-                _we_out[_k] = _clip(_val, MAX_MESSAGE)
+                if _k in ("error_type", "error_code"):
+                    _we_out[_k] = _clip(_val, MAX_MESSAGE)
+                else:
+                    _we_out[_k] = redact_failure_text(_val)
         if _we_out:
             out["workspace_error"] = _we_out
     for _k in _WORKSPACE_EVIDENCE_KEYS:
         if data.get(_k) not in (None, ""):
-            out[_k] = _clip(data.get(_k), MAX_MESSAGE)
+            out[_k] = redact_failure_text(data.get(_k))
     return out
 
 

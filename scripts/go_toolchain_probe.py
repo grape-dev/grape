@@ -156,15 +156,23 @@ def collect_reports(root: str, go_bin: str) -> list[dict]:
     return [_build_report(target, go_bin, actual, failure, resolved) for target in targets]
 
 
+def default_probe_root() -> str:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from src.kernel.workspace_paths import resolve_task_root
+    return resolve_task_root()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Go toolchain vs go.mod probe (warn-only)")
-    parser.add_argument("--dir", default=os.getcwd(), help="包含 go.mod 或任务仓库的工作区目录")
+    parser.add_argument("--dir", default="", help="包含 go.mod 或任务仓库的工作区目录（默认按统一任务根解析）")
     parser.add_argument("--go-bin", default="go", help="go 可执行文件（默认 PATH 上的 go）")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     args = parser.parse_args(argv)
 
     try:
-        reports = collect_reports(args.dir, args.go_bin)
+        reports = collect_reports(args.dir or default_probe_root(), args.go_bin)
         if args.json:
             payload = reports[0] if len(reports) == 1 else reports
             print(json.dumps(payload, ensure_ascii=False))

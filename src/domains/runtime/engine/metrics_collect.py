@@ -2,6 +2,7 @@ import os
 import shutil as _shutil
 
 from src.kernel.config import log
+from src.kernel.workspace_paths import resolve_task_root
 
 _HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", "15"))
 _CIM_TIMEOUT_SECONDS = max(1.0, min(8.0, _HEARTBEAT_INTERVAL_SECONDS / 2))
@@ -14,14 +15,7 @@ _DISK_CAPACITY_KEYS = ("disk_avail_bytes", "disk_total_bytes",
 
 
 def _disk_capacity_path() -> str:
-    env = (os.environ.get("DEVOPS_WORKSPACE_DIR") or "").strip()
-    if env:
-        return env
-    try:
-        from src.kernel.config import WORKSPACE_DIR
-        return WORKSPACE_DIR or os.path.abspath(os.sep)
-    except Exception:
-        return os.path.abspath(os.sep)
+    return resolve_task_root()
 
 
 def disk_capacity_snapshot(path: str | None = None) -> dict:

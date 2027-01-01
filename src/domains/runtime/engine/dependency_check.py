@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from src.kernel.workspace_errors import WorkspaceErrorCode
+
 log = logging.getLogger("devops-bot")
 
 
@@ -24,10 +26,15 @@ class DependencyError(Exception):
         super().__init__(f"dependency check failed: {details}")
 
 
-WORKSPACE_PATH_CODE = "workspace_path"
-WORKSPACE_PERMISSION_CODE = "workspace_permission"
+WORKSPACE_PATH_CODE = WorkspaceErrorCode.WORKSPACE_PATH.value
+WORKSPACE_PERMISSION_CODE = WorkspaceErrorCode.WORKSPACE_PERMISSION.value
 _WORKSPACE_PERMISSION_ERRNOS = frozenset((
     errno.EACCES, errno.EPERM, errno.EROFS))
+
+
+def _redact_workspace_text(value) -> str:
+    from src.domains.runtime.agents.failure_info import redact_failure_text
+    return redact_failure_text(value)
 
 
 class WorkspacePreflightError(RuntimeError):
@@ -46,7 +53,7 @@ class WorkspacePreflightError(RuntimeError):
         self.actual = actual
         self.permission = permission
         self.original_exception = (
-            f"{type(original_error).__name__}: {original_error}"
+            _redact_workspace_text(f"{type(original_error).__name__}: {original_error}")
             if original_error is not None else "")
         orig = f" ({self.original_exception})" if self.original_exception else ""
         super().__init__(
@@ -73,12 +80,13 @@ def workspace_preflight_failure(exc: DependencyError) -> dict:
     if not isinstance(we, dict) or not we:
         return {}
     code = str(we.get("error_code") or we.get("error_type") or WORKSPACE_PATH_CODE)
+    message = _redact_workspace_text(str(exc))
     frame = {
         "frame_type": "error",
         "error_type": code,
         "error_code": code,
         "phase": "workspace",
-        "message": str(exc),
+        "message": message,
         "error_kind": code,
         "error_source": "worker_preflight",
     }
@@ -92,7 +100,7 @@ def workspace_preflight_failure(exc: DependencyError) -> dict:
         "error_type": code,
         "workspace_error": we,
         "error_frames": [frame],
-        "diagnostics": [dict(we, message=str(exc))],
+        "diagnostics": [dict(we, message=message)],
     }
 
 
@@ -120,7 +128,8 @@ def _probe_workspace_dir(path: str, *, purpose: str, root: str,
                 _workspace_error_type_for_exc(exc), path,
                 f"cannot create {purpose} directory", original_error=exc,
                 workspace=path, root=root, expected=expected,
-                actual=f"{type(exc).__name__}: {exc}", permission="write")
+                actual=_redact_workspace_text(f"{type(exc).__name__}: {exc}"),
+                permission="write")
     if not os.path.isdir(path):
         return WorkspacePreflightError(
             WORKSPACE_PATH_CODE, path, f"{purpose} path is not a directory",
@@ -843,15 +852,9 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None,
     workspace_errors: list[WorkspacePreflightError] = []
     _cwd = cwd or str(task.get("cwd") or task.get("worktree_dir") or "")
     if _cwd:
-        try:
-            from src.domains.runtime.engine.os_adapter import resolve_task_root
-            _root = resolve_task_root()
-        except Exception as _rtr_e:
-            _root = ""
-            log.warning(f"task root resolve failed (task={tid}): {_rtr_e}")
         _skill_dir = os.path.join(_cwd, ".skills")
         workspace_errors = check_task_workspace(
-            _cwd, root=_root or "", skill_dir=_skill_dir)
+            _cwd, skill_dir=_skill_dir)
         missing.extend(str(_we) for _we in workspace_errors)
 
     if agent_type not in _WORKSPACE_GIT_AGENTS:

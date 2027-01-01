@@ -2048,7 +2048,7 @@ fi
 if ! grep -q '^# DEVOPS_WORKSPACE_DIR=' "$ENV_FILE" 2>/dev/null; then
   printf '# Task root priority: DEVOPS_WORKSPACE_DIR > CHAT_CWD_BASE > ~/grape-workspaces\n' >> "$ENV_FILE"
   printf '# DEVOPS_WORKSPACE_DIR=$HOME/grape-workspaces\n' >> "$ENV_FILE"
-  printf '# CHAT_CWD_BASE=$HOME/grape_workspace\n' >> "$ENV_FILE"
+  printf '# CHAT_CWD_BASE=$HOME/grape-workspaces\n' >> "$ENV_FILE"
   printf '# Legacy prefix map (comma-separated src=dst): RUNTIME_CWD_PREFIX_MAP=/root=$HOME,/home/grape=$HOME\n' >> "$ENV_FILE"
 fi
 # root 安装必须把放行写进 ENV_FILE（Issue #3602）：agent.py 在 geteuid()==0 且没有
@@ -2860,7 +2860,7 @@ RestartSec=5
 LimitNOFILE=524288
 Environment=PYTHONUNBUFFERED=1
 Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$(pwsh_unit_path_suffix)
-ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\$\${DEVOPS_WORKSPACE_DIR:-\$HOME/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
+ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" 2>&1 | sed "s/^/[go-probe] /"'
 ExecStartPre=-$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh
 # Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
@@ -3161,7 +3161,7 @@ if [ -f "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh" ]; then
   provision_codearts_cli_data_default || echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
 fi
 if [ -f "$INSTALL_DIR/scripts/go_toolchain_probe.py" ]; then
-  "$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\${DEVOPS_WORKSPACE_DIR:-\$HOME/grape-workspaces}" 2>&1 | sed 's/^/[start-worker] /' || true
+  "$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" 2>&1 | sed 's/^/[start-worker] /' || true
 fi
 exec "$VENV/bin/python" -m ${WORKER_MODULE}
 EOF

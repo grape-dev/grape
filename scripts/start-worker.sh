@@ -154,8 +154,7 @@ fi
 _GO_PROBE="$SCRIPT_DIR/go_toolchain_probe.py"
 [ -f "$_GO_PROBE" ] || _GO_PROBE="$WORKER_DIR/scripts/go_toolchain_probe.py"
 if [ -f "$_GO_PROBE" ]; then
-  _GO_PROBE_DIR="${DEVOPS_WORKSPACE_DIR:-$HOME/grape-workspaces}"
-  "$PYTHON" "$_GO_PROBE" --dir "$_GO_PROBE_DIR" 2>&1 | sed 's/^/[start-worker] /' || true
+  "$PYTHON" "$_GO_PROBE" 2>&1 | sed 's/^/[start-worker] /' || true
 fi
 _PWSH_PROBE="$SCRIPT_DIR/pwsh_toolchain_probe.sh"
 [ -f "$_PWSH_PROBE" ] || _PWSH_PROBE="$WORKER_DIR/scripts/pwsh_toolchain_probe.sh"

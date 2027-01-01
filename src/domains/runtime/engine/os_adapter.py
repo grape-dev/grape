@@ -1,4 +1,5 @@
 import os
+import posixpath
 import sys
 import shutil
 import platform
@@ -475,17 +476,26 @@ def _apply_cwd_prefix_map(path: str) -> str:
             continue
         src, dst = pair.split("=", 1)
         src, dst = src.strip(), dst.strip()
-        if src and path.startswith(src):
+        if not src:
+            continue
+        if path == src:
+            return dst
+        if (path.startswith(src) and len(path) > len(src)
+                and (src[-1] in "/\\" or path[len(src)] in "/\\")):
             return dst + path[len(src):]
     return ""
 
 
-def _is_under(path: str, root: str) -> bool:
+def _is_under(path: str, root: str, sep: str = os.sep) -> bool:
     if not root:
         return False
     if path == root:
         return True
-    return path.startswith(root.rstrip(os.sep) + os.sep)
+    return path.startswith(root.rstrip(sep) + sep)
+
+
+def _posix_form(path: str) -> str:
+    return path.replace("\\", "/") if os.sep != "/" else path
 
 
 def remap_cwd(path: str) -> str:
@@ -508,21 +518,23 @@ def remap_cwd(path: str) -> str:
             return local_home + os.sep + path[len(default_src):].lstrip("/").replace("/", os.sep)
         return path
 
-    if _is_under(path, task_root):
+    local_home = _posix_form(local_home)
+    task_root = _posix_form(task_root)
+    if _is_under(path, task_root, "/"):
         return path
     marker = "/grape-workspaces"
     idx = path.find(marker)
     if idx >= 0:
         rel = path[idx + len(marker):].lstrip("/")
-        return os.path.join(task_root, rel) if rel else task_root
-    if _is_under(path, local_home):
+        return posixpath.join(task_root, rel) if rel else task_root
+    if _is_under(path, local_home, "/"):
         return path
     for default_src in ("/home/grape", "/root"):
         if local_home == default_src:
             continue
         if path == default_src or path.startswith(default_src + "/"):
             suffix = path[len(default_src):].lstrip("/")
-            return os.path.join(local_home, suffix) if suffix else local_home
+            return posixpath.join(local_home, suffix) if suffix else local_home
     return path
 
 

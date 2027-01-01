@@ -207,7 +207,7 @@ if [ "$role" = "worker" ]; then
     fi
     _go_probe="$REPO_ROOT/scripts/go_toolchain_probe.py"
     if [ -f "$_go_probe" ]; then
-      "$PY" "$_go_probe" --dir "${DEVOPS_WORKSPACE_DIR:-$HOME/grape-workspaces}" 2>&1 | sed 's/^/[go-probe] /' || true
+      "$PY" "$_go_probe" 2>&1 | sed 's/^/[go-probe] /' || true
     fi
     exec "$PY" "$REPO_ROOT/scripts/start-worker.py"
 fi
