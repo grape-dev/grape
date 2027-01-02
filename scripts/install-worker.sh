@@ -1390,7 +1390,7 @@ if [ ${#_grape_wheels[@]} -gt 0 ]; then
     case "$_kind" in
       PICK)   _GRAPE_WHEEL="$_wpath" ;;
       LEGACY) log "WARN toolchain: bundled legacy grape wheel $_wpath 已拒绝（只接受发行名 grape_cli 的轮子）" ;;
-      BELOW)  log "WARN toolchain: bundled grape wheel $_wpath 低于 $GRAPE_CLI_MIN_VERSION，拒绝离线装入" ;;
+      BELOW)  log "WARN toolchain: bundled grape wheel $_wpath 低于 ${GRAPE_CLI_MIN_VERSION}，拒绝离线装入" ;;
       *)      log "WARN toolchain: bundled wheel $_wpath 版本不可解析，跳过离线装入" ;;
     esac
   done <<< "$(_grape_wheel_pick "${_grape_wheels[@]}" 2>/dev/null)"

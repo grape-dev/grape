@@ -54,7 +54,7 @@ if ! _is_checkout "$_SELF"; then
   done
   if [ -n "$_fallback" ]; then
     _SELF="$_fallback"
-    echo "[3db] WARN: 脚本不在 checkout 内（$_self_candidate），改用 $_SELF" >&2
+    echo "[3db] WARN: 脚本不在 checkout 内（${_self_candidate}），改用 $_SELF" >&2
   fi
 fi
 if ! _is_checkout "$_SELF"; then
@@ -325,7 +325,7 @@ if [ -d "$_APP/node_modules" ] && command -v npm >/dev/null 2>&1; then
       fi
     else
       if [ ! -f "$_SHELL_SENTINEL" ]; then
-        echo "[3db] FAIL: 前端构建失败且无转译产物（$_SHELL_SENTINEL），部署中止；日志 /tmp/grape-fe-build.log" >&2
+        echo "[3db] FAIL: 前端构建失败且无转译产物（${_SHELL_SENTINEL}），部署中止；日志 /tmp/grape-fe-build.log" >&2
         exit 1
       fi
       echo "[3db] WARN: 前端构建失败，沿用既有产物（日志 /tmp/grape-fe-build.log）" >&2
@@ -337,7 +337,7 @@ else
   # Issue #4338：没有 npm 无法构建时，必须已有转译产物；否则 /static/js 会回退源码，
   # 把带 ?. / ??= 的 legacy js 原样下发（正是本单要消除的整页 SyntaxError）→ fail-loud。
   if [ ! -f "$_SHELL_SENTINEL" ]; then
-    echo "[3db] FAIL: 无 node_modules 或 npm，且缺少 legacy shell 转译产物（$_SHELL_SENTINEL），部署中止" >&2
+    echo "[3db] FAIL: 无 node_modules 或 npm，且缺少 legacy shell 转译产物（${_SHELL_SENTINEL}），部署中止" >&2
     echo "        请先在有 npm 的环境构建：cd src/api/frontend/app && npm ci && npm run build" >&2
     exit 1
   fi
@@ -374,9 +374,9 @@ for _co in /home/*/grape-new-version2; do
   [ "$(readlink -f "$_co")" = "$_SELF" ] && continue
   _own=$(stat -c %U "$_co" 2>/dev/null || echo root)
   if _mirror_dir "$_SELF/.grape/skills" "$_co/.grape/skills" "$_own"; then
-    echo "[3db] skills mirrored -> $_co（$(find "$_co/.grape/skills" -type f 2>/dev/null | wc -l) 文件，备份 $_co/.grape/skills.bak）"
+    echo "[3db] skills mirrored -> ${_co}（$(find "$_co/.grape/skills" -type f 2>/dev/null | wc -l) 文件，备份 $_co/.grape/skills.bak）"
   else
-    echo "[3db] WARN: skills 镜像失败 -> $_co（备份仍保留在 $_co/.grape/skills.bak）" >&2
+    echo "[3db] WARN: skills 镜像失败 -> ${_co}（备份仍保留在 $_co/.grape/skills.bak）" >&2
   fi
   # 前端产物同样不随源码同步（gitignore），租户 checkout 需要同一份 view 才能正常出页面
   if [ -d "$_co/src/api/frontend/static-dist" ] && [ -d "$_SELF/src/api/frontend/static-dist" ]; then
@@ -384,17 +384,17 @@ for _co in /home/*/grape-new-version2; do
       mkdir -p "$_co/src/api/frontend/shell"
       cp -f "$_SELF/src/api/frontend/shell/index.html" "$_co/src/api/frontend/shell/index.html" 2>/dev/null || true
       chown -R "$_own:$_own" "$_co/src/api/frontend/shell" 2>/dev/null || true
-      echo "[3db] frontend dist mirrored -> $_co（$(ls "$_co/src/api/frontend/static-dist/viewjs" 2>/dev/null | wc -l) 个 view，备份 $_co/src/api/frontend/static-dist.bak）"
+      echo "[3db] frontend dist mirrored -> ${_co}（$(ls "$_co/src/api/frontend/static-dist/viewjs" 2>/dev/null | wc -l) 个 view，备份 $_co/src/api/frontend/static-dist.bak）"
     else
-      echo "[3db] WARN: frontend dist 镜像失败 -> $_co（备份仍保留在 $_co/src/api/frontend/static-dist.bak）" >&2
+      echo "[3db] WARN: frontend dist 镜像失败 -> ${_co}（备份仍保留在 $_co/src/api/frontend/static-dist.bak）" >&2
     fi
   fi
   # Issue #4338：shell js 转译产物同理（缺它则该 checkout 回退下发带 ?. 的源码）
   if [ -d "$_SELF/src/api/frontend/shell-dist" ]; then
     if _mirror_dir "$_SELF/src/api/frontend/shell-dist" "$_co/src/api/frontend/shell-dist" "$_own"; then
-      echo "[3db] shell-dist mirrored -> $_co（$(ls "$_co/src/api/frontend/shell-dist/js" 2>/dev/null | wc -l) 个 js，备份 $_co/src/api/frontend/shell-dist.bak）"
+      echo "[3db] shell-dist mirrored -> ${_co}（$(ls "$_co/src/api/frontend/shell-dist/js" 2>/dev/null | wc -l) 个 js，备份 $_co/src/api/frontend/shell-dist.bak）"
     else
-      echo "[3db] WARN: shell-dist 镜像失败 -> $_co（备份仍保留在 $_co/src/api/frontend/shell-dist.bak）" >&2
+      echo "[3db] WARN: shell-dist 镜像失败 -> ${_co}（备份仍保留在 $_co/src/api/frontend/shell-dist.bak）" >&2
     fi
   fi
 done
@@ -409,7 +409,7 @@ done
 for mod in $_MODS; do
   # pgrep -c 在没有匹配时自己就输出 0 并以 0 退出，不能再 `|| echo 0`（会变成两行）
   n=$(pgrep -cf "uvicorn src.api.$mod:app" 2>/dev/null); [ -z "$n" ] && n=0
-  [ "$n" -ne 1 ] && echo "[3db] WARN: $mod 进程数=$n（期望 1）"
+  [ "$n" -ne 1 ] && echo "[3db] WARN: $mod 进程数=${n}（期望 1）"
 done
 # 启动时间校验：进程必须是本次部署之后才起来的，否则说明它根本没被重启（还在跑旧代码）。
 # 端口 200 不能证明代码是新的 —— 旧进程也 200。
@@ -446,7 +446,7 @@ for pid in $(pgrep -f "python.*-m src.domains.runtime.engine.agent" 2>/dev/null)
   case "$_cwd" in
     "$REPO"|"$REPO"/*|*grape-new-version2*) : ;;
     *)
-      echo "[3db] WARN: agent pid=$pid 工作目录不在部署目录：$_cwd（旧代码残留，会抢任务但不执行）"
+      echo "[3db] WARN: agent pid=$pid 工作目录不在部署目录：${_cwd}（旧代码残留，会抢任务但不执行）"
       ;;
   esac
 done

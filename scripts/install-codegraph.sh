@@ -53,7 +53,7 @@ if [ -x "$BIN" ]; then
 fi
 PKG_VER="$(basename "$TGZ" | sed -E 's/^colbymchenry-codegraph-linux-[a-z0-9]+-([0-9.]+)\.tgz$/\1/')"
 if [ -n "$CUR_VER" ] && [ "$CUR_VER" = "$PKG_VER" ]; then
-  echo "codegraph ${CUR_VER} 已安装（$BIN），跳过"
+  echo "codegraph ${CUR_VER} 已安装（${BIN}），跳过"
   exit 0
 fi
 

@@ -61,7 +61,7 @@ print("  迁移完成")
 PYCODE
   rc=$?
   if [ "$rc" != "0" ]; then
-    echo "[FAIL] 迁移失败（rc=$rc）—— **不要重启四进程**" >&2
+    echo "[FAIL] 迁移失败（rc=${rc}）—— **不要重启四进程**" >&2
     exit "$rc"
   fi
 fi
@@ -77,7 +77,7 @@ ARGS=(--repair --strict --strict-owner)
 rc=$?
 
 if [ "$DRY" = "--dry-run" ]; then
-  echo "（dry-run 结束，未修改任何视图；rc=$rc）"
+  echo "（dry-run 结束，未修改任何视图；rc=${rc}）"
   exit "$rc"
 fi
 

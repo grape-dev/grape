@@ -71,7 +71,7 @@ if [ -n "$_3db_env" ]; then
         insight)      _dsn="${GRAPE_DSN_INSIGHT:-}" ;;
     esac
     if [ -z "$_dsn" ]; then
-        echo "三库模式缺少本角色 DSN（role=$role，检查 $_3db_env 的 GRAPE_DSN_*）" >&2
+        echo "三库模式缺少本角色 DSN（role=${role}，检查 $_3db_env 的 GRAPE_DSN_*）" >&2
         exit 5
     fi
     if [ "$role" = "mgmt" ]; then

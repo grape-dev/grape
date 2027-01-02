@@ -28,7 +28,7 @@ SSH_OPTS="-o StrictHostKeyChecking=no -o ConnectTimeout=15"
 export SSHPASS="$SIBLING_PWD"
 _ssh() { sshpass -e ssh $SSH_OPTS "root@$SIBLING" "$@"; }
 
-echo "[sync] $SRC -> $SIBLING:$DST（rsync 增量）"
+echo "[sync] $SRC -> $SIBLING:${DST}（rsync 增量）"
 _T0=$(date +%s)
 sshpass -e rsync -az --delete \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='data/' \

@@ -45,14 +45,14 @@ for pid in "${PIDS[@]}"; do
   [ -r "/proc/$pid/cmdline" ] || continue
   _user="$(stat -c %U "/proc/$pid" 2>/dev/null || echo '')"
   if [ -n "$ONLY_USER" ] && [ "$_user" != "$ONLY_USER" ]; then
-    echo "  pid=$pid user=$_user 跳过（--owner-user=$ONLY_USER）"
+    echo "  pid=$pid user=$_user 跳过（--owner-user=${ONLY_USER}）"
     continue
   fi
   _argv0="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -1)"
   # 解释器所在 venv 的上一级即代码目录
   _repo="$(dirname "$(dirname "$_argv0")")"
   if [ "$_repo" = "$REPO" ]; then
-    echo "  pid=$pid user=$_user 已在部署目录（$_repo），跳过"
+    echo "  pid=$pid user=$_user 已在部署目录（${_repo}），跳过"
     continue
   fi
   _home="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^HOME=//p' | head -1)"
