@@ -7,6 +7,7 @@
   "stay_editing": "Keep editing",
   "leave_unsaved_title": "Unsaved changes",
   "leave_unsaved_hint": "This Loop's changes have not been saved. Leaving now discards modifications to skills, engines, and node enablement, and exits edit mode.",
+  "saved_ok": "Saved",
   "skill_unbind": "Unbind skills",
   "dev_scene": "Dev Loop:",
   "apply": "Apply",
