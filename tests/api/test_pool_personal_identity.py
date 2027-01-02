@@ -1,48 +1,51 @@
-import ast
-from datetime import datetime, timezone
-from pathlib import Path
 import sqlite3
-import sys
-import time
-from types import ModuleType
+import threading
+from datetime import datetime, timezone
 import unittest
 from unittest.mock import patch
 
 
 class PersonalPoolIdentityTests(unittest.TestCase):
     def setUp(self):
+        import src.domains.runtime.engine.service as svc
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)
         self.db.executescript('''
-            CREATE TABLE agent_runtimes (id INTEGER, status TEXT, healthy INTEGER,
-                probe_status TEXT, last_seen_at TEXT, credential_id INTEGER);
+            CREATE TABLE agent_runtimes (id INTEGER, name TEXT DEFAULT '',
+                status TEXT, healthy INTEGER, installed INTEGER DEFAULT 0,
+                probe_status TEXT, last_seen_at TEXT, credential_id INTEGER,
+                broadcast_enabled INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE engine_capabilities (runtime_id INTEGER, enabled INTEGER, tag TEXT);
-            CREATE TABLE runtime_credentials (id INTEGER, scope TEXT, owner_id TEXT, owner_name TEXT);
+            CREATE TABLE runtime_credentials (id INTEGER, scope TEXT, owner_id TEXT,
+                owner_name TEXT, repo_key TEXT);
+            CREATE TABLE grape_t_runtime_credential_repos (id INTEGER, credential_id INTEGER,
+                seq INTEGER, repo_key TEXT);
             CREATE TABLE grape_accounts (id INTEGER, username TEXT);
             CREATE TABLE unified_user_mapping (user_id INTEGER, gitcode_user TEXT);
         ''')
-        self.db.execute('INSERT INTO agent_runtimes VALUES (1,?,?,?,?,1)',
-                        ('online', 1, 'ok', datetime.now(timezone.utc).isoformat()))
+        self.db.execute('INSERT INTO agent_runtimes'
+                        ' (id, name, status, healthy, installed, probe_status,'
+                        '  last_seen_at, credential_id)'
+                        ' VALUES (1,?,?,?,?,?,?,1)',
+                        ('engine-1', 'online', 1, 1, 'ok',
+                         datetime.now(timezone.utc).isoformat()))
         self.db.execute("INSERT INTO engine_capabilities VALUES (1,1,'sre')")
-        self.db.execute("INSERT INTO runtime_credentials VALUES (1,'user','123','fixture-owner')")
+        self.db.execute("INSERT INTO runtime_credentials"
+                        " (id, scope, owner_id, owner_name)"
+                        " VALUES (1,'user','123','fixture-owner')")
         self.db.execute("INSERT INTO grape_accounts VALUES (123,'fixture-owner')")
-        repo = ModuleType('src.kernel.repo_key')
-        repo.from_repo_key = lambda value: value.removeprefix('gitcode:')
-        health = ModuleType('src.domains.runtime.engine.health')
-        health.parse_dt = lambda value: datetime.fromisoformat(value).timestamp()
-        modules = patch.dict(sys.modules, {'src.kernel.repo_key': repo, 'src.domains.runtime.engine.health': health})
-        modules.start()
-        self.addCleanup(modules.stop)
-        source = Path(__file__).resolve().parents[2] / 'src/domains/runtime/engine/service.py'
-        tree = ast.parse(source.read_text())
-        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
-                        and n.name == '_check_pool_engines_reachable')
-        namespace = {'db': self.db, 'time': time, '_RUNTIME_STALE_SECONDS': 100}
-        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), 'exec'), namespace)
-        self.reachable = namespace['_check_pool_engines_reachable']
+        for name, value in (('db', self.db),
+                            ('_RUNTIME_STALE_SECONDS', 100),
+                            ('_engine_facts_cache', threading.local()),
+                            ('alert_once', lambda *a, **k: True)):
+            patcher = patch.object(svc, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.reachable = svc._check_pool_engines_reachable
 
     def check(self, user_id=123, tag='sre'):
-        return self.reachable([1], tag, 'gitcode:fixture/repo', task_user_id=user_id)
+        return self.reachable([1], tag, 'gitcode:fixture/repo',
+                              task_user_id=user_id, require_broadcast=False)
 
     def legacy(self, user_id):
         self.db.execute("INSERT INTO unified_user_mapping VALUES (?,'fixture-owner')", (user_id,))
