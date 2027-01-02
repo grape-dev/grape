@@ -36,6 +36,8 @@ Grape 是 MIT 许可的开源项目，托管（官方运行）与自托管（你
 > 两条路径的**拓扑不一样**，别混用命令：Docker 路径的进程是 `src.api.grape_server` 等四个，监听 `38080`-`38083`，由 nginx 容器按路径分流；源码路径的入口是 `src.api.main:app`，监听 `3000`。
 > 拓扑细节以仓库内 `deploy/docker-compose.yml`、`src/api/run.py` 为准。
 
+服务器**不能访问互联网**时，两条路径的联网步骤都要换成离线做法：镜像外网构建后导入内网、依赖走内网源、模型指向内网端点，见 [离线与内网部署](./04-offline-intranet.md)。
+
 ## 装之前需要知道的三件事
 
 1. **数据库默认是 SQLite**：`.env.example` 里 `DEVOPS_DB_BACKEND=sqlite`，不需要 MySQL。
