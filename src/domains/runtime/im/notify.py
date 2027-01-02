@@ -19,6 +19,7 @@ from src.kernel.user_ids import norm_uid
 from src.domains.insight.observability.notify_degraded import (
     REASON_NO_IM_TARGET,
     REASON_NO_USER,
+    REASON_PREF_OFF,
     REASON_SEND_FAILED,
     REASON_TARGET_RESOLUTION_ERROR,
     record_notify_outcome,
@@ -923,6 +924,7 @@ class NotifyOutcomeState(str, Enum):
     NO_TARGET = "no_target"
     NO_USER = "no_user"
     SEND_FAILED = "send_failed"
+    SKIPPED_PREF_OFF = "skipped_pref_off"
 
 
 @dataclass(frozen=True)
@@ -953,6 +955,9 @@ def enqueue_user_notify_outcome(user_id, kind: str, text: str, *, dedupe: bool =
     if not uid:
         record_notify_outcome(NotifyOutcomeState.NO_USER.value, kind)
         return NotifyOutcome(state=NotifyOutcomeState.NO_USER, reason=REASON_NO_USER)
+    if pref_denied(uid, repo_key, kind):
+        record_notify_outcome(NotifyOutcomeState.SKIPPED_PREF_OFF.value, kind)
+        return NotifyOutcome(state=NotifyOutcomeState.SKIPPED_PREF_OFF, reason=REASON_PREF_OFF)
     try:
         targets = active_targets(uid)
     except Exception:  # noqa: BLE001

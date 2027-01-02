@@ -22,12 +22,14 @@ REASON_NO_IM_TARGET = "no_im_target"
 REASON_NO_USER = "no_user"
 REASON_SEND_FAILED = "send_failed"
 REASON_TARGET_RESOLUTION_ERROR = "target_resolution_error"
+REASON_PREF_OFF = "pref_off"
 
 _REASON_LABELS = {
     REASON_NO_IM_TARGET: "无 IM 推送目标",
     REASON_NO_USER: "无归属用户",
     REASON_SEND_FAILED: "发送失败",
     REASON_TARGET_RESOLUTION_ERROR: "目标解析失败",
+    REASON_PREF_OFF: "已按通知设置静音",
 }
 
 # 同 Issue + 原因 + kind 在窗口内聚合为同一条时间线事件。
