@@ -89,56 +89,64 @@ class TestStatus4TokenAccess:
             assert result == ""
 
 class TestAddManagedRepoHostUserIdPreserved:
+    """``add_managed_repo`` 的「存量行不被覆盖」语义。
+
+    ⚠️ patch 目标必须是 ``src.domains.mgmt.user.db._mg_db``（``_MgmtDbProxy``），
+    不是模块级的 ``db``。``add_managed_repo`` 早已改走 mgmt 域连接代理
+    （三库拓扑下要路由到 ``GRAPE_DSN_MGMT``），patch ``db`` 拦不到任何 SQL ——
+    断言会拿一个永远空的 MagicMock 去比对，同时把真实测试库写脏。
+    SELECT 返回 8 列，顺序见 ``add_managed_repo`` 里那条 SELECT：
+    host_user_id, webhook_secret, bot_gitcode_token, bot_github_token,
+    org_id, webhook_id, dev_scene, bot_username
+    """
+
+    _EXISTING_ROW = (42, "", "", "", "", 123, "", "")
+
+    def _run(self, *, fetchone, **kwargs):
+        from src.domains.mgmt.user.db import add_managed_repo
+        with patch("src.domains.mgmt.user.db._mg_db") as mock_db, \
+             patch("src.domains.mgmt.user.db.db_lock"), \
+             patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
+             patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
+            cursor = MagicMock()
+            cursor.fetchone.return_value = fetchone
+            cursor.rowcount = 1
+            mock_db.cursor.return_value = cursor
+            result = add_managed_repo("gitcode:owner/repo", "owner", "repo", **kwargs)
+            executed_sql = [str(call[0][0]) for call in cursor.execute.call_args_list]
+            return result, executed_sql
 
     def test_update_preserves_existing_host_user_id(self):
-        from src.domains.mgmt.user.db import add_managed_repo
-        with patch("src.domains.mgmt.user.db.db") as mock_db, \
-             patch("src.domains.mgmt.user.db.db_lock"), \
-             patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
-             patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
-            cursor = MagicMock()
-            cursor.fetchone.return_value = (42, "", "", "")
-            mock_db.cursor.return_value = cursor
-            result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
-                                      webhook_id=123, host_user_id=0)
-            assert result is True
-            executed_sql = [call[0][0] for call in cursor.execute.call_args_list]
-            assert any("UPDATE" in sql for sql in executed_sql)
-            assert not any("INSERT" in sql for sql in executed_sql)
+        result, executed_sql = self._run(fetchone=self._EXISTING_ROW,
+                                        webhook_id=123, host_user_id=0)
+        assert result is True
+        assert any("UPDATE" in sql for sql in executed_sql)
+        assert not any("INSERT INTO managed_repos" in sql for sql in executed_sql)
 
     def test_update_overwrites_when_caller_passes_nonzero(self):
-        from src.domains.mgmt.user.db import add_managed_repo
-        with patch("src.domains.mgmt.user.db.db") as mock_db, \
-             patch("src.domains.mgmt.user.db.db_lock"), \
-             patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
-             patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
-            cursor = MagicMock()
-            cursor.fetchone.return_value = (42, "", "", "")
-            mock_db.cursor.return_value = cursor
-            result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
-                                      webhook_id=123, host_user_id=99)
-            assert result is True
-            update_calls = [c for c in cursor.execute.call_args_list if "UPDATE" in str(c)]
-            assert len(update_calls) > 0
+        result, executed_sql = self._run(fetchone=self._EXISTING_ROW,
+                                        webhook_id=123, host_user_id=99)
+        assert result is True
+        assert any("UPDATE" in sql for sql in executed_sql)
 
     def test_insert_when_no_existing_record(self):
-        from src.domains.mgmt.user.db import add_managed_repo
-        with patch("src.domains.mgmt.user.db.db") as mock_db, \
-             patch("src.domains.mgmt.user.db.db_lock"), \
-             patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
-             patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
-            cursor = MagicMock()
-            cursor.fetchone.return_value = None
-            mock_db.cursor.return_value = cursor
-            result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
-                                      webhook_id=123, host_user_id=42)
-            assert result is True
-            executed_sql = [call[0][0] for call in cursor.execute.call_args_list]
-            assert any("INSERT" in sql for sql in executed_sql)
+        result, executed_sql = self._run(fetchone=None,
+                                        webhook_id=123, host_user_id=42)
+        assert result is True
+        assert any("INSERT INTO managed_repos" in sql for sql in executed_sql)
 
 class TestGrapeAPICommentMarker:
 
     def test_create_issue_comment_appends_marker(self):
+        """建 issue 的契约状态码是 201（``git_repo_api.py:4156`` ``status_code=201``）。
+
+        用例名沿用历史叫法，但这里打的其实是 ``POST /{owner}/{repo}/issues``——
+        建 issue 而非建评论；「comment」相关的断言在
+        ``test_create_issue_comment_no_double_marker`` 里。它一度按 200 断言，
+        在接口补齐 RESTful 语义后恒红。注意该路由幂等合并命中时**也返回 201**
+        （响应体带 ``created=false, merged=true``），所以这里不能靠状态码区分
+        新建与合并。
+        """
         from src.api.main import app
         from src.api.git_repo_api import get_current_user_or_api_key, _provider
         app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": 1, "username": "test"}
@@ -149,7 +157,7 @@ class TestGrapeAPICommentMarker:
             resp = client.post("/api/git-repo/owner/repo/issues",
                                json={"title": "t", "body": "test comment"},
                                headers={"Authorization": "Bearer test"})
-            assert resp.status_code == 200
+            assert resp.status_code == 201
             _post = [c for c in m_req.call_args_list if c.args[1] == "POST"][-1]
             sent_body = _post.args[4]
             assert "<!-- grape-auto-comment -->" in sent_body["body"]
@@ -353,6 +361,18 @@ class TestR10TokenExpiryDetection:
 class TestErrorCodeI18n:
 
     def test_auth_me_returns_token_expired_providers(self):
+        """⚠️ 三处 patch 目标各不相同，改错任何一个都会让用例「假绿」或「恒红」：
+
+        * ``get_grape_account_by_id_read`` —— 读副本拆分后 ``/me`` 改用它，且是在
+          处理函数**体内**才 import 的（``grape_auth.py:1233``）。所以必须 patch
+          ``grape_account_db`` 上的名字；patch ``grape_auth.get_grape_account_by_id``
+          只会凭空造一个没人读的属性，handler 仍走真实查询 → 账号查不到 → 404
+          「账号不存在」。本用例历史上就是因此长期红，且报错看着像「路由没挂上」。
+        * ``grape_auth.has_password`` —— 模块顶层 ``from ... import has_password``
+          已把名字绑进 grape_auth 命名空间，patch 源模块不生效。
+        * ``grape_account_db.is_identity_expired`` —— 同样是函数体内 import，patch
+          源模块生效。
+        """
         from src.api.main import app
         from src.api.deps import require_no_session_token
         app.dependency_overrides[require_no_session_token] = lambda: {"id": 1, "username": "test"}
@@ -360,9 +380,9 @@ class TestErrorCodeI18n:
         expired_ident = {"provider": "gitcode", "external_login": "u1",
                          "external_name": "", "external_avatar": "",
                          "created_at": "2026-11-08", "status": 4}
-        with patch("src.domains.mgmt.routes.grape_auth.get_grape_account_by_id",
+        with patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id_read",
                    return_value={"username": "test", "email": "", "nickname": "", "avatar_url": ""}), \
-             patch("src.domains.mgmt.auth.grape_account_db.has_password", return_value=True), \
+             patch("src.domains.mgmt.routes.grape_auth.has_password", return_value=True), \
              patch("src.domains.mgmt.routes.grape_auth.get_user_identities", return_value=[expired_ident]), \
              patch("src.domains.mgmt.auth.grape_account_db.is_identity_expired", return_value=True):
             resp = client.get("/api/auth/me", headers={"Authorization": "Bearer test"})
@@ -392,6 +412,14 @@ class TestErrorCodeI18n:
             assert code in zh["error"], f"Missing zh error.{code}"
 
     def test_host_repo_permission_denied_has_error_code(self):
+        """非 owner 认领被拒的 error_code 已细化为 ``REPO_CLAIM_FORBIDDEN``。
+
+        原来断言的是笼统的 ``PERMISSION_DENIED``；托管权限拆分后，403 走
+        ``repo_ownership._raise_claim_forbidden``，抛出的是更具体的
+        ``REPO_CLAIM_FORBIDDEN``（``repo_ownership.py:302``），并附带 repo_key
+        与「需要上游 admin/owner 权限」的说明。笼统码本身仍用于其它越权场景，
+        所以这里不能放宽成「只要是 403 就算过」——那会掩盖误分类。
+        """
         from src.api.main import app
         from src.api.deps import require_no_session_token
         app.dependency_overrides[require_no_session_token] = lambda: {"id": 1, "username": "test"}
@@ -407,7 +435,9 @@ class TestErrorCodeI18n:
             assert resp.status_code in (403, 502)
             if resp.status_code == 403:
                 detail = resp.json().get("detail", {})
-                assert detail.get("error_code") == "PERMISSION_DENIED"
+                assert detail.get("error_code") == "REPO_CLAIM_FORBIDDEN"
+                # repo_key 是「平台:全名」的复合键，不是裸 full_name
+                assert detail.get("repo_key") == "gitcode:test/repo"
         app.dependency_overrides.clear()
 
 class TestIsUserTokenRepo:
