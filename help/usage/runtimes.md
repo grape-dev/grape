@@ -35,7 +35,7 @@ export DEVOPS_WORKSPACE_DIR="$HOME/grape-workspaces"
 export RUNTIME_CWD_PREFIX_MAP="/root=$HOME,/home/grape=$HOME"
 ```
 
-引擎启动前会校验任务根与任务目录存在且可写、`.skills` 目录可写、已存在的 `SKILL.md` 可读；失败时任务在启动前失败，`failure_info` 带 `error_type` / `error_code` 为 `workspace_path` 或 `workspace_permission`，并携带 `root`、`expected`、`actual`、`original_exception` 等结构化字段，不再仅表现为 `ProcessKilled`。
+引擎启动前会校验任务根与任务目录存在且可写、`.skills` 目录（已存在时）可写、已存在的 `SKILL.md` 可读；失败时任务在启动前失败，`failure_info` 带 `error_type` / `error_code` 为 `workspace_path` 或 `workspace_permission`，并携带 `root`、`expected`、`actual`、`original_exception` 等结构化字段，不再仅表现为 `ProcessKilled`。
 
 ## 指定引擎执行（场景节点 engine_runtime_ids）
 

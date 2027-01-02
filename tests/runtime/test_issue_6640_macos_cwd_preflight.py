@@ -63,6 +63,29 @@ def test_remap_cwd_uses_task_root_before_local_home_and_prefix_map(tmp_path, mon
     assert os_adapter.remap_cwd("/home/grape/chat/repo") == "/root/chat/repo"
 
 
+def test_remap_cwd_requires_directory_boundary_after_workspace_marker(monkeypatch):
+    from src.domains.runtime.engine import os_adapter
+
+    monkeypatch.setattr(os_adapter, "home_dir", lambda: "/Users/mac")
+    monkeypatch.setattr(os_adapter, "_IS_WINDOWS", False)
+    monkeypatch.delenv("RUNTIME_CWD_PREFIX_MAP", raising=False)
+    monkeypatch.setenv("DEVOPS_WORKSPACE_DIR", "/Users/mac/grape-workspaces")
+    monkeypatch.delenv("CHAT_CWD_BASE", raising=False)
+
+    assert os_adapter.remap_cwd("/Users/mac/grape-workspaces-old/issues/1") == \
+        "/Users/mac/grape-workspaces-old/issues/1"
+    assert os_adapter.remap_cwd("/Users/mac/grape-workspaces2/x") == \
+        "/Users/mac/grape-workspaces2/x"
+    assert os_adapter.remap_cwd("/root/grape-workspaces/issues/1") == \
+        "/Users/mac/grape-workspaces/issues/1"
+
+    monkeypatch.setattr(os_adapter, "_IS_WINDOWS", True)
+    assert os_adapter.remap_cwd("/Users/mac/grape-workspaces-old/issues/1") == \
+        "/Users/mac/grape-workspaces-old/issues/1"
+    assert os_adapter.remap_cwd("/Users/mac/grape-workspaces2/x") == \
+        "/Users/mac/grape-workspaces2/x"
+
+
 def test_remap_cwd_posix_branch_keeps_forward_slashes_on_windows_host(monkeypatch):
     from src.domains.runtime.engine import os_adapter
 
