@@ -306,7 +306,13 @@ def engine_search_paths(engine_name: str) -> list[str]:
         os.path.join(home, ".bun", "bin", cli),
     ]
     candidates.extend(os.path.join(d, cli) for d in _npm_global_bin_dirs())
-    if os.geteuid() == 0:
+    # os.geteuid() 只在 POSIX 上存在，Windows 的 os 模块没有这个属性，直接调用会
+    # AttributeError。此处 unix 分支正常不会在 Windows 上走到（_IS_WINDOWS 由
+    # sys.platform 推出），但「patch 掉 _IS_WINDOWS 来验证 unix 行为」这类可移植性
+    # 测试、以及将来任何复用本函数的调用方都会踩到；root 判定本身只是 best-effort，
+    # 拿不到就当非 root。
+    _geteuid = getattr(os, "geteuid", None)
+    if _geteuid is not None and _geteuid() == 0:
         candidates.append(os.path.join(os.path.expanduser("~root"), ".bun", "bin", cli))
     if cli == "codearts":
         home = os.path.expanduser("~")
