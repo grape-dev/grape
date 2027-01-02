@@ -12829,8 +12829,12 @@ from src.domains.insight.observability.runtime_credential_tombstones import (
     ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,
     verify_table as _postcheck_grape_t_obs_runtime_credential_tombstones_table,
 )
+# 撞号订正：原 202612170003 已被 ensure-pr-review-dedupe-keys-table 占用。
+# 撞号时同号只能登记一个 name，本迁移会被判「已执行」；带 post_check 的走
+# reconcile（每次启动重跑一遍 DDL 再盖章），不带的就永久跳过。
+# 202701010001 为当前未占用号；门禁见 tests/api/test_migration_versions_unique.py。
 register_migration(
-    version="202612170003",
+    version="202701010001",
     name="issue7375-obs-runtime-credential-tombstones-table",
     kind="safe",
     domains=("insight",),
@@ -12842,8 +12846,9 @@ from src.domains.insight.public import (
     ensure_runtime_credential_tombstone_scope_columns as _fn_tombstone_scope_columns,
     verify_runtime_credential_tombstone_scope_columns as _post_tombstone_scope_columns,
 )
+# 同上：原 202612180001 已被 issue7518-user-feedback-utf8mb4 占用。
 register_migration(
-    version="202612180001",
+    version="202701010002",
     name="issue7375-obs-runtime-credential-tombstones-scope-columns",
     kind="safe",
     domains=("insight",),

@@ -862,7 +862,7 @@ def runtime_credential_reissue_todos(window_sec: float | None = None) -> list[di
 
 
 def ensure_runtime_credential_tombstone_scope_columns(conn=None) -> None:
-    """迁移 202612180001：存量墓碑补租户可见性快照列（幂等）。"""
+    """迁移 202701010002：存量墓碑补租户可见性快照列（幂等）。"""
     from src.domains.insight.observability.runtime_credential_tombstones import (
         ensure_scope_columns as _impl,
     )
@@ -870,7 +870,7 @@ def ensure_runtime_credential_tombstone_scope_columns(conn=None) -> None:
 
 
 def verify_runtime_credential_tombstone_scope_columns(conn=None) -> None:
-    """迁移 202612180001 post_check：快照列齐全才揭章。"""
+    """迁移 202701010002 post_check：快照列齐全才揭章。"""
     from src.domains.insight.observability.runtime_credential_tombstones import (
         verify_scope_columns as _impl,
     )
