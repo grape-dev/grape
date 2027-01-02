@@ -1992,11 +1992,28 @@ def _chat_selected_engine(cfg: dict, backends: list[dict]) -> dict | None:
             return b
     return None
 
+def _chat_legacy_local_backends() -> list[dict]:
+    from src.domains.mgmt.public import is_known_engine_name
+    out = []
+    try:
+        for _rid, ename, ver, _hn in _rt.read_all_any("chat_local_engines_legacy"):
+            if not is_known_engine_name(ename or ""):
+                continue
+            _label = f"{ename} v{ver or ''}"
+            _label += f"（{_hn.replace('ecs-grape-', '')} 直连）" if _hn else "（本机直连）"
+            out.append({"name": ename, "display_name": _label, "scope": "local",
+                        "owner": _hn, "runtime_id": _rid, "engine_uid": "",
+                        "status": "online", "healthy": True, "disabled": False,
+                        "credential_id": 0})
+    except Exception as _e:
+        log.warning(f"chat config: legacy local engines unavailable: {_e}")
+    return out
+
+
 @router.get("/config", operation_id="chat_config_get", summary="Get chat config", description="Returns chat config (backend/settings/personal engines).")
 def get_chat_config(user: dict = Depends(require_no_session_token), repo: str = ""):
     cfg = _get_chat_config(user["id"])
     from src.domains.runtime.engine.instances import instance_name
-    from src.domains.mgmt.public import is_known_engine_name
     from src.kernel.session_manager import db, db_lock
     backends = []
     engines_degraded = False
@@ -2023,6 +2040,8 @@ def get_chat_config(user: dict = Depends(require_no_session_token), repo: str = 
                     engines_unavailable_reason = str(_st.get("reason") or "query_failed")
                 continue
             _cands += (_st.get("engines") or [])
+        if not _cands and engines_degraded:
+            backends.extend(_chat_legacy_local_backends())
         _seen_rid = set()
         for e in _cands:
             _rid = int(e.get("runtime_id") or 0)
@@ -2057,18 +2076,7 @@ def get_chat_config(user: dict = Depends(require_no_session_token), repo: str = 
         if not engines_unavailable_reason:
             engines_unavailable_reason = "query_failed"
         log.warning(f"chat config: role engines unavailable ({engines_unavailable_reason}): {_e}")
-        try:
-            for _rid, ename, ver, _hn in _rt.read_all_any("chat_local_engines_legacy"):
-                if not is_known_engine_name(ename or ""):
-                    continue
-                _label = f"{ename} v{ver or ''}"
-                _label += f"（{_hn.replace('ecs-grape-', '')} 直连）" if _hn else "（本机直连）"
-                backends.append({"name": ename, "display_name": _label, "scope": "local",
-                                 "owner": _hn, "runtime_id": _rid, "engine_uid": "",
-                                 "status": "online", "healthy": True, "disabled": False,
-                                 "credential_id": 0})
-        except Exception as _e2:
-            log.warning(f"chat config: legacy local engines unavailable: {_e2}")
+        backends.extend(_chat_legacy_local_backends())
     chat_skills = []
     from src.kernel.repo_key import to_repo_key
     _rk_candidates = []
