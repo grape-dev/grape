@@ -13,6 +13,7 @@ _TEST_DB_PATH = os.environ.get("GRAPE_TEST_DB_PATH") or os.path.join(
     ROOT, "data", "test_sessions.db")
 os.environ["DEVOPS_DB_PATH"] = _TEST_DB_PATH
 os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
+os.environ.setdefault("DEVOPS_DB_JOURNAL_MODE", "delete")
 for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_PORT", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD", "DEVOPS_DB_NAME"):
     os.environ.pop(_k, None)
 os.environ["DEVOPS_WORKSPACE_DIR"] = os.path.join(ROOT, "data", "test_workspaces")
@@ -49,6 +50,7 @@ def _ensure_test_db():
     from src.domains.mgmt.user.db import set_meta_value as _set_meta
     _set_meta("admin_pwd_initial", "0")
     yield
+
 
 
 @pytest.fixture(scope="session", autouse=True)
