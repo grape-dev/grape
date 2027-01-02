@@ -40,7 +40,6 @@ from src.domains.mgmt.schema_ddl import (
     _PIPELINE_INSTANCES_DDL,
     _AGENT_SHARED_KNOWLEDGE_DDL,
     _SCENE_KNOWLEDGE_REF_DDL,
-    _SCENE_KNOWLEDGE_REF_MYSQL_DDL,
     _EVENT_ACTION_FILTER_DDL,
     _PIPELINE_SCENE_DDL,
     _FEATURED_TEMPLATES_DDL,
@@ -4775,9 +4774,67 @@ def _cleanup_dup_chat_config_rows():
         log.warning(f"Cleanup dup chat config rows failed: {e}")
 
 
+def _ensure_scene_knowledge_ref_updated_by_mysql() -> bool:
+    """给 MySQL 上的 scene_knowledge_ref 补 updated_by 列。成功/无需补都返回 True。
+
+    以前这里是「DROP TABLE IF EXISTS scene_knowledge_ref + CREATE TABLE」，为了加
+    一列把整张关联表抹掉重建。两个后果：
+
+    1. autocommit=True，DROP 立刻提交；一旦后面的 CREATE 失败（外键引用缺表、
+       行格式不兼容、权限不足），表就永久没了，错误只写一行 log.warning。
+    2. 这段在函数末尾执行，紧跟在 `INSERT IGNORE` 回填之后 —— 回填刚写进去的
+       scene→knowledge 绑定会被整体抹掉，之后再没有任何一处回填，表从此为空。
+       也就是说「加一列」直接等于「清空全部场景知识绑定」。
+
+    加列用 ALTER 就够了 —— 同一个函数里对 `issue_num` 用的就是 `_ensure_column`，
+    那才是这张表补列的既有做法；重建既不必要，也不该用。
+    """
+    from src.kernel.mysql_compat import mysql_config
+    import pymysql
+
+    cfg = mysql_config()
+    try:
+        conn = pymysql.connect(
+            host=cfg.get("host", ""), port=cfg.get("port", 3306),
+            user=cfg.get("user", ""), password=cfg.get("password", ""),
+            database=cfg.get("database", ""), charset="utf8mb4", autocommit=True)
+    except Exception as e:
+        log.error(f"[Issue #67] 连接 MySQL 失败，无法确认 scene_knowledge_ref.updated_by: {e}")
+        return False
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'scene_knowledge_ref' "
+                "AND COLUMN_NAME = 'updated_by'", (cfg.get("database", ""),))
+            if cur.fetchone()[0]:
+                return True
+            cur.execute(
+                "ALTER TABLE scene_knowledge_ref "
+                "ADD COLUMN updated_by VARCHAR(64) NOT NULL DEFAULT '' COMMENT '最后修改人'")
+            log.info("[Issue #67] scene_knowledge_ref 补列 updated_by（ALTER，不再整表重建）")
+            return True
+    except Exception as e:
+        log.error(f"[Issue #67] 给 scene_knowledge_ref 补 updated_by 列失败: {e}")
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _migrate_knowledge_dedup_and_ref():
     from src.kernel.mysql_compat import get_db_backend
     _is_mysql = get_db_backend() == "mysql"
+
+    # 补列必须放在最前面：放在末尾会跟在 INSERT IGNORE 回填之后，把刚写进
+    # scene_knowledge_ref 的绑定抹掉。失败就整段跳过并留痕，让下次启动重试，
+    # 而不是在没有列的库上继续回填、最后一盖章永不重试。
+    if _is_mysql and not _ensure_scene_knowledge_ref_updated_by_mysql():
+        _LEGACY_BLOCKED_DDL.append("scene_knowledge_ref.updated_by（补列失败，本次跳过回填）")
+        return
 
     _issue95_done = False
     with db_lock:
@@ -4913,31 +4970,6 @@ def _migrate_knowledge_dedup_and_ref():
             log.warning(f"[issue67] orphan ref cleanup failed: {_e}")
 
         db.commit()
-
-    if _is_mysql:
-        try:
-            from src.kernel.mysql_compat import mysql_config
-            import pymysql
-            cfg = mysql_config()
-            conn = pymysql.connect(
-                host=cfg.get("host", ""), port=cfg.get("port", 3306),
-                user=cfg.get("user", ""), password=cfg.get("password", ""),
-                database=cfg.get("database", ""), charset="utf8mb4", autocommit=True)
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT COUNT(*) FROM information_schema.COLUMNS "
-                        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'scene_knowledge_ref' "
-                        "AND COLUMN_NAME = 'updated_by'", (cfg.get("database", ""),))
-                    has_updated_by = cur.fetchone()[0]
-                    if not has_updated_by:
-                        cur.execute("DROP TABLE IF EXISTS scene_knowledge_ref")
-                        cur.execute(_SCENE_KNOWLEDGE_REF_MYSQL_DDL)
-                        log.info("[Issue #67] scene_knowledge_ref recreated with native MySQL DDL")
-            finally:
-                conn.close()
-        except Exception as e:
-            log.warning(f"[Issue #67] MySQL native DDL failed: {e}")
 
     log.info("[Issue #67] knowledge migration done")
 
