@@ -5,6 +5,11 @@ from enum import Enum
 
 
 class WorkspaceErrorCode(str, Enum):
+    """Workspace failure codes shared by preflight errors and failure_info.
+
+    Member names use upper-case enum identifiers; values are the wire-level
+    ``error_type`` contract strings consumed by task diagnostics.
+    """
 
     GIT_DISK_FULL = "GIT_DISK_FULL"
     WORKSPACE_NO_SPACE = "WORKSPACE_NO_SPACE"
