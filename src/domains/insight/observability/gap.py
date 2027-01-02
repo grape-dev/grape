@@ -34,8 +34,8 @@ def _gap_rules() -> List[Dict[str, Any]]:
 
 
 
-def probe_all(open_cache=None) -> Dict[str, int]:
-    out = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0}
+def probe_all(open_cache=None) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0, "events": []}
     try:
         rules = _gap_rules()
     except Exception as e:

@@ -300,3 +300,22 @@ def test_admin_gaps_endpoint_and_threshold_policy():
             assert r5.status_code == 400, r5.text
     finally:
         app.dependency_overrides.pop(require_admin, None)
+
+
+def test_probe_all_keeps_fired_events(monkeypatch):
+    """探针算出的告警事件必须能带出去。
+
+    `probe_all` 的返回容器原先只有三个计数器，`out["events"].extend(...)` 抛 KeyError
+    后被 per-rule 的 except 吞掉：计数器照常累加、事件全部丢失，调用方拿到的
+    `gap_stats.get("events")` 恒为空，间隔告警永远进不了通知队列。
+    """
+    fired = [{"id": 4321, "metric": "gap_logs_last_seen_at", "rule_name": "logs_silent"}]
+    monkeypatch.setattr(gmod, "_gap_rules",
+                        lambda: [{"name": "logs_silent", "metric": "gap_logs_last_seen_at",
+                                  "enabled": 1, "kind": "gap"}])
+    monkeypatch.setattr(gmod, "_probe_logs", lambda rule, cache: (1, 0, 1, fired))
+
+    out = gmod.probe_all()
+
+    assert out["gap_fired"] == 1
+    assert out["events"] == fired

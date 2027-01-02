@@ -27,6 +27,56 @@ class LLMRequestError(RuntimeError):
     pass
 
 
+ENV_BASE_URL = "GRAPE_LLM_BASE_URL"
+ENV_MODEL = "GRAPE_LLM_MODEL"
+ENV_API_KEY = "GRAPE_LLM_API_KEY"
+ENV_KEY_ENV = "GRAPE_LLM_API_KEY_ENV"
+
+
+def _config_from_env() -> dict:
+    """按部署环境变量拼一份与 hermes config.yaml 同形的配置。
+
+    容器部署里没有 `~/.hermes`：控制面进程不等同于装了 hermes 的 worker 节点，
+    平台侧的 AI 填写与润色仍要能配到同一个 OpenAI 兼容网关。
+    """
+    base_url = str(os.environ.get(ENV_BASE_URL) or "").strip().rstrip("/")
+    if not base_url:
+        return {}
+    model_cfg: dict = {"base_url": base_url}
+    model = str(os.environ.get(ENV_MODEL) or "").strip()
+    if model:
+        model_cfg["model"] = model
+    key_env = str(os.environ.get(ENV_KEY_ENV) or "").strip()
+    if key_env:
+        model_cfg["key_env"] = key_env
+    else:
+        api_key = str(os.environ.get(ENV_API_KEY) or "").strip()
+        if api_key:
+            model_cfg["api_key"] = api_key
+    return {"model": model_cfg}
+
+
+def _config_from_system_credential() -> dict:
+    """取管理后台配置的系统级 LLM 凭据，与沙箱侧用的是同一张表、同一套解密。"""
+    from src.domains.mgmt.public import system_llm_credential_row
+    from src.kernel.crypto import decrypt
+
+    row = system_llm_credential_row("common")
+    if not row:
+        return {}
+    _provider, api_key_enc, base_url, model = (tuple(row) + ("",) * 4)[:4]
+    base_url = str(base_url or "").strip().rstrip("/")
+    if not base_url:
+        return {}
+    model_cfg: dict = {"base_url": base_url}
+    model = str(model or "").strip()
+    if model:
+        model_cfg["model"] = model
+    if api_key_enc:
+        model_cfg["api_key"] = decrypt(api_key_enc)
+    return {"model": model_cfg}
+
+
 def load_hermes_config() -> dict:
     import yaml
 
@@ -36,8 +86,26 @@ def load_hermes_config() -> dict:
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        pass
     except Exception as e:
         raise LLMConfigError(f"无法读取 LLM 配置: {e}") from e
+
+    try:
+        cfg = _config_from_system_credential()
+    except Exception as e:
+        _log.debug(f"llm config: system credential unavailable: {e}")
+        cfg = {}
+    source = "system credential"
+    if not cfg:
+        cfg = _config_from_env()
+        source = ENV_BASE_URL
+    if cfg:
+        _log.info(f"llm config: {cfg_path} absent, using {source}")
+        return cfg
+    raise LLMConfigError(
+        f"AI 服务未配置：请在管理后台配置系统级 LLM 凭据，"
+        f"或设置 {ENV_BASE_URL}（可选 {ENV_MODEL}、{ENV_API_KEY}）") from None
 
 
 def _resolve_api_key(raw_key: str) -> str:
