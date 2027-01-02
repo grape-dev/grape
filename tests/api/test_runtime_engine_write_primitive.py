@@ -1,120 +1,152 @@
 import contextlib
+import json
+import sqlite3
+
+import pytest
 
 from src.domains.runtime import public as rt
-from src.kernel import db_registry
 
 
-class ScriptedCursor:
+@pytest.fixture()
+def runtime_db(monkeypatch):
+    from src.kernel import session_manager as sm
+    db = sqlite3.connect(':memory:')
+    sm.db.backup(db)
+    for table in ('agent_runtimes', 'runtime_credentials', 'engine_capabilities'):
+        db.execute(f"DELETE FROM {table}")
+    db.execute("INSERT INTO runtime_credentials (id, status, token_hash, name)"
+               " VALUES (5, 'active', 'x', 'cred-5')")
+    db.commit()
 
-    def __init__(self, ones=None, alls=None, rcs=None, lastrowid=99):
-        self.ones = list(ones or [])
-        self.alls = list(alls or [])
-        self.rcs = list(rcs or [])
-        self.lastrowid = lastrowid
-        self.rowcount = 0
-        self.executed = []
-
-    def execute(self, sql, args=None):
-        s = " ".join(sql.split())
-        self.executed.append((s, args))
-        self.rowcount = self.rcs.pop(0) if self.rcs else 1
-        return self.rowcount
-
-    def fetchone(self):
-        return self.ones.pop(0) if self.ones else None
-
-    def fetchall(self):
-        return self.alls.pop(0) if self.alls else []
-
-    def close(self):
-        pass
-
-
-def install_tx(monkeypatch, cur):
     @contextlib.contextmanager
-    def _tx(domain):
-        assert domain == "runtime"
-        yield cur
+    def _tx():
+        c = db.cursor()
+        yield c
+        db.commit()
 
-    monkeypatch.setattr(db_registry, "transaction", _tx)
-    return cur
-
-
-def install_cur(monkeypatch, cur):
     @contextlib.contextmanager
-    def _ctx(domain):
-        assert domain == "runtime"
-        yield cur
+    def _cursor(write=False, hold_process_lock=True):
+        c = db.cursor()
+        yield c
+        if write:
+            db.commit()
 
-    monkeypatch.setattr(db_registry, "cursor", _ctx)
-    return cur
+    monkeypatch.setattr(rt, '_any_tx', _tx)
+    monkeypatch.setattr(rt, '_any_cursor', _cursor)
+    yield db
+    db.close()
 
 
-def test_upsert_local_runtimes_updates_existing(monkeypatch):
-    cur = install_tx(monkeypatch, ScriptedCursor(ones=[(11,)], rcs=[0, 1, 1, 1, 0, 0]))
+def _seed(runtime_db, name, **cols):
+    cols.setdefault('scope', 'global')
+    cols.setdefault('owner_id', '')
+    cols.setdefault('credential_id', 0)
+    cols['name'] = name
+    keys = ', '.join(cols)
+    marks = ', '.join('?' for _ in cols)
+    cur = runtime_db.execute(
+        f"INSERT INTO agent_runtimes ({keys}) VALUES ({marks})", tuple(cols.values()))
+    runtime_db.commit()
+    return cur.lastrowid
+
+
+def test_upsert_local_runtimes_updates_existing(runtime_db):
+    rid = _seed(runtime_db, 'opencode', host_name='host-a', status='offline',
+                last_seen_at='2026-11-13T00:00:00+00:00')
     out = rt.upsert_local_runtimes(
         [{"name": "OpenCode", "installed": True, "healthy": True, "display_name": "OpenCode"}],
         "global", "", "host-a", "2026-11-13T16:00:00+00:00")
     assert out["upserted"] == 1 and out["inserted"] == 0
-    assert out["ids"] == {"opencode": 11}
-    sqls = [e[0] for e in cur.executed]
-    assert sqls[1].startswith("SELECT id FROM agent_runtimes WHERE name=%s")
-    assert any(s.startswith("UPDATE agent_runtimes SET status='online'") for s in sqls)
-    assert any(s.startswith("UPDATE agent_runtimes SET display_name=%s") for s in sqls)
-    assert sqls[-1].startswith("DELETE FROM agent_runtimes WHERE credential_id=0 AND id NOT IN")
+    assert out["ids"] == {"opencode": rid}
+    status, display_name, seen = runtime_db.execute(
+        "SELECT status, display_name, last_seen_at FROM agent_runtimes WHERE id=?",
+        (rid,)).fetchone()
+    assert status == 'online'
+    assert display_name == 'OpenCode'
+    assert seen == '2026-11-13T16:00:00+00:00'
 
 
-def test_upsert_local_runtimes_inserts_and_syncs_tags(monkeypatch):
-    cur = install_tx(monkeypatch, ScriptedCursor(
-        ones=[None, None], alls=[[("all",)]], rcs=[0, 0, 1, 0, 1, 1, 1, 0, 0]))
+def test_upsert_local_runtimes_rebinds_host_owned_row(runtime_db):
+    rid = _seed(runtime_db, 'opencode', host_name='', status='offline')
+    out = rt.upsert_local_runtimes(
+        [{"name": "opencode", "installed": True, "healthy": True}],
+        "global", "", "host-a", "T")
+    assert out["ids"] == {"opencode": rid}
+    assert runtime_db.execute(
+        "SELECT host_name FROM agent_runtimes WHERE id=?", (rid,)).fetchone()[0] == 'host-a'
+
+
+def test_upsert_local_runtimes_inserts_new_agent(runtime_db):
     out = rt.upsert_local_runtimes(
         [{"name": "qa-bot", "installed": True, "healthy": True}],
         "global", "", "host-a", "T")
     assert out["inserted"] == 1
-    sqls = [e[0] for e in cur.executed]
-    assert any(s.startswith("INSERT INTO agent_runtimes") for s in sqls)
-    assert any("INSERT INTO engine_capabilities" in s for s in sqls)
-    tag_update = [e for e in cur.executed if e[0].startswith("UPDATE agent_runtimes SET agent_tags")]
-    assert tag_update and tag_update[0][1][0] == '["all"]'
+    rows = runtime_db.execute(
+        "SELECT name, installed, host_name, agent_tags FROM agent_runtimes").fetchall()
+    assert len(rows) == 1
+    name, installed, host_name, tags = rows[0]
+    assert (name, installed, host_name) == ('qa-bot', 1, 'host-a')
+    derived = json.loads(tags or '[]')
+    assert 'all' in derived and 'scope:global' in derived
+    assert runtime_db.execute(
+        "SELECT COUNT(*) FROM engine_capabilities WHERE runtime_id=? AND enabled=1",
+        (out["ids"]["qa-bot"],)).fetchone()[0] == len(derived)
 
 
-def test_upsert_local_runtimes_skips_uninstalled_new_agent(monkeypatch):
-    cur = install_tx(monkeypatch, ScriptedCursor(ones=[None], rcs=[0, 0, 0, 0]))
-    out = rt.upsert_local_runtimes([{"name": "nope", "installed": False}], "global", "", "host-a", "T")
+def test_upsert_local_runtimes_skips_uninstalled_new_agent(runtime_db):
+    out = rt.upsert_local_runtimes([{"name": "nope", "installed": False}],
+                                   "global", "", "host-a", "T")
     assert out == {"upserted": 0, "inserted": 0, "pruned": 0, "deduped": 0, "ids": {}}
-    assert not any(s.startswith("INSERT INTO agent_runtimes") for s, _ in cur.executed)
+    assert runtime_db.execute("SELECT COUNT(*) FROM agent_runtimes").fetchone()[0] == 0
 
 
-def test_upsert_local_runtimes_prune_counts(monkeypatch):
-    cur = install_tx(monkeypatch, ScriptedCursor(ones=[None], rcs=[0, 0, 2, 1]))
-    out = rt.upsert_local_runtimes([{"name": "gone", "installed": False}], "global", "", "host-a", "T")
-    assert out["pruned"] == 2 and out["deduped"] == 1
+def test_upsert_local_runtimes_prunes_stale_names_only(runtime_db):
+    _seed(runtime_db, 'gone-1', host_name='host-a')
+    _seed(runtime_db, 'gone-2', host_name='host-a')
+    _seed(runtime_db, 'other-host', host_name='host-b')
+    out = rt.upsert_local_runtimes(
+        [{"name": "keeper", "installed": True, "healthy": True}],
+        "global", "", "host-a", "T")
+    assert out["pruned"] == 2
+    assert sorted(r[0] for r in runtime_db.execute(
+        "SELECT name FROM agent_runtimes")) == ['keeper', 'other-host']
 
 
-def test_ensure_default_runtime_returns_existing(monkeypatch):
-    install_tx(monkeypatch, ScriptedCursor(ones=[(5,)]))
-    out = rt.ensure_default_runtime("opencode", "Opencode", 1, "/usr/bin/oc", "1.0", 1, "opencode", "global")
-    assert out == {"id": 5, "created": False}
+def test_stale_cleanup_keeps_credential_owned_rows(runtime_db):
+    cred_rid = _seed(runtime_db, 'gone-1', host_name='host-a', credential_id=5)
+    _seed(runtime_db, 'gone-2', host_name='host-a')
+    out = rt.upsert_local_runtimes(
+        [{"name": "keeper", "installed": True, "healthy": True}],
+        "global", "", "host-a", "T")
+    assert out["pruned"] == 1
+    assert runtime_db.execute(
+        "SELECT name FROM agent_runtimes WHERE id=?", (cred_rid,)).fetchone() == ('gone-1',)
 
 
-def test_ensure_default_runtime_inserts(monkeypatch):
-    cur = install_tx(monkeypatch, ScriptedCursor(ones=[None], lastrowid=77))
-    out = rt.ensure_default_runtime("opencode", "Opencode", 1, "/usr/bin/oc", "1.0", 1, "opencode", "global")
-    assert out == {"id": 77, "created": True}
-    sql, args = cur.executed[-1]
-    assert sql.startswith("INSERT INTO agent_runtimes")
-    assert args[-1] == "global"
+def test_ensure_default_runtime_prefers_online_row(runtime_db):
+    _seed(runtime_db, 'opencode', host_name='h1', status='offline',
+          last_seen_at='2026-11-13T00:00:00+00:00')
+    online = _seed(runtime_db, 'opencode', host_name='h2', status='online',
+                   last_seen_at='2026-11-14T00:00:00+00:00')
+    out = rt.ensure_default_runtime("opencode", "Opencode", 1, "/usr/bin/oc",
+                                    "1.0", 1, "opencode", "global")
+    assert out == {"id": online, "created": False}
 
 
-def test_ensure_default_runtime_select_prefers_online_and_joins_credential(monkeypatch):
-    cur = install_tx(monkeypatch, ScriptedCursor(ones=[(3,)]))
-    rt.ensure_default_runtime("x", "X", 0, "", "", 0, "x", "global")
-    sql = cur.executed[0][0]
-    assert "LEFT JOIN runtime_credentials" in sql and "ar.status='online'" in sql
+def test_ensure_default_runtime_skips_inactive_credential_row(runtime_db):
+    runtime_db.execute("UPDATE runtime_credentials SET status='revoked' WHERE id=5")
+    runtime_db.commit()
+    _seed(runtime_db, 'opencode', host_name='h1', status='online', credential_id=5)
+    out = rt.ensure_default_runtime("opencode", "Opencode", 1, "/usr/bin/oc",
+                                    "1.0", 1, "opencode", "global")
+    assert out["created"] is True
+    row = runtime_db.execute(
+        "SELECT scope, owner_id FROM agent_runtimes WHERE id=?", (out["id"],)).fetchone()
+    assert row == ('global', '')
 
 
-def test_set_agent_tags_serializes_json(monkeypatch):
-    cur = install_cur(monkeypatch, ScriptedCursor(rcs=[1]))
-    assert rt.set_agent_tags(9, ["sre", "qa"]) == 1
-    assert cur.executed[0] == ("UPDATE agent_runtimes SET agent_tags=%s WHERE id=%s",
-                               ('["sre", "qa"]', 9))
+def test_set_agent_tags_serializes_json(runtime_db):
+    rid = _seed(runtime_db, 'opencode')
+    assert rt.set_agent_tags(rid, ["sre", "qa"]) == 1
+    assert json.loads(runtime_db.execute(
+        "SELECT agent_tags FROM agent_runtimes WHERE id=?", (rid,)).fetchone()[0]) == ["sre", "qa"]
