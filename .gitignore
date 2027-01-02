@@ -112,6 +112,7 @@ scripts/check_*.py
 !scripts/check_import_boundaries.py
 # Issue #4158：Makefile lint / scripts/check-all.sh / .github/workflows/lint.yml 引用的门禁脚本
 !scripts/check_duplicate_defs.py
+!scripts/check_bare_except.py
 !scripts/check_f811.py
 # Issue #5993 C 档：改动规模 / 指标可采集机检（Makefile lint / check-all.sh 引用）
 !scripts/check_change_size.py
