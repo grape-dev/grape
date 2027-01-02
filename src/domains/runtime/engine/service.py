@@ -3958,13 +3958,19 @@ def _claim_guard_snapshot(cursor, runtime_id) -> dict:
 
 
 def _note_cloud_skip(task_id, runtime_id, reason: str, snapshot: dict) -> None:
+    """云闸门跳过一次派发时记一笔。
+
+    原先 import 的是 `src.domains.runtime.engine.claim_metrics` —— `engine/` 下没有这个
+    模块，计数器在 `src.kernel.claim_metrics`。于是 try 每次都进 except，只在 debug 级
+    留一行；而里面找的 `note_cloud_gate_skip` / `note_claim_skip` 两个函数在整个仓里
+    也都不存在（那层 getattr 兜底把「模块找错」和「函数没写」两个问题一起盖住了）。
+    结果是 `grape_claim_rejected_total` 里永远看不到因云闸门被挡的拒绝。
+
+    接到真实存在的计数器上：被云闸门挡下的一次派发，就是一次 claim 拒绝。
+    """
     try:
-        from src.domains.runtime.engine import claim_metrics as _cm
-        for fn in ("note_cloud_gate_skip", "note_claim_skip"):
-            f = getattr(_cm, fn, None)
-            if f:
-                f(reason, runtime_id=runtime_id, task_id=task_id)
-                break
+        from src.kernel.claim_metrics import record_rejected
+        record_rejected(runtime_id, reason)
     except Exception as _e:
         log.debug(f"claim cloud gate metric skipped: {_e}")
     log.info(f"claim guard [cloud]: engine {runtime_id} skip task {task_id} reason={reason}")

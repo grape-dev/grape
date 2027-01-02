@@ -1831,13 +1831,22 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _is_plugin
     from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
     if engine_id and engine_id != 0:
+        # 这里原先 import 的是 `event_pipeline._engine_capacity_ok`，那个符号已经不在
+        # （它是 `runtime_device_verdict` 的薄封装）。ImportError 落在整个派发函数的
+        # try 里被吞，于是「引擎满载/低内存就跳过本轮派发」这道闸门**从来没生效过**。
+        # 直接调底下的公共 API，保持原来的失败即放行（宁可派出去，也别因为探测异常
+        # 把整条流水线卡住）。
         try:
-            from src.domains.runtime.pipeline.event_pipeline import _engine_capacity_ok as _a2a_cap_ok
-        except ImportError:
-            _a2a_cap_ok = None
-        if _a2a_cap_ok is not None and not _a2a_cap_ok(int(engine_id)):
+            from src.domains.runtime.public import runtime_device_verdict
+            _cap_ok, _cap_reason = runtime_device_verdict(int(engine_id))
+            _cap_ok = bool(_cap_ok)
+        except Exception as _cap_e:
+            log.warning(f"A2A #4516: capacity probe failed engine={engine_id}: {_cap_e}")
+            _cap_ok, _cap_reason = True, ""
+        if not _cap_ok:
             _busy_reason = (f"引擎容量超阈值（满载/低内存，engine={engine_id}, "
-                            f"agent={agent_name}），跳过本轮派发等待下一周期")
+                            f"agent={agent_name}，reason={_cap_reason or '-'}），"
+                            f"跳过本轮派发等待下一周期")
             log.info(f"A2A #4516: {_busy_reason}, seq={seq}")
             return _a2a_capacity_busy_response(
                 repo_key, seq, agent_name, evt, issue_number, _busy_reason,

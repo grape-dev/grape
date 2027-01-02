@@ -1,20 +1,29 @@
 from __future__ import annotations
 
 from src.kernel.config import log
+from src.kernel.sandbox_states import TERMINAL_SANDBOX_STATES
 
 SKIP_PROVIDER = "cloud_provider_unavailable"
 SKIP_CAPACITY = "cloud_capacity_full"
 SKIP_LLM = "cloud_llm_unavailable"
 
-_TERMINAL_FALLBACK = ("killed", "deleted", "expired", "failed", "tombstone")
-
 
 def _terminal_states() -> tuple:
-    try:
-        from src.kernel.sandbox_states import TERMINAL_STATES
-        return tuple(TERMINAL_STATES)
-    except Exception:
-        return _TERMINAL_FALLBACK
+    """云沙箱里「不再占用容量」的终态集合。
+
+    这里原先写的是 `from src.kernel.sandbox_states import TERMINAL_STATES` —— 那个模块
+    里的名字是 `TERMINAL_SANDBOX_STATES`，于是 ImportError 被 except 吞掉，**每次**都
+    落到兜底元组 `("killed", "deleted", "expired", "failed", "tombstone")`。那五个词
+    根本不在沙箱状态表里（`deleted`/`expired`/`failed`/`tombstone` 是任务/issue 的
+    词表），真正会出现却没被算进去的是 `lost` / `stale` / `orphaned` / `setup_failed`。
+
+    后果不是「少一条日志」：`_active_sandboxes` 用 `state NOT IN (终态)` 数活跃沙箱，
+    于是一旦出现过一次 `lost` 或 `setup_failed`，那行就一直被算成活跃 —— 云 provider
+    永久显示「满载」，派发被 `SKIP_CAPACITY` 挡掉，而实际上一个沙箱都没在跑。
+
+    改成直接 import 常量，顺手去掉「静默降级到错词表」这条路。
+    """
+    return tuple(TERMINAL_SANDBOX_STATES)
 
 
 def _active_sandboxes(cursor, provider_id: str) -> int:

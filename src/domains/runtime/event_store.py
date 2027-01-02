@@ -423,6 +423,42 @@ def read_event_failure(repo_key: str, seq: int) -> dict:
         return {}
 
 
+def latest_failed_event_for_issue(repo_key: str, issue_id: str) -> dict:
+    """按 issue 取**最近一次**失败事件，并把结构化 failure_info 一起带回来。
+
+    `recover_failed_issue_from_comment` 的失败分型要三样东西：`failure_info`（判可
+    重试性）、`failed_node`（决定从哪个节点续跑，空则按 agent_type 兜底）、`agent_type`。
+
+    这三样恰好分散在两处：`get_events` 有 `failed_node` / `agent_type` 但没有
+    `failure_info`，`read_event_failure` 有 `failure_info` 但要求先知道 seq。这个函数
+    就是把两步接起来，别让调用方各自拼。
+
+    调用方（`terminal_failed_recovery.py:202`）此前 import 的是
+    `latest_failed_event_for_issue`，而 `event_store` 里从来没有这个名字 —— 那里也没有
+    try/except，所以「失败 issue 的自动恢复分型」这条路径每次走到就 ImportError。
+    """
+    if not repo_key or not issue_id:
+        return {}
+    try:
+        rows = get_events(repo_key, issue_id=str(issue_id), status="failed", limit=1)
+    except Exception as e:
+        log.warning(f"latest_failed_event_for_issue lookup failed "
+                    f"repo={repo_key} issue={issue_id}: {e}")
+        return {}
+    if not rows:
+        return {}
+    row = dict(rows[0])
+    _seq = row.get("seq")
+    if _seq:
+        detail = read_event_failure(repo_key, int(_seq)) or {}
+        # failed_node 在 get_events 里可能是空串（列缺失时降级为 NULL），用 detail 补。
+        for _k in ("failure_info", "failed_node", "result", "status"):
+            if detail.get(_k) and not row.get(_k):
+                row[_k] = detail[_k]
+    row.setdefault("failure_info", {})
+    return row
+
+
 def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "",
                           allow_active: bool = False, force: bool = False) -> bool:
     """Issue #2741：把终态旧事件标记为 superseded，并记录重派去向留痕。
