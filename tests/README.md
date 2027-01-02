@@ -129,7 +129,10 @@ python3 -m pytest --collect-only -q tests/ | tail -3   # 期望 0 error
 - 之前因“特性未合入”被 skip 的两个模块已全部恢复执行（2026-11-12 移植
   `sync_task_session_token` 与 session_store 的场景解析族）：`test_issue_990_*` 20 passed、
   `test_issue_1753_*` 12 passed，不再有 skip 兜底的模块。
-- `tests/arch/test_silent_except_ratchet.py`：分支合并新增文件带入静默 except，基线文件不允许上调豁免。
+- `tests/arch/test_silent_except_ratchet.py`：静默 except 棘轮（已接入 `lint.yml`）。基线
+  `silent_except_baseline.json` 必须与实测**完全相等**，改完静默 except 后跑
+  `python scripts/regen_silent_except_baseline.py --write` 让增减落在 diff 上；脚本无
+  `--allow-increase` 时会拒绝写入任何增长，即「放宽」必须是一次显式动作。
 - `tests/contracts`：2 条 milestone 契约（旧）。
 - `tests/mgmt` 域整体失败较多（多为鉴权夹具与外部平台 mock 依赖，非搬迁引入）。
 - D105 三条源码守卫（org 哨兵、user_id 列亲和、`_ensure_column` 口径）已于 2026-11-12 修绿；
