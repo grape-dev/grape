@@ -445,11 +445,14 @@ def path_separator() -> str:
 
 
 def bun_cache_dir() -> str:
-    if _IS_WINDOWS:
-        return os.path.join(os.environ.get("LOCALAPPDATA", home_dir()), "grape", "bun-compile")
+    # ``GRAPE_BUN_CACHE_DIR`` 是运维**显式**指定的位置，任何平台都必须优先——Windows
+    # 分支此前直接 return，把它静默丢弃：配了不生效、日志里也没有任何痕迹，只能从
+    # 「编译缓存怎么还在 C 盘」反推。分平台的只有默认位置。
     env_dir = os.environ.get("GRAPE_BUN_CACHE_DIR", "")
     if env_dir:
         return os.path.expanduser(os.path.expandvars(env_dir))
+    if _IS_WINDOWS:
+        return os.path.join(os.environ.get("LOCALAPPDATA", home_dir()), "grape", "bun-compile")
     return os.path.join(home_dir(), ".cache", "grape", "bun-compile")
 
 

@@ -329,6 +329,18 @@ class TestBunCacheDir:
             assert "grape" in d
             assert "bun-compile" in d
 
+    def test_env_override_wins_on_windows_too(self):
+        """运维显式配的缓存目录在任何平台都必须生效。
+
+        Windows 分支此前是 `if _IS_WINDOWS: return LOCALAPPDATA/...`——先返回，把
+        ``GRAPE_BUN_CACHE_DIR`` 整个跳过：配了不生效，也没有任何日志，只能从
+        「编译缓存怎么还在 C 盘」反推。opencode 侧那两条用例
+        （TestOpencodeGetEnvBunCache）在 Windows CI 上就是这个 AssertionError。
+        """
+        with patch.object(os_adapter, "_IS_WINDOWS", True):
+            with patch.dict(os.environ, {"GRAPE_BUN_CACHE_DIR": "/tmp/win-bun-cache"}):
+                assert os_adapter.bun_cache_dir() == "/tmp/win-bun-cache"
+
 
 class TestOpencodeGetEnvBunCache:
     def _runtime(self):
@@ -521,6 +533,13 @@ class TestConfigDirInstanceSplit:
         assert os_adapter.config_dir() == os.path.join(os.path.expanduser("~"), ".grape")
 
     def test_root_execution_with_user_default_dir_is_custom(self, monkeypatch):
+        # 这条用例的前提在 Windows 上不成立：POSIX 的「root 默认安装目录」是 /opt/grape，
+        # 与用户默认的 ~/grape 不同，root 执行时才会判成「自定义安装」；而 Windows 的
+        # _legacy_default_root_install() 直接返回 ~\grape，与用户默认目录是同一个值，
+        # 于是永远走 legacy 分支（config_dir → ~\.grape）。
+        # 姊妹用例 test_non_root_with_root_default_dir_is_custom 早已有同样的守卫，这里漏了。
+        if os_adapter.is_windows():
+            pytest.skip("Windows 的 root 默认目录与用户默认目录同值，该场景不可表达")
         monkeypatch.setattr(os_adapter, "_is_root_execution", lambda: True)
         home_grape = os.path.join(os.path.expanduser("~"), "grape")
         monkeypatch.setattr(os.path, "isfile", lambda p: p.endswith("VERSION"))
