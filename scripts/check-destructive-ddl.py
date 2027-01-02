@@ -98,7 +98,37 @@ def _git(*args):
     return out.returncode, out.stdout
 
 
-def _detect_base() -> str:
+def _ref_exists(ref: str) -> bool:
+    """ref 能否解析成提交。
+
+    与 `scripts/check_metric_collectable.py` 的同名函数同口径：`rev-parse
+    --verify --quiet` 在 ref 不存在时返回非 0 且不打印，也不会去取对象内容
+    （blobless 部分克隆下比 `git show` 少一次网络往返）。
+    """
+    if not ref:
+        return False
+    rc, out = _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    return rc == 0 and bool(out.strip())
+
+
+def _repo_default_branch() -> str:
+    """仓库默认分支名。解析不出来返回 ""，由调用方 fail-closed。
+
+    刻意不回退到「当前分支」：拿 HEAD 自己跟自己 diff 会得到空 diff，等于永远
+    PASS —— 那正是本脚本注释里反复强调的 fail-open。
+    """
+    rc, out = _git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    if rc == 0 and out.strip():
+        name = out.strip()
+        return name.split("/", 1)[1] if name.startswith("origin/") else name
+    for cand in ("main", "master"):
+        if _ref_exists(f"origin/{cand}"):
+            return cand
+    return ""
+
+
+def _detect_base() -> tuple:
+    """(base, source)。给 `_resolve_base` 用，调用方一律解包两个值。"""
     for env_name in ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GRAPE_WORK_BRANCH"):
         val = os.environ.get(env_name, "").strip()
         if val and val != "HEAD":

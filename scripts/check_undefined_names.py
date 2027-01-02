@@ -14,7 +14,10 @@ import ratchet_common
 NAME = "undefined-names"
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "configs" / "undefined_names_baseline.json"
-TARGETS = ["src"]
+# scripts/ 与 src/ 同属「跑起来才算数」的代码面：`scripts/` 下的门禁脚本自己带未定义名
+# 时，崩掉的是门禁而不是业务，比业务缺一个变量更难被发现（issue #176）。基线是 0，
+# 所以并入 scripts/ 不会抬高上限。
+TARGETS = ["src", "scripts"]
 
 
 def _run(cmd: list[str]) -> str | None:
@@ -23,6 +26,19 @@ def _run(cmd: list[str]) -> str | None:
         return out.stdout + out.stderr
     except Exception:
         return None
+
+
+def _is_undefined_name_hit(line: str) -> bool:
+    """只认真 F821。
+
+    pyflakes 对 `from x import *` 报的是 `'from y import *' used; unable to detect
+    undefined names` —— 里面含 "undefined name" 子串却根本不是未定义名，用子串匹配
+    就会把两行 star-import 噪声算成 2 处违约、把 0 基线顶成 DRIFT_UP；而 ruff 的
+    `--select F821` 不算这两行。同一份代码两个工具算出两个数，棘轮就不可复算了。
+    """
+    if "unable to detect undefined names" in line:
+        return False
+    return "undefined name" in line
 
 
 def _count() -> tuple[int, str, list[str]]:
@@ -36,7 +52,7 @@ def _count() -> tuple[int, str, list[str]]:
     if py:
         raw = _run([py, *TARGETS])
         if raw is not None:
-            hits = [ln for ln in raw.splitlines() if re.search(r"undefined name", ln)]
+            hits = [ln for ln in raw.splitlines() if _is_undefined_name_hit(ln)]
             return len(hits), "pyflakes", hits
     return -1, "", []
 
