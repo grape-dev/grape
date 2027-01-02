@@ -158,16 +158,18 @@ def test_outbox_idle_poll_caches_owner_and_throttles_expire(monkeypatch):
         calls["pending"] += 1
         return []
 
-    def _expire():
+    def _expire(_now=None, *, expired_out=None):
         calls["expire"] += 1
         return 0
+
+    def _claim(instance_id, *, now=None, limit=OB.BATCH_LIMIT,
+               expired_out=None, owned=None):
+        return _pending(now, limit, owned) and []
 
     monkeypatch.setattr(OB, "owned_installations", _owned)
     monkeypatch.setattr(OB, "_pending_rows", _pending)
     monkeypatch.setattr(OB, "expire_overdue", _expire)
-    monkeypatch.setattr(OB, "claim_batch",
-                        lambda instance_id, *, now=None, limit=OB.BATCH_LIMIT,
-                        owned=None: (list(owned or []), _pending(now, limit, owned) and [])[1])
+    monkeypatch.setattr(OB, "claim_batch", _claim)
 
     consumer = OB.OutboxConsumer(SimpleNamespace(instance_id="inst-x"), "inst-x")
     for _ in range(5):

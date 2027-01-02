@@ -722,6 +722,13 @@ class OutboxConsumer:
         self._engine = engine
         self.instance_id = getattr(engine, "instance_id", "") or self.instance_id
 
+    def _owned_snapshot(self) -> list:
+        now = time.time()
+        if not self._owned_cache or now - self._owned_at >= OWNED_CACHE_TTL_SECONDS:
+            self._owned_cache = owned_installations(self.instance_id)
+            self._owned_at = now
+        return list(self._owned_cache)
+
     def _log_paused(self, count: int, retry_after: float) -> None:
         now = time.time()
         if (count == self._paused_logged_count
@@ -790,13 +797,15 @@ class OutboxConsumer:
 
     async def _run_once_impl(self) -> int:
         self._round = getattr(self, "_round", 0) + 1
-        expired_rows: list[dict] = []
-        await asyncio.to_thread(expire_overdue, expired_out=expired_rows)
-        for row in expired_rows:
-            try:
-                await asyncio.to_thread(_record_terminal_degradation, row)
-            except Exception as e:
-                log.warning("[outbox] record expired degradation failed: %s", e)
+        if (EXPIRE_EVERY_ROUNDS > 0
+                and (self._round - 1) % EXPIRE_EVERY_ROUNDS == 0):
+            expired_rows: list[dict] = []
+            await asyncio.to_thread(expire_overdue, expired_out=expired_rows)
+            for row in expired_rows:
+                try:
+                    await asyncio.to_thread(_record_terminal_degradation, row)
+                except Exception as e:
+                    log.warning("[outbox] record expired degradation failed: %s", e)
         if PURGE_EVERY_ROUNDS > 0 and self._round % PURGE_EVERY_ROUNDS == 0:
             try:
                 deleted = await asyncio.to_thread(purge_old_rows)
@@ -816,7 +825,9 @@ class OutboxConsumer:
         if not instance_id:
             return 0
         claim_expired: list[dict] = []
-        rows = await asyncio.to_thread(claim_batch, instance_id, expired_out=claim_expired)
+        owned = await asyncio.to_thread(self._owned_snapshot)
+        rows = await asyncio.to_thread(claim_batch, instance_id,
+                                       expired_out=claim_expired, owned=owned)
         for row in claim_expired:
             try:
                 await asyncio.to_thread(_record_terminal_degradation, row)
