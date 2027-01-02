@@ -5251,6 +5251,7 @@ def delete_issue_comment(owner: str, repo: str, number: int | str, comment_id: s
 def list_pulls(owner: str, repo: str, state: str = Query("open"),
                page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=100),
                user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    state = translate_query_state(p, state)
     return _vcs_req(p, "GET", _vcs_url(owner, repo, "/pulls",
                                         {"state": state, "page": page, "per_page": per_page}, p),
                     _repo_token(owner, repo, user, p))

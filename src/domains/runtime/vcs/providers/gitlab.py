@@ -114,6 +114,9 @@ ISSUE_COMMENT_FLAT_PATH = False
 import re as _re2
 
 _PATH_REWRITES = (
+    (_re2.compile(r"^/branches$"), "/repository/branches"),
+    (_re2.compile(r"^/commits$"), "/repository/commits"),
+    (_re2.compile(r"^/commits/([^/]+)$"), r"/repository/commits/\1"),
     (_re2.compile(r"^/issues/([^/]+)/comments$"), r"/issues/\1/notes"),
     (_re2.compile(r"^/issues/([^/]+)/comments/([^/]+)$"), r"/issues/\1/notes/\2"),
     (_re2.compile(r"^/merge_requests/([^/]+)/comments$"), r"/merge_requests/\1/notes"),
