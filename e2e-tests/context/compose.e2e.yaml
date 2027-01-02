@@ -56,6 +56,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       GRAPE_DB_ENCRYPTION_KEY: ${GRAPE_DB_ENCRYPTION_KEY:?GRAPE_DB_ENCRYPTION_KEY is required}
       GRAPE_AUTHZ_MODE: "off"
+      GRAPE_AUTHZ_GLOBAL: "off"
       GRAPE_AUTHZ_DB: /tmp/grape_authz.sqlite
       GRAPE_AUTO_DETECT_URL: "false"
       COOKIE_SECURE: "false"
@@ -107,6 +108,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       GRAPE_DB_ENCRYPTION_KEY: ${GRAPE_DB_ENCRYPTION_KEY:?GRAPE_DB_ENCRYPTION_KEY is required}
       GRAPE_AUTHZ_MODE: "off"
+      GRAPE_AUTHZ_GLOBAL: "off"
       GRAPE_AUTO_DETECT_URL: "false"
       PUBLIC_BASE_URL: http://127.0.0.1:18082
       LLM_BASE_URL: http://mocks:19011/v1

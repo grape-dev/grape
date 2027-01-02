@@ -131,7 +131,13 @@ start_one() {
   # 主库也指向该角色的 stage 库（三库模式下进程主库=本域库，*_any 原语再走各自 DSN）
   _c=${dsn#mysql://}; _u=${_c%%:*}; _r=${_c#*:}; _p=${_r%%@*}; _hp=${_r#*@}
   _h=${_hp%%:*}; _pp=${_hp#*:}; _pp=${_pp%%/*}; _d=${_hp#*/}
+  if [ "$role" = "mgmt" ]; then
+    export GRAPE_AUTHZ_GLOBAL="${GRAPE_AUTHZ_GLOBAL:-shadow}"
+  else
+    unset GRAPE_AUTHZ_GLOBAL
+  fi
   DEVOPS_DB_HOST="$_h" DEVOPS_DB_PORT="$_pp" DEVOPS_DB_USER="$_u" \
+  GRAPE_AUTHZ_MODE="${GRAPE_AUTHZ_MODE:-shadow}" \
   DEVOPS_DB_PASSWORD="$_p" DEVOPS_DB_NAME="$_d" \
   METRICS_ADDR="127.0.0.1:$mport" GRAPE_SERVICE_NAME="$role" \
   GRAPE_MIGRATION_OWNER="$_mig_owner" GRAPE_DOMAIN_LIB="1" \

@@ -14,6 +14,7 @@ Environment=GRAPE_PROCESS_ROLE=insight
 Environment=TRUSTED_PROXY_IPS=127.0.0.0/8,::1
 Environment=TRUSTED_PROXY_MARK=
 Environment=GRAPE_PORT=38084
+Environment=GRAPE_AUTHZ_MODE=shadow
 Environment=OBS_LOG_DB=1
 EnvironmentFile=/etc/grape/grape.env
 ExecStart=/opt/grape/.venv/bin/uvicorn src.api.grape_insight_server:app \

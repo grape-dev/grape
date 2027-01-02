@@ -14,6 +14,7 @@ Environment=GRAPE_PROCESS_ROLE=event
 Environment=TRUSTED_PROXY_IPS=127.0.0.0/8,::1
 Environment=TRUSTED_PROXY_MARK=
 Environment=GRAPE_PORT=38082
+Environment=GRAPE_AUTHZ_MODE=shadow
 EnvironmentFile=/etc/grape/grape.env
 ExecStart=/opt/grape/.venv/bin/uvicorn src.api.grape_event_server:app \
     --host 0.0.0.0 --port 38082 --workers 1 --no-proxy-headers

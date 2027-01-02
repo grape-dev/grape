@@ -93,6 +93,8 @@ services:
       DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
       GRAPE_PROCESS: mgmt
       GRAPE_MIGRATION_OWNER: mgmt
+      GRAPE_AUTHZ_MODE: ${GRAPE_AUTHZ_MODE:-shadow}
+      GRAPE_AUTHZ_GLOBAL: ${GRAPE_AUTHZ_GLOBAL:-shadow}
       GRAPE_GIT_PROXY_BASE: ${GRAPE_GIT_PROXY_BASE:-}
     volumes:
       - grape-dev-data:/app/data
@@ -128,6 +130,7 @@ services:
       DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
       GRAPE_PROCESS: event
       GRAPE_MIGRATION_OWNER: runtime
+      GRAPE_AUTHZ_MODE: ${GRAPE_AUTHZ_MODE:-shadow}
     volumes:
       - grape-dev-data:/app/data
       - grape-dev-configs:/app/configs
@@ -162,6 +165,7 @@ services:
       DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
       GRAPE_PROCESS: worker
       GRAPE_MIGRATION_OWNER: ""
+      GRAPE_AUTHZ_MODE: ${GRAPE_AUTHZ_MODE:-shadow}
       RUNTIME_MAX_CONCURRENT_TASKS: ${RUNTIME_MAX_CONCURRENT_TASKS:-20}
       GRAPE_GIT_PROXY_BASE: ${GRAPE_GIT_PROXY_BASE:-}
     volumes:
@@ -205,6 +209,7 @@ services:
       DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
       GRAPE_PROCESS: insight
       GRAPE_MIGRATION_OWNER: insight
+      GRAPE_AUTHZ_MODE: ${GRAPE_AUTHZ_MODE:-shadow}
     volumes:
       - grape-dev-data:/app/data
       - grape-dev-configs:/app/configs

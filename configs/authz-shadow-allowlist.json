@@ -46,6 +46,11 @@
       "review_on": "2027-03-31"
     },
     {
+      "module": "repo.comment",
+      "reason": "评论读写面，存量能力 shadow 观测面，待授权 owner 复核",
+      "review_on": "2027-03-31"
+    },
+    {
       "module": "repo.issue",
       "reason": "Issue 生命周期接口量大，先 shadow 观察越权比例",
       "review_on": "2027-03-31"
@@ -71,6 +76,11 @@
       "review_on": "2027-03-31"
     },
     {
+      "module": "repo.settings",
+      "reason": "仓库设置写面，存量能力 shadow 观测面，待授权 owner 复核",
+      "review_on": "2027-03-31"
+    },
+    {
       "module": "self.credential",
       "reason": "本人凭据读写经显式守卫，全局层先 shadow 对齐",
       "review_on": "2027-03-31"
@@ -78,6 +88,11 @@
     {
       "module": "self.im",
       "reason": "IM 渠道读写绑定会话身份，先 shadow 校验 self 作用域",
+      "review_on": "2027-03-31"
+    },
+    {
+      "module": "self.notification",
+      "reason": "本人通知设置写面，存量能力 shadow 观测面，待授权 owner 复核",
       "review_on": "2027-03-31"
     },
     {

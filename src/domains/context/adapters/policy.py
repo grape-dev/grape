@@ -135,10 +135,10 @@ class ContextPolicy:
     def _capability(self, uid: str, session_key: str, is_agent: bool, action: str, scope: str) -> bool:
         from src.api import authz_pep
 
-        if authz_pep.mode() == "off":
-            return False
         prefix = "org" if scope_kind(scope) == SCOPE_ORG else "repo"
         capability = f"{prefix}.context.{action}"
+        if authz_pep.mode_for(capability) != "enforce":
+            return False
         subject, actor, credential = self._subject_for(uid, session_key, is_agent)
         for authz_scope in self._authz_scopes(scope):
             try:
@@ -378,7 +378,8 @@ class ContextPolicy:
             return False
         from src.api import authz_pep
 
-        if authz_pep.mode() == "off":
+        prefix = "org" if scope_kind(scope) == SCOPE_ORG else "repo"
+        if authz_pep.mode_for(f"{prefix}.context.read") != "enforce":
             return True
         if not uid:
             return False

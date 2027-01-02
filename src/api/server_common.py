@@ -164,6 +164,9 @@ def build_app(
         from src.kernel.config import log as _guard_log
         _guard_log.warning(f"db-pool-guard 装载失败: {_ge}")
 
+    from src.api import authz_global as _authz_global
+    _authz_global.log_startup()
+
     try:
         from src.kernel.otel import otel_enabled as _kernel_otel_enabled
         from src.kernel.otel import instrument_fastapi as _kernel_instrument

@@ -50,6 +50,8 @@ services:
       GRAPE_DDL_OWNER_GUARD: "0"
       GRAPE_PROCESS: mgmt
       GRAPE_MIGRATION_OWNER: mgmt
+      GRAPE_AUTHZ_MODE: ${GRAPE_AUTHZ_MODE:-shadow}
+      GRAPE_AUTHZ_GLOBAL: ${GRAPE_AUTHZ_GLOBAL:-shadow}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.240.0/24}
       TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
       GRAPE_GIT_PROXY_BASE: ${GRAPE_GIT_PROXY_BASE:-}
@@ -89,6 +91,7 @@ services:
       GRAPE_DDL_OWNER_GUARD: "0"
       GRAPE_PROCESS: event
       GRAPE_MIGRATION_OWNER: runtime
+      GRAPE_AUTHZ_MODE: ${GRAPE_AUTHZ_MODE:-shadow}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.240.0/24}
       TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
     volumes:
@@ -127,6 +130,7 @@ services:
       GRAPE_PROCESS: worker
       # worker 与 event 共库，迁移只由 event 执行，避免并发下发同一 DDL。
       GRAPE_MIGRATION_OWNER: ""
+      GRAPE_AUTHZ_MODE: ${GRAPE_AUTHZ_MODE:-shadow}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.240.0/24}
       TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
       # 并发由执行池调节，entrypoint 固定单 uvicorn worker 以避免重复认领。
@@ -175,6 +179,7 @@ services:
       GRAPE_DDL_OWNER_GUARD: "0"
       GRAPE_PROCESS: insight
       GRAPE_MIGRATION_OWNER: insight
+      GRAPE_AUTHZ_MODE: ${GRAPE_AUTHZ_MODE:-shadow}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.240.0/24}
       TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
     volumes:

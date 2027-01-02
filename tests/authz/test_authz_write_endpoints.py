@@ -14,7 +14,7 @@ ORG = "acme"
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
-    monkeypatch.delenv("GRAPE_AUTHZ_MODE", raising=False)
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "off")
     from src.domains.authz import db, service
 
     db.reset()

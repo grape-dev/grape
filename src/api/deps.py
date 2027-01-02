@@ -920,9 +920,16 @@ def guard_repo_read(user: dict, capability: str, repo_key: str) -> None:
             return
         scope = resolve_repo_scope(rk)
         if not scope:
-            if authz_pep.mode() == "off":
-                return
-            raise _unresolved_scope_error(cap)
+            m = authz_pep.mode_for(cap)
+            if m == "shadow":
+                subject, _actor, _credential = subject_for(user)
+                log.warning(
+                    f"[AUTHZ] shadow would-deny subject={subject} cap={cap} "
+                    f"reason=REPO_SCOPE_UNRESOLVED"
+                )
+            elif m == "enforce":
+                raise _unresolved_scope_error(cap)
+            return
         subject, actor, credential = subject_for(user)
         try:
             allow, res = authz_pep.authorize(
@@ -975,16 +982,23 @@ def guard_repo_read(user: dict, capability: str, repo_key: str) -> None:
             actor=actor, credential=credential,
         )
     except authz_pep.AuthzUnavailable as exc:
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
-            "message": str(exc)[:200], "capability": cap, "scope": scope,
-        }) from exc
+        if m == "enforce":
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                "message": str(exc)[:200], "capability": cap, "scope": scope,
+            }) from exc
+        log.warning(f"[AUTHZ_READ] shadow observe failed subject={subject} cap={cap}: {exc}")
+        res = {}
+    if m == "shadow":
+        log.warning(
+            f"[AUTHZ_READ] shadow {'would-allow' if res.get('allow') else 'would-deny'} "
+            f"subject={subject} cap={cap} scope={scope} reason={res.get('reason')}"
+        )
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "No permission to access this repository",
+        })
     if not res.get("allow"):
-        if m == "shadow":
-            log.warning(
-                f"[AUTHZ_READ] shadow deny subject={subject} cap={cap} "
-                f"scope={scope} reason={res.get('reason')}"
-            )
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "PERMISSION_DENIED",
             "reason": res.get("reason") or "DENY",
