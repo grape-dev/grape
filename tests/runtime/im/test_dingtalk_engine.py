@@ -113,8 +113,11 @@ def _dingtalk_msg(mid, text="hello dingtalk"):
 
 
 @pytest.fixture
-def dual_db(tmp_path):
+def dual_db(tmp_path, monkeypatch):
+    from src.kernel import session_manager as SM
     path = str(tmp_path / "dual.db")
+    monkeypatch.setenv("DEVOPS_DB_PATH", path)
+    engine_wiring._reset_backend_cache()
     conn = sqlite3.connect(path)
     _legacy_tables(conn)
     conn.execute(
@@ -142,7 +145,9 @@ def dual_db(tmp_path):
         "VALUES ('inst-dt-1', 'staff_001', '101')")
     conn.commit()
     conn.close()
-    return path
+    SM.reset_db_connection()
+    yield path
+    SM.reset_db_connection()
 
 
 def _build_engine(db_path, rec):
