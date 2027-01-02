@@ -122,17 +122,23 @@ def test_strict_mode_reproduces_legacy_1364(compat_db):
     c.execute("ALTER TABLE grape_t_webhook_inbox MODIFY last_error MEDIUMTEXT NOT NULL")
     compat_db.commit()
 
+    # id 已是应用侧生成的 VARCHAR(64) 主键（webhook_inbox.new_inbox_id），没有 DEFAULT，
+    # 所以 mysql 的「legacy 写入」也必须自己带 id。这里要复现的是 last_error 非空导致的
+    # 1364，不是 id 缺省导致的 1364——两次报错 errno 相同，只有 message 里的列名能区分。
     legacy_insert = (
         "INSERT INTO grape_t_webhook_inbox "
-        "(repo_key, provider, delivery_id, event_header, payload, headers, status, "
+        "(id, repo_key, provider, delivery_id, event_header, payload, headers, status, "
         " attempts, max_attempts, next_attempt_at, created_at, updated_at) "
-        "VALUES ('gitlab-corp:g/p','gitlab-corp','d-legacy','Push Hook','{}','{}',"
-        "'pending',0,5,'','','')"
+        "VALUES ('legacy-1364','gitlab-corp:g/p','gitlab-corp','d-legacy','Push Hook',"
+        "'{}','{}','pending',0,5,'','','')"
     )
     with pytest.raises(pymysql.err.OperationalError) as err:
         c.execute(legacy_insert)
         compat_db.commit()
     assert err.value.args[0] == 1364, f"期望 1364，实际 {err.value.args[0]}"
+    assert "last_error" in str(err.value.args[1]), (
+        f"1364 必须来自 last_error 列，否则这条用例并没复现 legacy 现场："
+        f"{err.value.args[1]}")
     compat_db.rollback()
 
     c.execute("ALTER TABLE grape_t_webhook_inbox MODIFY last_error MEDIUMTEXT NULL")
@@ -289,6 +295,14 @@ def test_scan_cursor_query_uses_created_id_range_on_mysql(compat_db, monkeypatch
         rows,
     )
     compat_db.commit()
+    # 让统计信息基于刚写入的这批行。范围扫描是否被选中取决于优化器的成本估算，
+    # 沿用上一轮（别的用例）留下的统计会把这里变成掷骰子。
+    c.execute("ANALYZE TABLE grape_t_webhook_inbox")
+    try:
+        c.fetchall()
+    except Exception:
+        pass
+    compat_db.commit()
 
     executed: list[tuple[str, object]] = []
 
@@ -318,12 +332,17 @@ def test_scan_cursor_query_uses_created_id_range_on_mysql(compat_db, monkeypatch
             inner.close()
 
     monkeypatch.setattr(db_registry, "cursor_for", _cursor_for)
+    # 游标必须落在表尾。这条用例要证明的是「游标条件能被 idx_webhook_inbox_created_id
+    # 范围化」，而不是「优化器在任何选择性下都愿意走索引」：游标放在表头时范围覆盖大半张
+    # 表，MySQL 会（正确地）选全表扫描，断言就退化成在考优化器的成本模型。放到表尾后
+    # 索引范围只覆盖最后十来行，走 range 才是唯一合理解。
     scan = wi.scan_inbox_events_after(
-        after_created_at="2026-12-25T08:02:00+00:00", after_id="scan-mysql-120",
+        after_created_at="2026-12-25T08:04:48+00:00", after_id="scan-mysql-288",
         tokens=("member",), limit=10)
     assert scan["events"], "scan did not match rows beyond cursor"
     assert executed, "scan did not issue inbox SELECT"
     sql, params = executed[0]
+    assert params[2] == "scan-mysql-288", f"游标必须透传进 WHERE：{params}"
 
     ex = compat_db.cursor()
     ex.execute("EXPLAIN " + sql, params)
