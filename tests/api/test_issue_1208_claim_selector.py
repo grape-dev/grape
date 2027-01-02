@@ -29,7 +29,14 @@ def claim_db(monkeypatch):
         status TEXT DEFAULT 'queued', stream_ended INTEGER DEFAULT 0, self_reported INTEGER DEFAULT 0,
         exit_code INTEGER, result_text TEXT DEFAULT '', errors TEXT DEFAULT '', stderr TEXT DEFAULT '',
         usage_json TEXT DEFAULT '{}', started_at TEXT, completed_at TEXT, created_at TEXT,
-        user_gitcode_token TEXT DEFAULT '', pool_engine_source TEXT DEFAULT ''
+        user_gitcode_token TEXT DEFAULT '', pool_engine_source TEXT DEFAULT '',
+        skill_allow_user INTEGER DEFAULT 0, sandbox_server_url TEXT DEFAULT '',
+        attachments TEXT DEFAULT '[]', engine_uid VARCHAR(36) DEFAULT NULL,
+        engine_name_snapshot TEXT DEFAULT '', pool_explicit INTEGER DEFAULT 0,
+        engine_priorities TEXT DEFAULT '', pending_since TEXT,
+        trace_context TEXT DEFAULT '', event_seq_unmapped INTEGER DEFAULT 0,
+        sandbox_local_seq INTEGER DEFAULT 0, seq_domain_mismatch INTEGER DEFAULT 0,
+        serial_wait_since TEXT
     );
     CREATE TABLE agent_runtimes (
         id INTEGER PRIMARY KEY, name TEXT, status TEXT DEFAULT 'offline',
@@ -55,7 +62,7 @@ def claim_db(monkeypatch):
         seq INTEGER PRIMARY KEY, repo_key TEXT, event_type TEXT, source TEXT, issue_id TEXT,
         title TEXT, summary TEXT, actor TEXT, payload TEXT DEFAULT '', agent_type TEXT,
         runtime TEXT, skill TEXT, status TEXT, exit_code INTEGER, duration REAL,
-        agent_logs TEXT, result TEXT, structured_output TEXT,
+        agent_logs TEXT, result TEXT, structured_output TEXT, scene_id TEXT DEFAULT '',
         created_at TEXT, started_at TEXT, completed_at TEXT, entity_type TEXT DEFAULT ''
     );
     CREATE TABLE task_messages (
@@ -70,7 +77,11 @@ def claim_db(monkeypatch):
     monkeypatch.setattr(_sm, "db_lock", threading.RLock())
     monkeypatch.setattr(_es, "db", test_db)
     monkeypatch.setattr(_es, "db_lock", threading.RLock())
+    import src.domains.runtime.engine.repo_dispatch_policy as rdp
+    rdp.clear_privacy_cache()
+    monkeypatch.setattr(rdp, "_probe_repo_privacy", lambda rk: False)
     yield test_db
+    rdp.clear_privacy_cache()
     test_db.close()
 
 
