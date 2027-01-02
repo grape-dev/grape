@@ -614,7 +614,11 @@
 
 /* ── 内容区：垂直居中单屏布局 ── */
 .ob-content {
-  max-width: 720px;
+  /* 960px 是平台卡网格的硬需求：4 张卡 4×208 + 3×20 = 892px，
+     去掉左右各 24px padding 后容器必须 ≥ 892+48。此前的 720px 只能容下 3 列，
+     第 4 张被挤到第二行单张居中悬浮（用户截图里的"只有 3 个"其实是被折行了）。
+     文字块自身仍靠 .ob-hero-sub 的 max-width 收紧，不会跟着变宽。 */
+  max-width: 960px;
   margin: 0 auto;
   padding: 0 24px;
   display: flex;
@@ -630,6 +634,10 @@
 .ob-hero {
   text-align: center;
   padding: 0;
+  /* 撑满 .ob-content：父级是 align-items:center 的 flex 列，子项默认只缩到内容宽，
+     卡片网格会按 max-content 撑出容器（1024 视口下量到 892 > 可用 772，被裁切）。
+     定宽给百分比后，网格才能按真实可用宽度算轨道。 */
+  width: 100%;
 }
 
 /* PPT 式级联入场：一条节奏线，步进恒定 0.12s（expo-out，平滑收尾不割裂）。
@@ -672,11 +680,15 @@
 
 /* ── 绑定卡片区域 ── */
 .ob-hero-bind {
-  display: flex;
+  /* 平台卡改等比网格：flex 时代每张卡按内容定宽（名称/按钮长度不同就参差），
+     且放不下时 flex-wrap 会折成 3+1，最后一张单卡居中悬浮看着像"少了一个"。
+     grid 轨道保证同排等宽等高，宽度不足时按下方断点整档降级，不会出现落单卡。 */
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(208px, 1fr));
   gap: 20px;
-  justify-content: center;
-  flex-wrap: wrap;
-  margin-bottom: 32px;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto 32px;
 }
 
 .ob-hero-hint {
@@ -889,8 +901,16 @@
   .ob-content { padding: 0 16px; }
   .ob-hero-title { font-size: 26px; }
   .ob-hero-sub { font-size: 15px; }
-  .ob-hero-bind { flex-direction: column; align-items: center; }
-  .ob-bind-card { min-width: 240px; }
+}
+
+/* 卡片网格整档降级：4 列需要 4×208 + 3×20 = 892px 可用宽度（视口 ≥ 940）。
+   装不下时按档位切到 2 列 / 1 列——比让 auto-fit 自己折成 3+1 更整齐，
+   否则最后一张会单卡居中，看着就像"平台少了一个" */
+@media (max-width: 939px) {
+  .ob-hero-bind { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .ob-hero-bind { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ===== UX Interaction: 按钮反馈 + 模态框过渡 + skeleton + tab切换 ===== */

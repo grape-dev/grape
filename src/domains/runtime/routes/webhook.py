@@ -293,7 +293,11 @@ def _hook_id_label(cfg) -> str:
 
 _TOKEN_COMPARE_HEADERS = ("x-gitcode-token", "x-gitee-token", "x-gitee-signature",
                           "x-gitlab-token", "x-github-token")
-_HMAC_SIGNATURE_HEADERS = ("x-hub-signature-256", "x-hub-signature")
+# x-gitea-signature 是裸 hex 的 HMAC（无 "sha256=" 前缀，见平台卡 webhook_sig_prefix），
+# 归到 hmac 一族才不会被记成 token 类拒绝原因。
+_HMAC_SIGNATURE_HEADERS = ("x-hub-signature-256", "x-hub-signature", "x-gitea-signature")
+# Basic 口令形态（ADO Service Hooks）：拒绝原因是"口令不一致"，不是"签名不一致"。
+_BASIC_AUTH_HEADERS = ("authorization",)
 
 
 def _verify_reject_reason(provider: str, reason: str, headers) -> str:
@@ -311,6 +315,10 @@ def _verify_reject_reason(provider: str, reason: str, headers) -> str:
         if any(_header_get(headers, h) for h in _HMAC_SIGNATURE_HEADERS):
             return "signature_mismatch"
         return "token_mismatch"
+    if verify == "basic_auth":
+        if any(_header_get(headers, h) for h in _BASIC_AUTH_HEADERS):
+            return "token_mismatch"
+        return "signature_mismatch"
     return "signature_mismatch"
 
 

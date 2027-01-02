@@ -78,6 +78,11 @@ CREATE TABLE IF NOT EXISTS grape_t_repo_platforms (
     webhook_content_key_paths TEXT NOT NULL DEFAULT '',-- F-C/#5302：内容键有序回退链（JSON 数组）
     webhook_redact_keys      TEXT NOT NULL DEFAULT '', -- F-C/#5302：入库前剥离的载荷键（JSON 数组）
     webhook_object_family_paths TEXT NOT NULL DEFAULT '', -- F-C/#5302：对象族判定路径（JSON 数组）
+    webhook_sig_header  TEXT NOT NULL DEFAULT '',      -- 验签头名（空=按 GitHub 的 X-Hub-Signature-256）
+    webhook_sig_prefix  TEXT NOT NULL DEFAULT '',      -- 验签值前缀（显式空串=裸 hex，如 Gitea）
+    webhook_create_form TEXT NOT NULL DEFAULT '',      -- 建钩子报文形态：github | gitea | azure_devops_service_hooks
+    owner_is_namespace  TEXT NOT NULL DEFAULT '',      -- 1/空：repo_key 的 owner 段可含斜杠（GitLab 子组 / ADO org/project）
+    clone_url_template  TEXT NOT NULL DEFAULT '',      -- 空=默认 {scheme}://{host}/{owner}/{repo}.git
     token_storage_field  TEXT NOT NULL DEFAULT '',     -- managed_repos bot token 物理列名（''=无）
     webhook_token_field  TEXT NOT NULL DEFAULT '',     -- managed_repos webhook token 物理列名（''=无）
     bot_username         TEXT NOT NULL DEFAULT '',     -- 配置声明的默认 bot 账号名

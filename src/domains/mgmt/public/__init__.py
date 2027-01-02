@@ -2154,7 +2154,9 @@ _ANY_QUERIES: dict[str, str] = {
         "token_storage_field, webhook_token_field, bot_username, bot_token_status, "
         "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle, "
         "webhook_action_map, webhook_body_paths, webhook_content_key_paths, "
-        "webhook_redact_keys, webhook_object_family_paths "
+        "webhook_redact_keys, webhook_object_family_paths, "
+        "webhook_sig_header, webhook_sig_prefix, webhook_create_form, "
+        "owner_is_namespace, clone_url_template "
         "FROM grape_t_repo_platforms WHERE enabled=1 ORDER BY provider"),
     "repo_platform_cards_all": (
         "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
@@ -2165,7 +2167,9 @@ _ANY_QUERIES: dict[str, str] = {
         "token_storage_field, webhook_token_field, bot_username, bot_token_status, "
         "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle, "
         "webhook_action_map, webhook_body_paths, webhook_content_key_paths, "
-        "webhook_redact_keys, webhook_object_family_paths "
+        "webhook_redact_keys, webhook_object_family_paths, "
+        "webhook_sig_header, webhook_sig_prefix, webhook_create_form, "
+        "owner_is_namespace, clone_url_template "
         "FROM grape_t_repo_platforms ORDER BY provider"),
     "repo_platform_bot_status_set": (
         "UPDATE grape_t_repo_platforms SET bot_token_status=?, bot_checked_at=?, updated_at=? "
@@ -3173,6 +3177,8 @@ _PLATFORM_CARD_COLUMNS = (
     "user_images_base", "brand_color", "ca_bundle",
     "webhook_action_map", "webhook_body_paths", "webhook_content_key_paths",
     "webhook_redact_keys", "webhook_object_family_paths",
+    "webhook_sig_header", "webhook_sig_prefix", "webhook_create_form",
+    "owner_is_namespace", "clone_url_template",
 )
 
 

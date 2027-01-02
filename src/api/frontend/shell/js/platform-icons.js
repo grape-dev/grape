@@ -14,7 +14,8 @@
 (function () {
   var BRAND = {
     gitcode: '#F54A36', github: '#1F2328', gitee: '#C71D23',
-    gitlab: '#FC6D26', huawei: '#CF0A2C', hwcloud: '#CF0A2C'
+    gitlab: '#FC6D26', gitea: '#609926', azuredevops: '#0078D4',
+    huawei: '#CF0A2C', hwcloud: '#CF0A2C'
   };
   var ICONS = {
     github: { vb: '0 0 1024 1024', d: "M512 42.666667A464.64 464.64 0 0 0 42.666667 502.186667 460.373333 460.373333 0 0 0 363.52 938.666667c23.466667 4.266667 32-9.813333 32-22.186667v-78.08c-130.56 27.733333-158.293333-61.44-158.293333-61.44a122.026667 122.026667 0 0 0-52.053334-67.413333c-42.666667-28.16 3.413333-27.733333 3.413334-27.733334a98.56 98.56 0 0 1 71.68 47.36 101.12 101.12 0 0 0 136.533333 37.973334 99.413333 99.413333 0 0 1 29.866667-61.44c-104.106667-11.52-213.333333-50.773333-213.333334-226.986667a177.066667 177.066667 0 0 1 47.36-124.16 161.28 161.28 0 0 1 4.693334-121.173333s39.68-12.373333 128 46.933333a455.68 455.68 0 0 1 234.666666 0c89.6-59.306667 128-46.933333 128-46.933333a161.28 161.28 0 0 1 4.693334 121.173333A177.066667 177.066667 0 0 1 810.666667 477.866667c0 176.64-110.08 215.466667-213.333334 226.986666a106.666667 106.666667 0 0 1 32 85.333334v125.866666c0 14.933333 8.533333 26.88 32 22.186667A460.8 460.8 0 0 0 981.333333 502.186667 464.64 464.64 0 0 0 512 42.666667" },
@@ -31,6 +32,8 @@
     github: { zh: 'GitHub', en: 'GitHub' },
     gitee: { zh: 'Gitee', en: 'Gitee' },
     gitlab: { zh: 'GitLab', en: 'GitLab' },
+    gitea: { zh: 'Gitea', en: 'Gitea' },
+    azuredevops: { zh: 'Azure DevOps', en: 'Azure DevOps' },
     huawei: { zh: '华为', en: 'Huawei' },
     hwcloud: { zh: '华为云', en: 'Huawei Cloud' }
   };
@@ -39,18 +42,29 @@
 
   window.platformIcon = function (provider, size, colorOverride) {
     var key = ALIAS[provider] || provider;
-    var ic = ICONS[key] || ICONS.gitcode;
+    var ic = ICONS[key];
     var color = colorOverride || BRAND[key] || 'var(--a)';
     var s = size || 14;
+    if (!ic) {
+      // 未知平台不再回落成 GitCode 的图形：新增平台卡（Gitea / CodeArts …）挂上 GitCode
+      // 的 logo 是"画错牌子"，比留白更误导。改画品牌色淡底 + 首字母，语义上不撒谎。
+      var letter = String(provider || '?').replace(/[^A-Za-z0-9]/g, '').charAt(0).toUpperCase() || '?';
+      return '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" class="platform-icon"' +
+        ' style="vertical-align:-2px;flex-shrink:0">' +
+        '<circle cx="12" cy="12" r="11" style="fill:' + color + ';opacity:.14"></circle>' +
+        '<text x="12" y="16.6" text-anchor="middle" font-size="12" font-weight="600"' +
+        ' style="fill:' + color + '">' + letter + '</text></svg>';
+    }
     return '<svg width="' + s + '" height="' + s + '" viewBox="' + ic.vb + '" fill="' + color +
       '" class="platform-icon" style="vertical-align:-2px;flex-shrink:0"><path d="' + ic.d + '"></path></svg>';
   };
 
   // 平台 Web 域名（仓库/Issue 链接用）：目录驱动，缺省返回空串让调用方自己决定兜底。
   var HOSTS = { gitcode: 'gitcode.com', github: 'github.com', gitee: 'gitee.com', gitlab: 'gitlab.com',
+    gitea: 'gitea.com', azuredevops: 'dev.azure.com',
     codearts: 'devcloud.huaweicloud.com', huawei: 'devcloud.huaweicloud.com' };
   var DIALECTS = { gitcode: 'github', github: 'github', gitee: 'github', gitlab: 'gitlab',
-    codearts: 'github', huawei: 'github' };
+    gitea: 'github', azuredevops: 'azuredevops', codearts: 'github', huawei: 'github' };
   var CATALOG = {};
   window.platformColor = function (provider) {
     var key = ALIAS[provider] || provider;

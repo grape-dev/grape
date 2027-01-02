@@ -133,7 +133,11 @@ def test_github_webhook_dispatch_via_provider_config(mock_vcs_http, fake_bot_sou
     assert cfg["find_webhook"].func is rm.find_existing_github_webhook
     assert cfg["remove_webhook"].func is rm.remove_github_webhook
     assert cfg["find_webhook"].keywords == {"api_base": "https://api.github.com"}
-    assert cfg["setup_webhook"].keywords == {"api_base": "https://api.github.com"}
+    # setup 比 find/remove 多带两份上下文：provider（自动生成密钥回滚时的 repo_key 前缀）
+    # 与 body_form（建钩子报文形态，Gitea 用 type 而非 name）。
+    assert cfg["setup_webhook"].keywords == {"api_base": "https://api.github.com",
+                                            "provider": "github",
+                                            "body_form": "github"}
     assert cfg["webhook_url_suffix"] == "/webhook/github"
     assert cfg["db_token_field"] == "github_webhook_token"
     assert cfg["bot_username"] == "gh-bot"

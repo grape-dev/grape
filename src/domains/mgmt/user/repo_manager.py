@@ -2036,8 +2036,20 @@ def get_hosting_provider_config(provider: str) -> dict:
             f"（{'/'.join(_WEBHOOK_FUNC_FAMILIES)}）后再托管"
         )
     _ab = _pc.api_base
-    _find_w, _setup_w, _remove_w = (
-        functools.partial(_fn, api_base=_ab) for _fn in _family)
+    # 建钩子那一步需要两份额外上下文：报文形态（Gitea 的 body 与 GitHub 不同，见平台卡
+    # webhook_create_form）与 provider 名（自动生成密钥后回滚要用 "gitea:<owner>/<repo>"
+    # 这种正确的 repo_key，不能写死 github）。
+    # 按「函数签名收不收这个关键字」分发，而不是按方言分支：新增平台只要在卡上声明能力位
+    # 就能拿到上下文，不必再到这张分派表里加一个方言分支。
+    import inspect
+    _ctx = {"api_base": _ab, "provider": provider,
+            "body_form": str(getattr(_pc, "webhook_create_form", "") or "github")}
+
+    def _bind(_fn):
+        _params = inspect.signature(_fn).parameters
+        return functools.partial(_fn, **{k: v for k, v in _ctx.items() if k in _params})
+
+    _find_w, _setup_w, _remove_w = (_bind(_fn) for _fn in _family)
     return {
         
         
@@ -2814,34 +2826,50 @@ def find_existing_github_webhook(api_token: str, owner: str, repo: str, webhook_
 
 
 def setup_github_webhook(api_token: str, owner: str, repo: str, webhook_url: str, webhook_secret: str = "",
-                         api_base: str = _GITHUB_API_BASE) -> int:
+                         api_base: str = _GITHUB_API_BASE, provider: str = "github",
+                         body_form: str = "github") -> int:
     _generated = False
     if not webhook_secret:
         webhook_secret = new_webhook_secret()
         _generated = True
     url = f"{api_base}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/hooks"
-    body = {
-        "name": "web",
-        "active": True,
-        "events": ["push", "issues", "pull_request", "issue_comment", "create", "release"],
-        "config": {
-            "url": webhook_url,
-            "content_type": "json",
-            "secret": webhook_secret,
-            "insecure_ssl": "0",
-        },
-    }
+    if body_form == "gitea":
+        # Gitea 的建钩子端点与 GitHub 同路径，但 body 是 {type, config, events, active}：
+        # 缺 type 会整条 422（Gitea 用 type 区分 gitea/gitea-slack/discord 等目标），
+        # 且 config 里的密钥键也叫 secret（与 GitHub 一致）。
+        body = {
+            "type": "gitea",
+            "active": True,
+            "events": ["push", "issues", "pull_request", "issue_comment", "create", "release"],
+            "config": {
+                "url": webhook_url,
+                "content_type": "json",
+                "secret": webhook_secret,
+            },
+        }
+    else:
+        body = {
+            "name": "web",
+            "active": True,
+            "events": ["push", "issues", "pull_request", "issue_comment", "create", "release"],
+            "config": {
+                "url": webhook_url,
+                "content_type": "json",
+                "secret": webhook_secret,
+                "insecure_ssl": "0",
+            },
+        }
     result = _github_req("POST", url, api_token, body)
     hook_id = result.get("id", 0)
     if not hook_id:
-        raise RuntimeError(f"Created GitHub webhook but got no id: {json.dumps(result, ensure_ascii=False)[:200]}")
+        raise RuntimeError(f"Created {provider} webhook but got no id: {json.dumps(result, ensure_ascii=False)[:200]}")
     if _generated:
         
         from src.domains.mgmt.user.db import set_managed_repo_webhook_secret
-        _repo_key = f"github:{owner}/{repo}"
+        _repo_key = f"{provider}:{owner}/{repo}"
         if not set_managed_repo_webhook_secret(_repo_key, webhook_secret):
             try:
-                remove_github_webhook(api_token, owner, repo, hook_id)
+                remove_github_webhook(api_token, owner, repo, hook_id, api_base=api_base)
             except Exception as _re:  
                 log.warning(f"setup_github_webhook: cleanup after persist failure failed "
                             f"{owner}/{repo}#{hook_id}: {_re}")
@@ -2889,11 +2917,67 @@ def remove_gitlab_webhook(api_token: str, owner: str, repo: str, webhook_id: int
     return remove_hook(api_base, api_token, owner, repo, webhook_id)
 
 
+def _dialect_vcs_provider(provider: str):
+    """取该平台的方言 Provider（建钩子的报文形态差异太大，复用不了 _github_req 那套）。"""
+    from src.domains.mgmt.vcs import create_provider
+
+    if not provider:
+        raise ValueError("建钩子缺少 provider：请由 get_hosting_provider_config 注入平台名")
+    return create_provider(provider)
+
+
+def find_existing_azuredevops_webhook(api_token: str, owner: str, repo: str,
+                                      webhook_url: str, api_base: str = "",
+                                      provider: str = "") -> "int | None":
+    _p = _dialect_vcs_provider(provider)
+    try:
+        return _p.find_existing_webhook(api_token, owner, repo, webhook_url)
+    except Exception as e:
+        log.warning(f"find_existing_azuredevops_webhook failed {owner}/{repo}: {e}")
+        raise
+
+
+def setup_azuredevops_webhook(api_token: str, owner: str, repo: str, webhook_url: str,
+                              webhook_secret: str = "", api_base: str = "",
+                              provider: str = "", body_form: str = "") -> int:
+    # ADO 一次要给每个事件类型建一条订阅（没有 GitHub 的 events 数组），
+    # 这一层只负责"生成并落库密钥 + 失败回滚"，报文细节全在 Provider 里。
+    _generated = False
+    if not webhook_secret:
+        webhook_secret = new_webhook_secret()
+        _generated = True
+    _p = _dialect_vcs_provider(provider)
+    hook_id = _p.setup_webhook(api_token, owner, repo, webhook_url, webhook_secret)
+    if _generated:
+        from src.domains.mgmt.user.db import set_managed_repo_webhook_secret
+
+        _repo_key = f"{provider}:{owner}/{repo}"
+        if not set_managed_repo_webhook_secret(_repo_key, webhook_secret):
+            try:
+                _p.remove_webhook(api_token, owner, repo, hook_id)
+            except Exception as _re:
+                log.warning(f"setup_azuredevops_webhook: cleanup after persist failure failed "
+                            f"{owner}/{repo}#{hook_id}: {_re}")
+            raise RuntimeError(
+                "setup_azuredevops_webhook: generated webhook_secret could not be persisted "
+                f"({_repo_key}); hook {hook_id} removed to avoid signature mismatch (Issue #5374)")
+        log.info(f"setup_azuredevops_webhook: generated and persisted webhook_secret for {_repo_key}")
+    return hook_id
+
+
+def remove_azuredevops_webhook(api_token: str, owner: str, repo: str, webhook_id: int,
+                               api_base: str = "", provider: str = "") -> bool:
+    _p = _dialect_vcs_provider(provider)
+    return _p.remove_webhook(api_token, owner, repo, webhook_id)
+
+
 _WEBHOOK_FUNC_FAMILIES: dict[str, tuple] = {
     "github_web": (find_existing_github_webhook, setup_github_webhook, remove_github_webhook),
     "gitee_v5": (find_existing_webhook, setup_webhook, remove_webhook),
     
     "gitlab_v4": (find_existing_gitlab_webhook, setup_gitlab_webhook, remove_gitlab_webhook),
+    "azure_devops": (find_existing_azuredevops_webhook, setup_azuredevops_webhook,
+                     remove_azuredevops_webhook),
 }
 
 

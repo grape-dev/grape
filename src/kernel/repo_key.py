@@ -64,7 +64,11 @@ def _namespace_provider(provider: str) -> bool:
         card = _vcs_cards.get_platform_card(provider)
     except Exception:
         return False
-    return bool(card is not None and getattr(card, "dialect", "") == "gitlab")
+    if card is None:
+        return False
+    # "owner 段可含斜杠"是平台卡能力位（GitLab 子组 / Azure DevOps 的 org/project），
+    # 不要在调用点按 provider 名分叉：多级路径的平台只会越来越多。
+    return bool(getattr(card, "owner_is_namespace", False))
 
 
 def provider_for_repo(owner_repo: str = "", repo_key: str = "") -> str:

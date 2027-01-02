@@ -288,6 +288,13 @@ class GenericVcsProvider(VCSProvider):
             url = f"{url}{sep}access_token={token}"
         elif self._card.api_auth == "private_token":
             headers["PRIVATE-TOKEN"] = token
+        elif self._card.api_auth == "basic_pat":
+            # HTTP Basic，用户名位留空：Azure DevOps 的 PAT 与 Bitbucket 的 app password
+            # 都是 base64("<空用户名>:<凭据>") 这个形态（ADO 文档直接写 "Basic base64(:PAT)"）。
+            # 用户名一旦非空，上游会按"真实账号+密码"解析而不是按令牌解析，所以这里刻意不填。
+            import base64 as _b64
+            headers["Authorization"] = "Basic " + _b64.b64encode(
+                f":{token}".encode("utf-8")).decode("ascii")
         else:
             headers["Authorization"] = f"Bearer {token}"
         if form and data:
@@ -411,15 +418,23 @@ class GenericVcsProvider(VCSProvider):
     def create_repo(self, api_token, name, description="", private=False,
                     owner="", path="", auto_init: bool = False,
                     default_branch: str = "") -> dict:
+        form = self._card.api_auth == "query_token"
+
+        # 表单编码里布尔只能写成字符串（urlencode(True) 得到 "True"，上游只认 "true"），
+        # 而 JSON 体必须发真布尔：Gitea 这类 Go 后端遇到 "true" 字符串会直接 422
+        # （cannot unmarshal string into Go struct field .private of type bool）。
+        # 四个存量平台都各自覆写了 create_repo，这里是纯卡平台（Gitea 等）的唯一路径。
+        def _bool(value: bool):
+            return ("true" if value else "false") if form else bool(value)
+
         data = {"name": name, "description": description or "",
-                "private": "true" if private else "false"}
+                "private": _bool(private)}
         if auto_init:
-            data["auto_init"] = "true"
+            data["auto_init"] = _bool(True)
             if default_branch:
                 data["default_branch"] = default_branch
         if path:
             data["path"] = path
-        form = self._card.api_auth == "query_token"
         endpoint = f"/orgs/{owner}/repos" if owner else "/user/repos"
         return self._http("POST", endpoint, api_token, data, form=form)
 
@@ -522,6 +537,17 @@ class GenericVcsProvider(VCSProvider):
                 "project_events": True,
                 "wiki_events": True,
                 "release_events": True,
+            }
+        elif getattr(self._card, "webhook_create_form", "") == "gitea":
+            # Gitea 的建钩子端点与 GitHub 同路径，但 body 要 type 而非 name
+            # （缺 type 整条 422，Gitea 用它区分 gitea / slack / discord 等目标）。
+            _body = {
+                "type": "gitea",
+                "active": True,
+                "events": ["push", "issues", "issue_comment", "pull_request",
+                           "create", "release"],
+                "config": {"url": webhook_url, "content_type": "json",
+                           "secret": webhook_secret},
             }
         resp = self._http("POST", f"/repos/{owner}/{repo}/hooks", api_token, _body)
         return int(resp.get("id", 0) or 0)

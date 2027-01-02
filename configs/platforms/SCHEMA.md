@@ -70,3 +70,99 @@
 
 - 键缺席时使用内置默认（正文/content key 为存量回退链；对象族默认空=不改既有判定）。
 - 表/契约整卡覆盖时，缺失的声明位回落到文件卡（存量表行无这些列，升级不静默丢失）。
+
+## 跨平台能力位：鉴权形态 / 验签头 / 建钩子报文（Gitea 批次）
+
+这三组键是「加一个平台」时最容易卡住的地方：以前它们被写死在 GitHub 约定里，平台差异只能改代码。
+现在全部落在卡上，新增平台只要声明就能接上。
+
+### `api_auth`（令牌塞进请求的哪个位置）
+
+| 取值 | 形态 |
+|---|---|
+| `query_token` | `?access_token=<token>`（GitCode/Gitee） |
+| `token_header` / `bearer_header` | `Authorization: Bearer <token>` |
+| `private_token` | `PRIVATE-TOKEN: <token>`（GitLab） |
+| `basic_pat` | `Authorization: Basic base64(":" + <token>)`——用户名位**留空**：Azure DevOps 的 PAT 与 Bitbucket 的 app password 都是这个形态；用户名一旦非空，上游会按「账号+密码」解析而不是按令牌解析 |
+
+### `webhook_verify`（收到的请求怎么验）
+
+| 取值 | 形态 |
+|---|---|
+| `hmac` | `HMAC-SHA256(raw_body, secret)`，头名与前缀由下面两键声明 |
+| `token_compare` | 明文口令头逐字节比对（`X-Gitlab-Token` / `X-Gitee-Token`） |
+| `basic_auth` | `Authorization: Basic base64(<用户名>:<口令>)`，只比对**第一个冒号之后**的口令；用户名由平台填写、内容不固定（Azure DevOps Service Hooks 就是这种）。口令为空一律拒绝 |
+
+> 刻意**不提供** `none`：那等于对已托管仓库放行任何调用方，与本仓 fail-closed 的取向冲突。
+> 平台若真的不带任何凭据，应由管理员关掉该仓库的 webhook，而不是在卡上留一个后门。
+
+### `webhook_sig_header` / `webhook_sig_prefix`
+
+只在 `webhook_verify="hmac"` 时有效（其余组合构建期整卡拒绝）。
+
+| 键 | 缺省 | 说明 |
+|---|---|---|
+| `webhook_sig_header` | `X-Hub-Signature-256` | 验签头名（HTTP 头名格式，构建期校验） |
+| `webhook_sig_prefix` | 见下 | 验签值前缀，如 `sha256=` |
+
+前缀的缺省规则是「跟着头名走」：
+
+- 头名未声明（还是 GitHub 那个）→ 前缀按 `sha256=`；
+- 头名声明了但前缀没声明 → 裸 hex（Gitea `X-Gitea-Signature`、Bitbucket Server `X-Hub-Signature` 都是裸 hex）；
+- 显式写 `""` → 裸 hex；显式写别的（如 `sha1=`）→ 按写的来。
+
+### `webhook_create_form`（建钩子发什么 body）
+
+| 取值 | body |
+|---|---|
+| `github`（缺省） | `{name, active, events, config:{url, content_type, secret}}` |
+| `gitea` | `{type, active, events, config:{url, content_type, secret}}`——Gitea 认 `type` 不认 `name`，缺 `type` 整条 422 |
+
+- 这三个键（`webhook_sig_header` / `webhook_sig_prefix` / `webhook_create_form`）都已落
+  `grape_t_repo_platforms` 列：importer 按列名校验配置，缺列会把整张卡判为「未知配置键」直接拒绝，
+  平台随之 orphaned/enabled=0。存量表由 `db_setup` 迁移 `repo-platforms-webhook-shape-columns` 补列。
+- 表驱动部署里旧行没有这些列值，装配器会回落到文件卡声明（`card_sources._CARD_EXTENSION_FIELDS`），
+  升级不会静默把 Gitea 的验签头丢成 GitHub 默认。
+
+## Azure DevOps 批次：多级路径与 clone URL 形状
+
+ADO 与 GitHub 族的差别不止"能不能配出来"，还有两处**形状**差异——repo_key 段数与
+clone URL 形态。两者都做成了卡能力位，避免在调用点按 provider 名分叉。
+
+### `owner_is_namespace`（repo_key 的 owner 段能不能含斜杠）
+
+| 取值 | 切分方式 | 谁用 |
+|---|---|---|
+| `true` | 按**最后**一个 `/` 切（`grp/sub/repo` → owner=`grp/sub`） | GitLab 子组（`dialect="gitlab"` 时缺省为 `true`，历史行为） |
+| `false`（缺省） | 按**第一个** `/` 切（`proj/repo` → owner=`proj`） | 其余平台；ADO 的 owner 是 project 单段（org 在 api_base 里） |
+
+### `clone_url_template`（clone URL 长什么样）
+
+缺省等价于 `{scheme}://{host}/{owner}/{repo}.git`。只有形状不同的平台才声明，例如 ADO：
+
+```json
+"clone_url_template": "{scheme}://{host}{api_path}/{owner}/_git/{repo}"
+```
+
+可用占位符只有五个，构建期校验（未知占位符 / 缺 `{repo}` / 不是完整 URL 都整卡拒绝）：
+
+| 占位符 | 含义 |
+|---|---|
+| `{scheme}` | 卡上 `scheme`（缺省 https） |
+| `{host}` | 卡上 `host` |
+| `{owner}` / `{repo}` | repo_key 切出来的两段 |
+| `{api_path}` | `api_base` 的路径段（ADO 把 org 放在这里，git URL 要复用它） |
+
+### 落列与回落
+
+- `owner_is_namespace` / `clone_url_template` 与上一批的三个键一样已落 `grape_t_repo_platforms`
+  列（importer 按列名校验，缺列整卡拒绝），存量表由 `db_setup` 迁移补列；
+- 表驱动部署里旧行没有列值，装配器回落到文件卡声明（`card_sources._CARD_EXTENSION_FIELDS`）。
+
+### 默认可见性
+
+`gitea` / `azuredevops` 两张卡随仓发布，但都写在
+`repositories_platform_object.DEFAULT_HIDDEN_PLATFORMS` 里：它们的 endpoint 取决于
+「实例 / 组织」而不是固定 SaaS（Gitea 自建域名各异，ADO 还多一层 org 路径），引导页
+直接放出会产生"点了就能绑、绑完全是 404"的假可用平台。管理员在管理台确认主机与凭据
+形态后开启即可（管理台列表不受该集合影响，始终显示全部平台行）。

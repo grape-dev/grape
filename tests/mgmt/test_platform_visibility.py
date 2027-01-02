@@ -196,8 +196,11 @@ def test_get_webhook_url_returns_configured_base_unchanged(monkeypatch):
 def test_default_hidden_platforms_listed_in_init_code():
     from src.kernel.persistence.repositories_platform_object import (
         DEFAULT_HIDDEN_PLATFORMS, _default_enabled)
-    assert DEFAULT_HIDDEN_PLATFORMS == frozenset({"gitlab"})
+    assert DEFAULT_HIDDEN_PLATFORMS == frozenset({"gitlab", "gitea", "azuredevops"})
     assert _default_enabled("gitlab") == 0
+    # 跨方言扩展卡也要默认关闭：主机/组织由部署方决定，未经确认不该出现在引导页
+    assert _default_enabled("gitea") == 0
+    assert _default_enabled("azuredevops") == 0
     assert _default_enabled("gitcode") == 1
 
 

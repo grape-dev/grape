@@ -1,0 +1,82 @@
+{
+  "_readme": [
+    "仓库托管平台卡（真源）。优先级：meta.vcs_providers_config 逐键覆盖 > 本文件 > 代码兜底。",
+    "只管托管能力位；OAuth 登录配置在 configs/oauth-providers.json（两类字段互不渗透）。凭据不写在这里（见 SCHEMA.md）。",
+    "Gitea 的 API v1 与 webhook 载荷基本是 GitHub 形状，所以 dialect=github、webhook_dialect=github_web 直接复用；",
+    "真正的差异只有三处，全部落在卡上：①验签头是 X-Gitea-Signature 且值是裸 hex（无 sha256= 前缀）；",
+    "②建钩子 body 要 type 而不是 name（webhook_create_form=gitea）；③令牌走 Authorization 头。",
+    "自建实例请复制本文件改名（如 gitea-corp.json）并改 host/api_base，一实例一卡（SCHEMA.md）。",
+    "下划线前缀键=文档键，加载器跳过。"
+  ],
+  "_fields": {
+    "dialect": "API 方言族：github=GitHub 兼容的 /repos/{owner}/{repo} 路径族（Gitea 同形）",
+    "api_auth": "令牌传递形态：token_header=Authorization 头（Gitea 接受 Bearer / token 两种写法）",
+    "webhook_verify": "验签方式：hmac=HMAC-SHA256(raw body, secret)",
+    "webhook_sig_header": "验签头名。Gitea 发 X-Gitea-Signature；不写则按 GitHub 的 X-Hub-Signature-256 处理",
+    "webhook_sig_prefix": "验签值前缀。显式空串=裸 hex（Gitea 就是这种）；不写且换了头名时同样按裸 hex",
+    "webhook_create_form": "建钩子报文形态：gitea={type, config}（github={name, config}）",
+    "clone_auth": "clone 凭据形态：x_access_token=占位用户名 + token 当密码（Gitea 只校验密码位）",
+    "branch_create_form": "建分支形态：refs_sha=先取 base sha 再 POST /git/refs（Gitea 支持，且与 GitHub 同形）",
+    "token_storage_field": "显式空串=无 managed_repos 物理列，凭据走 grape_t_repo_credentials 单表",
+    "webhook_token_field": "同上（webhook 凭据）"
+  },
+  "name": "Gitea",
+  "dialect": "github",
+  "host": "gitea.com",
+  "pr_web_path": "pulls",
+  "api_base": "https://gitea.com/api/v1",
+  "api_auth": "token_header",
+  "webhook_path": "/webhook/gitea",
+  "event_header": "X-Gitea-Event",
+  "webhook_verify": "hmac",
+  "webhook_sig_header": "X-Gitea-Signature",
+  "webhook_sig_prefix": "",
+  "webhook_dialect": "github_web",
+  "webhook_create_form": "gitea",
+  "clone_auth": "x_access_token",
+  "branch_create_form": "refs_sha",
+  "issue_write_form": "repo_path",
+  "issue_search": false,
+  "pr_comment_endpoint": "issues",
+  "pr_labels_via_issues": true,
+  "git_tree_family": "github_api",
+  "workflows_write": false,
+  "create_repo_options": true,
+  "token_storage_field": "",
+  "webhook_token_field": "",
+  "bot_username": "",
+  "brand_color": "#609926",
+  "pat_create_url": "https://gitea.com/user/settings/applications",
+  "webhook_action_map": {
+    "issue": {
+      "opened": "issue_opened",
+      "closed": "issue_closed",
+      "reopened": "issue_reopened",
+      "edited": "issue_updated",
+      "assigned": "issue_assigned",
+      "unassigned": "issue_assigned",
+      "labeled": "issue_labeled",
+      "unlabeled": "issue_labeled"
+    },
+    "pull_request": {
+      "opened": "pull_request_opened",
+      "reopened": "pull_request_opened",
+      "edited": "pull_request_updated",
+      "synchronize": "pull_request_updated",
+      "synchronized": "pull_request_updated",
+      "merge": "pull_request_merged"
+    }
+  },
+  "webhook_body_paths": [
+    "object_attributes.description",
+    "issue.body",
+    "changes.body.from",
+    "changes.body.to"
+  ],
+  "webhook_content_key_paths": [
+    "comment.id",
+    "object_attributes.id"
+  ],
+  "webhook_object_family_paths": ["issue.pull_request"],
+  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
+}
