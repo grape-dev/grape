@@ -605,7 +605,7 @@ def create_install_host(body: InstallHostBody, user: dict = Depends(require_admi
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit("runtime_credential_issued",
-                             user_id=int(user["id"]), operator_id=int(user["id"]),
+                             user_id=user["id"], operator_id=user["id"],
                              detail={"action": "machine_pull_mint", "credential_uid": uid,
                                      "host_id": hid, "host_name": name, "cred_type": "pull"})
     except Exception as _ae:
@@ -741,7 +741,7 @@ def delete_install_host(hid: str, user: dict = Depends(require_admin)):
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit("runtime_credential_revoked",
-                             user_id=int(user["id"]), operator_id=int(user["id"]),
+                             user_id=user["id"], operator_id=user["id"],
                              detail={"action": "machine_pull_revoke", "host_id": hid,
                                      "host_name": row[1], "cred_id": cred_id,
                                      "revoked": revoked})
