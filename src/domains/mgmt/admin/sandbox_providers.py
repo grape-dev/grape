@@ -269,29 +269,38 @@ def _inventory_filter_visible(out, scopes: dict, scope_ok: bool) -> list:
 
 
 def _inventory_runtime_enrichment(out, pids) -> dict:
+    """凭据表与在线引擎数**与 Provider 无关**，没有 Provider 时也必须读。
+
+    原来整段裹在 `if pids:` 里，于是「一个 Provider 都没有」的部署拿不到 `cred_map`，
+    未绑定的本机 Worker 清单跟着空掉——私有化单机部署正好是这个形态。只有容量统计
+    （`cloud_sandboxes_capacity_counts`）才真的需要 pids。
+    """
     _cred_map: dict = {}
     _online: dict = {}
     _runtime_ok = True
+    try:
+        from src.domains.contracts.runtime_credentials_contract import (
+            list_runtime_credentials,
+        )
+        from src.domains.contracts.sandbox_jobs_contract import (
+            count_online_engines_by_credential,
+        )
+        _cred_map = {int(x.get("id") or 0): x
+                     for x in (list_runtime_credentials() or [])}
+        _online = count_online_engines_by_credential() or {}
+    except Exception as exc:
+        _runtime_ok = False
+        log.warning(f"admin global worker list runtime enrich skipped: {exc}")
     if pids:
         try:
-            from src.domains.contracts.runtime_credentials_contract import (
-                list_runtime_credentials,
-            )
-            from src.domains.contracts.sandbox_jobs_contract import (
-                count_online_engines_by_credential,
-            )
             from src.domains.contracts.sandbox_provider_contract import (
                 cloud_sandboxes_capacity_counts,
             )
-            _cred_map = {int(x.get("id") or 0): x
-                         for x in (list_runtime_credentials() or [])}
-            _online = count_online_engines_by_credential() or {}
             _capacity = cloud_sandboxes_capacity_counts(pids) or {}
             for p in out:
                 p["active_sandboxes"] = int(_capacity.get(p["provider_id"], 0) or 0)
         except Exception as exc:
-            _runtime_ok = False
-            log.warning(f"admin global worker list runtime enrich skipped: {exc}")
+            log.warning(f"admin provider capacity enrich skipped: {exc}")
     return {"cred_map": _cred_map, "online": _online, "runtime_ok": _runtime_ok}
 
 
@@ -384,6 +393,53 @@ def _inventory_flat_workers(out, cred_map: dict, online: dict) -> list:
                       "provider_id": p["provider_id"], "platform": p["platform"]})
             _flat.append(w)
     return _flat
+
+
+UNBOUND_WORKER_ROLE = "unbound"
+UNBOUND_WORKER_PLATFORM = "local"
+
+
+def _inventory_unbound_workers(out, cred_map: dict, online: dict,
+                               runtime_ok: bool) -> list:
+    """本机 Worker：`runtime_credentials` 里已注册但没绑到任何 Provider 的执行器。
+
+    私有化单机部署就是这个形态——不配云沙箱 Provider，任务在本机 Worker 上用 bwrap 跑
+    （见 docs/sandbox/cloud-sandbox-provider-pluggable-design.md「agent.py local worker
+    路径」：本地 worker 只注册 local 类型 runtime，provider 为空，claim 直接走 bwrap）。
+
+    而清单原来只从 `grape_t_sandbox_provider_workers` 反查 worker，于是这类 worker 在后台
+    永远不可见：库里躺着 active 的执行器，页面却显示「0 个 Worker」——用户会以为 Worker
+    没配上。这里把「未绑定的全局执行器」按 `unbound` 补进同一张表，页面就能看到本机执行器。
+    """
+    if not runtime_ok:
+        return []
+    bound = {int(w.get("credential_id") or 0)
+             for p in out for w in (p.get("workers") or [])}
+    flat = []
+    for cid, cr in sorted(cred_map.items()):
+        if cid <= 0 or cid in bound:
+            continue
+        if str(cr.get("scope") or "") != "global":
+            continue
+        if str(cr.get("cred_type") or "worker") != "worker":
+            continue
+        flat.append({
+            "credential_id": cid,
+            "role": UNBOUND_WORKER_ROLE,
+            "name": cr.get("name") or "",
+            "status": cr.get("status") or "unknown",
+            "device_name": cr.get("device_name") or "",
+            "last_seen_at": cr.get("last_seen_at") or "",
+            "online_engines": int(online.get(cid, 0) or 0),
+            "active_sandboxes": 0,
+            "credential_ref_state": "ok",
+            "orphan": False,
+            "unbound": True,
+            "provider_id": "",
+            "platform": UNBOUND_WORKER_PLATFORM,
+            "validation_status": "",
+        })
+    return flat
 
 
 def _inventory_apply_executor_fields(out, pids, cred_map: dict, runtime_ok: bool):
@@ -533,6 +589,7 @@ def admin_list_sandbox_inventory(q: str = "", admin: dict = Depends(require_admi
     _inventory_apply_devbox_engine_fallback(out, _cred_map, _online, _tpl_rows)
     _inventory_apply_display_names(out, _cred_map)
     _flat = _inventory_flat_workers(out, _cred_map, _online)
+    _flat.extend(_inventory_unbound_workers(out, _cred_map, _online, _runtime_ok))
     _exec_snaps = _inventory_apply_executor_fields(out, _pids, _cred_map, _runtime_ok)
     _inventory_apply_status_fields(out, _flat, _pids, _exec_snaps, _scopes, _tpl_rows)
     _inventory_apply_worker_states(_flat, _cred_map, _runtime_ok)
