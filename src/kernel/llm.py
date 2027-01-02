@@ -27,6 +27,35 @@ class LLMRequestError(RuntimeError):
     pass
 
 
+ENV_BASE_URL = "GRAPE_LLM_BASE_URL"
+ENV_MODEL = "GRAPE_LLM_MODEL"
+ENV_API_KEY = "GRAPE_LLM_API_KEY"
+ENV_KEY_ENV = "GRAPE_LLM_API_KEY_ENV"
+
+
+def _config_from_env() -> dict:
+    """按部署环境变量拼一份与 hermes config.yaml 同形的配置。
+
+    容器部署里没有 `~/.hermes`：控制面进程不等同于装了 hermes 的 worker 节点，
+    平台侧的 AI 填写与润色仍要能配到同一个 OpenAI 兼容网关。
+    """
+    base_url = str(os.environ.get(ENV_BASE_URL) or "").strip().rstrip("/")
+    if not base_url:
+        return {}
+    model_cfg: dict = {"base_url": base_url}
+    model = str(os.environ.get(ENV_MODEL) or "").strip()
+    if model:
+        model_cfg["model"] = model
+    key_env = str(os.environ.get(ENV_KEY_ENV) or "").strip()
+    if key_env:
+        model_cfg["key_env"] = key_env
+    else:
+        api_key = str(os.environ.get(ENV_API_KEY) or "").strip()
+        if api_key:
+            model_cfg["api_key"] = api_key
+    return {"model": model_cfg}
+
+
 def load_hermes_config() -> dict:
     import yaml
 
@@ -36,6 +65,14 @@ def load_hermes_config() -> dict:
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        cfg = _config_from_env()
+        if cfg:
+            _log.info(f"llm config: {cfg_path} absent, using {ENV_BASE_URL}")
+            return cfg
+        raise LLMConfigError(
+            f"AI 服务未配置：请设置 {ENV_BASE_URL}"
+            f"（可选 {ENV_MODEL}、{ENV_API_KEY}），或在 {hermes_home} 放置 config.yaml") from None
     except Exception as e:
         raise LLMConfigError(f"无法读取 LLM 配置: {e}") from e
 
