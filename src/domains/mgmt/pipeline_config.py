@@ -531,6 +531,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                     except Exception:
                         _advanced_options = {}
                     _col_idx += 1
+                _naming = {}
                 if _has_naming and len(row) > _col_idx:
                     _naming = _parse_scene_naming(row[_col_idx])
                 return {
