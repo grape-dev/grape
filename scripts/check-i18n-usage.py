@@ -24,6 +24,11 @@ DIRECT_RE = re.compile(r"""I18N\s*\.\s*t\(\s*(['\"])([^'\"\n]+)\1""")
 DEFAULTS_DECL_RE = re.compile(
     r'(?:const|let|var)\s+[A-Za-z_$][\w$]*DEFAULTS[A-Za-z0-9_$]*\s*=\s*\{')
 
+# 前端目录里会混进依赖树与构建产物：`npm install` 之后 `node_modules/shepherd.js`
+# 是一个**目录**却以 `.js` 结尾，直接 read_text() 会 IsADirectoryError 把门禁崩掉；
+# 构建产物里的 key 也不是源码调用点。两类都不该进扫描面。
+SKIP_DIRS = frozenset({'node_modules', 'dist', '.vite', '__pycache__', '.git'})
+
 
 def flat_keys(obj, prefix=''):
     keys = set()
@@ -249,6 +254,13 @@ def scan_file(path, merged_keys):
             continue
         if candidates & merged_keys:
             continue
+        # raw 直通（`I18N.t(key)`）意味着调用方自己可能按命名空间前缀重试：
+        # `permissions/helpers.js::createTranslator` 就是拿
+        # `['app.account.', 'permissions.']` 逐个拼前缀再查。前缀由数组变量给出，
+        # PREFIX_RE 抓不到，这里若只认「裸 key 存在」，`role_domain_org` 这种
+        # 只以 `permissions.role_domain_org` 存在的词条会被全部误判成缺失。
+        if raw and _exists_in_any_module(key, merged_keys):
+            continue
         if key in seen:
             continue
         seen.add(key)
@@ -269,6 +281,12 @@ def _is_dynamic(key):
             or any(c in key for c in '+$`{}'))
 
 
+def _exists_in_any_module(key: str, merged_keys) -> bool:
+    """key 是否以 `<module>.<key>` 的形式存在于任一语言包模块。"""
+    tail = '.' + key
+    return any(k.endswith(tail) for k in merged_keys)
+
+
 def _is_fallback(key, defaults):
     if key in defaults:
         return True
@@ -286,6 +304,10 @@ def scan_tree(src_dir, locales_dir):
     findings = []
     for path in sorted(src.rglob('*')):
         if path.suffix not in ('.vue', '.js'):
+            continue
+        # is_file() 不能省：`rglob('*')` 会把**目录**也吐出来，而 npm 包里
+        # `node_modules/shepherd.js` 这种「目录名带 .js」的包名会让 read_text() 崩。
+        if not path.is_file() or SKIP_DIRS.intersection(path.parts):
             continue
         for kind, key in scan_file(path, merged):
             findings.append((str(path), kind, key))
