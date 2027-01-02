@@ -196,8 +196,8 @@ def test_get_webhook_url_returns_configured_base_unchanged(monkeypatch):
 def test_default_hidden_platforms_listed_in_init_code():
     from src.kernel.persistence.repositories_platform_object import (
         DEFAULT_HIDDEN_PLATFORMS, _default_enabled)
-    assert DEFAULT_HIDDEN_PLATFORMS == frozenset({"gitlab"})
-    assert _default_enabled("gitlab") == 0
+    assert DEFAULT_HIDDEN_PLATFORMS == frozenset(), "平台卡存在即默认可见，不再有默认隐藏的内置平台"
+    assert _default_enabled("gitlab") == 1
     assert _default_enabled("gitcode") == 1
 
 
@@ -214,7 +214,7 @@ def test_new_platform_row_is_seeded_with_default_visibility(monkeypatch):
         RepoPlatformRepo.upsert_from_config(s, "gitlab", {"name": "GitLab", "host": "gitlab.com"}, "h1")
         RepoPlatformRepo.upsert_from_config(s, "gitee", {"name": "Gitee", "host": "gitee.com"}, "h2")
         s.commit()
-        assert RepoPlatformRepo.get(s, "gitlab").enabled == 0
+        assert RepoPlatformRepo.get(s, "gitlab").enabled == 1, "平台卡存在即默认可见"
         assert RepoPlatformRepo.get(s, "gitee").enabled == 1
 
         RepoPlatformRepo.set_enabled(s, "gitlab", True)
@@ -253,7 +253,7 @@ def test_migration_021_applies_initial_default_and_retires_meta_list(monkeypatch
 
     rows = dict(conn.execute("SELECT provider, enabled FROM grape_t_repo_platforms"))
     assert rows["github"] == 0, "meta 名单里的平台没有落成 enabled=0"
-    assert rows["gitlab"] == 0, "初始化默认不展示的平台没有落成 enabled=0"
+    assert rows["gitlab"] == 1, "无默认隐藏名单时启动迁移不应改写平台可见性"
     assert rows["gitcode"] == 1 and rows["gitee"] == 1
     assert conn.execute("SELECT value FROM meta WHERE key='vcs_platforms_hidden'").fetchone() is None
     db_setup._fn_retire_vcs_platforms_hidden()

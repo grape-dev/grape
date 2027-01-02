@@ -24,7 +24,7 @@ _SEED_ONCE_DEFINITION = frozenset({
     "webhook_redact_keys", "webhook_object_family_paths",
 })
 _JSON_TEXT_COLUMNS = _SEED_ONCE_DEFINITION
-DEFAULT_HIDDEN_PLATFORMS = frozenset({"gitlab"})
+DEFAULT_HIDDEN_PLATFORMS: frozenset = frozenset()
 
 
 def _now() -> str:

@@ -769,7 +769,7 @@ UC-D109-35（五聚合集合 GET，凭据只回布尔、路径名=聚合名）/ 
 | FR-32.18 | 管理面字段说明气泡必须脱离容器裁切：Teleport 到 body + `position: fixed` + 按触发器矩形定位 + `z-index: 3000` + 滚动/缩放重算；禁 `position: absolute`（会被 `overflow:hidden` 容器裁掉）（UC-D110-19） | 交互契约 |
 | FR-32.19 | 关闭平台必须用**页面内 Vue 弹层**确认（自带 `position:fixed/inset:0` 样式，不依赖设计令牌、不用 `window.confirm`），展示影响面数字，确认后带 `?confirm=1` 重发；取消回滚开关。后端关闭一律要求确认（UC-D110-20） | 交互契约（用户拍板） |
 | FR-32.20 | `enabled` 双语义的文案分叉：登录渠道=`是否允许登录`（403 CHANNEL_DISABLED）、代码托管平台=`是否在用户面显示`；两页分别映射 `field.enabled_channel` / `field.enabled_platform`（UC-D110-21） | 契约一致性 |
-| FR-32.17 | 默认不展示的平台写在初始化代码：`DEFAULT_HIDDEN_PLATFORMS`（当前 `{"gitlab"}`）只在**新建平台行**与**迁移 202611170021** 生效；`enabled` 属导入保护列（配置永不覆盖）、orphaned 恢复视为可用（`enabled=1`）；平台卡不承载可见性（UC-D110-18） | 部署口径（用户拍板 B：写死初始化） |
+| FR-32.17 | 默认不展示的平台写在初始化代码：`DEFAULT_HIDDEN_PLATFORMS`（当前为空，不隐藏任何平台；Issue #92 变更前为 `{"gitlab"}`）只在**新建平台行**与**迁移 202611170021** 生效；`enabled` 属导入保护列（配置永不覆盖）、orphaned 恢复视为可用（`enabled=1`）；平台卡不承载可见性（UC-D110-18） | 部署口径（用户拍板 B：写死初始化） |
 | FR-32.16 | `webhook_url` 语义=公网基址（非平台回调全路径）：平台路径由平台卡 `webhook_path` 追加，配置里的 `/webhook/xxx` 被整体替换；本轮**只补注释/示例提醒，不改行为**；缺失时托管注册 422 + 健康告警（UC-D110-15） | 配置口径（用户拍板：不合并两键） |
 | FR-32.14 | 设计/需求文档与源码不得含真实凭据：示例只写占位形态（`<REDACTED_...>` / `<your_...>` / CHANGE_ME / ${ENV}），真实 token / webhook secret / 口令一律不写入；守卫 `test_no_secrets_in_docs_and_src` 实跑为门（UC-D110-13） | 安全红线（用户要求） |
 | FR-32.11 | 渠道卡 / 平台卡展示契约：名称取 `provider_name.<provider>`（zh/en 两语言包，配置 name 只兜底），图标取 `/static/img/<provider>.svg`（独立文件必须 xmlns + viewBox + `?v=`），无图回退文字；huawei 定名 华为 / Huawei（UC-D110-09/10） | 展示契约 |
