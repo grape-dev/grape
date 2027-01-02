@@ -202,7 +202,7 @@ def _chat_private_repo_reject(backend_name: str, repo_key: str, user: dict,
         private_repo_chat_dispatch_reason,
     )
     reason = private_repo_chat_dispatch_reason(
-        repo_key, agent_type="chat", user_id=int(user.get("id") or 0),
+        repo_key, agent_type="chat", user_id=user.get("id") or 0,
         engine_id=int(rid or 0), kind=kind, issue_id=issue_id)
     if not reason:
         return None
@@ -2457,8 +2457,8 @@ async def update_chat_config(body: dict, request: Request,
                 _ip = ""
             auth_audit(
                 "im_installation_change",
-                user_id=int(user["id"]),
-                operator_id=int(user["id"]),
+                user_id=user["id"],
+                operator_id=user["id"],
                 ip=_ip,
                 detail={"action": "unbind" if explicit_unbind else "credential_save",
                         "provider": _hit_prov,
@@ -3489,7 +3489,7 @@ def _persist_wechat_login(user: dict, credentials: dict) -> bool:
         from src.domains.mgmt.public import log_audit as auth_audit
         auth_audit(
             "im_installation_change",
-            user_id=int(user["id"]), operator_id=int(user["id"]),
+            user_id=user["id"], operator_id=user["id"],
             detail={"action": "wechat_qr_bind", "provider": "wechat",
                     "app_ref": _safe_im_app_ref(bot_id, "wechat"), "scope": "user"},
         )

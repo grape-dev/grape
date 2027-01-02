@@ -869,7 +869,7 @@ async def update_agent_config(name: str, owner: str, repo: str, body: AgentConfi
             try:
                 from src.domains.mgmt.auth import audit as auth_audit
                 auth_audit.log_audit("im_installation_change",
-                                     user_id=int(user["id"]), operator_id=int(user["id"]),
+                                     user_id=user["id"], operator_id=user["id"],
                                      detail={"action": "credential_save", "provider": "feishu",
                                              "scope": "repo", "repo": repo_key,
                                              "app_ref": str(body.im_app_id or "")[:8]})
