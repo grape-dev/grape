@@ -6,12 +6,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = 0
+_SKIP_DIRS = frozenset({"node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".git"})
 
 
 def _scan(root: Path) -> tuple[list[str], list[str]]:
     hits: list[str] = []
     parse_errors: list[str] = []
     for path in sorted(root.rglob("*.py")):
+        if _SKIP_DIRS.intersection(path.parts):
+            continue
         rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

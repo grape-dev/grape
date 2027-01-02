@@ -30,6 +30,15 @@ def test_scan_accepts_except_exception(tmp_path):
     assert not hits
 
 
+def test_scan_skips_vendored_dependencies(tmp_path):
+    vendored = tmp_path / "node_modules" / "pkg"
+    vendored.mkdir(parents=True)
+    (vendored / "mod.py").write_text("try:\n    pass\nexcept:\n    pass\n", encoding="utf-8")
+    hits, errors = gate._scan(tmp_path)
+    assert not errors
+    assert not hits
+
+
 def test_scan_reports_syntax_error(tmp_path):
     (tmp_path / "bad.py").write_text("try:\n", encoding="utf-8")
     hits, errors = gate._scan(tmp_path)
