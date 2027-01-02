@@ -26,6 +26,29 @@ IS_WIN = sys.platform.startswith("win")
 MIRROR = "https://mirrors.aliyun.com/pypi/simple/"
 
 
+def _force_utf8_stdio() -> None:
+    """把 stdout/stderr 钉成 UTF-8。
+
+    本脚本的 argparse 描述与**每一条** help 文案都是中文，而 Windows 下管道/重定向
+    的 stdio 走 ANSI 代码页（charmap，西欧 cp1252、简中 cp936）。于是
+    `start.bat --help` 在 Windows 上必崩：
+
+        UnicodeEncodeError: 'charmap' codec can't encode characters in
+        position 194-205: character maps to <undefined>
+
+    崩的是 `--help` 本身——用户拿到的第一条信息就是 traceback。`errors="replace"`
+    是兜底：即便某个环境连 UTF-8 都写不进去，也要降级成乱码，而不是把「帮助」变成
+    异常。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+_force_utf8_stdio()
+
 USE_COLOR = (not IS_WIN) and sys.stdout.isatty()
 
 
