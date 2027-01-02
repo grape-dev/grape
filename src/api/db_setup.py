@@ -3496,16 +3496,49 @@ def _version_ge(self_ver: str, min_ver: str) -> bool:
     return self_ver == min_ver
 
 
-def _cleanup_gate_passed() -> bool:
+def _version_nums(value: str) -> list:
+    return [int(p) for p in value.replace("-", ".").split(".") if p.isdigit()]
+
+
+def _version_comparable(self_ver: str, min_ver: str) -> bool:
+    """两边是否都有数值点分段可比。
+
+    `fp-a01fb79d1cde` 这类内容指纹版本一个数字段都没有，`_version_ge` 只能退回
+    字符串相等 —— 也就是对任何不同的 min_code_version 都恒 False。这个分支以前
+    是隐式的，排查时看起来和「实例真的落后」一模一样，所以单独判出来。
+    """
+    return bool(_version_nums(self_ver) and _version_nums(min_ver))
+
+
+def _cleanup_gate_blocked_reason() -> str:
+    """空串 = 放行；否则返回「为什么拦」的人类可读原因。
+
+    同一个判定有两个调用点（`_destructive_ddl` 与表副本清理审计），以前各自写
+    日志、级别还是 INFO，被拦的那一刻在默认日志级别下完全看不到。
+    """
     min_ver = get_min_code_version()
     if not min_ver:
-        return True
+        return ""
     self_ver = current_code_version()
-    ok = _version_ge(self_ver, min_ver)
-    if not ok:
-        log.info(f"cleanup gate: 自身版本 {self_ver} < meta.min_code_version {min_ver}"
-                 f"（本实例为落后者，跳过 cleanup，下版本再试）")
-    return ok
+    if _version_ge(self_ver, min_ver):
+        return ""
+    if not _version_comparable(self_ver, min_ver):
+        return (f"版本不可比：自身={self_ver!r} min_code_version={min_ver!r}，"
+                f"两边没有共同的数值点分段。指纹版本（fp-…，Docker 镜像内无 .git "
+                f"且未设 GRAPE_DEPLOY_VERSION 时常见）会导致 _version_ge 退回字符串"
+                f"相等 → 恒 False → 全部 kind=cleanup 迁移永久被拦，"
+                f"_LEGACY_BLOCKED_DDL 非空 → legacy-stamp 永不盖章 → 每次启动重跑全量。"
+                f"处置：设 GRAPE_DEPLOY_VERSION 为数值点分版本（如 2026.12.01），"
+                f"或清掉 meta.min_code_version。")
+    return f"自身版本 {self_ver} < meta.min_code_version {min_ver}（本实例为落后者）"
+
+
+def _cleanup_gate_passed() -> bool:
+    reason = _cleanup_gate_blocked_reason()
+    if reason:
+        log.error(f"cleanup gate 未过，本次跳过 cleanup 迁移、不盖章（下版本重试）：{reason}")
+        return False
+    return True
 
 
 def _destructive_ddl(c, ddl: str, *, kind_hint: str = "cleanup",
@@ -3513,7 +3546,7 @@ def _destructive_ddl(c, ddl: str, *, kind_hint: str = "cleanup",
     if kind_hint != "cleanup":
         raise ValueError(f"_destructive_ddl 仅接受 cleanup 语义，got kind_hint={kind_hint}")
     if _mysql_backend() and not _cleanup_gate_passed():
-        log.info(f"_destructive_ddl 跳过（min_code_version 门槛未过）: {ddl}")
+        log.error(f"_destructive_ddl 跳过（cleanup gate 未过，不执行、不盖章）: {ddl}")
         _LEGACY_BLOCKED_DDL.append(ddl)
         return False
     try:
