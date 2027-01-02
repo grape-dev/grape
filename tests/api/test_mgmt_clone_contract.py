@@ -57,7 +57,6 @@ def test_s3_clone_auth_header_follows_the_card(monkeypatch, repo_key, expect_use
 
 def test_s4_clone_identity_accepts_username_and_name(monkeypatch):
     from src.domains.runtime.vcs import clone_identity as ci
-    import src.kernel.token_resolver as tr
 
     class _P:
         def __init__(self, info):
@@ -66,10 +65,12 @@ def test_s4_clone_identity_accepts_username_and_name(monkeypatch):
         def verify_token(self, token):
             return self._info
 
-    monkeypatch.setattr(tr, "create_provider", lambda p: _P({"username": "gl-user"}))
+    import src.domains.mgmt.public as mgmt_pub
+
+    monkeypatch.setattr(mgmt_pub, "create_provider", lambda p: _P({"username": "gl-user"}))
     assert ci._fetch_login("gitlab", "tok") == "gl-user"
 
-    monkeypatch.setattr(tr, "create_provider", lambda p: _P({"name": "named"}))
+    monkeypatch.setattr(mgmt_pub, "create_provider", lambda p: _P({"name": "named"}))
     assert ci._fetch_login("gitlab", "tok") == "named"
 
 
