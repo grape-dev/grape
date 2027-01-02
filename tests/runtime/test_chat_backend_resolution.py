@@ -113,4 +113,16 @@ def test_unconfigured_user_materializes_default():
     cfg = get_chat_config(55)
     assert _cfg_runtime_id(55) == R_LOCAL_DIRECT
     assert cfg.get("runtime_id") == R_LOCAL_DIRECT
+    assert cfg["bound"] is True
+    assert cfg["reason"] == ""
     _clean()
+
+
+def test_unconfigured_user_without_engine_stays_unbound(monkeypatch):
+    from src.domains.runtime.engine import engine_select
+    monkeypatch.setattr(engine_select, "resolve_local_engine", lambda *a, **kw: None)
+    cfg = get_chat_config(56)
+    assert cfg.get("runtime_id") == 0
+    assert cfg["bound"] is False
+    assert cfg["reason"] == "unbound"
+    assert cfg["plugins"] == []

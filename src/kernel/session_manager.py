@@ -958,8 +958,8 @@ def get_chat_config(user_id: int) -> dict:
                 _write_chat_config_row(user_id, runtime_id=cfg["runtime_id"])
             except Exception as e:
                 log.warning(f"get_chat_config materialize default failed: {e}")
-        cfg["bound"] = False
-        cfg["reason"] = "unbound"
+        cfg["bound"] = bool(cfg.get("runtime_id"))
+        cfg["reason"] = "" if cfg["bound"] else "unbound"
         cfg["plugins"] = []
         return cfg
     if picked_id != f"sess-cfg-{user_id}" and backend_name:
