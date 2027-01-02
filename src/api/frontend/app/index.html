@@ -10,7 +10,7 @@
     <script>
       // FOUC guard (parity with legacy): restore theme before first paint
       try {
-        var t = localStorage.getItem('grapeThemeMode') || localStorage.getItem('grapeTheme') || 'light'
+        var t = localStorage.getItem('grapeThemeMode') || localStorage.getItem('grapeTheme') || 'auto'
         if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t
       } catch (e) {}
     </script>
