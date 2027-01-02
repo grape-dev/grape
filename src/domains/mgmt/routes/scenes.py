@@ -2776,54 +2776,9 @@ def _normalize_owner_repo(owner: str, repo: str) -> tuple[str, str]:
     return strip_provider_prefix(owner), repo
 
 def _detect_repo_provider(owner: str, repo: str) -> str:
-    """判断 owner/repo 属于哪个平台：managed_repos 事实源 → user_repos 无歧义命中。
+    from src.domains.mgmt.repo_key_resolve import detect_provider
 
-    平台集合唯一权威 = 仓库平台卡目录（list_vcs_platforms），不再按
-    gitcode/github 双前缀硬编码（gitee/gitlab 仓同样可判定）。
-
-    两轮干净结构（2026-10-24 修复，生产 github 同名碰撞事故）：
-    - 第一轮**只查 managed_repos**（平台托管事实源），全部在册平台都查，命中即返回；
-    - 第二轮才查 user_repos，且**同名冲突（多平台都有用户绑定记录）时不返回、
-      回退卡目录首个平台**——用户绑定记录没有资格裁决平台归属的歧义。
-
-    旧实现按 provider 外层循环、managed/user 内层交错，导致"user_repos 里 github: 同名
-    记录"压过"managed_repos 里 gitcode: 记录"：GitHub 上存在别人建的同名仓（只有一个
-    main 分支）时，分支下拉只显示 main。实测（生产 grape-dev/grape，2026-10-24）：
-    GitCode 侧 133 个分支被误判成 GitHub 仓库后只剩 main。
-    """
-    from src.domains.mgmt.user.db import db_lock, db
-    from src.kernel.repo_key import to_repo_key
-    from src.domains.runtime.public import list_vcs_platforms
-
-    try:
-        _provs = list(list_vcs_platforms())
-    except Exception:
-        _provs = []
-
-    def _hit(table: str, rk: str) -> bool:
-        try:
-            with db_lock:
-                c = db.cursor()
-                c.execute(f"SELECT 1 FROM {table} WHERE repo_key=? LIMIT 1", (rk,))
-                return bool(c.fetchone())
-        except Exception:
-            return False
-
-    if not _provs:
-        return ""
-
-    # 第一轮：managed_repos（托管事实源，查到即返回）
-    for prov in _provs:
-        rk = to_repo_key(f"{owner}/{repo}", provider=prov)
-        if _hit("managed_repos", rk):
-            return prov
-
-    # 第二轮：user_repos（仅无歧义时采用；同名冲突回退卡目录首个平台）
-    _hits = [prov for prov in _provs
-             if _hit("user_repos", to_repo_key(f"{owner}/{repo}", provider=prov))]
-    if len(_hits) == 1:
-        return _hits[0]
-    return _provs[0]
+    return detect_provider(owner, repo)
 
 def _probe_initial_branch_pages(client, path: str, append_page):
     data = client._card_or_legacy_get(f"{path}?per_page=100&page=1")
