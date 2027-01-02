@@ -367,7 +367,7 @@
   border-radius: 12px 12px 3px 12px;
   background: var(--wb-hover);
   color: var(--wb-ink);
-  text-align: right;
+  text-align: left;
 }
 #pageContent .cv .chat-body .msg.r.chat-msg-recalled {
   display: flex;
