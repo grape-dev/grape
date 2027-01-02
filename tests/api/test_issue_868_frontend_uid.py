@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import importlib
 import sqlite3
 import threading
@@ -6,42 +7,12 @@ import threading
 import pytest
 
 from src.kernel.engine_uid import derive_engine_uid
+from src.domains.runtime.schema_ddl import (
+    _AGENT_RUNTIMES_DDL, _RUNTIME_CREDENTIALS_DDL, _RUNTIME_CREDENTIAL_REPOS_DDL)
 
 
 UID_HERMES = derive_engine_uid("", "hermes", "global", "", "")
 UID_OPENCODE = derive_engine_uid("", "opencode", "global", "", "")
-
-_RUNTIMES_UID = """
-CREATE TABLE agent_runtimes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    credential_id INTEGER DEFAULT 0,
-    name TEXT NOT NULL,
-    display_name TEXT DEFAULT '',
-    version TEXT DEFAULT '',
-    scope TEXT DEFAULT 'global',
-    owner_id TEXT DEFAULT '',
-    host_name TEXT DEFAULT '',
-    status TEXT DEFAULT 'online',
-    healthy INTEGER DEFAULT 1,
-    installed INTEGER DEFAULT 1,
-    engine_uid VARCHAR(36) DEFAULT ''
-)
-"""
-
-_RUNTIMES_LEGACY = _RUNTIMES_UID.replace("    engine_uid VARCHAR(36) DEFAULT ''\n", "").replace(
-    "installed INTEGER DEFAULT 1,", "installed INTEGER DEFAULT 1")
-
-_RUNTIME_CREDS = """
-CREATE TABLE runtime_credentials (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT DEFAULT '',
-    device_name TEXT DEFAULT '',
-    scope TEXT DEFAULT 'user',
-    owner_id TEXT DEFAULT '',
-    owner_name TEXT DEFAULT '',
-    status TEXT DEFAULT 'active'
-)
-"""
 
 _CHAT_SESSION_UID = """
 CREATE TABLE chat_agent_session (
@@ -58,6 +29,20 @@ CREATE TABLE chat_agent_session (
     status TEXT DEFAULT 'idle',
     created_at TEXT DEFAULT '',
     last_active_at TEXT DEFAULT ''
+)
+"""
+
+_ENGINE_CAPS = """
+CREATE TABLE engine_capabilities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    runtime_id INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    max_concurrent INTEGER DEFAULT 1,
+    priority INTEGER DEFAULT 50,
+    enabled INTEGER DEFAULT 1,
+    created_at TEXT DEFAULT '',
+    updated_at TEXT DEFAULT '',
+    UNIQUE(runtime_id, tag)
 )
 """
 
@@ -79,8 +64,14 @@ CREATE TABLE scene_engine_detach_log (
 
 def _db_with_runtimes(uid: bool = True) -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
-    conn.execute(_RUNTIMES_UID if uid else _RUNTIMES_LEGACY)
-    conn.execute(_RUNTIME_CREDS)
+    conn.execute(_AGENT_RUNTIMES_DDL)
+    conn.execute(_RUNTIME_CREDENTIALS_DDL)
+    conn.execute(_RUNTIME_CREDENTIAL_REPOS_DDL)
+    conn.execute("ALTER TABLE agent_runtimes ADD COLUMN alias TEXT DEFAULT ''")
+    conn.execute("ALTER TABLE agent_runtimes ADD COLUMN scene_tags TEXT DEFAULT ''")
+    conn.execute("ALTER TABLE agent_runtimes ADD COLUMN org_id INTEGER DEFAULT 0")
+    if not uid:
+        conn.execute("ALTER TABLE agent_runtimes DROP COLUMN engine_uid")
     if uid:
         conn.execute("INSERT INTO agent_runtimes (credential_id, name, version, status, healthy, installed, engine_uid) "
                      "VALUES (0, 'opencode', '1.0', 'online', 1, 1, ?)", (UID_OPENCODE,))
@@ -91,10 +82,23 @@ def _db_with_runtimes(uid: bool = True) -> sqlite3.Connection:
                      "VALUES (0, 'opencode', '1.0', 'online', 1, 1)")
         conn.execute("INSERT INTO agent_runtimes (credential_id, name, version, scope, owner_id, status, healthy, installed) "
                      "VALUES (1, 'hermes', '1.0', 'user', '7', 'online', 1, 1)")
-    conn.execute("INSERT INTO runtime_credentials (name, device_name, scope, owner_id, owner_name, status) "
-                 "VALUES ('dev1', 'dev-1', 'user', '7', 'alice', 'active')")
+    conn.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_id, owner_name, status) "
+                 "VALUES ('th-dev1', 'dev1', 'dev-1', 'user', '1', 'alice', 'active')")
+    conn.execute(_ENGINE_CAPS)
+    conn.execute("INSERT INTO engine_capabilities (runtime_id, tag, enabled) VALUES (1, 'all', 1), (2, 'all', 1)")
     conn.commit()
     return conn
+
+
+class _PctCursor:
+    def __init__(self, cur):
+        self._cur = cur
+
+    def execute(self, sql, params=None):
+        return self._cur.execute(sql.replace("%s", "?"), params or ())
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
 
 
 def _patch_db(monkeypatch, conn):
@@ -102,6 +106,17 @@ def _patch_db(monkeypatch, conn):
     lock = threading.RLock()
     monkeypatch.setattr(sm, "db", conn, raising=True)
     monkeypatch.setattr(sm, "db_lock", lock, raising=True)
+    dr = importlib.import_module("src.kernel.db_registry")
+
+    @contextlib.contextmanager
+    def _ctx(domain):
+        c = conn.cursor()
+        try:
+            yield _PctCursor(c)
+        finally:
+            c.close()
+
+    monkeypatch.setattr(dr, "cursor", _ctx, raising=True)
     return sm
 
 
@@ -170,6 +185,8 @@ class TestChatConfigPutUid:
 
         monkeypatch.setattr(chat, "_set_chat_config", _set, raising=True)
         monkeypatch.setattr(udb, "get_runtime_id_by_engine_uid", lambda u: uid_to_rid.get(u), raising=True)
+        es = importlib.import_module("src.domains.runtime.engine.engine_select")
+        monkeypatch.setattr(es, "engine_allows_role", lambda rid, at: True, raising=True)
         from types import SimpleNamespace as _NS
         _req = _NS(client=_NS(host="127.0.0.1"), headers={}, query_params={})
         asyncio.run(chat.update_chat_config(body=body, request=_req, user={"id": 1, "username": "alice"}, repo=""))
