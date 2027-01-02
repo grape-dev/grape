@@ -135,7 +135,8 @@ def get_devstage_config(user: dict = Depends(require_no_session_token)):
 
 @router.put("/config", operation_id="devstage_config_update", summary="Update DevStage config", description="Updates the DevStage config.")
 @audited
-def update_devstage_config(body: dict = {}, user: dict = Depends(require_no_session_token)):
+def update_devstage_config(body: dict | None = None, user: dict = Depends(require_no_session_token)):
+    body = body or {}
     url = (body.get("base_url") or "").strip().rstrip("/")
     if url:
         if not url.startswith("http"):
@@ -291,7 +292,8 @@ def create_environment(body: CreateEnvBody, user: dict = Depends(require_no_sess
 
 @router.post("/environments/{action}", operation_id="devstage_environment_action", summary="Dev environment start/stop", description="Starts/stops an environment.")
 @audited
-def environment_action(action: str, body: dict = {}, user: dict = Depends(require_no_session_token)):
+def environment_action(action: str, body: dict | None = None, user: dict = Depends(require_no_session_token)):
+    body = body or {}
     if action not in ("start", "stop"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "action must be start/stop"})
     devstage_id = (body.get("devstage_id") or "").strip()
