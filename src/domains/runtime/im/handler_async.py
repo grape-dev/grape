@@ -774,6 +774,19 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
             return "⚠️ 仓库列表发送失败（当前渠道不支持卡片消息），请改用平台网页操作。"
         return "📋 你名下还没有已托管的仓库。"
 
+    if cmd in ("/issue", "提需求"):
+        if not uid:
+            return f"❌ 未找到关联平台用户（{_unbound_hint}）"
+        bound = _current_bound_repo(chat_id, account, db)
+        if not bound:
+            await _send_card_reply(ctx, egress, msg_id, _no_repo_card())
+            return ""
+        _i_title, _i_desc = _issue_intake_split(text[len(cmd):])
+        if not _i_title or not _i_desc:
+            await _send_card_reply(ctx, egress, msg_id, _issue_usage_card())
+            return ""
+        return await _im_issue_intake(ctx, egress, msg_id, uid, bound, _i_title, _i_desc)
+
     if cmd == "/chat":
         if not uid:
             return f"❌ 未找到关联平台用户（{_unbound_hint}）"
@@ -1304,6 +1317,8 @@ _HELP_CARD = (
     "/chat — 列出当前仓库会话并加入（回复编号）\n"
     "/task — 列出当前仓库任务并进入（回复编号）\n"
     "/new — 新建会话并加入\n"
+    "/issue — 提需求：/issue 标题｜描述（描述可换行写）\n"
+    "  中文别名：提需求 <标题>｜<描述>\n"
     "/where — 当前位置\n"
     "/cancel — 取消选择\n"
     "/clean — 清除会话缓存\n"
@@ -2087,6 +2102,74 @@ def _no_repo_card() -> Card:
         blocks=(text_block("**⚠️ 未绑定仓库**\n先使用 `/repo` 选择并绑定仓库。"),),
         actions=(Action(id="repo", label="📁 选择仓库"), Action(id="help", label="❓ 帮助")),
     )
+
+
+def _issue_usage_card() -> Card:
+    return Card(
+        title="💡 提需求用法",
+        tone=Tone.DEFAULT,
+        blocks=(text_block(
+            "**💡 提需求用法**\n"
+            "`/issue 标题｜描述`（描述也可以换行单独写）\n"
+            "示例：`/issue 登录页偶发500｜点击登录后约一成概率返回500`"),),
+        actions=(Action(id="repo", label="📁 选择仓库"), Action(id="help", label="❓ 帮助")),
+    )
+
+
+def _issue_intake_split(body: str) -> "tuple[str, str]":
+    body = (body or "").strip()
+    if not body:
+        return "", ""
+    _t, _nl, _d = body.partition("\n")
+    if _nl:
+        return _t.strip(), _d.strip()
+    for sep in ("｜", "|"):
+        _t, _hit, _d = body.partition(sep)
+        if _hit:
+            return _t.strip(), _d.strip()
+    return body, ""
+
+
+async def _im_issue_intake(ctx, egress, msg_id: str, uid, repo_key: str,
+                           title: str, desc: str) -> str:
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+    _username = str((get_grape_account_by_id(str(uid)) or {}).get("username") or "")
+    if not _username:
+        return "❌ 未获取到你的平台账号，请先在平台登录后再提需求。"
+    from fastapi import HTTPException
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
+    try:
+        _r = await create_task_via_issue(
+            TaskCreateBody(repo_key=repo_key, title=title, description=desc),
+            {"id": uid, "username": _username})
+    except HTTPException as he:
+        _detail = he.detail if isinstance(he.detail, dict) else {}
+        if _detail.get("error_code") == "TASK_GIT_TOKEN_NOT_CONFIGURED":
+            return f"⚠️ 你还未配置 `{repo_key}` 的 Git token，请先在平台「设置 → 凭证」中配置，再重新发送。"
+        return f"⚠️ 提需求失败（{he.status_code}）：{_detail.get('message') or he.detail or '未知错误'}"
+    except Exception as e:
+        log.warning(f"[im] issue intake failed repo={repo_key} uid={uid}: {e}")
+        return f"⚠️ 提需求失败：{e}"
+    _num = _r.get("issue_number") or _r.get("number") or ""
+    _url = ""
+    if _num:
+        try:
+            from src.domains.runtime.im.notify import issue_url as _issue_web_url
+            _url = _issue_web_url(repo_key, _num)
+        except Exception as e:
+            log.debug(f"[im] issue url build failed repo={repo_key} num={_num}: {e}")
+    _lines = [f"**✅ 需求已提交**\n仓库：{repo_key}"]
+    if _num:
+        _lines.append(f"单号：Issue #{_num}")
+    if _url:
+        _lines.append(_url)
+    _msg = str(_r.get("message") or "")
+    if _msg:
+        _lines.append(_msg)
+    await _send_card_reply(ctx, egress, msg_id, simple_card(
+        "✅ 需求已提交", "\n".join(_lines), Tone.SUCCESS,
+        Action(id="task", label="📋 我的任务")))
+    return ""
 
 
 if TYPE_CHECKING:
