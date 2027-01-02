@@ -76,7 +76,7 @@ case "$ARCH" in
       echo "--arch $ARCH 与主机架构不一致（uname -m=$(uname -m)）" >&2; exit 2
     fi
     ;;
-  *) echo "不支持的 --arch: $ARCH（可用 auto/linux-x64/linux-arm64）" >&2; exit 2 ;;
+  *) echo "不支持的 --arch: ${ARCH}（可用 auto/linux-x64/linux-arm64）" >&2; exit 2 ;;
 esac
 
 JAVA_BIN=""
@@ -155,7 +155,7 @@ if [ -n "$GRADLE_BIN" ]; then
 fi
 if [ -n "$GRADLE_BIN" ] && [ -x "$GRADLE_BIN" ] \
    && ls "$GRADLE_HASH_DIR"/*.ok >/dev/null 2>&1 && [ "$FORCE" != "1" ]; then
-  log "Gradle ${GRADLE_VERSION} 已安装（$GRADLE_BIN），跳过"
+  log "Gradle ${GRADLE_VERSION} 已安装（${GRADLE_BIN}），跳过"
 else
   _current_component="gradle"
   _current_expected="$GRADLE_VERSION"
@@ -222,7 +222,7 @@ build_tools_present() {
 if [ "$FORCE" != "1" ] && [ -x "$SDKMANAGER" ] \
    && [ -d "$ANDROID_HOME/platforms/android-${ANDROID_COMPILE_SDK}" ] \
    && build_tools_present; then
-  log "Android SDK ${ANDROID_COMPILE_SDK} (build-tools ${ANDROID_BUILD_TOOLS}) 已安装（$ANDROID_HOME），跳过"
+  log "Android SDK ${ANDROID_COMPILE_SDK} (build-tools ${ANDROID_BUILD_TOOLS}) 已安装（${ANDROID_HOME}），跳过"
 else
   if [ ! -x "$SDKMANAGER" ] || [ "$FORCE" = "1" ]; then
     CMDLINE_ZIP="$(find_offline_zip "$SRC/commandlinetools-linux-*.zip")"

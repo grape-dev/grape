@@ -18,7 +18,7 @@ _repo="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [ -n "${GRAPE_PYTHON:-}" ]; then
   "$GRAPE_PYTHON" -c "$_RUNTIME_PROBE" >/dev/null 2>&1 \
-    || _guide "GRAPE_PYTHON=$GRAPE_PYTHON 不满足门禁运行期依赖（$_RUNTIME_FACE）"
+    || _guide "GRAPE_PYTHON=$GRAPE_PYTHON 不满足门禁运行期依赖（${_RUNTIME_FACE}）"
   printf '%s\n' "$GRAPE_PYTHON"
   exit 0
 fi
@@ -31,4 +31,4 @@ for _cand in "/opt/grape/.venv/bin/python" "$_repo/.venv/bin/python" "$HOME/grap
 done
 if [ -n "$_usable" ]; then printf '%s\n' "$_usable"; exit 0; fi
 
-_guide "找不到具备门禁运行期依赖（$_RUNTIME_FACE）的 Python；候选：/opt/grape/.venv/bin/python, $_repo/.venv/bin/python, $HOME/grape/.venv/bin/python, python3"
+_guide "找不到具备门禁运行期依赖（${_RUNTIME_FACE}）的 Python；候选：/opt/grape/.venv/bin/python, $_repo/.venv/bin/python, $HOME/grape/.venv/bin/python, python3"

@@ -158,7 +158,7 @@ PY
   _resp="$(_api POST /api/dashboards/db "$body")"
   rm -f "$body"
   case "$_resp" in
-    *'"status":"success"'*) echo "  看板 $_uid: 已导入（$_title）"; _shipped=$((_shipped+1)) ;;
+    *'"status":"success"'*) echo "  看板 $_uid: 已导入（${_title}）"; _shipped=$((_shipped+1)) ;;
     *) echo "  看板 $_uid: 失败 -> ${_resp:0:160}" >&2; _failed=$((_failed + 1)) ;;
   esac
 done

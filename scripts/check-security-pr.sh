@@ -73,7 +73,7 @@ if "$PY" scripts/check_async_blocking.py >/tmp/check_async_blocking.security_pr.
 else
   tail -3 /tmp/check_async_blocking.security_pr.log
   BASELINE=$("$PY" -c "import json;print(json.load(open('configs/async_blocking_baseline.json')).get('total','?'))" 2>/dev/null || echo "?")
-  echo "[BASELINE] check_async_blocking 失败：当前扫描值见上，基线文件 configs/async_blocking_baseline.json total=$BASELINE（存量基线漂移不得通过放宽基线掩盖）"
+  echo "[BASELINE] check_async_blocking 失败：当前扫描值见上，基线文件 configs/async_blocking_baseline.json total=${BASELINE}（存量基线漂移不得通过放宽基线掩盖）"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

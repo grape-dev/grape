@@ -25,7 +25,7 @@ for i in $(seq 1 "$ROUNDS"); do
   cur=$(refs /tmp/rds_gate_$i.log)
   echo "余量：${cur:-?} 处跨域引用"
   "$PY" scripts/rds_next_batch.py --top 3 --out "$BRIEF" >/dev/null
-  echo "作业单：$BRIEF（取前 3 个文件）"
+  echo "作业单：${BRIEF}（取前 3 个文件）"
   if [ "${cur:-1}" = "0" ]; then
     echo "RESULT: 跨域引用清零，循环结束"
     exit 0

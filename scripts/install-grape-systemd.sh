@@ -98,7 +98,7 @@ install_worker_watchdog() {
     fi
     if [ -z "$expected_port" ] || [ "$watchdog_port" != "$expected_port" ]; then
         echo "ERROR: GRAPE_WATCHDOG_PORT=$watchdog_port 与 worker 端口事实源 ${expected_port:-缺失} 不一致" >&2
-        echo "       修复：在 $env_file 设置 GRAPE_WATCHDOG_PORT=$expected_port（或修正 GRAPE_WORKER_PORT）后重跑" >&2
+        echo "       修复：在 $env_file 设置 GRAPE_WATCHDOG_PORT=${expected_port}（或修正 GRAPE_WORKER_PORT）后重跑" >&2
         exit 1
     fi
     say "watchdog 端口一致性核对通过：watchdog=$watchdog_port worker=$expected_port"
@@ -171,7 +171,7 @@ if [ "$USE_3DB" = "1" ]; then
         run "install -m 640 -g grape '$SRC_ENV' '$ENV_FILE'"
         say "DSN 文件 → $ENV_FILE (root:grape 640)"
     else
-        say "DSN 文件已在 $ENV_FILE（原地使用）"
+        say "DSN 文件已在 ${ENV_FILE}（原地使用）"
     fi
     # 服务以 User=grape 运行，必须能读
     if [ "$DRY_RUN" = "0" ]; then
@@ -234,7 +234,7 @@ stop_nohup() {
         [ -z "${pid:-}" ] && continue
         unit_pid="$(systemctl show -p MainPID --value "grape@$role.service" 2>/dev/null || echo 0)"
         if [ "$pid" != "${unit_pid:-0}" ]; then
-            say "释放端口 $port（残留 pid=$pid 非 systemd MainPID）"
+            say "释放端口 ${port}（残留 pid=$pid 非 systemd MainPID）"
             kill "$pid" 2>/dev/null || true
         fi
     done
