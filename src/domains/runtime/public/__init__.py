@@ -3743,8 +3743,8 @@ _ANY_QUERIES: dict[str, str] = {
         "VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'))"),
     'chat_config_upsert': (
         "INSERT OR REPLACE INTO chat_agent_session (id, user_id, repo_key, runtime_id, skill, "
-        "skill_id, plugins, created_at, last_active_at) "
-        "VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'))"),
+        "skill_id, created_at, last_active_at) "
+        "VALUES (?,?,?,?,?,?,datetime('now'),datetime('now'))"),
     'chat_config_plugins_by_row': (
         "SELECT plugins FROM chat_agent_session WHERE id=?"),
     'plugin_known_names': (
