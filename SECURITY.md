@@ -33,7 +33,7 @@ What to include:
 
 ## Secrets & Credentials
 
-If you discover leaked credentials in the public repository, do **not** use them and do **not** post them. Report the location privately so the affected token can be revoked and the file scrubbed (see the root `temp/opensource-prep-plan.md` for the intended cleanup flow).
+If you discover leaked credentials in the public repository, do **not** use them and do **not** post them. Report the location privately following the disclosure channels above so the affected token can be revoked and the file scrubbed.
 
 ## Security Baseline
 
