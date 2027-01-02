@@ -103,8 +103,7 @@ class RuntimeRefReconciler:
         if not ids:
             return self.report
         ph = ",".join("?" for _ in ids)
-        _uid_ready = (columns_exist(c, "agent_runtimes", ("engine_uid",))
-                      and columns_exist(c, "agent_type_runtime_pool", ("engine_uid",)))
+        _uid_ready = columns_exist(c, "agent_runtimes", ("engine_uid",))
         drop_uids: list = []
         keep_uid = ""
         keep_name = ""
@@ -127,7 +126,7 @@ class RuntimeRefReconciler:
 
         self._reconcile_tasks(ids, keep_id, ph, keep_uid, keep_name)
         self._reconcile_pool_and_capabilities(ids, keep_id, ph, drop_uids, keep_uid)
-        self._reconcile_sessions(ids, keep_id, ph)
+        self._reconcile_sessions(ids, keep_id, ph, drop_uids)
         self._reconcile_binding_table(ids, keep_id, ph)
         if keep_id:
             self._remap_scene_bindings(ids, keep_id)
@@ -146,7 +145,7 @@ class RuntimeRefReconciler:
             if keep_id:
                 c.execute(f"UPDATE agent_tasks SET runtime_id=? WHERE runtime_id IN ({ph})", (keep_id, *ids))
                 self.report["tasks_rebound"] = _n
-                if keep_uid:
+                if keep_uid and columns_exist(c, "agent_tasks", ("engine_uid",)):
                     c.execute(
                         "UPDATE agent_tasks SET engine_uid=?, "
                         "engine_name_snapshot=CASE WHEN engine_name_snapshot IS NULL OR engine_name_snapshot='' "
@@ -163,6 +162,7 @@ class RuntimeRefReconciler:
         for tbl, key_col, cnt_key in (("agent_type_runtime_pool", "agent_type", "pool_rows_deleted"),
                                       ("engine_capabilities", "tag", "capability_rows_deleted")):
             try:
+                _uid_col = columns_exist(c, tbl, ("engine_uid",))
                 if keep_id:
                     rows = c.execute(
                         f"SELECT id, {key_col} FROM {tbl} WHERE runtime_id IN ({ph})", ids).fetchall()
@@ -175,7 +175,7 @@ class RuntimeRefReconciler:
                             self.report[cnt_key] += 1
                         else:
                             c.execute(f"UPDATE {tbl} SET runtime_id=? WHERE id=?", (keep_id, pid))
-                    if drop_uids:
+                    if _uid_col and drop_uids:
                         _phu = ",".join("?" for _ in drop_uids)
                         if keep_uid:
                             c.execute(f"UPDATE {tbl} SET engine_uid=? WHERE engine_uid IN ({_phu})",
@@ -183,13 +183,13 @@ class RuntimeRefReconciler:
                         else:
                             c.execute(f"UPDATE {tbl} SET engine_uid=NULL WHERE engine_uid IN ({_phu})",
                                       drop_uids)
-                    if keep_uid:
+                    if _uid_col and keep_uid:
                         c.execute(
                             f"UPDATE {tbl} SET engine_uid=? WHERE runtime_id=? "
                             f"AND (engine_uid IS NULL OR engine_uid='')",
                             (keep_uid, keep_id))
                 else:
-                    if drop_uids:
+                    if _uid_col and drop_uids:
                         _phu = ",".join("?" for _ in drop_uids)
                         cond = f"runtime_id IN ({ph}) OR engine_uid IN ({_phu})"
                         params = (*ids, *drop_uids)
@@ -202,9 +202,11 @@ class RuntimeRefReconciler:
             except Exception as _e:
                 self._warn(tbl, _e, action="step-failed")
 
-    def _reconcile_sessions(self, ids, keep_id, ph) -> None:
+    def _reconcile_sessions(self, ids, keep_id, ph, drop_uids) -> None:
         c = self.cursor
-        for _tbl, _prefix in (("devops_agent_session", ""), ("chat_agent_session", "chat_")):
+        # chat_agent_session keeps engine_uid as audit trail for uid re-resolve (#4045).
+        for _tbl, _prefix, _null_uid in (("devops_agent_session", "", True),
+                                         ("chat_agent_session", "chat_", False)):
             try:
                 _n = c.execute(
                     f"SELECT COUNT(*) FROM {_tbl} WHERE runtime_id IN ({ph})", ids).fetchone()[0]
@@ -218,15 +220,21 @@ class RuntimeRefReconciler:
                 if columns_exist(c, _tbl, ("engine_uid",)):
                     _mirror = c.execute(session_uid_mirror_sql(_tbl)).rowcount
                     self.report[_prefix + "sessions_uid_rebound"] = _mirror
+                    if not _null_uid:
+                        self.report[_prefix + "sessions_uid_nulled"] = 0
+                        continue
+                    _cond = ("engine_uid IS NOT NULL AND (engine_uid NOT IN "
+                             "(SELECT engine_uid FROM agent_runtimes WHERE engine_uid IS NOT NULL)")
+                    _params: tuple = ()
+                    if drop_uids:
+                        _phu = ",".join("?" for _ in drop_uids)
+                        _cond += f" OR engine_uid IN ({_phu})"
+                        _params = tuple(drop_uids)
+                    _cond += ")"
                     _nulled = c.execute(
-                        f"SELECT COUNT(*) FROM {_tbl} WHERE engine_uid IS NOT NULL "
-                        f"AND runtime_id>0 "
-                        f"AND runtime_id NOT IN (SELECT id FROM agent_runtimes)").fetchone()[0]
+                        f"SELECT COUNT(*) FROM {_tbl} WHERE {_cond}", _params).fetchone()[0]
                     if _nulled:
-                        c.execute(
-                            f"UPDATE {_tbl} SET engine_uid=NULL "
-                            f"WHERE runtime_id>0 "
-                            f"AND runtime_id NOT IN (SELECT id FROM agent_runtimes)")
+                        c.execute(f"UPDATE {_tbl} SET engine_uid=NULL WHERE {_cond}", _params)
                     self.report[_prefix + "sessions_uid_nulled"] = _nulled
                 else:
                     self._warn(_tbl, "engine_uid column unavailable", action="uid-track-skipped")
