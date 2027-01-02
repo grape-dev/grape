@@ -227,6 +227,11 @@ def temp_db(tmp_path, monkeypatch):
     """)
     conn.commit()
 
+    from src.domains.runtime.migrations.backend_health_columns import COLUMNS as _health_cols
+    for _col, _ddl in _health_cols:
+        conn.execute(f"ALTER TABLE agent_runtimes ADD COLUMN {_col} {_ddl}")
+    conn.commit()
+
     conn.execute(
         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
         "bot_gitcode_token, gitcode_webhook_token, bot_username, org_id) "
