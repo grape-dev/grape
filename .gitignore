@@ -126,6 +126,9 @@ scripts/check_*.py
 !scripts/check_grape_cli_env.py
 !scripts/check_declared_deps.py
 !scripts/check_gradle_android_env.py
+# 迁移版本号唯一性门禁（Makefile lint 引用）：同版本号的两条迁移，后注册的那条会被
+# 版本表判为「已执行」而永久跳过，且不报错。必须入库，否则别人 clone 后门禁静默缺失。
+!scripts/check_migration_versions.py
 !scripts/check_table_ownership_residency.py
 !scripts/check_jq_contract.py
 scripts/clean_*.py
