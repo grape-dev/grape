@@ -20,9 +20,15 @@ from src.domains.contracts.runtime_service import RuntimeService
 MGMT_READONLY_WHITELIST = {
     ("/internal/repos/{repo_key}/webhook-config", "GET"),
     ("/internal/repos/{repo_key}/bot-config", "GET"),
+    ("/internal/repos/{repo_key}/scene-id", "GET"),
+    ("/internal/repos/{repo_key}/org-id", "GET"),
     ("/internal/sessions/{repo_key}/{agent_type}", "GET"),
     ("/internal/scenes/{repo_key}", "GET"),
     ("/internal/scenes/{scene_id}/engine-ids", "GET"),
+    ("/internal/scene-resolve/{scene_id}", "GET"),
+    ("/internal/trusted-proxies", "GET"),
+    ("/internal/client-ip", "POST"),
+    ("/internal/orgs/{org_id}/personal", "GET"),
     ("/internal/tokens/verify", "POST"),
     ("/internal/authz/check", "POST"),
     ("/internal/skills/{skill_id}", "GET"),
@@ -80,6 +86,8 @@ def test_mgmt_mounts_only_readonly_whitelist_and_xwrite():
     allowed = MGMT_READONLY_WHITELIST | MGMT_XWRITE
     unexpected = internal - allowed
     assert not unexpected, f"mgmt 挂载了白名单外的 /internal 路由：{sorted(unexpected)}"
+    stale = MGMT_READONLY_WHITELIST - internal
+    assert not stale, f"白名单里的 /internal 路由 mgmt 已不挂载：{sorted(stale)}"
     assert MGMT_XWRITE <= internal, "N13 xwrite/apply 未挂载"
     assert ("/internal/security-keyring", "GET") not in routes, \
         "密钥环密文不得经 /internal HTTP 暴露"
