@@ -66,6 +66,7 @@ EXPECTED_API_FILES = [
     "17-feedback.md",
     "18-patrol.md",
     "19-plugins.md",
+    "20-context.md",
     "README.md",
 ]
 

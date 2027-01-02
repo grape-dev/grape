@@ -45,6 +45,13 @@
 
 ---
 
+## POST /api/tasks/awaiting-input — ⚠️ 已迁移
+
+> **已迁移至 `POST /api/issues/{issue_id}/awaiting-input`**（`grape issues awaiting-input`，见 `11-issues.md`）：
+> awaiting-input 只修改 issue 状态、与任务生命周期正交（单信号），归属澄清三件套。旧路径现返回 **410 Gone**。
+
+---
+
 ## POST /api/tasks/complete — 任务自报完成（grape CLI tasks complete，Event 执行实例）
 
 > CLI：`grape tasks complete`（operation_id=`tasks_complete`，命令名 ≠ 路径，见 README「CLI 命令映射」）。
@@ -65,6 +72,10 @@
 | `verdict` | string | 否 | 结构化裁断枚举：`pass` / `pass_with_mustfix` / `blocked` / `fail` / `skipped` / `infra_error` / `policy_blocked`；兼容旧调用，缺省不强制 422；新契约推荐显式 verdict；阻塞值落 `blocked` 态并阻断自动进入 `pending_review`，保留 `blocked_reason` / `resume_entry` |
 | `blocked_reason` | string | 否 | 阻塞原因；阻塞 verdict 时写入结构化结果与事件/等待记录 |
 | `resume_entry` | string | 否 | 恢复入口（缺省 `awaiting_input`）；阻塞 verdict 时写入结构化结果与等待记录 |
+| `issue_number` | int | 外部上报时 ✅ | Issue 编号（Issue #2792：外部执行结论上报入口，用户态、无 task_id） |
+| `node` | string | 外部上报时 ✅ | 节点标识（`vod`/`issue`/`coding`/`qa`/`sre`），结论写成该节点的对应事件 |
+| `repository` | string | 外部上报时 ✅ | `owner/repo` 或 `repo_key`；Issue 号逐仓唯一，必须显式指定仓库 |
+| `session_id` | string | 否 | 外部执行会话标识；缺省按调用者身份归并，用于 `(issue, node, session)` 幂等 |
 
 > 结构化示例（agent 收尾 `grape tasks complete --json`）：
 > ```json
@@ -80,11 +91,43 @@
 
 | 项 | 值 |
 |----|-----|
-| 出参 | `{"ok": true, "task_id": "t_xxx", "status": "completed"}`；终态幂等返回 `already: true` |
+| 出参 | `{"ok": true, "task_id": "t_xxx", "status": "completed", "enriched": "attached"}`；终态幂等返回 `already: true`；流未结束时 `status` 为当前执行态且带 `pending_finalize: true`（自报已记录，等待引擎流结束收敛） |
 | 返回 | 200；401 未认证；400 缺 task_id；403 作用域不匹配/非本人托管仓库；404 任务不存在；422 非法 `next_step`/`verdict`（含 `field` 与 `allowed_values`） |
+
+> 单信号语义（`stream-end-finalize-single-signal-design.md`）：`tasks complete` = 记录**权威结构化结论**（产物），
+> **终态由引擎流结束定案**（`finalize_by_stream_end`）。若流结束已先定案（completed/failed）且本次自报在会话
+> token 宽限窗（`SESSION_TOKEN_REVOKE_GRACE=180s`）内到达 → 幂等补挂结构化产出（`enriched`）/ 受控提升
+> （`promoted`，仅限 no-output 占位失败）；不再区分普通/自报技能，不再等双信号。
 
 > 会话 token：任务 id 由 `session_key` 自动定位（M2 以 task_id 签发），agent 收尾直接
 > `grape tasks complete --json '{"result_text":"...","next_step":"a2a_coding"}'`，无需 `--task-id`。
+
+### 外部执行结论上报（Issue #2792，无 task_id 的用户态入口）
+
+外部执行者（用户或本机 `tk_` 会话在 GitCode 上完成 Spec/标签/负责人/QA 审查）没有
+Grape 执行实例，用 JWT / API Key 携带 `issue_number` + `node` + `repository`
+（+ 结论字段）调用本端点，**结论写成该节点的对应事件**，不创建/不改变任何执行实例：
+
+```json
+{
+  "repository": "owner/repo",
+  "issue_number": 2792,
+  "node": "issue",
+  "conclusion": "Spec 已确认，标签/里程碑/负责人已就绪",
+  "artifacts": ["评论 #201190348"],
+  "session_id": "sess-ext-1"
+}
+```
+
+| 项 | 值 |
+|----|-----|
+| 落库事件 | `event_type=a2a_event`、`agent_type=<node>`、`source=external`、`status=completed`、`payload.external=true` |
+| 幂等键 | `(issue, node, session)` 派生 `external-…`，撞键返回既有 seq（`already: true`），**不覆盖终态结论** |
+| 出参 | `{"ok": true, "external": true, "already": false, "seq": 123, "issue_number": 2792, "node": "issue", "session": "sess-ext-1", "task_id": 7, "status": "completed", "source": "external"}` |
+| 返回 | 200；400 缺 task_id / 缺 repository / 缺 node；403 非本人托管仓库（防 IDOR）；500 事件落库失败 |
+
+> 判定顺序：会话 token 优先（按 `session_key` 收尾执行实例，即便带了 issue/node 也不转外部上报）；
+> JWT/API Key 有 `task_id` 时走原自报收尾；无 `task_id` 且 `issue_number`+`node` 齐全才走外部上报。
 
 ---
 
@@ -99,16 +142,18 @@
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；API Key / JWT → 403） |
 | 入参 | 无（`session_key` 自动定位） |
-| 出参 | `{task: {id, status, agent_type, skill, event_seq, result_text, errors, exit_code, 时间, repo_key, issue: {id, issue_number, title, assignee, stage, status, scene_id, url}, events_count, latest_event}}` |
+| 出参 | `{task: {id, status, agent_type, skill, event_seq, result_text, errors, exit_code, 时间, repo_key, issue: {id, issue_number, title, assignee, stage, status, scene_id, url}, events_count, latest_event, events_read_error?}}` |
 | 返回 | 200；401 未认证；403 非 session / 仓库作用域不匹配；404 任务不存在 |
 
 > - **`issue`**：关联需求（`agent_tasks.issue_id` → `issue` 表）；`url` 为 GitCode/GitHub 该 issue 链接。
 > - **`latest_event`**：`events` 表按 `repo_key + #issue_number` 的最新事件（seq 升序末条）。
 > - **不含 `prompt`**：prompt 是指令/知识性内容，Agent 在 Worker 工作区已可读，服务端不下发。
+> - **`events_read_error`（Issue #4162）**：事件聚合读失败时 `events_count` 仍为 0，但同时带
+>   `events_read_error: true`——区分「确实没有事件」与「本次读不到事件」（与 `issues list/detail/pipeline` 同标识）。
 
 ## POST /api/tasks/commit-binding — 写入任务提交绑定（workspace/sha 三元组，CAS）
 
-> CLI：暂无对应命令（Worker/控制面写入；operation_id=`tasks_commit_binding_write`）。Issue #6158。
+> CLI：暂无对应命令（Worker/控制面写入；`operation_id=tasks_commit_binding_write`）。Issue #6158。
 
 > 调用方：认领/建树成功后的 Worker 或控制端。认证：dual——Worker 会话 token（`tk_`，task_id 自动取
 > `session_key`）或用户级 `grape_` API Key / WebUI JWT（须显式 `task_id`，且仓库在托管范围内）。
@@ -128,7 +173,7 @@
 
 ## GET /api/tasks/commit-binding — 权威读回任务提交绑定
 
-> CLI：暂无对应命令（operation_id=`tasks_commit_binding_read`）。Issue #6158。
+> CLI：暂无对应命令（`operation_id=tasks_commit_binding_read`）。Issue #6158。
 
 > 调用方：Worker/控制端核验。认证：同 POST（会话 token 可零参自动定位当前任务）。
 
