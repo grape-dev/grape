@@ -56,6 +56,18 @@ def _is_mysql_backend() -> bool:
         return env in ("mysql", "rds", "1", "true")
 
 
+def _backup_stem(path: str, tag: str = "") -> str:
+    base = os.path.basename(path)
+    return f"{base}_{tag}" if tag else base
+
+
+def _is_backup_of(filename: str, path: str) -> bool:
+    stem = _backup_stem(path)
+    if not filename.startswith(stem) or not filename.endswith(".bak"):
+        return False
+    return filename[len(stem):len(stem) + 1] in (".", "_")
+
+
 def _backup_db(path: str, tag: str = "") -> str:
     if _is_mysql_backend():
         return ""
@@ -65,7 +77,7 @@ def _backup_db(path: str, tag: str = "") -> str:
         backup_dir = os.path.join(os.path.dirname(path), "backups")
         os.makedirs(backup_dir, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        name = f"{os.path.basename(path)}{('_' + tag) if tag else ''}.{stamp}.bak"
+        name = f"{_backup_stem(path, tag)}.{stamp}.bak"
         dest = os.path.join(backup_dir, name)
         if not os.path.exists(dest):
             shutil.copy2(path, dest)
@@ -85,10 +97,9 @@ def prune_db_backups(path: str, keep: int | None = None) -> int:
         backup_dir = os.path.join(os.path.dirname(path), "backups")
         if not os.path.isdir(backup_dir):
             return 0
-        base = os.path.basename(path)
         rows = []
         for f in os.listdir(backup_dir):
-            if f.startswith(base + ".") and f.endswith(".bak"):
+            if _is_backup_of(f, path):
                 fp = os.path.join(backup_dir, f)
                 try:
                     rows.append((os.path.getmtime(fp), fp))
