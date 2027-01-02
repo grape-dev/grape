@@ -92,12 +92,16 @@ run: ## Start the API server (dev mode)
 sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
+# duplicate-defs 同时扫 src/ 与 tests/：pytest 按「模块级函数名」收集用例，同名时后者
+# 覆盖前者，被覆盖的用例既不收集也不报错——等于一条用例静默消失。默认参数只扫 src，
+# 所以 tests/ 一直是空白区（扫一遍约 4s）。
 lint: gate-env ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
 	@set -e; LINT_PYTHON="$$(bash scripts/grape-python.sh)"; \
 	"$$LINT_PYTHON" -c "import src.api.main; print('import OK')"; \
 	"$$LINT_PYTHON" scripts/check_import_boundaries.py; \
 	"$$LINT_PYTHON" scripts/check_undefined_names.py; \
 	"$$LINT_PYTHON" scripts/check_duplicate_defs.py; \
+	"$$LINT_PYTHON" scripts/check_duplicate_defs.py tests; \
 	"$$LINT_PYTHON" scripts/check_f811.py; \
 	"$$LINT_PYTHON" scripts/check_async_blocking.py; \
 	"$$LINT_PYTHON" scripts/check_db_lock_external_io.py; \
