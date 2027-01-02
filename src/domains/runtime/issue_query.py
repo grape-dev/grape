@@ -4,6 +4,7 @@ import re
 
 from src.domains.runtime import public as rt
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS, missing_schema
 
 
 def _issue_num_or_ident(issue_id):
@@ -67,6 +68,11 @@ def _get_issue_stage_impl(repo_key: str, issue_id: str) -> tuple[dict | None, bo
                     "allow_scene_override": row[10] or 0}, False
     except (KeyError, IndexError, TypeError, ValueError) as _e:
         log.debug(f"issue_state_legacy read skipped: {_e}")
+    except DB_ERRORS as _e:
+        if missing_schema(_e):
+            log.debug(f"issue_state legacy table absent (Phase C5 已收编进 issue 单表): {_e}")
+        else:
+            log.warning(f"issue_state legacy read failed: {_e}")
     return None, (bool(_num) and not _read_ok)
 
 
