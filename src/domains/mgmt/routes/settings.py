@@ -3359,7 +3359,10 @@ class CredReposBody(BaseModel):
             description="Replaces the bound repository set of a repo-scoped credential. Owner-only, active-only, repo scope only.")
 @audited
 def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(require_org_member)):
-    _cid = int(cid or 0)
+    try:
+        _cid = int(cid or 0)
+    except ValueError:
+        _cid = 0
     if _cid <= 0:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "凭据 id 无效"})
     _keys: list[str] = _norm_repo_key_list(body.repo_keys or [])
