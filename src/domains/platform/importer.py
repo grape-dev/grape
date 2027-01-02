@@ -20,6 +20,7 @@ from src.kernel.persistence.repositories_platform_object import (
     RepoPlatformRepo,
 )
 from src.domains.platform.canonical import canonical_hash, strip_doc_keys
+from src.domains.runtime.vcs.card_sources import _CARD_EXTENSION_FIELDS
 
 PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 RESERVED_PROVIDERS = frozenset({"local", "default", "meta", "system", "admin", "session", "anonymous"})
@@ -275,6 +276,16 @@ def scan_and_apply(
     platforms, e2 = load_repo_platforms(config_dir)
     report.warnings.extend(e1 + e2)
 
+    from src.kernel.persistence.models_platform_object import (
+        OAuthChannelModel as _ChM, RepoPlatformModel as _PlM,
+    )
+    from src.kernel.persistence.repositories_platform_object import _PROTECTED, _column_names
+
+    _platform_cols = _column_names(_PlM)
+    _card_only_keys = {
+        k for k in _CARD_EXTENSION_FIELDS if k not in _platform_cols
+    }
+
     for fields in channels.values():
         fields.pop("pat_create_url", None)
         fields.pop("existence_url", None)
@@ -283,10 +294,10 @@ def scan_and_apply(
     for fields in platforms.values():
         if "owner_identity_token_fallback" in fields:
             fields["owner_fallback"] = fields.pop("owner_identity_token_fallback")
+        for key in _card_only_keys:
+            fields.pop(key, None)
 
     platform_set = set(platforms)
-
-    from src.kernel.persistence.repositories_platform_object import _PROTECTED, _column_names
 
     def _validate(tag: str, model, mapping: dict[str, dict]) -> dict[str, dict]:
         kept: dict[str, dict] = {}
@@ -302,10 +313,6 @@ def scan_and_apply(
                 continue
             kept[provider] = fields
         return kept
-
-    from src.kernel.persistence.models_platform_object import (
-        OAuthChannelModel as _ChM, RepoPlatformModel as _PlM,
-    )
 
     channels = _validate("channel", _ChM, channels)
     platforms = _validate("platform", _PlM, platforms)
