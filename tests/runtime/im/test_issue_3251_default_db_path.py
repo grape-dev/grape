@@ -1,7 +1,9 @@
 import asyncio
+import json
 import logging
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,13 +16,21 @@ EW_LOGGER = "src.domains.runtime.im.engine_wiring"
 OUTBOX_LOGGER = "src.domains.runtime.im.outbox"
 
 
-def test_bare_start_im_path_equals_session_manager(monkeypatch):
-    monkeypatch.delenv("DEVOPS_DB_PATH", raising=False)
-    from src.domains.runtime.im import engine_wiring
+def test_bare_start_im_path_equals_session_manager():
+    script = (
+        "import json\n"
+        "from src.domains.runtime.im import engine_wiring\n"
+        "from src.kernel import session_manager\n"
+        "print(json.dumps([engine_wiring.default_db_path(),"
+        " session_manager.default_db_path()]))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "DEVOPS_DB_PATH"}
+    env["PYTHONPATH"] = ROOT
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True,
+        env=env, cwd=ROOT, check=True)
+    im_path, sm_path = json.loads(proc.stdout.strip().splitlines()[-1])
     from src.kernel import session_manager
-
-    im_path = engine_wiring.default_db_path()
-    sm_path = session_manager.default_db_path()
 
     assert im_path == sm_path
     expected = Path(session_manager.__file__).resolve().parents[2] / "data" / "sessions.db"

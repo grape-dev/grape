@@ -85,6 +85,7 @@ async def test_health_field_set_matches_legacy(db_path):
 def test_engine_metric_field_set_is_canonical():
     snap = EngineMetrics().snapshot()
     required = LEGACY_METRIC_KEYS | {"total_messages_degraded", "degraded_by_reason",
+                                     "total_messages_unreachable",
                                      "reconnects",
                                      "channel_paused_by_instance", "channel_paused_alerts"}
     assert required <= set(snap)

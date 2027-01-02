@@ -62,8 +62,8 @@ def test_channel_adapters_stay_transport_only():
         r"repo_im_group_binding|agent_runtimes|agent_tasks|chat_agent_session)\b",
         re.I)
     adapters = sorted(p for p in (IM_DIR / "adapters").iterdir() if p.is_dir())
-    assert [p.name for p in adapters] == ["dingtalk", "feishu", "slack",
-                                          "telegram", "wechat", "wecom"]
+    assert [p.name for p in adapters] == ["common", "dingtalk", "feishu",
+                                          "slack", "telegram", "wechat", "wecom"]
     offenders = []
     for ch in adapters:
         for py in ch.rglob("*.py"):
