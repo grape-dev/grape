@@ -131,6 +131,7 @@ _TABLE_POS_RE = re.compile(
 )
 
 _PRAGMA_TABLE_RE = re.compile(r"(?i)^(PRAGMA\s+table_info\s*\(\s*)(\w+)(\s*\)\s*)$")
+_PRAGMA_INDEX_LIST_RE = re.compile(r"(?i)^(PRAGMA\s+index_list\s*\(\s*)(\w+)(\s*\)\s*)$")
 
 _SQLITE_MASTER_NAMES_RE = re.compile(
     r"(?i)^(\s*SELECT\s+)name(\s+FROM\s+sqlite_master\b)(.*)$"
@@ -166,13 +167,18 @@ def _qualify_segment(seg: str) -> str:
             return m.group(0)
         return f"{prefix}{pre}{table(target, name)}{post}"
 
+    def _pragma_sub(pattern: "re.Pattern[str]", sql: str) -> str:
+        m = pattern.match(sql.strip())
+        if not (m and m.group(2) in TABLE_REGISTRY):
+            return sql
+        return pattern.sub(
+            lambda mm: mm.group(1) + table(TABLE_REGISTRY[mm.group(2)], mm.group(2)) + mm.group(3),
+            sql.strip(),
+        )
+
+    seg = _pragma_sub(_PRAGMA_TABLE_RE, seg)
+    seg = _pragma_sub(_PRAGMA_INDEX_LIST_RE, seg)
     if get_db_backend() == "sqlite":
-        pm = _PRAGMA_TABLE_RE.match(seg.strip())
-        if pm and pm.group(2) in TABLE_REGISTRY:
-            return _PRAGMA_TABLE_RE.sub(
-                lambda mm: mm.group(1) + table(TABLE_REGISTRY[mm.group(2)], mm.group(2)) + mm.group(3),
-                seg.strip(),
-            )
         sm = _SQLITE_MASTER_NAMES_RE.match(seg.strip())
         if sm:
             return _SQLITE_MASTER_NAMES_RE.sub(
