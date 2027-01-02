@@ -39,6 +39,7 @@ def _legacy_tables(conn: sqlite3.Connection) -> None:
 
 @pytest.fixture
 def db_path(tmp_path, monkeypatch):
+    from src.kernel import session_manager as SM
     path = str(tmp_path / "authority.db")
     monkeypatch.setenv("DEVOPS_DB_PATH", path)
     conn = sqlite3.connect(path)
@@ -49,7 +50,9 @@ def db_path(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
     run_startup_migration(path)
-    return path
+    SM.reset_db_connection()
+    yield path
+    SM.reset_db_connection()
 
 
 def _q(db, sql, params=()):

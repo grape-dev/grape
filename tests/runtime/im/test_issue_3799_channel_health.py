@@ -27,21 +27,25 @@ class FakeClock:
 
 
 def _make_db(tmp_path, monkeypatch, name="health.db") -> str:
+    from src.kernel import session_manager as SM
     path = str(tmp_path / name)
     monkeypatch.setenv("DEVOPS_DB_PATH", path)
     engine_wiring._reset_backend_cache()
     engine_wiring.run_startup_migration(path)
+    SM.reset_db_connection()
     return path
 
 
 @pytest.fixture()
 def health_db(tmp_path, monkeypatch):
     from src.domains.runtime.im import channel_health
+    from src.kernel import session_manager as SM
     path = _make_db(tmp_path, monkeypatch)
     channel_health._reset_for_tests()
     yield path
     channel_health._reset_for_tests()
     engine_wiring._reset_backend_cache()
+    SM.reset_db_connection()
 
 
 def _store(path):
@@ -472,11 +476,13 @@ def test_engine_metrics_counts_channel_paused():
 @pytest.fixture()
 def outbox_db(tmp_path, monkeypatch):
     from src.domains.runtime.im import channel_health
+    from src.kernel import session_manager as SM
     path = _make_db(tmp_path, monkeypatch, name="outbox.db")
     channel_health._reset_for_tests()
     yield path
     channel_health._reset_for_tests()
     engine_wiring._reset_backend_cache()
+    SM.reset_db_connection()
 
 
 def test_notify_user_skips_paused_channel_and_records_degradation(outbox_db):
