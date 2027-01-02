@@ -16,6 +16,8 @@ ARROW_RE = re.compile(
     r'(?:const|let|var)\s+(' + '|'.join(FUNC_NAMES) + r')\s*=\s*'
     r'(?:\(\s*[^)]*\)|[A-Za-z_$][\w$]*)\s*=>')
 PREFIX_RE = re.compile(r"""['"]([A-Za-z_][\w.-]*)\.\s*['"]\s*\+\s*key""")
+ARRAY_LITERAL_RE = re.compile(r'\[([^\[\]]*)\]')
+ARRAY_PREFIX_RE = re.compile(r"""['"]([A-Za-z_][\w.]*\.)['"]""")
 RAW_RE = re.compile(r"""I18N\s*\.\s*t\(\s*key\b""")
 ALIAS_RE = re.compile(r'\b(' + '|'.join(FUNC_NAMES) + r')\s*\(')
 CALL_RE = re.compile(
@@ -192,11 +194,24 @@ def _arrow_body(txt, start):
     return txt[out_start:i]
 
 
+def extract_array_prefixes(txt):
+    """收集文件里以数组字面量声明的前缀（如 ['permissions.', 'app.account.']）。
+
+    这类前缀在 t() 里是循环拼接的，PREFIX_RE 只认 'ns.' + key 这种写法，
+    漏掉会把合法的 key 判成泄漏。
+    """
+    prefixes = set()
+    for m in ARRAY_LITERAL_RE.finditer(txt):
+        prefixes |= {p.rstrip('.') for p in ARRAY_PREFIX_RE.findall(m.group(1))}
+    return prefixes
+
+
 def scan_file(path, merged_keys):
     txt = Path(path).read_text(encoding='utf-8')
     if 'I18N' not in txt:
         return []
 
+    array_prefixes = extract_array_prefixes(txt)
     func_prefixes = {}
     func_raw = {}
     func_alias = {}
@@ -227,7 +242,8 @@ def scan_file(path, merged_keys):
             return set(), False
         seen.add(name)
         if name in func_prefixes:
-            return func_prefixes[name], func_raw.get(name, False)
+            found = func_prefixes[name] or array_prefixes
+            return found, func_raw.get(name, False)
         if name in func_alias:
             return resolve(func_alias[name], seen)
         return set(), False
