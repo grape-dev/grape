@@ -146,7 +146,7 @@ def test_dangling_warning_deduped(caplog):
     from src.kernel import session_manager
 
     getattr(session_manager, "_DANGLING_WARN_SEEN", {}).clear()
-    with caplog.at_level(logging.DEBUG):
+    with caplog.at_level(logging.DEBUG, logger="devops-bot"):
         session_manager._chat_config_row_engine(R_GONE, "")
         session_manager._chat_config_row_engine(R_GONE, "")
         session_manager._chat_config_row_engine(R_GONE, "")
@@ -230,7 +230,7 @@ def test_zero_runtime_dangling_uid_usable_false(caplog):
     from src.kernel import session_manager
 
     session_manager._DANGLING_WARN_SEEN.clear()
-    with caplog.at_level(logging.DEBUG):
+    with caplog.at_level(logging.DEBUG, logger="devops-bot"):
         first = session_manager._chat_config_row_engine(0, "uid-4045-never-existed")
         second = session_manager._chat_config_row_engine(0, "uid-4045-never-existed")
     assert first == ("", False, "engine_missing", 0), f"置 0 + 悬空 uid 必须不可用，实际 {first}"
