@@ -382,7 +382,9 @@ class TestTaskBigFieldsOrdering:
             "CREATE TABLE agent_tasks ("
             "id TEXT PRIMARY KEY, status TEXT, event_seq INTEGER DEFAULT 0, "
             "runtime_id INTEGER DEFAULT 0, result_text TEXT, usage_json TEXT, "
-            "errors TEXT, stderr TEXT, completed_at TEXT, exit_code INTEGER)")
+            "errors TEXT, stderr TEXT, started_at TEXT DEFAULT NULL, "
+            "failure_category TEXT DEFAULT NULL, "
+            "completed_at TEXT, exit_code INTEGER)")
         conn.execute(
             "INSERT INTO agent_tasks (id, status, event_seq) VALUES ('3927-order', 'running', 0)")
         conn.commit()
@@ -544,7 +546,8 @@ class TestClaimNotBlockedByComplete:
         conn.execute(
             "CREATE TABLE agent_tasks ("
             "id TEXT PRIMARY KEY, status TEXT, runtime_id INTEGER DEFAULT 0, "
-            "event_seq INTEGER DEFAULT 0, completed_at TEXT, exit_code INTEGER, "
+            "event_seq INTEGER DEFAULT 0, started_at TEXT DEFAULT NULL, "
+            "failure_category TEXT DEFAULT NULL, completed_at TEXT, exit_code INTEGER, "
             "result_text TEXT, usage_json TEXT, errors TEXT, stderr TEXT)")
         task_ids = ["3927-claim-1", "3927-claim-2", "3927-claim-3"]
         for tid in task_ids:

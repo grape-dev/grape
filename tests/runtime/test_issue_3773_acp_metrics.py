@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 import threading
+from contextlib import contextmanager
 
 import pytest
 
@@ -45,7 +46,8 @@ def rt_db(tmp_path, monkeypatch):
             id INTEGER PRIMARY KEY, credential_id INTEGER, name TEXT,
             engine_uid TEXT, status TEXT DEFAULT 'offline', last_seen_at TEXT,
             busy_slots INTEGER DEFAULT 0, scene_tags TEXT, runtime_info TEXT,
-            role_tags TEXT, tags_user_set INTEGER DEFAULT 0
+            role_tags TEXT, tags_user_set INTEGER DEFAULT 0,
+            detached_from_scenes_at TEXT DEFAULT '', installed INTEGER DEFAULT 1
         );
         CREATE TABLE agent_tasks (
             id TEXT PRIMARY KEY, runtime_id INTEGER, status TEXT
@@ -60,7 +62,18 @@ def rt_db(tmp_path, monkeypatch):
     lock = threading.RLock()
     monkeypatch.setattr(rt, "db", conn, raising=True)
     monkeypatch.setattr(rt, "db_lock", lock, raising=True)
+
+    # 心跳落库走 _runtime_cursor()，它不是读模块级 rt.db / rt.db_lock：
+    # 未拆 DSN 时它直接取 src.kernel.session_manager 的 db + db_lock，拆了 DSN
+    # 时另开独立连接。因此只 patch rt.db 对心跳完全无效——写入会落到真实库，
+    # 夹具里的 runtime_credentials 永远读到 0。这里显式接管该 seam。
+    @contextmanager
+    def _cursor():
+        yield conn.cursor()
+
+    monkeypatch.setattr(rt, "_runtime_cursor", _cursor, raising=True)
     return conn
+
 
 
 def test_v2_heartbeat_persists_acp_metrics(rt_db):

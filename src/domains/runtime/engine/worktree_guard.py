@@ -3365,8 +3365,33 @@ def verify_reset_restore(wt_dir: str, repo_key: str, issue_num,
 
 
 def reconcile_archived_worktree_changes(wt_dir: str, repo_key: str, issue_num,
-                                        agent_type: str = "", token: str = "") -> dict:
+                                        agent_type: str = "", token: str = "",
+                                        task_id: str = "") -> dict:
     from datetime import datetime, timezone
+    # 归档快照属于**归档时的那个任务**（record/reset_record 里的 task_id）。工作区重建时
+    # 只有「同一个任务回来接着跑」才该把当时的未提交改动贴回去；换了新任务还回放，等于把
+    # 上一个任务被终止时丢下的脏改动悄悄塞进新任务的起点，而且这些旧 patch 会在每次重建
+    # 时被反复重放（reset record 不会自动失效），重建永远拿不到干净基线。归档本身保留，
+    # 供人工取证。
+    _prior_task = ""
+    try:
+        _rec = load_reset_record(repo_key, issue_num, agent_type) or {}
+        _archived_task = str(_rec.get("task_id") or "")
+        if task_id and _archived_task and _archived_task != str(task_id):
+            _prior_task = _archived_task
+    except Exception as e:  # noqa: BLE001 - 归属探测失败不阻断既有恢复口径
+        log.warning(f"worktree reset guard: reset record unreadable "
+                    f"(repo={repo_key} issue={issue_num} agent={agent_type}): {e}")
+    if _prior_task:
+        log.warning(f"worktree reset guard: skip replay of prior-task archive "
+                    f"(repo={repo_key} issue={issue_num} agent={agent_type} "
+                    f"archived_task={_prior_task} task_id={task_id}) "
+                    f"reason=prior_task_archive")
+        return {"replay_ok": True, "skipped": "prior_task_archive",
+                "archived_task_id": _prior_task, "task_id": str(task_id),
+                "replayed_files": [], "conflict_files": [],
+                "archive_dir": str(_rec.get("archive_dir") or ""),
+                "skipped_at": datetime.now(timezone.utc).isoformat()}
     dirty = reconcile_archived_dirty_patch(
         wt_dir, repo_key, issue_num, agent_type, token=token)
     untracked = reconcile_archived_untracked(
@@ -3433,6 +3458,16 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
                      f"reason={record.get('archive_stale_reason', '')}")
             mark_reset_record_consumed(rk, num, ag,
                                        task_id=(task or {}).get("id") or "")
+            return prompt, False
+        # 同 reconcile_archived_worktree_changes：归档属于归档时的任务，换了新任务既不会
+        # 回放这些改动，也就不该告诉新任务「你的工作区被重置了、改动已还原」——那会让
+        # agent 以为自己继承了一份并不存在的前情。
+        _cur_task = str((task or {}).get("id") or "")
+        _archived_task = str(record.get("task_id") or "")
+        if _cur_task and _archived_task and _archived_task != _cur_task:
+            log.info(f"worktree reset guard: skip reset notice for prior-task archive "
+                     f"(repo={rk} issue={num} agent={ag} "
+                     f"archived_task={_archived_task} task_id={_cur_task})")
             return prompt, False
         env["GRAPE_WORKTREE_RESET"] = "true"
         env["GRAPE_WORKTREE_RESET_INFO"] = json.dumps(record, ensure_ascii=False)

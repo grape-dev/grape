@@ -10280,7 +10280,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     from src.domains.runtime.engine.worktree_guard import (
                         reconcile_archived_worktree_changes as _reconcile_changes)
                     _rr = _reconcile_changes(
-                        issue_dir, repo_key, issue_num, agent_type, token=token)
+                        issue_dir, repo_key, issue_num, agent_type, token=token,
+                        task_id=task_id)
                     if _rr.get("replay_ok"):
                         log.warning(
                             f"repogit: archived worktree changes replayed "
@@ -11375,6 +11376,19 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
         if not force and task_id and defer_workspace_reset_if_in_flight(
                 repo_key, agent_type, issue_num, task_id=task_id,
                 pr_number=pr_number, reason=reason or "cleanup"):
+            return False
+        # Issue #6875：无 task_id 的清理出口（巡检/终态批量回收）拿不到单任务租约，
+        # 由调用方传入「当前活跃任务 cwd 集合」显式兜底。此前该形参一路透传到这里却
+        # 从未被读取——传了 active_workdirs 也照样删目录，正在跑的活任务 cwd 被抹掉。
+        # 带 task_id 时不用它：那种调用方的活跃集合本就含自身，判定交给
+        # defer_workspace_reset_if_in_flight 的自排除口径，否则当前任务会把自己锁死
+        # 在「别人在写」。
+        if not force and not task_id and active_workdirs is not _ACTIVE_UNSET \
+                and _dir_under(issue_dir,
+                               {os.path.realpath(d) for d in (active_workdirs or set())}):
+            log.info(f"workspace.cleanup deferred (active task cwd) "
+                     f"issue={issue_num} agent={agent_type} path={issue_dir} "
+                     f"reason={reason or 'unspecified'}")
             return False
         _git_marker = os.path.join(issue_dir, ".git")
         _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)

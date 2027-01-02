@@ -7,6 +7,14 @@ import pytest
 from src.domains.runtime.engine import repogit
 from src.domains.runtime.engine import worktree_guard as wg
 
+# repogit 在 repo base 的共享 hooks 目录里装 pre-push 分支守卫（branch_guard）。
+# 守卫用「推送时的 cwd / 模块根」解析 branch_guard_state 存储，本套用例的 worktree
+# 在 pytest 临时目录里、也不是 grape 安装根，守卫必然 dependency-unavailable 并按
+# fail-closed 阻断 push——本文件里 push 只是取样「已推送」现场的前置动作，与被测的
+# 归档/风险判定无关。用守卫自带的显式放行开关（记为 fail-open 审计）跳过校验，
+# 守卫自身的 fail-closed 语义由 branch_guard 的单测覆盖。
+os.environ.setdefault("BRANCH_GUARD_ALLOW_UNVERIFIED", "1")
+
 
 def _git(args, cwd):
     return subprocess.run(["git", "-C", cwd] + args, capture_output=True, text=True)
@@ -162,16 +170,21 @@ def test_untracked_archived_then_cleanup_allowed(repo):
     assert rec and rec["worktree_reset"] is True
     assert rec["reset_reason"] == "sweep_done_issue"
     assert rec["archived_at"]
-    assert rec["bundle"]["status"] == "skipped"
-    assert rec["bundle_path"] == "" and rec["bundle_size"] == 0
+    # Issue #5162 起 bundle 有两个档位（unpushed → recent），「没有未推送提交」不再
+    # 意味着不落 bundle：只剩未跟踪/脏文件时走 recent 档（近 N 提交窗口），保证恢复端
+    # 口径统一。此处按新契约断言，同时保留「未跟踪文件必须进快照」这一原意。
+    assert rec["bundle"]["status"] == "created"
+    assert rec["bundle_mode"] == "recent"
+    assert rec["bundle_path"] and os.path.isfile(rec["bundle_path"])
+    assert rec["bundle_size"] > 0
     assert rec["untracked"] == ["packages/newpkg/a.py"]
     assert rec["untracked_snapshot"] == ["packages/newpkg/a.py"]
     archive_dir = rec["archive_dir"]
     snap = os.path.join(archive_dir, "untracked", "packages", "newpkg", "a.py")
     assert os.path.isfile(snap) and open(snap, encoding="utf-8").read() == "impl\n"
     assert os.path.isfile(os.path.join(archive_dir, wg.MANIFEST_NAME))
-    assert not os.path.exists(os.path.join(archive_dir, wg.BUNDLE_NAME)), \
-        "skipped 归档不得残留 bundle 文件"
+    assert os.path.isfile(os.path.join(archive_dir, wg.BUNDLE_NAME)), \
+        "created 归档的 bundle 必须落在归档目录内"
 
 
 def test_unpushed_commit_recovers_from_bundle(repo):
@@ -547,7 +560,10 @@ def test_archive_dir_and_artifacts_private(repo):
     rec = wg.load_reset_record(repo, "35", "coding")
     archive_dir = rec["archive_dir"]
     assert oct(os.stat(archive_dir).st_mode & 0o777) == oct(0o700)
-    assert not os.path.exists(os.path.join(archive_dir, wg.BUNDLE_NAME))
+    # Issue #5162 起只有未跟踪文件也会落 recent 档 bundle（不再 skip），归档里必然
+    # 有敏感内容的第二份副本，隐私约束要一并覆盖到 bundle 文件本身。
+    assert os.path.isfile(os.path.join(archive_dir, wg.BUNDLE_NAME))
+    assert oct(os.stat(rec["bundle_path"]).st_mode & 0o777) == oct(0o600)
     snap = os.path.join(archive_dir, "untracked", "secret.env")
     assert oct(os.stat(snap).st_mode & 0o777) == oct(0o600)
     rec_file = wg.reset_record_path(repo, "35", "coding")

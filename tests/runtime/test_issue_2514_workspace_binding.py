@@ -8,6 +8,11 @@ import pytest
 from src.domains.runtime.engine import repogit
 from src.domains.runtime.engine.repogit import WorkspaceBaselineError
 
+# 同 tests/test_worktree_reset_archive.py：repo base 的 pre-push 分支守卫在 pytest
+# 临时目录里拿不到 branch_guard_state，按 fail-closed 阻断 push；本文件只把 push 当
+# 「已推送」现场取样用，走守卫自带的显式放行开关（fail-open 会留审计告警）。
+os.environ.setdefault("BRANCH_GUARD_ALLOW_UNVERIFIED", "1")
+
 REPO = "gitcode:owner/repo"
 
 

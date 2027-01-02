@@ -247,15 +247,26 @@ def test_overflow_is_computed_after_excluding_rebuildable_dirs(tmp_path):
 
 
 def test_incomplete_archive_is_discarded_and_old_snapshots_pruned(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
     parent = tmp_path / "issues" / "7"
     parent.mkdir(parents=True)
-    for name in ("20261120T000000Z-aaaaaaa1", "20261121T000000Z-bbbbbbb2",
-                 "20261122T000000Z-ccccccc3"):
-        (parent / name).mkdir()
+    # 快照目录名里的时间戳会被 prune_archive_retention 的「年龄淘汰」按真实时间解析：
+    # 写死 2026-11-xx 这类绝对日期会随当前日期漂移，迟早整批被判超龄删掉（本条就因此
+    # 恒红）。改用相对今天的日期，让用例只依赖它真正要验证的「每 issue 份数保留」。
+    now = datetime.now(timezone.utc)
+    stamps = [(now - timedelta(days=d)).strftime("%Y%m%dT%H%M%SZ")
+              for d in (4, 3, 2)]
+    for stamp, suffix in zip(stamps, ("aaaaaaa1", "bbbbbbb2", "ccccccc3")):
+        (parent / f"{stamp}-{suffix}").mkdir()
     monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_KEEP", "2")
+    # 年龄淘汰与份数淘汰是两条独立规则，本用例的断言（保留 2 份）只对份数规则有意义；
+    # 关掉年龄档（<=0 关闭）以免快照日期与用例语义纠缠。
+    monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_KEEP_DAYS", "0")
+    new_stamp = (now - timedelta(days=1)).strftime("%Y%m%dT%H%M%SZ")
 
     def _fake_impl(*a, **kw):
-        new_dir = parent / "20261124T000000Z-ddddddd4"
+        new_dir = parent / f"{new_stamp}-ddddddd4"
         new_dir.mkdir()
         (new_dir / "worktree.bundle").write_text("x", encoding="utf-8")
         return {"ok": False, "error": "untracked snapshot incomplete",
@@ -266,7 +277,7 @@ def test_incomplete_archive_is_discarded_and_old_snapshots_pruned(tmp_path, monk
 
     assert res["ok"] is False
     assert res["archive_dir"] == ""
-    assert not (parent / "20261124T000000Z-ddddddd4").exists()
+    assert not (parent / f"{new_stamp}-ddddddd4").exists()
     assert res["pruned"] >= 1
     assert len([d for d in parent.iterdir() if d.is_dir()]) == 2
 
