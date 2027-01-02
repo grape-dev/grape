@@ -32,8 +32,8 @@ def _insert_runtime(cid: int, name: str = ""):
     with db_lock:
         c = db.cursor()
         c.execute(
-            "INSERT INTO agent_runtimes (credential_id, name, status, healthy, scope, last_seen_at, probe_fail_count, probe_last) "
-            "VALUES (?, ?, 'online', 1, 'global', ?, 0, '')",
+            "INSERT INTO agent_runtimes (credential_id, name, installed, status, healthy, scope, last_seen_at, probe_fail_count, probe_last) "
+            "VALUES (?, ?, 1, 'online', 1, 'global', ?, 0, '')",
             (cid, name, _now_iso()))
         rid = c.lastrowid
         db.commit()
@@ -166,26 +166,30 @@ class TestServerProbeIdempotent:
 class TestWorkerProbeLoopFirstRoundDelay:
 
     def test_first_round_sleeps_before_probing(self, monkeypatch):
+        import types
+
         import src.domains.runtime.engine.agent as ag
 
         sleep_calls = []
         probe_calls = []
 
+        class _StopLoop(BaseException):
+            pass
+
         def _fake_sleep(secs):
             sleep_calls.append(secs)
-            raise KeyboardInterrupt("stop-after-first-sleep")
+            raise _StopLoop
 
-        def _fake_probe_once_in_loop():
-            probe_calls.append(True)
+        def _fake_probe_engine_worker(name, cli):
+            probe_calls.append(name)
+            return {"status": "ok", "latency": 0.1, "error": ""}
 
-        monkeypatch.setattr(ag._time_mod, "sleep", _fake_sleep)
+        monkeypatch.setattr(ag, "_time_mod", types.SimpleNamespace(sleep=_fake_sleep))
         monkeypatch.setattr(ag, "_discover_local_runtimes", lambda: [{"name": "fake", "installed": True, "cli_path": ""}])
-        monkeypatch.setattr(ag, "_probe_engine_worker", lambda name, cli: {"status": "ok", "latency": 0.1, "error": ""})
+        monkeypatch.setattr(ag, "_probe_engine_worker", _fake_probe_engine_worker)
 
-        try:
+        with pytest.raises(_StopLoop):
             ag._worker_probe_loop()
-        except KeyboardInterrupt:
-            pass
 
         assert sleep_calls, "首轮应先调用 sleep"
         assert sleep_calls[0] == ag._PROBE_INTERVAL, \
