@@ -258,6 +258,17 @@ def test_compose_nginx_mounts_cover_every_include():
     assert includes, "compose 模板未见 include"
     mounts = _compose_nginx_mounts()
     for name in includes:
+        if not os.path.isfile(os.path.join(_REPO_ROOT, "deploy", name)):
+            template_target = f"{_ENVSUBST_TEMPLATE_DIR}/{name}{_TEMPLATE_SUFFIX}"
+            tpl = _resolve_mount(mounts, template_target)
+            assert tpl, (
+                f"{COMPOSE}: include conf.d/{name} 在 deploy/ 下没有原件，"
+                f"也未挂载模板 {template_target}（容器内 include 会 open() failed）"
+            )
+            assert os.path.isfile(os.path.join(_REPO_ROOT, "deploy", tpl)), (
+                f"{COMPOSE}: 模板挂载源 {tpl} 不存在"
+            )
+            continue
         expected = _read(f"deploy/{name}")
         target = f"{_NGINX_CONF_DIR}/{name}"
         src = _resolve_mount(mounts, target)
