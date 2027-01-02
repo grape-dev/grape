@@ -1,7 +1,8 @@
 <template>
   <div class="lobby">
     <header class="lobby-head">
-      <a class="lobby-brand" href="https://www.grapedev.cn/">
+      <a class="lobby-brand" :href="brandHome || '/'" :target="brandHome ? '_blank' : null"
+         :rel="brandHome ? 'noopener noreferrer' : null" @click="onBrandClick">
         <img class="lobby-logo" :src="logoSrc" alt="Grape" />
         <span class="lobby-brand-name">Grape</span>
         <span class="lobby-brand-sub">{{ t('repos.brand_sub') }}</span>
@@ -524,6 +525,15 @@ const G = globalThis
 
 // static asset must be runtime-bound — vite tries to resolve literal /static/... src as a module
 const logoSrc = '/static/img/grape-logo.jpg?v=1'
+// 品牌外链缺省为空 = 留在站内。私有化部署连不上互联网，写死官网会让
+// 大厅 logo 一点就掉进空白页；服务端首帧注入 window.__BRAND_HOME__ 才外跳。
+const brandHome = String(G.__BRAND_HOME__ || '').trim()
+function onBrandClick(e) {
+  if (brandHome) return
+  e.preventDefault()
+  const host = G.app
+  if (host && typeof host.goToRepos === 'function') host.goToRepos()
+}
 const props = defineProps({
   initialRepos: { type: Array, default: null },
   initialTabName: { type: String, default: '' },
