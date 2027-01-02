@@ -17,7 +17,8 @@
     python3 scripts/check_table_ownership_residency.py              # 三个域都查（缺 DSN 的域跳过）
     python3 scripts/check_table_ownership_residency.py --json       # 机器可读
     python3 scripts/check_table_ownership_residency.py --domain mgmt
-退出码：0 无未归类缺失 / 1 存在未归类缺失 / 2 无法校验（连不上库）
+退出码：0 比对通过 / 1 存在未归类缺失 / 2 无法校验（连不上库）/
+        3 未执行（一个域的 DSN 都没有，没比对过任何表）
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ from urllib.parse import unquote, urlparse
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = REPO / "configs" / "table_ownership.json"
+EXIT_NOT_RUN = 3
 
 try:
     if str(REPO) not in sys.path:
@@ -108,6 +110,12 @@ def check(manifest: dict, domains, dsn_lookup, fetch_present) -> dict:
 def exit_code(report: dict) -> int:
     if report["errors"]:
         return 2
+    if not report["applicable"]:
+        # 一个域都没连上（DSN 全缺）：什么都没比对过。原来这里直接落到 `return 0`，
+        # 于是「没检查」和「检查通过」对外是同一个结果——调用方（CI 的 `|| exit 1`、
+        # 本地 `make`）永远看不出这道门禁今天根本没跑。
+        # 3 = 未执行，与 0（比对通过）、1（有未归类缺失）、2（连库出错）区分开。
+        return EXIT_NOT_RUN
     return 1 if report["unclassified_missing"] else 0
 
 
@@ -162,6 +170,7 @@ def render(report: dict) -> str:
             lines.append(f"  未归类缺失 {name} —— 补迁移，或登记豁免")
     if not report["applicable"]:
         lines.append("未检测到任何域 DSN（单库/测试环境），本检查不适用。")
+        lines.append("注意：本次没有比对任何一张表，退出码 3（未执行），不是通过。")
     return "\n".join(lines)
 
 
