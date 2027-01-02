@@ -479,9 +479,10 @@ class TestRebindSessionUidTrack:
             assert conn.execute(
                 "SELECT engine_uid FROM devops_agent_session WHERE id='s0'").fetchone()[0] is None
             assert conn.execute(
-                "SELECT runtime_id, engine_uid FROM chat_agent_session WHERE id='c1'").fetchone() == (0, None)
+                "SELECT runtime_id, engine_uid FROM chat_agent_session WHERE id='c1'").fetchone() == (0, UID_OPENCODE)
             assert report["sessions_reset"] == 1
             assert report["sessions_uid_nulled"] >= 2
-            assert report["chat_sessions_uid_nulled"] >= 1
+            assert report["chat_sessions_reset"] == 1
+            assert report["chat_sessions_uid_nulled"] == 0
         finally:
             conn.close()

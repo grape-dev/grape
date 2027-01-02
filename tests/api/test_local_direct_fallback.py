@@ -1,20 +1,12 @@
-import os, sys, json
-from unittest.mock import patch, MagicMock
+import os
+
+import pytest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
 from src.kernel.session_manager import db, db_lock
-
-
-
-def _mock_runtimes(rows):
-    mock_cursor = MagicMock()
-    mock_cursor.execute = MagicMock()
-    mock_cursor.fetchall.return_value = rows
-    mock_db = MagicMock()
-    mock_db.cursor.return_value = mock_cursor
-    return mock_db
+from src.domains.runtime.engine import engine_select, local_claimer
 
 
 _LOCAL_IDS = []
@@ -32,10 +24,11 @@ def _seed_runtimes(rows):
             eid, cred, status, healthy = r[0], r[1], r[2], r[3]
             name = r[4] if len(r) > 4 else "lf-%d" % eid
             scope = r[5] if len(r) > 5 else "global"
+            host = r[6] if len(r) > 6 else ""
             c.execute(
-                "INSERT INTO agent_runtimes (id, name, status, credential_id, healthy, busy_slots, max_concurrent, agent_tags, scope) "
-                "VALUES (?,?,?,?,?,0,4,'[\"all\"]',?)",
-                (eid, name, status, cred, healthy, scope))
+                "INSERT INTO agent_runtimes (id, name, status, credential_id, healthy, busy_slots, max_concurrent, agent_tags, scope, host_name) "
+                "VALUES (?,?,?,?,?,0,4,'[\"all\"]',?,?)",
+                (eid, name, status, cred, healthy, scope, host))
         db.commit()
 
 
@@ -50,123 +43,83 @@ def _cleanup_runtimes():
         _LOCAL_IDS = []
 
 
+@pytest.fixture()
+def recognition(monkeypatch):
+    monkeypatch.setattr(engine_select, "disable_recognize_local_engine", lambda cfg=None: False)
 
-def test_pool_only_local_direct_all_local():
-    from src.domains.runtime.pipeline import event_pipeline as ep
+
+def _ids_of(ids, wanted):
+    return [i for i in ids if i in wanted]
+
+
+def test_local_direct_lists_all_global_local_engines(recognition):
     try:
         _seed_runtimes([(2001, 0, "online", 1, "opencode", "global"),
                         (2002, 0, "online", 1, "codearts", "global")])
-        rid = ep._pool_only_local_direct()
-        assert rid in (2001, 2002)
+        assert _ids_of(local_claimer._local_direct_engine_ids(), {2001, 2002}) == [2001, 2002]
     finally:
         _cleanup_runtimes()
 
 
-def test_pool_only_local_direct_with_remote_returns_local():
-    from src.domains.runtime.pipeline import event_pipeline as ep
+def test_local_direct_excludes_credential_owned(recognition):
     try:
         _seed_runtimes([(2003, 0, "online", 1, "opencode", "global"),
                         (2004, 99, "online", 1, "opencode", "repo")])
-        rid = ep._pool_only_local_direct()
-        assert rid == 2003
+        ids = local_claimer._local_direct_engine_ids()
+        assert _ids_of(ids, {2003, 2004}) == [2003]
     finally:
         _cleanup_runtimes()
 
 
-def test_pool_only_local_direct_no_online_none():
-    from src.domains.runtime.pipeline import event_pipeline as ep
+def test_local_direct_empty_when_no_online(recognition):
     try:
         _seed_runtimes([(2005, 0, "offline", 0, "opencode", "global"),
                         (2006, 0, "offline", 0, "codearts", "global")])
-        assert ep._pool_only_local_direct() is None
+        assert _ids_of(local_claimer._local_direct_engine_ids(), {2005, 2006}) == []
     finally:
         _cleanup_runtimes()
 
 
-
-def test_pool_only_local_direct_only_remote_repo_worker_none():
-    from src.domains.runtime.pipeline import event_pipeline as ep
+def test_local_direct_empty_for_repo_scope(recognition):
     try:
-        _seed_runtimes([(2011, 99, "online", 1, "opencode", "repo")])
-        assert ep._pool_only_local_direct() is None
+        _seed_runtimes([(2011, 99, "online", 1, "opencode", "repo"),
+                        (2012, 0, "online", 1, "hermes", "repo")])
+        assert _ids_of(local_claimer._local_direct_engine_ids(), {2011, 2012}) == []
     finally:
         _cleanup_runtimes()
 
 
-def test_pool_only_local_direct_remote_bot_local_repo_none():
-    from src.domains.runtime.pipeline import event_pipeline as ep
+def test_local_direct_empty_for_non_global_scope(recognition):
     try:
-        _seed_runtimes([(2012, 0, "online", 1, "opencode", "repo")])
-        assert ep._pool_only_local_direct() is None
+        _seed_runtimes([(2013, 0, "online", 1, "opencode", "local")])
+        assert _ids_of(local_claimer._local_direct_engine_ids(), {2013}) == []
     finally:
         _cleanup_runtimes()
 
 
-
-def test_pool_only_local_direct_global_beats_local():
-    from src.domains.runtime.pipeline import event_pipeline as ep
-    try:
-        _seed_runtimes([(2013, 0, "online", 1, "opencode", "local"),
-                        (2014, 0, "online", 1, "codearts", "global")])
-        assert ep._pool_only_local_direct() == 2014
-    finally:
-        _cleanup_runtimes()
-
-
-
-def test_pool_only_local_direct_priority_opencode_first():
-    from src.domains.runtime.pipeline import event_pipeline as ep
+def test_local_direct_orders_opencode_before_codearts(recognition):
     try:
         _seed_runtimes([(2015, 0, "online", 1, "codearts", "global"),
-                        (2016, 0, "online", 1, "opencode", "global")])
-        assert ep._pool_only_local_direct() == 2016
+                        (2016, 0, "online", 1, "opencode", "global"),
+                        (2017, 0, "online", 1, "hermes", "global")])
+        assert _ids_of(local_claimer._local_direct_engine_ids(), {2015, 2016, 2017}) == [2016, 2015, 2017]
     finally:
         _cleanup_runtimes()
 
 
-
-def test_pool_only_local_direct_mixed_remotes_still_local():
-    from src.domains.runtime.pipeline import event_pipeline as ep
+def test_local_direct_orders_by_id_within_same_engine(recognition):
     try:
-        _seed_runtimes([(2017, 99, "online", 1, "hermes", "repo"),
-                        (2018, 99, "online", 1, "opencode", "repo"),
-                        (2019, 0, "online", 1, "opencode", "global")])
-        assert ep._pool_only_local_direct() == 2019
+        _seed_runtimes([(2019, 0, "online", 1, "opencode", "global", "host-a"),
+                        (2020, 0, "online", 1, "opencode", "global", "host-b")])
+        assert _ids_of(local_claimer._local_direct_engine_ids(), {2019, 2020}) == [2019, 2020]
     finally:
         _cleanup_runtimes()
 
 
-
-def test_enqueue_broadcast_self_run_when_only_local():
-    from src.domains.runtime.pipeline import event_pipeline as ep
-    from src.api import event_archive as ea
-    from src.domains.runtime.engine import service as svc
-    from src.kernel.prompt_builder import build_devops_agent_prompt as _bdap
-
-    fake_tid = "t_selftest"
-    kwargs = {
-        "repo_key": "gitcode:org/selftest", "seq": 9901, "agent_type": "vod",
-        "backend": "opencode", "skill_name": "vod-cli",
-        "evt": {"issue_id": "#9", "type": "issue_opened", "repository": "org/selftest",
-                "payload": {}, "account": "u", "scene_id": ""},
-        "skill_id": 0, "skill_path": "/s", "runtime_id": 0, "issue_id": "#9",
-        "pool_engine_ids": "", "user_id": 0,
-    }
-    with patch.object(ep, "is_plugin_mode", return_value=True), \
-         patch.object(ea, "init_event_json", return_value=None), \
-         patch.object(_bdap, "__module__", "x"), \
-         patch.object(ep, "prompt_ok" , create=True):
-        with patch("src.kernel.prompt_builder.build_devops_agent_prompt", return_value="P"), \
-             patch.object(svc, "enqueue_task", return_value=fake_tid), \
-             patch.object(ep, "_pool_only_local_direct", return_value=24), \
-             patch.object(ep, "start_direct_agent", return_value=None) as m_sda, \
-             patch.object(ep, "get_agent_workdir", return_value="/ws"), \
-             patch("src.api.session_store.get_or_create_agent_session", return_value={"id": "es1"}), \
-             patch("src.api.session_store.get_or_create_issue_session", return_value={"id": "is1", "runtime_session_id": ""}), \
-             patch("src.domains.runtime.event_store.update_event_config", return_value=None):
-            ep._enqueue_pipeline_task(**kwargs)
-    assert m_sda.called
-    call_arg = m_sda.call_args[0][1]
-    assert call_arg[1] == 9901
-    assert call_arg[6] == 24
-    assert call_arg[7] == fake_tid
+def test_local_direct_empty_when_recognition_disabled(monkeypatch):
+    monkeypatch.setattr(engine_select, "disable_recognize_local_engine", lambda cfg=None: True)
+    try:
+        _seed_runtimes([(2021, 0, "online", 1, "opencode", "global")])
+        assert local_claimer._local_direct_engine_ids() == []
+    finally:
+        _cleanup_runtimes()

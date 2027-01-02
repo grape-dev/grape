@@ -30,7 +30,11 @@ def scope_db(monkeypatch):
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", c)
     monkeypatch.setattr(sm, "db_lock", threading.RLock())
+    import src.domains.runtime.engine.repo_dispatch_policy as rdp
+    rdp.clear_privacy_cache()
+    monkeypatch.setattr(rdp, "_probe_repo_privacy", lambda rk: False)
     yield c
+    rdp.clear_privacy_cache()
     c.close()
 
 

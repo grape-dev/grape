@@ -26,7 +26,7 @@ def _stub(client, raw_results, v1_results):
     raw_iter = iter(raw_results)
     v1_iter = iter(v1_results)
 
-    async def fake_raw(method, path, body=None, retries=1):
+    async def fake_raw(method, path, body=None, retries=1, request_timeout=None):
         item = next(raw_iter, None)
         if item is None:
             return 0, None, ""
@@ -99,7 +99,7 @@ class TestHeartbeatV2:
     def test_heartbeat_v2_first(self, client):
         seen = {}
 
-        async def fake_raw(method, path, body=None, retries=1):
+        async def fake_raw(method, path, body=None, retries=1, request_timeout=None):
             seen["path"] = path
             seen["body"] = body
             return 200, {"status": "ok", "cancelled_tasks": []}, ""
@@ -111,7 +111,7 @@ class TestHeartbeatV2:
         assert seen["body"]["runtime_ids"] == [1]
 
     def test_heartbeat_blank_404_fallback_v1(self, client):
-        async def fake_raw(method, path, body=None, retries=1):
+        async def fake_raw(method, path, body=None, retries=1, request_timeout=None):
             return 404, {"detail": "Not Found"}, '{"detail":"Not Found"}'
 
         async def fake_req(method, path, body=None, retries=2, **kwargs):
@@ -126,7 +126,7 @@ class TestHeartbeatV2:
         assert client._v2_enabled is False
 
     def test_heartbeat_no_uid_v1(self, client):
-        async def fake_raw(method, path, body=None, retries=1):
+        async def fake_raw(method, path, body=None, retries=1, request_timeout=None):
             raise AssertionError("v2 should not be called without uid")
 
         async def fake_req(method, path, body=None, retries=2, **kwargs):
@@ -165,7 +165,7 @@ class TestReportV2:
             assert path.endswith("/progress") and "-v2" not in path
             return {"status": "ok"}
 
-        async def fake_raw(method, path, body=None, retries=1):
+        async def fake_raw(method, path, body=None, retries=1, request_timeout=None):
             return 404, {"detail": "Not Found"}, '{"detail":"Not Found"}'
 
         client._request_raw = fake_raw
@@ -175,7 +175,7 @@ class TestReportV2:
 
 class TestCapabilitiesProbe:
     def test_capabilities_v2_detected(self, client):
-        async def fake_raw(method, path, body=None, retries=1):
+        async def fake_raw(method, path, body=None, retries=1, request_timeout=None):
             return 200, {"runtime_id": 1, "engine_uid": UID_A,
                          "capabilities": {"bound_claim": True, "task_lookup": True,
                                           "uid_claim": True}}, ""
@@ -184,7 +184,7 @@ class TestCapabilitiesProbe:
         assert caps["capabilities"]["uid_claim"] is True
 
     def test_capabilities_old_server_404(self, client):
-        async def fake_raw(method, path, body=None, retries=1):
+        async def fake_raw(method, path, body=None, retries=1, request_timeout=None):
             return 404, {"detail": "Not Found"}, '{"detail":"Not Found"}'
         client._request_raw = fake_raw
         assert _run(client.claim_v2_capabilities(UID_A)) is None

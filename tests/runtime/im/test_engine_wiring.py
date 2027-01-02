@@ -120,6 +120,41 @@ class Recorder:
         self.calls = []
 
 
+def _seed_channel_mapping(user_id, feishu_open_id="", dingtalk_user_id=""):
+    from src.kernel import session_manager as SM
+    with SM.db_lock:
+        SM.db.execute(
+            "CREATE TABLE IF NOT EXISTS unified_user_mapping "
+            "(user_id INTEGER PRIMARY KEY, feishu_open_id TEXT DEFAULT '', "
+            "dingtalk_user_id TEXT DEFAULT '')")
+        cur = SM.db.execute(
+            "UPDATE unified_user_mapping SET feishu_open_id=?, dingtalk_user_id=? "
+            "WHERE user_id=?", (feishu_open_id, dingtalk_user_id, user_id))
+        if not cur.rowcount:
+            SM.db.execute(
+                "INSERT INTO unified_user_mapping (user_id, feishu_open_id, dingtalk_user_id) "
+                "VALUES (?,?,?)", (user_id, feishu_open_id, dingtalk_user_id))
+        SM.db.commit()
+
+
+def _seed_sender_identity(installation_id, platform_user_id, user_id):
+    from src.kernel import session_manager as SM
+    with SM.db_lock:
+        SM.db.execute(
+            "CREATE TABLE IF NOT EXISTS grape_t_channel_sender_identity "
+            "(installation_id TEXT, platform_user_id TEXT, "
+            "platform_stable_user_id TEXT, user_id TEXT)")
+        SM.db.execute(
+            "DELETE FROM grape_t_channel_sender_identity "
+            "WHERE installation_id=? AND platform_user_id=?",
+            (installation_id, platform_user_id))
+        SM.db.execute(
+            "INSERT INTO grape_t_channel_sender_identity "
+            "(installation_id, platform_user_id, platform_stable_user_id, user_id) "
+            "VALUES (?,?,?,?)", (installation_id, platform_user_id, "", str(user_id)))
+        SM.db.commit()
+
+
 class NoopLease:
 
     def try_acquire(self, key, steal_after=60, instance_timeout=45.0):
@@ -229,10 +264,7 @@ def test_startup_migration_idempotent(db_path):
 
 
 async def test_router_injection_points_bound_chat_media(db_path):
-    conn = sqlite3.connect(db_path)
-    conn.execute("INSERT INTO unified_user_mapping (user_id, feishu_open_id) VALUES (101, 'ou_9')")
-    conn.commit()
-    conn.close()
+    _seed_channel_mapping(101, feishu_open_id="ou_9")
 
     rec = Recorder()
     engine, api = await _drive(db_path, rec, msg=_msg("om_1", "hello"))
@@ -241,17 +273,17 @@ async def test_router_injection_points_bound_chat_media(db_path):
         assert any(c[0] == "chat" and c[2] == "hello" for c in rec.calls)
         assert api.reactions and api.reactions[0][2] == "OK"
         store = SqliteBindingStore(db_path)
-        inst_row = sqlite3.connect(db_path).execute(
-            "SELECT id FROM grape_t_channel_installation WHERE legacy_app_id='app_chat_1'"
-        ).fetchone()
-        binding = store.get(inst_row[0], "oc-1")
+        inst = engine_wiring._lookup_installation_by_app_sync(db_path, "app_chat_1") or {}
+        binding = store.get(str(inst.get("installation_id") or "app_chat_1"), "oc-1")
         assert binding is not None and binding.agent_type in ("chat", "vod")
-        c2 = sqlite3.connect(db_path)
-        msg_row = c2.execute(
-            "SELECT text FROM grape_t_channel_inbound_message WHERE message_id='om_1'").fetchone()
-        dedup_row = c2.execute(
-            "SELECT state FROM grape_t_channel_inbound_dedup WHERE message_id='om_1'").fetchone()
-        c2.close()
+        from src.kernel import session_manager as SM
+        with SM.db_lock:
+            msg_row = SM.db.execute(
+                "SELECT text FROM grape_t_channel_inbound_message "
+                "WHERE message_id='om_1'").fetchone()
+            dedup_row = SM.db.execute(
+                "SELECT state FROM grape_t_channel_inbound_dedup "
+                "WHERE message_id='om_1'").fetchone()
         assert msg_row and msg_row[0] == "hello"
         assert dedup_row and dedup_row[0] == "marked"
     finally:
@@ -270,10 +302,7 @@ async def test_router_unbound_sender_gets_binding_card(db_path):
 
 
 async def test_router_command_and_dedup(db_path):
-    conn = sqlite3.connect(db_path)
-    conn.execute("INSERT INTO unified_user_mapping (user_id, feishu_open_id) VALUES (101, 'ou_9')")
-    conn.commit()
-    conn.close()
+    _seed_channel_mapping(101, feishu_open_id="ou_9")
 
     rec = Recorder()
     api = FakeApi()
@@ -293,10 +322,7 @@ async def test_router_command_and_dedup(db_path):
 
 
 async def test_router_pending_selection(db_path):
-    conn = sqlite3.connect(db_path)
-    conn.execute("INSERT INTO unified_user_mapping (user_id, feishu_open_id) VALUES (101, 'ou_9')")
-    conn.commit()
-    conn.close()
+    _seed_channel_mapping(101, feishu_open_id="ou_9")
 
     rec = Recorder()
     rec.pending = {"oc-1": {"action": "repo", "items": []}}
@@ -336,10 +362,8 @@ async def test_router_agent_vod_track(db_path):
         c = sqlite3.connect(db_path)
         app_cfg = c.execute(
             "SELECT id FROM grape_t_channel_installation WHERE legacy_app_id='app_vod_1'").fetchone()
-        c.execute("INSERT INTO grape_t_channel_sender_identity (installation_id, platform_user_id, user_id) "
-                  "VALUES (?, 'ou_9', '7')", (app_cfg[0],))
-        c.commit()
         c.close()
+        _seed_sender_identity(str(app_cfg[0]), "ou_9", 7)
         assert await handler(CancelContext(), _msg("om_5", "check ci")) is None
         await asyncio.sleep(0.7)
         assert any(c[0] == "vod" and c[1] == "vod_bot" for c in rec.calls)
@@ -449,31 +473,33 @@ def test_app_dedup_releases_when_channel_is_gone(db_path):
 def test_ui_write_through_sync_and_revoke(db_path, monkeypatch):
     monkeypatch.setenv("DEVOPS_DB_PATH", db_path)
     run_startup_migration(db_path)
+    from src.kernel import session_manager as SM
+
+    def _ui_rows():
+        with SM.db_lock:
+            return SM.db.execute(
+                "SELECT status, config FROM grape_t_channel_installation "
+                "WHERE legacy_app_id='cli_ui_1' AND scope='repo'").fetchall()
+
     assert engine_wiring.sync_installation(
         "repo", repo_key="gitcode:acme/api", app_id="cli_ui_1", app_secret="sec1") is True
 
-    conn = sqlite3.connect(db_path)
-    rows = conn.execute("SELECT status, config FROM grape_t_channel_installation "
-                        "WHERE legacy_app_id='cli_ui_1' AND scope='repo'").fetchall()
+    rows = _ui_rows()
     assert len(rows) == 1 and rows[0][0] == "active"
     assert json.loads(rows[0][1])["app_secret"] == "sec1"
 
     assert engine_wiring.sync_installation(
         "repo", repo_key="gitcode:acme/api", app_id="cli_ui_1") is True
-    rows = conn.execute("SELECT status, config FROM grape_t_channel_installation "
-                        "WHERE legacy_app_id='cli_ui_1' AND scope='repo'").fetchall()
+    rows = _ui_rows()
     assert len(rows) == 1 and json.loads(rows[0][1])["app_secret"] == "sec1"
 
     assert engine_wiring.revoke_installation(
         "repo", repo_key="gitcode:acme/api", app_id="cli_ui_1") is True
-    assert conn.execute("SELECT status FROM grape_t_channel_installation WHERE legacy_app_id='cli_ui_1'"
-                        ).fetchone()[0] == "revoked"
+    assert _ui_rows()[0][0] == "revoked"
 
     assert engine_wiring.sync_installation(
         "repo", repo_key="gitcode:acme/api", app_id="cli_ui_1", app_secret="sec1") is True
-    assert conn.execute("SELECT status FROM grape_t_channel_installation WHERE legacy_app_id='cli_ui_1'"
-                        ).fetchone()[0] == "active"
-    conn.close()
+    assert _ui_rows()[0][0] == "active"
 
 def test_card_action_translation_keeps_open_message_id_and_context():
     from src.domains.runtime.im.adapters.feishu.inbound import parse_card_action, parsed_to_inbound
@@ -512,14 +538,8 @@ def test_plain_message_reply_id_is_message_id():
 
 
 def test_lookup_user_sync_dingtalk_column(tmp_path):
+    _seed_channel_mapping(101, feishu_open_id="ou_x", dingtalk_user_id="staff-1")
     path = str(tmp_path / "identity.db")
-    conn = sqlite3.connect(path)
-    conn.execute("CREATE TABLE unified_user_mapping "
-                 "(user_id INTEGER, feishu_open_id TEXT, dingtalk_user_id TEXT)")
-    conn.execute("INSERT INTO unified_user_mapping "
-                 "(user_id, feishu_open_id, dingtalk_user_id) VALUES (101, 'ou_x', 'staff-1')")
-    conn.commit()
-    conn.close()
 
     assert engine_wiring._lookup_user_sync(path, "inst-1", "staff-1", "dingtalk") == "101"
     assert engine_wiring._lookup_user_sync(path, "inst-1", "ou_x", "dingtalk") == ""

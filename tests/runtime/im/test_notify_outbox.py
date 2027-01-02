@@ -28,12 +28,15 @@ def _load_mig(name: str):
 
 @pytest.fixture()
 def outbox_db(tmp_path, monkeypatch):
+    from src.kernel import session_manager as SM
     path = str(tmp_path / "outbox.db")
     monkeypatch.setenv("DEVOPS_DB_PATH", path)
     from src.domains.runtime.im import engine_wiring
     engine_wiring._reset_backend_cache()
     engine_wiring.run_startup_migration(path)
-    return path
+    SM.reset_db_connection()
+    yield path
+    SM.reset_db_connection()
 
 
 @pytest.fixture()
@@ -608,6 +611,10 @@ def test_consumer_run_once_recovers_after_wal_replacement(outbox_db, clean_notif
     assert asyncio.run(consumer.run_once()) == 1
     assert OB.get_row(tid)["status"] == "sent"
 
+    checkpoint = sqlite3.connect(outbox_db)
+    checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    checkpoint.close()
+
     for suffix in ("-wal", "-shm"):
         p = outbox_db + suffix
         if os.path.exists(p):
@@ -700,16 +707,22 @@ def _user(uid=1234):
     return {"id": uid, "username": "tester", "auth_type": "jwt"}
 
 
+def _seed_installation(db_path, inst_id="inst-1", owner="1234"):
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO grape_t_channel_installation "
+            "(id, channel_type, scope, owner_user_id, status) "
+            "VALUES (?,?,?,?,?)", (inst_id, "feishu", "user", owner, "active"))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def test_outbound_list_and_retry(outbox_db, clean_notify):
     from src.domains.mgmt.routes import im as IM
     from src.domains.runtime.im import outbox as OB
-    import sqlite3 as _s3
-    conn = _s3.connect(outbox_db)
-    conn.execute(
-        "INSERT OR REPLACE INTO grape_t_channel_installation "
-        "(id, channel_type, scope, owner_user_id, status) VALUES ('inst-1','feishu','user','1234','active')")
-    conn.commit()
-    conn.close()
+    _seed_installation(outbox_db)
     tid = OB.out_track_id(8, "pending_review", "gitcode:o/r", 21, "feishu", "inst-1")
     OB.enqueue(out_track_id=tid, installation_id="inst-1", channel_type="feishu",
                channel_chat_id="oc_1",
@@ -732,6 +745,7 @@ def test_outbound_list_and_retry(outbox_db, clean_notify):
 def test_outbound_retry_rejects_not_found_and_bad_state(outbox_db):
     from src.domains.mgmt.routes import im as IM
     import fastapi
+    _seed_installation(outbox_db)
     with pytest.raises(fastapi.HTTPException) as ei:
         IM.im_outbound_retry("no-such-track", _user())
     assert ei.value.status_code == 404

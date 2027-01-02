@@ -1,5 +1,9 @@
 import asyncio
-import time
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 from src.domains.runtime.im.channel.channel import (
     CancelContext, Channel, ChannelConfig, SendResult,
@@ -8,6 +12,8 @@ from src.domains.runtime.im.channel.registry import ChannelRegistry
 from src.domains.runtime.im.channel.types import Scope, Type
 from src.domains.runtime.im.engine.metrics import EngineMetrics, FLAP_CAUSES
 from src.domains.runtime.im.engine.supervisor import Supervisor
+
+_ROOT = Path(__file__).resolve().parents[3]
 
 
 class _TakeoverChannel(Channel):
@@ -81,30 +87,32 @@ def test_channel_for_is_public_and_returns_channel():
     assert asyncio.run(channel.send(None)).ok is True
 
 
-def test_wecom_connect_wait_is_configurable(monkeypatch):
-    import importlib
-    from src.domains.runtime.im.adapters.wecom import outbound as ob
-
-    monkeypatch.setenv("GRAPE_WECOM_CONNECT_WAIT_SECS", "3.5")
-    reloaded = importlib.reload(ob)
-    try:
-        assert reloaded.CONNECT_WAIT_SECS == 3.5
-        assert reloaded.WecomTransport("bot").connect_wait == 3.5
-    finally:
-        monkeypatch.delenv("GRAPE_WECOM_CONNECT_WAIT_SECS", raising=False)
-        importlib.reload(ob)
-
-
-def test_wecom_connect_wait_falls_back_on_bad_env(monkeypatch):
-    import importlib
-    from src.domains.runtime.im.adapters.wecom import outbound as ob
-
+def test_wecom_connect_wait_reads_env_at_import(monkeypatch):
+    script = (
+        "import importlib, json, os\n"
+        "from src.domains.runtime.im.adapters.wecom import outbound as ob\n"
+        "seen = {}\n"
+        "for value in ('', 'abc', '-1', '0', '3.5'):\n"
+        "    os.environ['GRAPE_WECOM_CONNECT_WAIT_SECS'] = value\n"
+        "    importlib.reload(ob)\n"
+        "    seen[value] = ob.CONNECT_WAIT_SECS\n"
+        "del os.environ['GRAPE_WECOM_CONNECT_WAIT_SECS']\n"
+        "importlib.reload(ob)\n"
+        "seen['<unset>'] = ob.CONNECT_WAIT_SECS\n"
+        "print(json.dumps(seen))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "GRAPE_WECOM_CONNECT_WAIT_SECS"}
+    env["PYTHONPATH"] = str(_ROOT)
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                          text=True, env=env, cwd=str(_ROOT), check=True)
+    seen = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert seen["3.5"] == 3.5
+    assert seen["<unset>"] == 8.0
     for bad in ("", "abc", "-1", "0"):
-        monkeypatch.setenv("GRAPE_WECOM_CONNECT_WAIT_SECS", bad)
-        reloaded = importlib.reload(ob)
-        assert reloaded.CONNECT_WAIT_SECS == 8.0, bad
-    monkeypatch.delenv("GRAPE_WECOM_CONNECT_WAIT_SECS", raising=False)
-    importlib.reload(ob)
+        assert seen[bad] == 8.0, bad
+
+    from src.domains.runtime.im.adapters.wecom import outbound as ob
+    assert ob.WecomTransport("bot").connect_wait == ob.CONNECT_WAIT_SECS
 
 
 def test_chat_orphan_timeout_is_configurable(monkeypatch):

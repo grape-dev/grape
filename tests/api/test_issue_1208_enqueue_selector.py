@@ -12,7 +12,7 @@ def sel_db(monkeypatch):
     CREATE TABLE devops_pipeline_scene (
         id INTEGER PRIMARY KEY AUTOINCREMENT, scene_id TEXT, name TEXT DEFAULT '',
         description TEXT DEFAULT '', nodes_json TEXT DEFAULT '[]', onboarding TEXT DEFAULT '',
-        is_active INTEGER DEFAULT 1, repo_key TEXT DEFAULT ''
+        is_active INTEGER DEFAULT 1, repo_key TEXT DEFAULT '', updated_at TEXT DEFAULT ''
     );
     CREATE TABLE agent_runtimes (
         id INTEGER PRIMARY KEY, name TEXT DEFAULT '', credential_id INTEGER DEFAULT 0,
@@ -37,7 +37,13 @@ def sel_db(monkeypatch):
     monkeypatch.setattr(sm, "db_lock", threading.RLock())
     from src.domains.mgmt import pipeline_config as pc
     monkeypatch.setattr(pc, "_SCENE_CACHE", {})
+    monkeypatch.setattr(pc, "_SCENE_COLUMNS_CACHE", None)
+    monkeypatch.setattr(pc, "_SCENE_COLUMNS_CACHE_KEY", None)
+    import src.domains.runtime.engine.repo_dispatch_policy as rdp
+    rdp.clear_privacy_cache()
+    monkeypatch.setattr(rdp, "_probe_repo_privacy", lambda rk: False)
     yield c
+    rdp.clear_privacy_cache()
     c.close()
 
 
@@ -111,12 +117,9 @@ class TestSelectorCandidates:
         assert any(d["runtime_id"] == 2 and d["reason"] == "selector" for d in dropped)
 
     def test_role_filter_after_selector(self, sel_db):
-        from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags
         from src.domains.runtime.engine.engine_select import selector_candidate_engines
         _mk_engine(sel_db, rid=1, name="opencode", cred=7, scope="repo", owner="o/r",
-                   caps=("all",), role='["coding"]')
-        st = sel_db.execute("SELECT scene_tags FROM agent_runtimes WHERE id=1").fetchone()[0]
-        sync_derived_agent_tags(sel_db.cursor(), 1, "opencode", "repo", st)
+                   caps=("scope:repo", "coding"))
         sel_db.commit()
         matched, dropped = selector_candidate_engines({"tags": ["scope:repo"]}, "sre",
                                                       repo_key="gitcode:o/r")
@@ -136,12 +139,10 @@ class TestSelectorCandidates:
         assert matched == []
         assert any(d["runtime_id"] == 1 and d["reason"] in ("offline", "stale") for d in dropped)
 
-    def test_sre_scope_filter_after_selector(self, sel_db):
-        from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags
+    def test_scope_filter_after_selector(self, sel_db):
         from src.domains.runtime.engine.engine_select import selector_candidate_engines
-        _mk_engine(sel_db, rid=1, name="hermes", cred=7, scope="global", owner="", caps=("all",))
-        st = sel_db.execute("SELECT scene_tags FROM agent_runtimes WHERE id=1").fetchone()[0]
-        sync_derived_agent_tags(sel_db.cursor(), 1, "hermes", "global", st)
+        _mk_engine(sel_db, rid=1, name="hermes", cred=7, scope="user", owner="alice",
+                   caps=("scope:global", "sre"))
         sel_db.commit()
         matched, dropped = selector_candidate_engines({"tags": ["scope:global"]}, "sre",
                                                       repo_key="gitcode:o/r")

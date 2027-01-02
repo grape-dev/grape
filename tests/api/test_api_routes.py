@@ -242,16 +242,15 @@ class TestRepos:
     @staticmethod
     def _mock_vcs_perm(access_level):
         from src.domains.mgmt.user import repo_manager
-        import src.kernel.token_resolver as _tr_mod
-        def _fake(token, owner, repo, username, **kw):
-            return {"access_level": access_level, "role_name": "mocked", "permission": "write"}
-        class _FakeProv:
-            def get_user_login(self, token):
-                return "mock-visitor"
-            def get_collaborator_permission(self, token, owner, repo, login):
-                return _fake(token, owner, repo, login)
-        _r1 = monkeypatch_fn(repo_manager, "get_member_permission", _fake)
-        _r2 = monkeypatch_fn(_tr_mod, "create_provider", lambda p: _FakeProv())
+        _is_maint = int(access_level) >= 40
+        def _login(provider, token, **kw):
+            return "mock-visitor"
+        def _perm(provider, token, owner, repo, login, **kw):
+            return {"access_level": access_level,
+                    "role": "Maintainer" if _is_maint else "Developer",
+                    "is_maintainer": _is_maint}
+        _r1 = monkeypatch_fn(repo_manager, "vcs_user_login", _login)
+        _r2 = monkeypatch_fn(repo_manager, "vcs_user_permission", _perm)
         def _restore():
             _r1()
             _r2()
@@ -465,6 +464,11 @@ class TestDashboard:
             c.execute("INSERT INTO engine_capabilities (runtime_id, tag, enabled) VALUES (?, 'all', 1)", (_ids[-1],))
             db.commit()
         try:
+            from src.domains.insight.routes import dashboard as _dash
+            with _dash._META_CACHE_LOCK:
+                for _k in [k for k in _dash._META_CACHE
+                           if isinstance(k, tuple) and k[0] == "engines"]:
+                    _dash._META_CACHE.pop(_k, None)
             r = client.get("/api/dashboard/org/test", headers=_headers)
             assert r.status_code == 200
             d = r.json()
@@ -1486,6 +1490,10 @@ class TestSkills:
             db.commit()
 
     def test_skills_template_download(self):
+        import pytest as _pytest
+        from src.kernel.config import SKILLS_DIR as _SD
+        if not os.path.isdir(os.path.join(_SD, "_template")):
+            _pytest.skip("skills/_template not provisioned (deploy-time sync_skills.sh)")
         r = client.get("/api/skills/template", headers=_headers)
         assert r.status_code == 200, f"Got {r.status_code}: {r.text[:200]}"
         ct = r.headers.get("content-type", "")
@@ -2180,6 +2188,3 @@ def _get_or_create_test_user(username, password="pw123", nickname=None):
                                 nickname=nickname or username, email_verified=True)
     assert acct, f"create test user {username} failed"
     return {"id": acct["id"], "username": acct["username"]}
-
-os.environ["DEVOPS_DB_PATH"] = os.path.join(
-    os.path.dirname(__file__), "..", "data", "test_sessions.db")
