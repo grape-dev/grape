@@ -18,12 +18,24 @@ __all__ = [
     "RUNTIME_CONTRACT_ENV_KEYS",
     "SAFE_TOKEN_ENV_KEYS",
     "SENSITIVE_KEY_SUFFIXES",
+    "STDIN_UTF8_ENV",
     "SYSTEM_ENV_KEYS",
     "TASK_CONTRACT_ENV_KEYS",
     "TASK_CONTRACT_PREFIXES",
+    "apply_stdin_utf8",
     "build_agent_env",
     "is_platform_token_env",
 ]
+
+# 提示词走 stdin 时，父进程固定按 UTF-8 字节写入
+# （``executor._run_once_stream`` 里的 ``ctx.prompt.encode("utf-8")``），但子进程的
+# ``sys.stdin`` 编码由**它自己的** locale 决定。只要一边 UTF-8、另一边跟 locale 走，
+# 非 ASCII 提示词就必然在某个平台上坏掉：Windows 的管道 stdio 是 ANSI 代码页
+# （西欧 cp1252 / 简中 cp936），UTF-8 字节会被按 cp1252 逐字节解码，实测
+# 「- 第一行结论」变成「- 第䄀€行脂」——不抛异常，直接是坏文本，模型收到的是乱码。
+#
+# 这两个变量对非 Python 子进程（node / bun 默认就是 UTF-8）无副作用。
+STDIN_UTF8_ENV = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 
 SENSITIVE_KEY_SUFFIXES = (
     "_SECRET",
@@ -373,3 +385,29 @@ def build_agent_env(proc_env: dict | None, *, host_env: dict | None = None) -> d
             continue
         out[name] = value
     return out
+
+
+def _is_utf8_stdio_encoding(value: str) -> bool:
+    """``PYTHONIOENCODING`` 的编码部分是不是 UTF-8（``utf-8`` / ``utf-8:surrogateescape``）。"""
+    enc = str(value or "").split(":", 1)[0].strip().lower()
+    return enc.replace("_", "").replace("-", "") == "utf8"
+
+
+def apply_stdin_utf8(env: dict, *, prompt_via_stdin: bool) -> dict:
+    """提示词走 stdin 时，把子进程的 stdio 编码显式钉成 UTF-8。
+
+    父进程写的是 ``prompt.encode("utf-8")`` 的**字节**，子进程怎么解这段字节取决于
+    它自己的 locale —— 这一对约定必须两边都写死，否则非 ASCII 提示词在 ANSI 代码页
+    的平台上会被解成乱码（见 ``STDIN_UTF8_ENV`` 的注释里的实测结果）。乱码不会报错，
+    只会让模型收到一段坏的指令，排查成本极高。
+
+    冲突处理：显式指定的 **UTF-8** 变体（如 ``utf-8:surrogateescape``）保留调用方的
+    选择；显式指定的非 UTF-8 编码（如继承来的 ``cp1252``）必须让位——这不是偏好，
+    是会把提示词写坏的错误配置。
+    """
+    if not prompt_via_stdin:
+        return env
+    if not _is_utf8_stdio_encoding(env.get("PYTHONIOENCODING", "")):
+        env["PYTHONIOENCODING"] = STDIN_UTF8_ENV["PYTHONIOENCODING"]
+    env.setdefault("PYTHONUTF8", STDIN_UTF8_ENV["PYTHONUTF8"])
+    return env
