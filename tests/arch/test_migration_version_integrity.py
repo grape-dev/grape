@@ -2,7 +2,6 @@ import json
 import pathlib
 import re
 import sys
-from collections import Counter
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 BASELINE = pathlib.Path(__file__).with_name("migration_versions_baseline.json")
@@ -20,17 +19,24 @@ def test_migration_versions_unique_and_well_formed():
     pairs = _registry()
     assert pairs, "迁移注册表为空，检查 db_setup._MIGRATIONS"
 
-    bad_format = [v for v, _ in pairs if not VERSION_RE.match(v)]
+    bad_format = [f"{v}（{n}）" for v, n in pairs if not VERSION_RE.match(v)]
     assert not bad_format, f"版本号格式必须为 12 位数字：{bad_format}"
 
     blank = [v for v, n in pairs if not (n or "").strip()]
     assert not blank, f"迁移名不得为空：{blank}"
 
-    dups = {v: c for v, c in Counter(v for v, _ in pairs).items() if c > 1}
+    by_version: dict = {}
+    for v, n in pairs:
+        by_version.setdefault(v, []).append(n)
+    dups = {v: names for v, names in by_version.items() if len(names) > 1}
     assert not dups, (
-        f"迁移版本号重复（同一版本号注册了多条迁移）：{dups}\n"
-        "→ 两条并行线占用了同一段号。改号时只改**尚未发布**的那条，"
-        "已发布的必须保持原号（否则各环境库里已盖章的行会把它判成已执行）。"
+        "迁移版本号重复（同一版本号注册了多条迁移）：\n"
+        + "\n".join(f"  {v}: " + "  /  ".join(names) for v, names in sorted(dups.items()))
+        + "\n→ 台账按版本号盖章：先跑的那条盖完章，另一条在任何环境都会被判「已执行」而"
+          "永久跳过，它建的表/补的列永远不会出现（#2157 / #4262 就是这个形态）。\n"
+        "→ 两条并行线占了同一段号。改号时只改**尚未发布**的那条（不在 "
+        "migration_versions_baseline.json 的 versions 里），已发布的必须保持原号，"
+        "否则各环境库里已盖章的行会把它判成已执行。"
     )
 
 
@@ -62,6 +68,8 @@ def test_released_migration_versions_are_stable():
 
     too_old = sorted(v for v in current if v not in released and v <= max_released)
     assert not too_old, (
-        f"新增迁移使用了不大于已发布最大号 {max_released} 的版本号：{too_old}\n"
-        "→ 与历史区间重叠，后续合并极易撞号；请改用更大的新号段。"
+        f"新增迁移使用了不大于已发布最大号 {max_released} 的版本号："
+        + "、".join(f"{v}（{current[v]}）" for v in too_old)
+        + "\n→ 与历史区间重叠，后续合并极易撞号。请改用更大的新号段："
+          f"当前注册表最大号是 {max(current)}，取它之后的新号最稳妥。"
     )
