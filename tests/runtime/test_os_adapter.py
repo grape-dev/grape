@@ -94,9 +94,19 @@ class TestFindCli:
 
 class TestEngineSearchPaths:
     def test_unix_returns_local_bin_candidate(self):
+        """``engine_search_paths`` 返回的是**按优先级排列的候选列表**，不是解析后的单一路径。
+
+        这条断言曾经是 ``paths == [~/.local/bin/opencode]``，但函数早已改成返回多个候选
+        （~/.local/bin、/usr/local/bin、~/.npm-global/bin、~/.bun/bin、npm 全局 bin 目录……），
+        所以它在任何平台上都恒红；在 Windows 上还会因为走 unix 分支调用 ``os.geteuid()``
+        （Windows 无此属性）先抛 AttributeError。这里改为断言「首位是 ~/.local/bin」，
+        与「本地 bin 优先」的真实契约一致，且不依赖宿主上有哪些额外候选。
+        """
         with patch.object(os_adapter, "_IS_WINDOWS", False):
             paths = os_adapter.engine_search_paths("opencode")
-        assert paths == [os.path.join(os.path.expanduser("~"), ".local", "bin", "opencode")]
+        assert paths, "unix 分支必须至少给出一个候选"
+        assert paths[0] == os.path.join(os.path.expanduser("~"), ".local", "bin", "opencode")
+        assert all(p.endswith("opencode") for p in paths)
 
     def test_windows_returns_paths(self):
         with patch.object(os_adapter, "_IS_WINDOWS", True):
@@ -264,6 +274,10 @@ class TestExtraSkillDirs:
         assert os_adapter.extra_skill_dirs() == []
 
     def test_unix_separator(self, monkeypatch, tmp_path):
+        # Windows 的真实绝对路径自带盘符冒号（C:\...），用它表达「unix 的 ':' 分隔符」
+        # 必然被拆成 ["C", "\..."]. 这条只能用 POSIX 路径验证，故在 Windows 上跳过。
+        if sys.platform == "win32":
+            pytest.skip("Windows 盘符自带 ':'，无法用真实路径表达 unix 的 ':' 分隔符")
         monkeypatch.setenv("RUNTIME_EXTRA_SKILL_DIRS", str(tmp_path))
         with patch.object(os_adapter, "_IS_WINDOWS", False):
             result = os_adapter.extra_skill_dirs()
