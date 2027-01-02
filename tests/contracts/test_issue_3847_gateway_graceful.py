@@ -5,6 +5,7 @@ import shutil
 import socket
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -13,6 +14,12 @@ import urllib.request
 import pytest
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+_NATIVE_LINUX = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="install-nginx-grape-gateway.sh 只面向 Linux 原生网关："
+           "stat -c 是 GNU 专有，落盘目标是 /etc/nginx、/etc/grape",
+)
 
 TEMPLATES = [
     "deploy/nginx-grape.conf",
@@ -677,6 +684,8 @@ def test_install_script_syntax_and_dry_run(tmp_path):
     assert not (prefix / "conf.d" / "nginx-grape-upstream.inc").exists(), "dry-run 不应真的落盘"
 
 
+@_NATIVE_LINUX
+@_NATIVE_LINUX
 def test_install_script_copies_includes_and_wires_shutdown(tmp_path):
     prefix = _install_prefix(tmp_path)
     proc = _run_install(prefix)
@@ -694,6 +703,8 @@ def test_install_script_copies_includes_and_wires_shutdown(tmp_path):
     )
 
 
+@_NATIVE_LINUX
+@_NATIVE_LINUX
 def test_install_script_is_idempotent(tmp_path):
     prefix = _install_prefix(tmp_path)
     first = _run_install(prefix)
@@ -705,6 +716,8 @@ def test_install_script_is_idempotent(tmp_path):
     assert before == after, "重复下发改变了文件内容（非幂等）"
 
 
+@_NATIVE_LINUX
+@_NATIVE_LINUX
 def test_install_script_rolls_back_when_nginx_test_fails(tmp_path):
     prefix = _install_prefix(tmp_path)
     (prefix / "conf.d" / "broken.conf").write_text("definitely not nginx syntax;\n", encoding="utf-8")
