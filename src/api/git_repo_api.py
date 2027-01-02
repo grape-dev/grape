@@ -1067,15 +1067,27 @@ def _validate_comment_number(number, label: str, provider: str) -> None:
         "message": f"{label} 编号必须是正整数（实际：{number!r}）"})
 
 
-def _provider(user: dict = Depends(get_current_user_or_api_key)) -> str:
-    """Git provider（gitcode/github）：由认证 token 的 repo_key 前缀派生，不接受调用方参数。
+def _provider(request: Request, user: dict = Depends(get_current_user_or_api_key)) -> str:
+    """Git provider（gitcode/github/gitee/gitlab）：token 的 repo_key 前缀优先，其次仓库自身归属。
 
-    单一信息源：token 签发时 repo_key 即带前缀（gitcode:/github:），
-    不需要也不再接受 X-Git-Provider / provider query——消除双信息源错配
+    首选信息源：token 签发时 repo_key 即带前缀（gitcode:/github:），
+    不接受 X-Git-Provider / provider query——消除双信息源错配
     （见 docs/weekly-02/git-repo-provider-from-token-design.md）。
+    会话 token 不带 repo_key（浏览器登录、普通 API Key），此前一律落到 gitcode 前缀，
+    私有化部署只有 gitlab 时该路径族全线报「未配置 gitcode token」。仓库已在
+    managed_repos/user_repos 登记时以登记平台为准（与 /api/scenes/branches 同一判定），
+    未登记时保持 gitcode 默认。
     """
     from src.kernel.repo_key import parse_repo_key
-    p = parse_repo_key(user.get("repo_key") or "")[0] or "gitcode"
+    _tk_rk = str(user.get("repo_key") or "").strip()
+    p = parse_repo_key(_tk_rk)[0] if _tk_rk else ""
+    if not p:
+        owner = str(request.path_params.get("owner") or "")
+        repo = str(request.path_params.get("repo") or "")
+        if owner and repo:
+            from src.domains.mgmt.repo_key_resolve import detect_provider
+            p = detect_provider(owner, repo)
+    p = p or "gitcode"
     if not _is_supported_provider(p):
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"Git provider 未接入: {p}"})
     return p
@@ -5239,6 +5251,7 @@ def delete_issue_comment(owner: str, repo: str, number: int | str, comment_id: s
 def list_pulls(owner: str, repo: str, state: str = Query("open"),
                page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=100),
                user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    state = translate_query_state(p, state)
     return _vcs_req(p, "GET", _vcs_url(owner, repo, "/pulls",
                                         {"state": state, "page": page, "per_page": per_page}, p),
                     _repo_token(owner, repo, user, p))

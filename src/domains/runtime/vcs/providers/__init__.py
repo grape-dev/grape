@@ -40,10 +40,18 @@ def _card(provider: str):
 
 
 def module_for(provider: str):
-    if provider in _MODULES:
-        _report_module_fallback(provider, _caller_context())
-        return _MODULES[provider]
     card = _card(provider)
+    if provider in _MODULES:
+        _mod = _MODULES[provider]
+        # 自建实例（GitLab/Gitea 等）：同一方言的代码模块 API_BASE 指向公网 SaaS，
+        # 实例地址只在平台卡 api_base 上。卡与模块地址不一致时按卡走，否则自建实例
+        # 的请求会被发到公网同名仓（私有化环境则全线不可达）。
+        _card_base = str(getattr(card, "api_base", "") or "").rstrip("/") if card is not None else ""
+        if _card_base and _card_base != str(getattr(_mod, "API_BASE", "") or "").rstrip("/"):
+            from .family_module import family_module_for
+            return family_module_for(card, _mod)
+        _report_module_fallback(provider, _caller_context())
+        return _mod
     if card is not None and getattr(card, "resources", None):
         from .card_module import card_module_for
         return card_module_for(card)

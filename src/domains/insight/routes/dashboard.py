@@ -69,7 +69,8 @@ def _ops_repo_scope(user: dict, repo: str, require_repo: bool = False):
         check_repo_access(user, rk)
         return rk, False
     if require_repo:
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "repo is required"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "REPO_REQUIRED", "message": "repo is required"})
     return "", False
 
 
