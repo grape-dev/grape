@@ -25,19 +25,21 @@ from src.domains.runtime.vcs.providers import _MODULES as _PROVIDER_MODULES
 
 
 def _provider_module(provider: str):
-    """provider → 模块消费面（代码模块优先；纯配卡平台走通用垫片；无则 None）。
+    """provider → 模块消费面（代码模块优先；自建实例按平台卡地址；纯配卡平台走通用垫片；无则 None）。
 
     统一入口：URL/凭据/契约开关消费全部经此取模块，避免逐处 `_PROVIDER_MODULES[p]`
     KeyError 或平台名字面量分支（台阶3：卡驱动平台与代码模块同消费面）。
+    直接取 `_PROVIDER_MODULES[p]` 会绕过平台卡：自建 GitLab 的实例地址在卡上，
+    代码模块的 API_BASE 恒指公网 SaaS，只有 module_for 会把两者合起来。
     """
-    mod = _PROVIDER_MODULES.get(provider)
-    if mod is not None:
-        return mod
     try:
         from src.domains.runtime.vcs.providers import module_for
-        return module_for(provider)
+        mod = module_for(provider)
+        if mod is not None:
+            return mod
     except Exception:
-        return None
+        pass
+    return _PROVIDER_MODULES.get(provider)
 
 
 def _strip_owner_prefix(provider: str, owner: str) -> str:
