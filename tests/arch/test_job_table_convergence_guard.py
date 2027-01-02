@@ -29,7 +29,19 @@ OLD_MIGRATION_MODULES = (
     "admin_worker_job_perf_indexes", "probe_claim_legacy",
     "admin_worker_job_convergence",
 )
-KNOWN_BASELINE_COLLISIONS = {}
+# 允许"已知撞号"继续存在的白名单：{版本号: (上限, 理由)}。
+#
+# 加一条就等于同意这个号继续撞下去，所以每条都必须带理由，理由里还要有跟踪用的
+# issue 号（如 "#8814"）——否则这个字典会变成撞号的垃圾桶：想变绿就往里加一条，
+# 而撞号真正造成的问题（后注册的那条被版本表判成「已执行」、DDL 永远不执行）一条
+# 都没解决。
+#
+# 注意 tests/mgmt/test_worker_job_convergence.py 里有个**同名**常量，那边是
+# {版本号: 理由} 且上限写死 2。两处不得互相拷条目：这里的值必须是二元组。
+KNOWN_BASELINE_COLLISIONS: dict[str, tuple[int, str]] = {}
+
+# 理由里必须出现的跟踪号，例如 "#8814"。
+_TRACKING_REF_RE = re.compile(r"#\d{2,}")
 
 NEW_MIGRATIONS = {
     "202612230004": "worker-core-unified-queue",
@@ -92,17 +104,55 @@ def test_old_migration_modules_are_gone_and_five_new_are_registered():
     versions = {m.version: m.name for m in db_setup._MIGRATIONS}
     for version, name in NEW_MIGRATIONS.items():
         assert versions.get(version) == name, (version, versions.get(version))
-    counts = {}
+    by_version: dict[str, list[str]] = {}
     for m in db_setup._MIGRATIONS:
-        counts[m.version] = counts.get(m.version, 0) + 1
-    for version, count in counts.items():
-        cap = KNOWN_BASELINE_COLLISIONS.get(version, 1)
-        assert count <= cap, (
-            "迁移版本号撞号：%s 出现 %d 次（基线允许 %d）。新增迁移必须取未占用号"
-            "（日期+序号顺延，先对 weekly-10 注册表核号）。" % (version, count, cap))
+        by_version.setdefault(m.version, []).append(m.name)
+
+    # 白名单也要反向体检：条目对应的号必须真的还在撞（至少两条）。
+    # 否则就是「过期豁免」——豁免理由是照着已经不存在的情况写的，留着只会
+    # 在下次真撞号时把它默默吃掉（与静默 except 的过期配额同源，见 #140）。
+    stale_waivers = sorted(v for v in KNOWN_BASELINE_COLLISIONS
+                           if len(by_version.get(v, ())) < 2)
+    assert not stale_waivers, (
+        "撞号白名单里有过期条目：%s\n"
+        "→ 这些版本号在注册表里已不再撞号（迁移被删或已改号），豁免应当一起删掉。"
+        % stale_waivers)
+
+    for version, names in sorted(by_version.items()):
+        cap, _reason = KNOWN_BASELINE_COLLISIONS.get(version, (1, ""))
+        assert len(names) <= cap, (
+            "迁移版本号撞号：%s 被 %d 条迁移占用（允许 %d）——\n  %s\n"
+            "→ 台账按版本号盖章，先跑的那条盖完章，另一条在任何环境都会被判"
+            "「已执行」而永久跳过，它建的表/补的列永远不会出现。\n"
+            "→ 请把**尚未发布**的那条改成未占用号（日期+序号顺延，先对 weekly-10 "
+            "注册表核号）；不要往 KNOWN_BASELINE_COLLISIONS 加一条来变绿。"
+            % (version, len(names), cap, "\n  ".join(names)))
     for version in NEW_MIGRATIONS:
-        assert counts.get(version) == 1, (
-            "本次收敛迁移版本号必须唯一：%s x%d" % (version, counts.get(version)))
+        assert len(by_version.get(version, ())) == 1, (
+            "本次收敛迁移版本号必须唯一：%s x%d"
+            % (version, len(by_version.get(version, ()))))
+
+
+def test_collision_waivers_carry_a_tracked_reason():
+    """撞号白名单的每条豁免都必须写明理由并带上跟踪 issue 号。
+
+    这个用例本身不改任何行为，它保证的是「加一条豁免不是零成本的」：没有它的
+    时候，`KNOWN_BASELINE_COLLISIONS["202612170003"] = 2` 一行就能让撞号门禁
+    转绿，而撞号导致的那条迁移被永久跳过这件事一点没变。
+    """
+    for version, value in KNOWN_BASELINE_COLLISIONS.items():
+        assert isinstance(value, tuple) and len(value) == 2, (
+            "撞号豁免的值必须是 (上限, 理由) 二元组，当前 %s = %r。\n"
+            "→ tests/mgmt/test_worker_job_convergence.py 里同名常量是 "
+            "{版本号: 理由}，两处格式不同，条目不要互相拷。" % (version, value))
+        cap, reason = value
+        assert isinstance(cap, int) and not isinstance(cap, bool) and cap >= 2, (
+            "撞号豁免 %s 的上限必须是 >= 2 的整数（上限 1 等于没有豁免）。" % version)
+        assert len(reason.strip()) >= 12, (
+            "撞号豁免 %s 的理由太短，写清为什么必须撞、影响哪条迁移。" % version)
+        assert _TRACKING_REF_RE.search(reason), (
+            "撞号豁免 %s 的理由缺少跟踪号（形如 \"#8814\"），没有对应 issue/PR 的"
+            "豁免无法评审也无法过期清理。" % version)
 
 
 def test_legacy_tables_are_not_created_anywhere():
