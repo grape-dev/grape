@@ -144,9 +144,11 @@ def test_sweep_im_tables_purges_old_rows():
 
     with db_lock:
         c = db.cursor()
-        rows = c.execute("SELECT message_id FROM grape_t_channel_inbound_dedup ORDER BY message_id").fetchall()
+        rows = c.execute("SELECT message_id FROM grape_t_channel_inbound_dedup"
+                         " WHERE installation_id='i1' ORDER BY message_id").fetchall()
         assert [r[0] for r in rows] == ["new"]
-        rows = c.execute("SELECT message_id FROM grape_t_channel_inbound_message ORDER BY message_id").fetchall()
+        rows = c.execute("SELECT message_id FROM grape_t_channel_inbound_message"
+                         " WHERE installation_id='i1' ORDER BY message_id").fetchall()
         assert [r[0] for r in rows] == ["new"]
         c.execute("DELETE FROM grape_t_channel_inbound_dedup WHERE installation_id='i1'")
         c.execute("DELETE FROM grape_t_channel_inbound_message WHERE installation_id='i1'")
