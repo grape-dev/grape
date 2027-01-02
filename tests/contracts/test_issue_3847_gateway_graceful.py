@@ -258,13 +258,12 @@ def test_compose_nginx_mounts_cover_every_include():
     assert includes, "compose 模板未见 include"
     mounts = _compose_nginx_mounts()
     for name in includes:
-        expected = _read(f"deploy/{name}")
         target = f"{_NGINX_CONF_DIR}/{name}"
         src = _resolve_mount(mounts, target)
         if src:
             host_path = os.path.normpath(os.path.join(_REPO_ROOT, "deploy", src))
             assert os.path.isfile(host_path), f"{COMPOSE}: 挂载源 {src} 不存在"
-            assert expected.strip() == open(host_path, encoding="utf-8").read().strip(), (
+            assert _read(f"deploy/{name}").strip() == open(host_path, encoding="utf-8").read().strip(), (
                 f"{COMPOSE}: 挂到 {target} 的文件与 deploy/{name} 不一致"
             )
             continue
@@ -279,8 +278,14 @@ def test_compose_nginx_mounts_cover_every_include():
         rendered = _render_envsubst(
             open(host_path, encoding="utf-8").read(), _TEMPLATE_PROBE_ENV
         )
-        assert _nginx_directives(rendered) == _nginx_directives(expected), (
-            f"{COMPOSE}: 模板 {src} 渲染后与 deploy/{name} 的指令不一致"
+        directives = _nginx_directives(rendered)
+        assert directives, f"{COMPOSE}: 模板 {src} 渲染后为空"
+        if os.path.isfile(os.path.join(_REPO_ROOT, "deploy", name)):
+            assert directives == _nginx_directives(_read(f"deploy/{name}")), (
+                f"{COMPOSE}: 模板 {src} 渲染后与 deploy/{name} 的指令不一致"
+            )
+        assert any("X-Grape-Proxy-Mark" in d for d in directives), (
+            f"{COMPOSE}: 模板 {src} 渲染后没有设置反代标记头（include 了也不生效）"
         )
 
 
@@ -658,6 +663,7 @@ def _run_install(prefix, extra_env=None, args=()):
         "NGINX_MAIN_CONF": str(prefix / "nginx.conf"),
         "NGINX_TEST_ARGS": f"-p {prefix} -c nginx.conf",
         "NGINX_SKIP_RELOAD": "1",
+        "GRAPE_ENV_FILE": str(prefix / "grape.env"),
     })
     env.update(extra_env or {})
     return subprocess.run(
@@ -678,6 +684,8 @@ def test_install_script_syntax_and_dry_run(tmp_path):
 
 
 def test_install_script_copies_includes_and_wires_shutdown(tmp_path):
+    if not _nginx_bin():
+        pytest.skip("系统未安装 nginx，跳过下发脚本的 nginx -t 用例")
     prefix = _install_prefix(tmp_path)
     proc = _run_install(prefix)
     assert proc.returncode == 0, proc.stderr
@@ -695,6 +703,8 @@ def test_install_script_copies_includes_and_wires_shutdown(tmp_path):
 
 
 def test_install_script_is_idempotent(tmp_path):
+    if not _nginx_bin():
+        pytest.skip("系统未安装 nginx，跳过下发脚本的 nginx -t 用例")
     prefix = _install_prefix(tmp_path)
     first = _run_install(prefix)
     assert first.returncode == 0, first.stderr
@@ -706,6 +716,8 @@ def test_install_script_is_idempotent(tmp_path):
 
 
 def test_install_script_rolls_back_when_nginx_test_fails(tmp_path):
+    if not _nginx_bin():
+        pytest.skip("系统未安装 nginx，跳过下发脚本的 nginx -t 用例")
     prefix = _install_prefix(tmp_path)
     (prefix / "conf.d" / "broken.conf").write_text("definitely not nginx syntax;\n", encoding="utf-8")
     main_before = (prefix / "nginx.conf").read_text()

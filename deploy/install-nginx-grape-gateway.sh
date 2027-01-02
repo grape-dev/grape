@@ -73,13 +73,13 @@ tighten_secret_file() {
   local path="$1" mode
   [ -f "$path" ] || fail "密钥文件不存在：$path"
   chmod 0640 "$path" || fail "收紧权限失败：$path"
-  mode="$(stat -c '%a' "$path" 2>/dev/null || true)"
+  mode="$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null || true)"
   [ -n "$mode" ] || fail "无法读取权限，拒绝在未核验时继续：$path"
   case "${mode: -1}" in
     0) ;;
-    *) fail "密钥文件仍对其他用户可访问（$path mode=$mode），拒绝继续" ;;
+    *) fail "密钥文件仍对其他用户可访问（$path mode=${mode}），拒绝继续" ;;
   esac
-  echo "[gateway] 已收紧权限：$path（mode=$mode）" >&2
+  echo "[gateway] 已收紧权限：${path}（mode=${mode}）" >&2
 }
 
 # 记录备份（同一文件只备份一次）
@@ -183,7 +183,7 @@ resolve_proxy_mark() {
   local mark
   mark="$(env_proxy_mark)" || mark=""
   if [ -n "$mark" ]; then
-    echo "[gateway] 按 env 现值重建 $CONF_DIR/$PROXY_MARK_INC（env 为权威，片段不另行生成）" >&2
+    echo "[gateway] 按 env 现值重建 $CONF_DIR/${PROXY_MARK_INC}（env 为权威，片段不另行生成）" >&2
   else
     mark="$(existing_proxy_mark)"
     [ -n "$mark" ] || mark="$(generate_proxy_mark)"
@@ -194,7 +194,7 @@ resolve_proxy_mark() {
 write_proxy_mark_inc() {
   local mark="$1" dst="$CONF_DIR/$PROXY_MARK_INC"
   if [ "$DRY_RUN" = "1" ]; then
-    echo "[dry-run] 写入 $dst（X-Grape-Proxy-Mark）" >&2
+    echo "[dry-run] 写入 ${dst}（X-Grape-Proxy-Mark）" >&2
     return 0
   fi
   if [ -f "$dst" ]; then backup_file "$dst"; else CREATED+=("$dst"); fi
@@ -208,7 +208,7 @@ NGINX
 ensure_env_entry() {
   local key="$1" value="$2" dir tmp
   if [ -f "$GRAPE_ENV_FILE" ] && grep -qE "^[[:space:]]*${key}=.+" "$GRAPE_ENV_FILE"; then
-    echo "[gateway] env 已有 $key，保留现值：$GRAPE_ENV_FILE"
+    echo "[gateway] env 已有 ${key}，保留现值：$GRAPE_ENV_FILE"
     return 0
   fi
   if [ "$DRY_RUN" = "1" ]; then
@@ -216,18 +216,18 @@ ensure_env_entry() {
     return 0
   fi
   dir="$(dirname "$GRAPE_ENV_FILE")"
-  mkdir -p "$dir" 2>/dev/null || fail "无法创建 $dir（需 root 写 $dir）"
-  [ -w "$dir" ] || fail "$dir 不可写（需 root 写 $dir）"
+  mkdir -p "$dir" 2>/dev/null || fail "无法创建 ${dir}（需 root 写 ${dir}）"
+  [ -w "$dir" ] || fail "$dir 不可写（需 root 写 ${dir}）"
   if [ -f "$GRAPE_ENV_FILE" ]; then
     backup_file "$GRAPE_ENV_FILE"
     tmp="$(mktemp "$BACKUP_DIR/env.XXXXXX")"
     grep -vE "^[[:space:]]*${key}=[[:space:]]*$" "$GRAPE_ENV_FILE" > "$tmp" || true
-    cat "$tmp" > "$GRAPE_ENV_FILE" || fail "无法写入 $GRAPE_ENV_FILE（需 root 写 $dir）"
+    cat "$tmp" > "$GRAPE_ENV_FILE" || fail "无法写入 ${GRAPE_ENV_FILE}（需 root 写 ${dir}）"
     rm -f "$tmp"
   else
     CREATED+=("$GRAPE_ENV_FILE")
   fi
-  printf '%s=%s\n' "$key" "$value" >> "$GRAPE_ENV_FILE" || fail "无法写入 $GRAPE_ENV_FILE（需 root 写 $dir）"
+  printf '%s=%s\n' "$key" "$value" >> "$GRAPE_ENV_FILE" || fail "无法写入 ${GRAPE_ENV_FILE}（需 root 写 ${dir}）"
   echo "[gateway] 已追加 $key → $GRAPE_ENV_FILE"
 }
 
@@ -251,7 +251,7 @@ install_file "$HERE/nginx-worker-shutdown.inc" "$(dirname "$MAIN_CONF")/nginx-wo
 if nginx_supports_otel; then
   install_file "$HERE/$OTEL_CONF" "$CONF_DIR/$OTEL_CONF"
 else
-  echo "[gateway] 未检测到 ngx_otel_module（nginx -V / load_module），跳过 $OTEL_CONF；如需启用：NGINX_OTEL_MODULE=1 重新执行" >&2
+  echo "[gateway] 未检测到 ngx_otel_module（nginx -V / load_module），跳过 ${OTEL_CONF}；如需启用：NGINX_OTEL_MODULE=1 重新执行" >&2
 fi
 PROXY_MARK="$(resolve_proxy_mark)"
 [ -n "$PROXY_MARK" ] || fail "生成反代标记头密钥失败"
