@@ -225,7 +225,26 @@ _PLACEHOLDER_ROW_RE = re.compile(
 
 def _is_placeholder_row(value: str) -> bool:
     return bool(_PLACEHOLDER_ROW_RE.match(str(value or "").strip()))
-_PRAGMA_TABLE_INFO_RE = re.compile(r"^\s*PRAGMA\s+table_info\(\s*([`\"']?)(\w+)\1\s*\)\s*$", re.I)
+
+
+_PRAGMA_TABLE_INFO_RE = re.compile(
+    r"^\s*PRAGMA\s+table_info\(\s*([`\"']?)((?:\w+\.)?\w+)\1\s*\)\s*$", re.I)
+
+
+def _schema_scope(name: str) -> tuple[str, tuple]:
+    """把 ``[schema.]table`` 换成 information_schema 的定位条件。
+
+    统一 Schema 拓扑下 ``qualify_sql`` 会把表名限定成 ``<schema>.<table>``，目标表
+    不在连接默认库里，继续拿 ``DATABASE()`` 过滤会一条也查不到——调用方据此判定
+    「列/索引不存在」，于是重复执行 ALTER / CREATE，撞 1060 duplicate column。
+    """
+    raw = str(name or "").strip().strip("`\"'")
+    if "." in raw:
+        schema, tbl = raw.split(".", 1)
+        return "TABLE_SCHEMA=%s", (schema.strip("`\"'"),)
+    return "TABLE_SCHEMA=DATABASE()", ()
+
+
 _SQLITE_MASTER_NAME_RE = re.compile(
     r"^\s*SELECT\s+name\s+FROM\s+sqlite_master\s+WHERE\s+type\s*=\s*'table'\s*$", re.I
 )
@@ -259,7 +278,7 @@ _PRAGMA_IGNORE_RE = re.compile(
     r"^\s*PRAGMA\s+(journal_mode|busy_timeout|synchronous|foreign_keys|locking_mode|cache_size|wal_autocheckpoint|temp_store)",
     re.I,
 )
-_PRAGMA_INDEX_LIST_RE = re.compile(r"^\s*PRAGMA\s+index_list\(\s*([`\"'\w]+)\s*\)\s*$", re.I)
+_PRAGMA_INDEX_LIST_RE = re.compile(r"^\s*PRAGMA\s+index_list\(\s*([`\"'\w.]+)\s*\)\s*$", re.I)
 _PRAGMA_INDEX_INFO_RE = re.compile(r"^\s*PRAGMA\s+index_info\(\s*([`\"'\w]+)\s*\)\s*$", re.I)
 _CONCAT_RE = re.compile(r"'gitcode:'\s*\|\|\s*([A-Za-z_][A-Za-z0-9_.]*)")
 
@@ -474,21 +493,23 @@ def run_virtual_sql(raw_cursor, sql: str, params=None) -> bool:
         return True
     m = _PRAGMA_TABLE_INFO_RE.match(sql)
     if m:
+        _scope, _scope_args = _schema_scope(m.group(2))
         raw_cursor.execute(
             "SELECT ORDINAL_POSITION-1, COLUMN_NAME, COLUMN_TYPE, "
             "IF(IS_NULLABLE='NO',1,0), COLUMN_DEFAULT, IF(COLUMN_KEY='PRI',1,0) "
-            "FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() "
-            "AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION",
-            (m.group(2),),
+            "FROM information_schema.columns WHERE " + _scope +
+            " AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION",
+            _scope_args + (m.group(2).strip("`\"'").split(".")[-1],),
         )
         return True
     m = _PRAGMA_INDEX_LIST_RE.match(sql)
     if m:
+        _iscope, _iargs = _schema_scope(m.group(1))
         raw_cursor.execute(
             "SELECT 0, INDEX_NAME, IF(NON_UNIQUE=0,1,0) "
-            "FROM information_schema.statistics WHERE TABLE_SCHEMA=DATABASE() "
-            "AND TABLE_NAME=%s GROUP BY INDEX_NAME, NON_UNIQUE",
-            (m.group(1).strip("`\"'"),),
+            "FROM information_schema.statistics WHERE " + _iscope +
+            " AND TABLE_NAME=%s GROUP BY INDEX_NAME, NON_UNIQUE",
+            _iargs + (m.group(1).strip("`\"'").split(".")[-1],),
         )
         return True
     m = _PRAGMA_INDEX_INFO_RE.match(sql)
@@ -514,7 +535,8 @@ def run_virtual_sql(raw_cursor, sql: str, params=None) -> bool:
 
 
 def _translate_create_table(sql: str) -> str:
-    m = re.match(r"^\s*(CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\w]+\s*\()", sql, re.I)
+    m = re.match(r"^\s*(CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\w]+(?:\.[`\"\w]+)?\s*\()",
+                 sql, re.I)
     if not m:
         return sql
     head = m.group(1)
@@ -759,15 +781,16 @@ class MySQLCompatCursor:
             params = (params,)
         m = _PRAGMA_TABLE_INFO_RE.match(sql)
         if m:
-            tbl = m.group(2)
+            scr_scope, scr_args = _schema_scope(m.group(2))
+            tbl = m.group(2).strip("`\"'").split(".")[-1]
             q = (
                 "SELECT ORDINAL_POSITION-1, COLUMN_NAME, COLUMN_TYPE, "
                 "IF(IS_NULLABLE='NO',1,0), COLUMN_DEFAULT, IF(COLUMN_KEY='PRI',1,0) "
-                "FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() "
-                "AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION"
+                "FROM information_schema.columns WHERE " + scr_scope +
+                " AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION"
             )
             cur = self._conn._raw_cursor()
-            cur.execute(q, (tbl,))
+            cur.execute(q, scr_args + (tbl,))
             self._rows = list(cur.fetchall())
             self._idx = 0
             self.description = [("cid",), ("name",), ("type",), ("notnull",), ("dflt_value",), ("pk",)]
@@ -776,14 +799,15 @@ class MySQLCompatCursor:
             return self
         m = _PRAGMA_INDEX_LIST_RE.match(sql)
         if m:
-            tbl = m.group(1).strip("`\"'")
+            ild_scope, ild_args = _schema_scope(m.group(1))
+            tbl = m.group(1).strip("`\"'").split(".")[-1]
             q = (
                 "SELECT 0, INDEX_NAME, IF(NON_UNIQUE=0,1,0) "
-                "FROM information_schema.statistics WHERE TABLE_SCHEMA=DATABASE() "
-                "AND TABLE_NAME=%s GROUP BY INDEX_NAME, NON_UNIQUE"
+                "FROM information_schema.statistics WHERE " + ild_scope +
+                " AND TABLE_NAME=%s GROUP BY INDEX_NAME, NON_UNIQUE"
             )
             cur = self._conn._raw_cursor()
-            cur.execute(q, (tbl,))
+            cur.execute(q, ild_args + (tbl,))
             self._rows = list(cur.fetchall())
             self._idx = 0
             self.description = [("seq",), ("name",), ("unique",)]
