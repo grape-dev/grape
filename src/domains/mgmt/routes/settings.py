@@ -4294,10 +4294,12 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
 
     if not ADMIN_CONSOLE_URL:
         ba_metrics.record_submit("not_configured")
-        raise HTTPException(status_code=503, detail={"code": 503, "message": "内测申请服务未配置"})
+        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "BETA_APPLY_DISABLED",
+                                                     "message": "内测申请服务未配置"})
     if not ADMIN_BETA_APPLY_API_KEY:
         ba_metrics.record_submit("not_configured")
-        raise HTTPException(status_code=503, detail={"code": 503, "message": "内测申请服务未配置"})
+        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "BETA_APPLY_DISABLED",
+                                                     "message": "内测申请服务未配置"})
 
     reason = (body.reason or "").strip()
     if not reason:

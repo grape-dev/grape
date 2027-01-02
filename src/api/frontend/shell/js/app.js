@@ -6204,14 +6204,29 @@ function submitBetaApply() {
     // 凭票调 /auth/beta-apply/prefill 换 platform/username（自动填充恢复）。
     // token_urlsafe 字符集 [A-Za-z0-9_-] 无 HTML/JS 元字符；仍防御性补 %27。
     var _ticketQ = prefillTicket ? ('&prefill_ticket=' + encodeURIComponent(prefillTicket).replace(/'/g, '%27')) : '';
+    // 内测申请入口只在配了外部审核控制台时出现（判据见 api/frontend_flags.py
+    // beta_apply_enabled）：私有化/内网部署未配置 ADMIN_CONSOLE_URL，申请内容本就
+    // 不应离开内网，入口点进去只会 503，所以这里连按钮都不渲染。
+    var _betaApplyOn = true;
+    try {
+      if (window.__FEATURES__ && window.__FEATURES__.beta_apply === false) _betaApplyOn = false;
+    } catch (e) {}
     overlay.innerHTML =
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
         + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.whitelist_title', null, _fb('账号尚未开通内测权限', 'Beta Access Required')) + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.whitelist_desc', {platform: _esc(platName), username: ' '}, _fb('您的{{platform}}账号{{username}}尚未获得内测权限。', 'Your {{platform}} account{{username}} does not have beta access yet.')) + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.whitelist_apply_hint', null, _fb('请先申请内测，审核通过后即可登录。', 'Please apply for beta access first. You can log in after approval.')) + '</p>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + (_betaApplyOn
+          ? _lt('app.login.whitelist_title', null, _fb('账号尚未开通内测权限', 'Beta Access Required'))
+          : _lt('app.login.whitelist_title_managed', null, _fb('账号尚未开通', 'Account Not Activated'))) + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + (_betaApplyOn
+          ? _lt('app.login.whitelist_desc', {platform: _esc(platName), username: ' '}, _fb('您的{{platform}}账号{{username}}尚未获得内测权限。', 'Your {{platform}} account{{username}} does not have beta access yet.'))
+          : _lt('app.login.whitelist_desc_managed', {platform: _esc(platName), username: ' '}, _fb('您的{{platform}}账号{{username}}尚未开通。', 'Your {{platform}} account{{username}} is not activated.'))) + '</p>'
+        + (_betaApplyOn
+          ? '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.whitelist_apply_hint', null, _fb('请先申请内测，审核通过后即可登录。', 'Please apply for beta access first. You can log in after approval.')) + '</p>'
+          : '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.whitelist_managed_hint', null, _fb('本环境不提供在线申请，请联系管理员为您开通账号。', 'Online application is not available here. Contact your administrator to have an account provisioned.')) + '</p>')
         + '<div style="display:flex;gap:8px;justify-content:center">'
-          + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _lt('app.login.whitelist_apply_btn', null, _fb('申请内测', 'Apply for Beta')) + '</button>'
+          + (_betaApplyOn
+            ? '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _lt('app.login.whitelist_apply_btn', null, _fb('申请内测', 'Apply for Beta')) + '</button>'
+            : '')
           + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, _fb('关闭', 'Close')) + '</button>'
         + '</div>'
       + '</div>';
