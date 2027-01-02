@@ -893,6 +893,29 @@ jobs:
                             tests/insight/test_issue_3750_webhook_mismatch_alert.py \
                             tests/runtime/test_issue_3750_webhook_reject_ledger.py \
                             tests/deploy/test_issue_3750_alerts_yml.py
+      - name: Architecture gates (tests/arch, static only)
+        # Issue：tests/arch 有 13 个架构门禁，此前只有 2 个在本文件里有入口
+        # （test_a13_observability_contract、test_migration_version_integrity），
+        # 其余 11 个只在本地跑得起来。没人跑 → 漂移无人发现 → 真跑一片红 →
+        # 红了没人敢动 → 继续没人跑。这里把当前已全绿的 7 个一次性接进来
+        # （纯静态扫描：读源码文本/AST/JSON，无 DB、无网络，全组约 90 秒）。
+        #
+        # 未接入的 4 个及原因（修完请补进这一步）：
+        #   test_silent_except_ratchet    —— 基线重锚与接入口同批，随该 PR 一起加
+        #   test_migration_version_integrity —— 已在下方 step 里，但当前红：迁移撞号待改号
+        #   test_foreign_table_refs       —— 红：authz 直连 mgmt 的 4 张 auth 表 +18 处
+        #   test_job_table_convergence_guard —— 红：同一个 202612170003 撞号
+        #   test_public_docs_redaction    —— 需要与目标分支的完整历史才能算 merge-base，
+        #                                    浅克隆下必然 skip，接入等于摆设，留待单独处理
+        run: |
+          python -m pytest -q \
+            tests/arch/test_chat_domain_reads.py \
+            tests/arch/test_cleanup_import_closure.py \
+            tests/arch/test_domain_boundaries.py \
+            tests/arch/test_issue_2010_src_top_level_layout.py \
+            tests/arch/test_no_circular_deps.py \
+            tests/arch/test_no_dead_upgrade_job.py \
+            tests/arch/test_platform_card_single_writer.py
       - name: Migration version / track guard regression (issue #3751 / #2157 / #4262)
         # PR #2198 复审 Required：本单注册式迁移原取 202611250012/202611250013，与基线
         # webhook-rejects-uuid-pk / payload-guard-uuid-pk 撞号（已改为 202611260008/
