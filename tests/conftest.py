@@ -9,8 +9,11 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-os.environ["DEVOPS_DB_PATH"] = os.path.join(ROOT, "data", "test_sessions.db")
+_TEST_DB_PATH = os.environ.get("GRAPE_TEST_DB_PATH") or os.path.join(
+    ROOT, "data", "test_sessions.db")
+os.environ["DEVOPS_DB_PATH"] = _TEST_DB_PATH
 os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
+os.environ.setdefault("DEVOPS_DB_JOURNAL_MODE", "delete")
 for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_PORT", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD", "DEVOPS_DB_NAME"):
     os.environ.pop(_k, None)
 os.environ["DEVOPS_WORKSPACE_DIR"] = os.path.join(ROOT, "data", "test_workspaces")
@@ -49,6 +52,7 @@ def _ensure_test_db():
     yield
 
 
+
 @pytest.fixture(scope="session", autouse=True)
 def _ensure_help_page_generated(tmp_path_factory):
     from src.kernel.help_page_gen import generate as _gen_help_page
@@ -60,8 +64,7 @@ def _ensure_help_page_generated(tmp_path_factory):
 
 @pytest.fixture(scope="function", autouse=True)
 def _reset_db_path():
-    _test_db = os.path.join(ROOT, "data", "test_sessions.db")
-    os.environ["DEVOPS_DB_PATH"] = _test_db
+    os.environ["DEVOPS_DB_PATH"] = _TEST_DB_PATH
     yield
 
 
