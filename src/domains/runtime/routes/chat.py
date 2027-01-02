@@ -790,14 +790,14 @@ def ensure_issue_conversation(body: EnsureIssueConvBody, user: dict = Depends(re
     if not conv_id:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "创建会话失败"})
     try:
-        from src.kernel.session_manager import db as _db, db_lock as _dl
-        with _dl:
-            c = _db.cursor()
-            c.execute("UPDATE issue SET conversation_id=? WHERE repo_key=? AND issue_number=?",
-                      (conv_id, rk, body.issue_number))
-            _db.commit()
-    except Exception:
-        pass
+        # 走 runtime 具名查询，路由层不再直连 SQL（门禁 test_chat_domain_reads 的口径）。
+        _rt.exec_any("issue_set_conversation",
+                     (conv_id, rk, body.issue_number))
+    except Exception as e:
+        # 原来是裸 `except Exception: pass`：接口照样返回 200 + conv_id，而
+        # issue.conversation_id 没连上，任务中心下次跳转又会重新建会话。
+        log.warning(f"Ensure-issue conversation link failed: conv={conv_id} "
+                    f"repo={rk} issue={body.issue_number}: {e}")
     try:
         from src.domains.runtime.pipeline.event_pipeline import _sync_issue_comments_to_conversation
         from src.kernel.repo_key import from_repo_key
@@ -1841,15 +1841,15 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
 @router.post("/feedback", operation_id="chat_feedback", summary="Submit feedback", description="Submits feedback on a chat turn (seq + type + comment).")
 @audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(require_no_session_token)):
-    from src.kernel.session_manager import db, db_lock
-
-    with db_lock:
-        c = db.cursor()
-        try:
-            c.execute("SELECT repo_key, event_type, title, payload FROM events WHERE seq=?", (body.seq,))
-            row = c.fetchone()
-        except Exception:
-            row = None
+    try:
+        # 具名查询替代路由层直查 events 表。
+        row = _rt.read_one_any("event_by_seq", (body.seq,))
+    except Exception as e:
+        # 原来是 `except Exception: row = None`，随后统一报 404「事件未找到」——
+        # 数据库报错和 seq 写错在客户端看来完全一样。行为暂时保持（404），
+        # 但至少留日志，别让库挂了伪装成「事件不存在」。
+        log.warning(f"Feedback event lookup failed: seq={body.seq}: {e}")
+        row = None
 
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "事件未找到"})
