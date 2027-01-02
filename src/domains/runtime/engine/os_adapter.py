@@ -475,7 +475,7 @@ def _apply_cwd_prefix_map(path: str) -> str:
         if "=" not in pair:
             continue
         src, dst = pair.split("=", 1)
-        src, dst = src.strip(), dst.strip()
+        src, dst = os.path.expandvars(src.strip()), os.path.expandvars(dst.strip())
         if not src:
             continue
         if path == src:
@@ -498,8 +498,11 @@ def _posix_form(path: str) -> str:
     return path.replace("\\", "/") if os.sep != "/" else path
 
 
+_WORKSPACE_MARKER = "/grape-workspaces"
+
+
 def _find_workspace_marker(path: str, seps: str = "/") -> int:
-    marker = "/grape-workspaces"
+    marker = _WORKSPACE_MARKER
     start = 0
     while True:
         idx = path.find(marker, start)
@@ -523,7 +526,7 @@ def remap_cwd(path: str) -> str:
     if _IS_WINDOWS:
         idx = _find_workspace_marker(path, "/\\")
         if idx >= 0:
-            rel = path[idx + len("/grape-workspaces"):].lstrip("/\\").replace("/", os.sep).replace("\\", os.sep)
+            rel = path[idx + len(_WORKSPACE_MARKER):].lstrip("/\\").replace("/", os.sep).replace("\\", os.sep)
             return os.path.join(task_root, rel) if rel else task_root
         default_src = "/home/grape"
         if path.startswith(default_src):
@@ -536,7 +539,7 @@ def remap_cwd(path: str) -> str:
         return path
     idx = _find_workspace_marker(path)
     if idx >= 0:
-        rel = path[idx + len("/grape-workspaces"):].lstrip("/")
+        rel = path[idx + len(_WORKSPACE_MARKER):].lstrip("/")
         return posixpath.join(task_root, rel) if rel else task_root
     if _is_under(path, local_home, "/"):
         return path

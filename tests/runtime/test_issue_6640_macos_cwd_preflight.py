@@ -63,6 +63,15 @@ def test_remap_cwd_uses_task_root_before_local_home_and_prefix_map(tmp_path, mon
     assert os_adapter.remap_cwd("/home/grape/chat/repo") == "/root/chat/repo"
 
 
+def test_remap_cwd_prefix_map_expands_env_vars(monkeypatch):
+    from src.domains.runtime.engine import os_adapter
+
+    monkeypatch.setattr(os_adapter, "home_dir", lambda: "/Users/mac")
+    monkeypatch.setenv("HOME", "/Users/mac")
+    monkeypatch.setenv("RUNTIME_CWD_PREFIX_MAP", "/root=$HOME")
+    assert os_adapter.remap_cwd("/root/grape-workspaces/x") == "/Users/mac/grape-workspaces/x"
+
+
 def test_remap_cwd_requires_directory_boundary_after_workspace_marker(monkeypatch):
     from src.domains.runtime.engine import os_adapter
 
